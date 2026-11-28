@@ -4,6 +4,7 @@ import type { Task } from '../state/reconstruct.js';
 import { proposal, StaticPlanner, type Planner } from './provider.js';
 import type { Decision, RouterOption, Routing } from './router.js';
 import { isolatesRisk, isSplitPart, splitActions, type CachedRiskSplitter } from './risk-split.js';
+import { sizeSplitActions, splittable, type CachedSizeSplitter } from './size-split.js';
 
 /**
  * llm.provider jev (Johannes, 2026-11-20, SF #203): the static planner selects the startable tasks exactly as before,
@@ -13,7 +14,8 @@ import { isolatesRisk, isSplitPart, splitActions, type CachedRiskSplitter } from
  *   started but blocked by the planner for its current text; a revised text is judged again, and a person who removes
  *   `harness:blocked` overrides Jev for that text. With risk-based merging (merge.risk enabled) a fourth verdict,
  *   mixed-risk, blocks a task that mixes a risky part (authentication, permissions, money, data migrations) with routine
- *   work, so it is split first and only the small risky part waits for a person (SF #210).
+ *   work, so it is split first and only the small risky part waits for a person (SF #210). A too large task is cut by the
+ *   Factory into smaller tasks that replace it (SF #SPLIT); only when that split fails is it blocked as before.
  * Every skip of the router (no key, unreachable, invalid answer, below router.minConfidence) keeps the static plan.
  * Answers are cached per task version and per candidate set, so Jev is asked on changes, not on every reconciliation.
  */
@@ -58,7 +60,7 @@ export class JevPlanner implements Planner {
   private readiness = new Map<string, Decision>();
   private orders = new Map<string, Decision>();
   constructor(private routing: Routing | undefined, private repository: string, private fallback: Planner = new StaticPlanner(),
-    private splitter?: CachedRiskSplitter) {}
+    private splitter?: CachedRiskSplitter, private sizeSplitter?: CachedSizeSplitter) {}
 
   async plan(tasks: Task[], config: Config): Promise<Plan> {
     const base = await this.fallback.plan(tasks, config);
@@ -92,6 +94,16 @@ export class JevPlanner implements Planner {
             { status: 'blocked' }));
           continue;
         }
+      }
+      if (verdict && verdict.record.used && verdict.record.choice === 'too-large' && this.sizeSplitter && splittable(task, config)) {
+        // The Factory cuts the task itself (Johannes, 2026-11-28, SF #SPLIT): the parts replace it, and it closes once all exist.
+        const split = await this.sizeSplitter.split(task, config);
+        if (split && !split.split) {
+          actions.push(proposal(task, 'start_worker', `Jev planner: too-large (${pct(verdict.record.confidence)}), but the task cannot be split sensibly: ${split.reason}`.slice(0, 2000)));
+          started++;
+          continue;
+        }
+        if (split) { actions.push(...sizeSplitActions(task, split, 'planner')); continue; }
       }
       if (verdict && verdict.record.used && verdict.record.choice !== 'ready') {
         const why = blockReasons[verdict.record.choice] ?? 'the task is not ready';

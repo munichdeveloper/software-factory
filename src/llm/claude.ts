@@ -69,6 +69,6 @@ export function claudeStructured(key: string, client?: Anthropic): ClaudeCall {
 }
 
 /** One log line when Claude failed and OpenAI was asked instead: fixed codes only. */
-export function logFallback(role: 'planner' | 'review' | 'risk', error: unknown) {
+export function logFallback(role: 'planner' | 'review' | 'risk' | 'size-split', error: unknown) {
   console.warn(JSON.stringify({ event: 'factory-llm-fallback', role, from: 'claude', to: 'openai', code: claudeCode(error) }));
 }

@@ -12,9 +12,10 @@ import { attemptAgents, loadConfig, type Config } from '../config/index.js';
 import { escalated } from './coding-context.js';
 import { GitHubClient } from '../github/client.js';
 import { CodingRepository } from '../github/coding.js';
-import { ClaudePlanner, FallbackPlanner, StaticPlanner, OpenAIPlanner } from '../llm/provider.js';
+import { ClaudePlanner, FallbackPlanner, StaticPlanner, OpenAIPlanner, type Planner } from '../llm/provider.js';
 import { JevPlanner } from '../llm/jev-planner.js';
 import { CachedRiskSplitter, ClaudeRiskSplitter, FallbackRiskSplitter, OpenAIRiskSplitter, RiskSplitPlanner } from '../llm/risk-split.js';
+import { CachedSizeSplitter, ClaudeSizeSplitter, FallbackSizeSplitter, OpenAISizeSplitter, SizeSplitPlanner } from '../llm/size-split.js';
 import { claudeModels, claudeStructured } from '../llm/claude.js';
 import { Reconciler } from './reconcile.js';
 import { ModelRouter, RouterAlerts, Routing, routerEndpoint } from '../llm/router.js';
@@ -260,9 +261,13 @@ export async function main(args = process.argv.slice(2)) {
       // Risk isolation (SF #210): the split texts come from the planner's Claude model (they write tasks), Claude first.
       const plainSplitter = new OpenAIRiskSplitter(process.env.OPENAI_API_KEY ?? '');
       const splitter = new CachedRiskSplitter(claude ? new FallbackRiskSplitter(new ClaudeRiskSplitter(claude, models.planner), plainSplitter) : plainSplitter);
-      const openai = new OpenAIPlanner(process.env.OPENAI_API_KEY ?? ''), deterministic = new RiskSplitPlanner(new StaticPlanner(), splitter),
-        jev = new RiskSplitPlanner(new JevPlanner(routing, item.repository, new StaticPlanner(), splitter), splitter);
-      const planner = routedPlanner(routed, claude ? new FallbackPlanner(new ClaudePlanner(claude, models.planner), openai) : openai);
+      // Size split (SF #SPLIT): the same models cut a task that is too large for one run into the tasks that replace it.
+      const plainSizeSplitter = new OpenAISizeSplitter(process.env.OPENAI_API_KEY ?? '');
+      const sizeSplitter = new CachedSizeSplitter(claude ? new FallbackSizeSplitter(new ClaudeSizeSplitter(claude, models.planner), plainSizeSplitter) : plainSizeSplitter);
+      const sized = (inner: Planner) => new SizeSplitPlanner(new RiskSplitPlanner(inner, splitter), sizeSplitter);
+      const openai = new OpenAIPlanner(process.env.OPENAI_API_KEY ?? ''), deterministic = sized(new StaticPlanner()),
+        jev = sized(new JevPlanner(routing, item.repository, new StaticPlanner(), splitter, sizeSplitter));
+      const planner = new SizeSplitPlanner(routedPlanner(routed, claude ? new FallbackPlanner(new ClaudePlanner(claude, models.planner), openai) : openai), sizeSplitter);
       const reviewer = (config: Config) => { const plain = new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? '', config);
         return routedReviewer(routed, config, claude ? new FallbackMergeReviewer(new ClaudeMergeReviewer(claude, models.review, config), plain) : plain); };
       const assessor = (config: Config) => { const plain = new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? '', config);

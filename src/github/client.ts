@@ -1,7 +1,7 @@
 import { Octokit } from '@octokit/rest';
 import type { GitHubPort } from './port.js';
-import { riskSplitPartMarker, type BlockLabelEvent, type Comment, type ContentEdit, type Issue, type PullRequest, type Snapshot, type WorkflowRun } from '../types.js';
-import { authorizeManagedLabel, authorizeOriginReady, authorizeReadyLabel } from '../runtime/ready-approval.js';
+import { type BlockLabelEvent, type Comment, type ContentEdit, type Issue, type PullRequest, type Snapshot, type WorkflowRun } from '../types.js';
+import { authorizeManagedLabel, readyApprovalOf } from '../runtime/ready-approval.js';
 import { followupOrigin } from '../state/reconstruct.js';
 import type { ReadyApproval } from '../runtime/contract.js';
 import { allLabels, dependencies, managedLabel } from '../state/lifecycle.js';
@@ -90,12 +90,9 @@ export class GitHubClient implements GitHubPort {
     } catch { return false; }
   }
   async readyApproval(number: number, trustedActors: string[], expected?: ReadyApproval, rework?: ReadyApproval): Promise<ReadyApproval> {
-    const issue = await this.getIssue(number);
-    const events = await this.readyEvents(number);
-    // A risk split part inherits its origin's ready grant (SF #210).
-    const origin = issue.body.includes(riskSplitPartMarker) ? followupOrigin(issue.body) : null;
-    return authorizeReadyLabel(issue, events, actor => this.canApprove(actor), trustedActors, expected, rework,
-      origin && origin !== number ? async () => authorizeOriginReady(await this.getIssue(origin), await this.readyEvents(origin), actor => this.canApprove(actor), trustedActors) : undefined);
+    // A risk or size split part inherits its origin's ready grant (SF #210, #SPLIT).
+    return readyApprovalOf(number, { getIssue: n => this.getIssue(n), readyEvents: n => this.readyEvents(n), canApprove: actor => this.canApprove(actor) },
+      trustedActors, expected, rework);
   }
   private async readyEvents(number: number): Promise<BlockLabelEvent[]> {
     const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number, per_page: 100 });
@@ -116,7 +113,7 @@ export class GitHubClient implements GitHubPort {
     });
     const origin = followupOrigin(issue.body);
     return authorizeManagedLabel(issue, events, actor => this.canApprove(actor), trustedActors,
-      origin && origin !== number && depth < 3 ? () => this.managedApproval(origin, trustedActors, depth + 1) : undefined);
+      origin && origin !== number && depth < 3 ? () => this.managedApproval(origin, trustedActors, depth + 1) : undefined, depth > 0);
   }
   async runs(workflow: string): Promise<WorkflowRun[]> {
     const rows = await this.api.paginate(this.api.actions.listWorkflowRuns, { ...this.target, workflow_id: workflow, event: 'workflow_dispatch', per_page: 100 });
@@ -185,8 +182,9 @@ export class GitHubClient implements GitHubPort {
     if (id === undefined) await this.api.issues.createComment({ ...this.target, issue_number: issue, body });
     else await this.api.issues.updateComment({ ...this.target, comment_id: id, body });
   }
-  async updateIssue(issue: number, update: { labels?: string[]; state?: 'open' | 'closed' }): Promise<void> {
-    await this.api.issues.update({ ...this.target, issue_number: issue, ...update });
+  async updateIssue(issue: number, update: { labels?: string[]; state?: 'open' | 'closed'; stateReason?: 'completed' | 'not_planned' }): Promise<void> {
+    const { stateReason, ...rest } = update;
+    await this.api.issues.update({ ...this.target, issue_number: issue, ...rest, ...(stateReason ? { state_reason: stateReason } : {}) });
   }
   async createIssue(title: string, body: string, labels: string[]): Promise<Issue> {
     return normalizeIssue((await this.api.issues.create({ ...this.target, title, body, labels })).data);

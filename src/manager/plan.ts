@@ -10,6 +10,8 @@ export function reconciliationPlan(tasks: Task[]): Action[] {
     else if (t.executions.some(e => e.orphaned)) actions.push(proposal(t, 'cancel_worker', 'Task was closed or revised while its worker was running'));
     if (t.issue.state === 'open' && t.hasClosingMerge && !t.executions.some(e => e.active)) {
       actions.push(proposal(t, 'close_issue', 'Verified native closing reference to a merged pull request'));
+    } else if (t.issue.state === 'open' && t.splitParts && !t.hasOpenPR && !t.executions.some(e => e.active)) {
+      actions.push(proposal(t, 'close_issue', `Size split: the parts ${t.splitParts.map(n => `#${n}`).join(', ')} replace this task`));
     } else if (!t.issue.labels.includes(`harness:${t.desiredStatus}`) || t.issue.labels.filter(l => lifecycleLabels.includes(l)).length !== 1 ||
       t.executions.some(e => e.result && !t.events.some(event => event.data.type === 'result' && event.data.result.executionId === e.input.executionId))) {
       actions.push(proposal(t, 'transition', 'Reconcile lifecycle with GitHub facts', { status: t.desiredStatus }));

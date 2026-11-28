@@ -1,5 +1,5 @@
 import type { Config } from '../config/index.js';
-import { riskSplitKeyPrefix, type Action, type Decision } from '../types.js';
+import { riskSplitKeyPrefix, sizeSplitKeyPrefix, type Action, type Decision } from '../types.js';
 import type { Task } from '../state/reconstruct.js';
 import { actionId, hash } from '../state/identity.js';
 import { canTransition } from '../state/lifecycle.js';
@@ -48,10 +48,15 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
     // The label would carry the Factory's own identity, which the runtime refuses as a grant (READY_ACTOR_NOT_AUTHORIZED, software-factory#109).
     if (action.status === 'ready' && ctx.readyIsGrant && !task.issue.labels.includes('harness:ready')) return deny('harness:ready is a person\'s grant in this repository; only an authorized person applies it');
   }
-  if (action.kind === 'close_issue' && (ctx.source !== 'reconcile' || !task.hasClosingMerge || task.executions.some(e => e.active))) return deny('Closing requires a verified native closing link to a merged PR and no active execution');
+  // A size split replaces its origin once every part exists (SF #SPLIT); a closing merge still wins.
+  const replaced = !!task.splitParts && !task.hasOpenPR;
+  if (action.kind === 'close_issue' && (ctx.source !== 'reconcile' || !task.hasClosingMerge && !replaced || task.executions.some(e => e.active))) return deny('Closing requires a verified native closing link to a merged PR, or a complete size split, and no active execution');
   if (['start_worker', 'retry_worker'].includes(action.kind)) {
     if (!config.workers.test.enabled && !(config.workers.coding && config.workers.coding.enabled)) return deny('All workers disabled');
     if (task.blocked || task.issue.body.length > 20000) return deny('Task is blocked or exceeds worker input limit');
+    // The parts of its size split replace the task; a part that builds on another waits until that one is done (SF #SPLIT).
+    if (task.splitParts || task.splitPending) return deny('Task was split into smaller tasks that replace it');
+    if (task.waitsForPart) return deny(`Size split part waits for the part it builds on: #${task.waitsForPart}`);
     if (task.executions.some(e => e.active)) return deny('Task already has an active or uncertain execution');
     // A rework continues the task's own published attempt; that pull request is replaced, not a competing implementation.
     const rework = action.kind === 'retry_worker' && task.reworkable;
@@ -78,12 +83,16 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
     // Follow-ups answer what an attempt found. A task that has not run, or whose run failed for reasons outside the
     // task, is started or retried itself; a copy would only compete for the same worker slot (software-factory#93).
     // A risk split before the run (SF #210): the planner judged the task text and the Factory writes its two parts.
-    const plannedSplit = ctx.source === 'planner' && !task.latest && action.followup.key.startsWith(riskSplitKeyPrefix) &&
-      config.merge.risk.enabled && config.merge.risk.mode === 'enforce' && !action.followup.expandsScope;
+    const plannedSplit = ctx.source === 'planner' && !task.latest && !action.followup.expandsScope && (action.followup.key.startsWith(riskSplitKeyPrefix) &&
+      config.merge.risk.enabled && config.merge.risk.mode === 'enforce' || action.followup.key.startsWith(sizeSplitKeyPrefix) && config.autonomy.splitTasks !== false);
+    const sizePart = action.followup.key.startsWith(sizeSplitKeyPrefix);
+    if (sizePart && config.autonomy.splitTasks === false) return deny('Size splits are switched off (autonomy.splitTasks)');
     if (!plannedSplit && (!task.latest?.result || !['blocked', 'success'].includes(task.latest.result.status))) return deny('Follow-ups require a finished attempt that reported blocked or success; start or retry the task itself');
     // An open pull request still delivers the task; a follow-up written now copies work that is about to be merged (controla#103).
     if (task.hasOpenPR) return deny('Task has an open pull request; follow-ups wait until it is merged or closed');
-    if (task.openFollowups.length && !budget.followupOrigins?.includes(task.issue.number)) return deny(`Task already has open follow-ups: ${task.openFollowups.map(n => `#${n}`).join(', ')}`);
+    // The remaining parts of a size split that a previous run began (its new-issue budget ran out) complete it.
+    const continuesSplit = sizePart && !!task.splitPending && task.openFollowups.every(n => task.splitPending!.includes(n));
+    if (task.openFollowups.length && !continuesSplit && !budget.followupOrigins?.includes(task.issue.number)) return deny(`Task already has open follow-ups: ${task.openFollowups.map(n => `#${n}`).join(', ')}`);
     if (action.followup.expandsScope) {
       const scope = permission(config, 'expand_scope');
       if (scope === 'deny') return deny('Scope expansion forbidden');

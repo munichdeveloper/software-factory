@@ -18,6 +18,7 @@ Generated JSON schemas share the executable Zod source.
 | `autonomy.profile` | `supervised` | `advisory`, `supervised`, `autonomous` |
 | `autonomy.overrides` | `{}` | Per-action `allow`, `deny`, `approval`; unknown actions fail |
 | `autonomy.startGrant` | `ready-label` | Repositories the SF Manager registered: `ready-label` starts a run only on `harness:ready` applied by a person with write access; `managed-label` takes `harness:managed` applied by a person with write access as the grant, and follow-ups the Factory creates inherit their origin's grant (at most three levels); `none` needs no grant, every managed runnable task starts within the policy and execution limits. Labels can only be set by people with write access either way. Switching back to `ready-label` does not turn a `harness:ready` the Factory applied meanwhile into a grant |
+| `autonomy.splitTasks` | (on) | Size split (SF #SPLIT): a task that the Jev planner judges `too-large`, or whose run ended `blocked` with a summary starting `Split:`, is cut by the Factory into 2–4 smaller tasks that replace it; see [Size split](#size-split). `false` switches it off. It also needs `create_followup` to be permitted, so repositories that deny follow-ups never split. No default is written, so the configuration hash of running tasks stays the same |
 | `execution.dryRun` | `false` | Evaluate without writes/dispatch; manual dry-run also enables this |
 | `execution.maxParallelWorkers` | `1` | Active/uncertain executions, including old task versions, 1–20 |
 | `execution.maxRetries` | `2` | Retries after initial attempt, 0–5; separately approved per attempt. A start the runtime refused before it ran does not count |
@@ -32,7 +33,7 @@ Generated JSON schemas share the executable Zod source.
 | `monitoring.repeatedFailures` | `3` | This many attempts in a row ending with the same error code are reported as an endless retry, 2–20 |
 | `monitoring.stalledPasses` | `10` | Consecutive reconciliations a status label may differ from the derived status, or reconciliations may fail or report errors, before it is reported, 2–200 |
 | `workers.coding.maxCostUsd` | none (broker uses `10`) | Spend cap per coding attempt in US dollars, Temporal engine: Claude Code stops at it (`--max-budget-usd`, result `error_max_budget_usd`); Codex has no cap. Fixed per execution when it is first dispatched. Usage of every run is recorded and reported, see [Temporal runtime](temporal-runtime.md) |
-| `workers.coding.smallPullRequests` | `true` | Tells the coding worker to keep each change to the task's one concern (no drive-by refactoring, renaming or unrelated fixes) and, for a task that bundles several concerns or is too large for one reviewable change, to report `blocked` with a proposed split instead of one large PR; the planner cuts follow-ups to one concern each. Fixed per execution when it is first dispatched. Risk-based merging (`merge.risk`, more than 800 changed lines are at least `high`) stays the hard limit |
+| `workers.coding.smallPullRequests` | `true` | Tells the coding worker to keep each change to the task's one concern (no drive-by refactoring, renaming or unrelated fixes) and, for a task that bundles several concerns or is too large for one reviewable change, to report `blocked` with a summary that starts with `Split:` and lists the parts, instead of one large PR; the Factory then cuts the task into those parts ([Size split](#size-split)). Fixed per execution when it is first dispatched. Risk-based merging (`merge.risk`, more than 800 changed lines are at least `high`) stays the hard limit |
 | `monitoring.slack` | `true` | Posts new and resolved findings to Slack with the broker's bot (`SLACK_BOT_TOKEN`), one message per reconciliation that changed something, at most once |
 | `monitoring.channel` | `null` | Slack channel for findings; `null` uses `notifications.slack.channel` where `notifications.slack.enabled`, otherwise nothing is posted |
 | `llm.provider` | `static` | `static`: deterministic planner without a model (every startable issue by priority label, then issue number); `openai`: real Responses API. The former name `mock` is still accepted and read as `static`; `jev`: see [Jev planner](#jev-planner) |
@@ -298,8 +299,10 @@ startable tasks and lets TypeSafe Jev, the model router's decision model, make t
 - **Start order.** When more tasks are startable than worker slots are free (`execution.maxParallelWorkers`), Jev is
   asked which task to implement first (at most 16 options). Its probabilities rank the tasks; a priority label
   (`harness:priority-high` / `-low`) still comes first.
-- **Start readiness.** Before a task starts, Jev classifies its text as `ready`, `unclear` or `too-large`. An unclear or
-  too large task is not started; the planner blocks it for its current text, and the status comment says so. A revised
+- **Start readiness.** Before a task starts, Jev classifies its text as `ready`, `unclear` or `too-large`. A too large
+  task is cut into smaller tasks by the Factory ([Size split](#size-split)); only when that split fails, is switched off or
+  the task is already a part at the deepest level is it blocked like an unclear one. An unclear task is not started; the
+  planner blocks it for its current text, and the status comment says so. A revised
   text lifts the block and is judged again; a person who removes `harness:blocked` starts it as it is. Readiness is
   asked for at most two tasks beyond the free slots per reconciliation.
 - **Risk isolation (SF #210).** With risk-based merging enforced (`merge.risk.enabled`, `mode: enforce`) readiness has a
@@ -310,6 +313,30 @@ startable tasks and lets TypeSafe Jev, the model router's decision model, make t
   as it is; if it fails, the task is blocked with the reason. The parts themselves are never split again.
   Under `autonomy.startGrant: ready-label` the parts are created with `harness:ready` and admitted on the origin's
   grant (a person with write access labelled the origin ready, and nobody but the Factory changed that label since).
+
+### Size split
+
+A task that is too large for one run is cut by the Factory itself (Johannes, 2026-11-28, SF #SPLIT):
+
+1. **Signal.** The Jev planner's readiness verdict `too-large` before the run (`llm.provider: jev`), or, with any planner,
+   a run that ended `blocked` with a summary starting `Split:` (the small pull request rule asks the coding agent for
+   that).
+2. **Parts.** A text model (Claude first, OpenAI second, model and effort of `merge.risk.assessor`) writes two to four
+   tasks in build order, each with a goal and acceptance criteria taken from the original, and marks a part that needs
+   the previous one merged first. If it finds no sensible split, a planner-time task starts as it is; if it fails, the
+   task is blocked as before. One answer per task text.
+3. **Creation.** The parts are ordinary follow-ups (`Origin: #n`, policy `create_followup`, budget
+   `execution.maxNewIssues`). Each carries the marker `<!-- harness:size-split-part origin=… part=… of=… depth=… -->`;
+   its key is its position, so retries and restarts never create a part twice, and a split whose budget ran out is
+   completed in the next reconciliation. A task with parts never starts itself.
+4. **Closing.** Once every part exists, the reconciliation closes the original as *not planned* with one comment that
+   links all parts.
+5. **Start.** Under `autonomy.startGrant: ready-label` the parts are created with `harness:ready` and admitted on the
+   original's grant by a person (also for a part of a part, up the chain); under `managed-label` they inherit the
+   original's `harness:managed` grant, under `none` they start like any task. A part that builds on the previous one is
+   not started while that part is open; this is a planner hold, not a `Depends on:` line, so its ready label and the
+   inherited grant stay in place.
+6. **Limits.** A part may be split once more (depth 2), never deeper; parts of a risk split are never size-split.
 
 Jev's settings come from the `router` block (`enabled`, `model`, `minConfidence`, `timeoutSeconds`; no candidates
 needed). Without the broker's Jev key, when Jev is unreachable, gives no usable answer or stays below

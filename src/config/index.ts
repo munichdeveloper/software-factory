@@ -116,7 +116,13 @@ export const configSchema = z.strictObject({
      * with write access is the grant, and the Factory's own follow-ups inherit it. `none`: no grant; every managed, runnable task starts
      * within the autonomy policy and the execution limits.
      */
-    startGrant: z.enum(['ready-label', 'managed-label', 'none']).default('ready-label')
+    startGrant: z.enum(['ready-label', 'managed-label', 'none']).default('ready-label'),
+    /**
+     * A task the planner (Jev: too-large) or the coding agent (`Split:` result) finds too large for one run is cut by the
+     * Factory into a few smaller tasks that replace it (SF #SPLIT). On unless false; it also needs `create_followup`
+     * to be permitted. No default: the configuration hash of running tasks stays the same.
+     */
+    splitTasks: z.boolean().optional()
   }).prefault({}),
   execution: z.strictObject({
     engine: z.enum(['github-actions', 'temporal']).default('github-actions'),

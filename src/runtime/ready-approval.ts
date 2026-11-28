@@ -1,4 +1,6 @@
-import type { BlockLabelEvent, Issue } from '../types.js';
+import { riskSplitPartMarker, type BlockLabelEvent, type Issue } from '../types.js';
+import { followupOrigin } from '../state/reconstruct.js';
+import { sizeSplitPart } from '../state/size-split.js';
 import { readyApprovalSchema, type ReadyApproval } from './contract.js';
 import { hash } from '../state/identity.js';
 import { untrustedEdit } from '../state/content-trust.js';
@@ -18,7 +20,7 @@ export async function authorizeReadyLabel(issue: Issue, events: BlockLabelEvent[
     // The grant covers the text as it was when the label was applied, and no later change by someone without write access.
     if (untrustedEdit(issue) || untrustedEdit(issue, proof.createdAt)) throw new Error('READY_CONTENT_CHANGED');
   } else if (origin && trustedActors.includes(grant.actor)) {
-    // A part of a risk split, labelled ready by the Factory itself, carries the grant of the task it was split from (SF #210).
+    // A part of a risk or size split, labelled ready by the Factory itself, carries the grant of the task it was split from (SF #210, #SPLIT).
     if (untrustedEdit(issue)) throw new Error('READY_CONTENT_CHANGED');
     proof = await origin();
   } else throw new Error('READY_ACTOR_NOT_AUTHORIZED');
@@ -41,15 +43,47 @@ export async function authorizeReadyLabel(issue: Issue, events: BlockLabelEvent[
  * (the Factory's own start or block of the origin does not revoke it). The proof is the origin's native label event.
  */
 export async function authorizeOriginReady(origin: Issue, events: BlockLabelEvent[], canApprove: (actor: string) => Promise<boolean>,
-  trustedActors: string[]): Promise<ReadyApproval> {
+  trustedActors: string[], parent?: () => Promise<ReadyApproval>): Promise<ReadyApproval> {
   const ordered = [...events].sort((a, b) => a.id - b.id);
   const grant = ordered.filter(e => e.event === 'labeled').at(-1);
   if (!grant) throw new Error('READY_APPROVAL_REQUIRED');
-  const parsed = readyApprovalSchema.safeParse({ eventId: grant.id, actor: grant.actor, createdAt: grant.createdAt });
-  if (!parsed.success || !await canApprove(parsed.data.actor)) throw new Error('READY_ACTOR_NOT_AUTHORIZED');
-  if (untrustedEdit(origin) || untrustedEdit(origin, parsed.data.createdAt)) throw new Error('READY_CONTENT_CHANGED');
   if (ordered.some(e => e.id > grant.id && !trustedActors.includes(e.actor))) throw new Error('READY_APPROVAL_REVOKED');
-  return parsed.data;
+  const parsed = readyApprovalSchema.safeParse({ eventId: grant.id, actor: grant.actor, createdAt: grant.createdAt });
+  if (parsed.success && await canApprove(parsed.data.actor)) {
+    if (untrustedEdit(origin) || untrustedEdit(origin, parsed.data.createdAt)) throw new Error('READY_CONTENT_CHANGED');
+    return parsed.data;
+  }
+  // The origin is itself a split part the Factory labelled ready (a part of a part, SF #SPLIT): its own origin's grant.
+  if (!parent || !trustedActors.includes(grant.actor)) throw new Error('READY_ACTOR_NOT_AUTHORIZED');
+  if (untrustedEdit(origin)) throw new Error('READY_CONTENT_CHANGED');
+  return parent();
+}
+
+/** The task a Factory split part inherits its grant from: the origin of a risk split (SF #210) or a size split (SF #SPLIT) part. */
+export function inheritedFrom(issue: Issue): number | null {
+  if (!issue.body.includes(riskSplitPartMarker) && !sizeSplitPart(issue.body)) return null;
+  const origin = followupOrigin(issue.body);
+  return origin && origin !== issue.number ? origin : null;
+}
+/** Splits above a part at most: a size split nests maxSplitDepth deep, a risk split of its deepest part adds one. */
+const maxInheritance = 3;
+export interface ReadySource {
+  getIssue(number: number): Promise<Issue>;
+  readyEvents(number: number): Promise<BlockLabelEvent[]>;
+  canApprove(actor: string): Promise<boolean>;
+}
+/** The ready-label grant of a task; a split part's grant is its origin's, up the chain of splits. */
+export async function readyApprovalOf(number: number, source: ReadySource, trustedActors: string[], expected?: ReadyApproval, rework?: ReadyApproval): Promise<ReadyApproval> {
+  const issue = await source.getIssue(number);
+  const canApprove = (actor: string) => source.canApprove(actor);
+  const originGrant = (n: number, depth: number): () => Promise<ReadyApproval> => async () => {
+    const origin = await source.getIssue(n), above = inheritedFrom(origin);
+    return authorizeOriginReady(origin, await source.readyEvents(n), canApprove, trustedActors,
+      above && depth < maxInheritance ? originGrant(above, depth + 1) : undefined);
+  };
+  const origin = inheritedFrom(issue);
+  return authorizeReadyLabel(issue, await source.readyEvents(number), canApprove, trustedActors, expected, rework,
+    origin ? originGrant(origin, 1) : undefined);
 }
 
 /**
@@ -59,8 +93,9 @@ export async function authorizeOriginReady(origin: Issue, events: BlockLabelEven
  * the native timeline event of that label, so it changes only when a person labels the task again.
  */
 export async function authorizeManagedLabel(issue: Issue, events: BlockLabelEvent[], canApprove: (actor: string) => Promise<boolean>,
-  trustedActors: string[], origin?: () => Promise<ReadyApproval>): Promise<ReadyApproval> {
-  if (issue.state !== 'open' || !issue.labels.includes('harness:managed')) throw new Error('MANAGED_GRANT_REQUIRED');
+  trustedActors: string[], origin?: () => Promise<ReadyApproval>, asOrigin = false): Promise<ReadyApproval> {
+  // A size split closes the task it replaces (SF #SPLIT); as the origin of a part it still holds the grant.
+  if (issue.state !== 'open' && !asOrigin || !issue.labels.includes('harness:managed')) throw new Error('MANAGED_GRANT_REQUIRED');
   const grant = [...events].sort((a, b) => a.id - b.id).filter(e => e.event === 'labeled').at(-1);
   if (!grant) throw new Error('MANAGED_GRANT_REQUIRED');
   const parsed = readyApprovalSchema.safeParse({ eventId: grant.id, actor: grant.actor, createdAt: grant.createdAt });
