@@ -5,14 +5,14 @@ import type { Client } from '@temporalio/client';
 import { RuntimeController, type RuntimeRepository } from '../src/runtime/controller.js';
 import { RuntimeStore, type StoredRun } from '../src/runtime/store.js';
 import type { ReadyApproval, RuntimeRelease } from '../src/runtime/contract.js';
-import { authorizeManagedLabel, authorizeOriginReady, authorizeReadyLabel } from '../src/runtime/ready-approval.js';
+import { authorizeManagedLabel, readyApprovalOf } from '../src/runtime/ready-approval.js';
 import { followupOrigin } from '../src/state/reconstruct.js';
 import { Manager } from '../src/manager/index.js';
 import type { RunReport } from '../src/manager/report.js';
 import { StaticPlanner, type Planner } from '../src/llm/provider.js';
 import { decodeEvent, type HarnessEvent } from '../src/state/events.js';
 import { lifecycleLabels } from '../src/state/lifecycle.js';
-import { riskSplitPartMarker, type BlockLabelEvent, type Issue } from '../src/types.js';
+import type { BlockLabelEvent, Issue } from '../src/types.js';
 import type { WorkerResult } from '../src/workers/contract.js';
 import { config, issue, MemoryGitHub } from './helpers.js';
 import type { CodingArtifact } from '../src/workers/coding.js';
@@ -162,15 +162,14 @@ export class World {
       config: async () => this.cfg, baseSha: async () => 'd'.repeat(40) };
     if (options.readyLabel) this.repo.readyApproval = async (number, expected, rework) => {
       if (this.timelineDown) throw transport('GitHub timeline');
-      const task = await this.github.getIssue(number), origin = task.body.includes(riskSplitPartMarker) ? followupOrigin(task.body) : null;
-      return authorizeReadyLabel(task, this.github.readyFor(number), actor => this.github.canApprove(actor), this.cfg.manager.trustedActors, expected, rework,
-        origin ? async () => authorizeOriginReady(await this.github.getIssue(origin), this.github.readyFor(origin), actor => this.github.canApprove(actor), this.cfg.manager.trustedActors) : undefined);
+      return readyApprovalOf(number, { getIssue: n => this.github.getIssue(n), readyEvents: async n => this.github.readyFor(n), canApprove: actor => this.github.canApprove(actor) },
+        this.cfg.manager.trustedActors, expected, rework);
     };
     if (options.readyLabel) this.repo.managedApproval = async number => {
       const managed = async (n: number, depth: number): Promise<ReadyApproval> => {
         const task = await this.github.getIssue(n), origin = followupOrigin(task.body);
         return authorizeManagedLabel(task, this.github.managedFor(n), actor => this.github.canApprove(actor), this.cfg.manager.trustedActors,
-          origin && depth < 3 ? () => managed(origin, depth + 1) : undefined);
+          origin && depth < 3 ? () => managed(origin, depth + 1) : undefined, depth > 0);
       };
       return managed(number, 0);
     };

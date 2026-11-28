@@ -119,6 +119,9 @@
             "managed-label",
             "none"
           ]
+        },
+        "splitTasks": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false

@@ -9,7 +9,8 @@ export interface GitHubPort {
   comments(number: number): Promise<Comment[]>;
   canApprove(login: string): Promise<boolean>;
   writeEvent(issue: number, event: HarnessEvent): Promise<void>;
-  updateIssue(issue: number, update: { labels?: string[]; state?: 'open' | 'closed' }): Promise<void>;
+  /** stateReason only with state closed: why GitHub shows the issue as closed. */
+  updateIssue(issue: number, update: { labels?: string[]; state?: 'open' | 'closed'; stateReason?: 'completed' | 'not_planned' }): Promise<void>;
   /** Creates the comment, or replaces the body of comment `id`. Used for the single readable status comment only. */
   writeComment?(issue: number, body: string, id?: number): Promise<void>;
   createIssue(title: string, body: string, labels: string[]): Promise<Issue>;

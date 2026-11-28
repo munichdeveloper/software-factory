@@ -6,6 +6,7 @@ import { currentAutomaticBlock } from './blocks.js';
 import { acceptanceCriteria, dependencies, issueStatus } from './lifecycle.js';
 import { taskVersion } from './identity.js';
 import { protectedPathBlockReason } from './protected-paths.js';
+import { splitComplete, splitPartsOf, waitsForPart } from './size-split.js';
 import { policyVersion } from '../policies/engine.js';
 import type { MergeReview } from '../merge/contract.js';
 
@@ -73,6 +74,12 @@ export interface Task {
   automaticBlockCause?: BlockCause;
   /** Open follow-up issues the Factory created from this task (`Origin: #n`). */
   openFollowups: number[];
+  /** Every part of this task's size split exists (SF #315): their issue numbers in build order. */
+  splitParts?: number[];
+  /** Some, not all, parts of this task's size split exist (their issue numbers): the split is completed, the task itself never starts. */
+  splitPending?: number[];
+  /** This size split part builds on the open part with this issue number and waits for it. */
+  waitsForPart?: number;
 }
 /** A Factory follow-up names its origin task and carries the follow-up marker. */
 export const followupOrigin = (body: string): number | null =>
@@ -207,9 +214,13 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     else if (snapshot.readyIsGrant) { if (['backlog', 'ready', 'blocked', 'awaiting-pr'].includes(desiredStatus)) desiredStatus = issue.labels.includes('harness:ready') ? 'ready' : 'backlog'; }
     else if (['backlog', 'blocked', 'awaiting-pr'].includes(desiredStatus)) desiredStatus = 'ready';
     const openFollowups = snapshot.issues.filter(i => i.state === 'open' && followupOrigin(i.body) === issue.number).map(i => i.number);
+    const ownParts = issue.state === 'open' ? [...splitPartsOf(issue.number, snapshot.issues).values()].map(i => i.number) : [];
+    const split = ownParts.length ? splitComplete(issue.number, snapshot.issues) : null;
+    const previousPart = issue.state === 'open' ? waitsForPart(issue, snapshot.issues) : null;
     return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
-      ...(refusal ? { refusal } : {}), openFollowups,
+      ...(refusal ? { refusal } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
+      ...(previousPart ? { waitsForPart: previousPart.number } : {}),
       blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, reworkable,
       ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}) };
   });

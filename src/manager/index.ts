@@ -1,7 +1,8 @@
 import type { Config } from '../config/index.js';
 import type { GitHubPort } from '../github/port.js';
 import { planningCode, type Planner } from '../llm/provider.js';
-import { actionSchema, planSchema, riskSplitKeyPrefix, riskSplitPartMarker, type Action, type Snapshot } from '../types.js';
+import { actionSchema, planSchema, riskSplitKeyPrefix, riskSplitPartMarker, sizeSplitKeyPrefix, type Action, type Snapshot } from '../types.js';
+import { sizeSplitPart } from '../state/size-split.js';
 import { actionId, executionId, hash, taskVersion } from '../state/identity.js';
 import { decodeEvent, type HarnessEvent } from '../state/events.js';
 import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailureCode, reconstruct, type Task } from '../state/reconstruct.js';
@@ -228,8 +229,18 @@ export class Manager {
         }
         await this.github.updateIssue(live.number, { labels }); return true;
       }
-      case 'close_issue':
+      case 'close_issue': {
+        if (!task.hasClosingMerge && task.splitParts) {
+          // The parts of a size split replace the task (SF #315): say so with links, then close it as not planned.
+          const marker = '<!-- harness:size-split-closed -->';
+          if (this.github.writeComment && !(snapshot.comments.get(live.number) ?? []).some(c => c.body.includes(marker) && this.config.manager.trustedActors.includes(c.author))) {
+            const parts = task.splitParts.map((n, i) => `${i + 1}. #${n}${snapshot.issues.find(x => x.number === n)?.title ? ` ${snapshot.issues.find(x => x.number === n)!.title}` : ''}`);
+            await this.github.writeComment(live.number, `Die Software Factory hat diese Aufgabe als zu groß für einen Lauf eingestuft und in ${parts.length} kleinere Aufgaben geschnitten, die sie ersetzen:\n\n${parts.join('\n')}\n\nDie Teile werden in dieser Reihenfolge umgesetzt; ein Teil, der auf dem vorherigen aufbaut, startet erst, wenn dieser erledigt ist. Diese Aufgabe wird deshalb geschlossen.\n\n${marker}`);
+          }
+          await this.github.updateIssue(live.number, { state: 'closed', stateReason: 'not_planned', labels: withStatus(live, 'done') }); return true;
+        }
         await this.github.updateIssue(live.number, { state: 'closed', labels: withStatus(live, 'done') }); return true;
+      }
       case 'approve_task': {
         // Where the label is a person's grant, no planner or Manager action may stand in for it.
         if (snapshot.readyIsGrant) return false;
@@ -252,7 +263,9 @@ export class Manager {
         const body = `${f.context}\n\n## Goal\n${f.goal}\n\n## Acceptance criteria\n${f.acceptanceCriteria.map(c => `- ${c}`).join('\n')}\n\nDepends on: ${f.dependencies.map(n => `#${n}`).join(', ') || 'none'}\n\nOrigin: #${task.issue.number}\nDecision: ${actionId(action, policyVersion(this.config))}\n\n${marker}`;
         // Under the ready-label grant the parts of a risk split start like their origin did: the Factory labels them ready
         // and the runtime admits them only on the origin's grant by a person (SF #210, Johannes 2026-11-21).
-        const inherits = !!snapshot.readyIsGrant && f.key.startsWith(riskSplitKeyPrefix) && f.context.includes(riskSplitPartMarker);
+        // The parts of a size split do the same (SF #315).
+        const inherits = !!snapshot.readyIsGrant && (f.key.startsWith(riskSplitKeyPrefix) && f.context.includes(riskSplitPartMarker) ||
+          f.key.startsWith(sizeSplitKeyPrefix) && sizeSplitPart(f.context)?.origin === task.issue.number);
         await this.github.createIssue(f.title, body, [managedLabel, inherits ? 'harness:ready' : 'harness:backlog']); return true;
       }
       case 'start_worker':
@@ -340,6 +353,8 @@ export class Manager {
     for (const t of tasks) {
       const n = t.issue.number;
       if (run.started.has(n) || refused.has(n) || !startable(t, !!snapshot.readyIsGrant)) continue;
+      // Replaced by its size split, or a part waiting for the part it builds on: expected, not a hold (SF #315).
+      if (t.splitParts || t.splitPending || t.waitsForPart) continue;
       const proposed = proposals.filter(a => a.issueNumber === n);
       const code = run.outcomes.get(n)
         ?? (proposed.some(a => a.kind === 'transition' && a.status === 'blocked') ? 'PLANNER_HELD'
@@ -374,7 +389,7 @@ export class Manager {
       if (t.issue.state === 'open' && t.latest?.result && ['failed', 'cancelled'].includes(t.latest.result.status) && t.attemptsUsed >= t.attemptLimit) report.blockers.push(`#${t.issue.number}: retry budget exhausted`);
     }
     const entries: { action: Action; source: 'reconcile' | 'planner' | 'worker' }[] = reconciliationPlan(tasks).map(action => ({ action, source: 'reconcile' }));
-    const eligible = tasks.filter(t => t.issue.state === 'open' && !t.blocked && !t.hasClosingMerge && !t.executions.some(e => e.active));
+    const eligible = tasks.filter(t => t.issue.state === 'open' && !t.blocked && !t.hasClosingMerge && !t.executions.some(e => e.active) && !t.splitParts && !t.waitsForPart);
     // What kept a startable task back in this run, by issue (software-factory#313); see heldStarts.
     const outcomes = new Map<number, string>(), started = new Set<number>();
     let planningFailure: string | undefined, aborted = false;

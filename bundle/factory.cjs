@@ -65500,7 +65500,13 @@ var configSchema = external_exports.strictObject({
      * with write access is the grant, and the Factory's own follow-ups inherit it. `none`: no grant; every managed, runnable task starts
      * within the autonomy policy and the execution limits.
      */
-    startGrant: external_exports.enum(["ready-label", "managed-label", "none"]).default("ready-label")
+    startGrant: external_exports.enum(["ready-label", "managed-label", "none"]).default("ready-label"),
+    /**
+     * A task the planner (Jev: too-large) or the coding agent (`Split:` result) finds too large for one run is cut by the
+     * Factory into a few smaller tasks that replace it (SF #315). On unless false; it also needs `create_followup`
+     * to be permitted. No default: the configuration hash of running tasks stays the same.
+     */
+    splitTasks: external_exports.boolean().optional()
   }).prefault({}),
   execution: external_exports.strictObject({
     engine: external_exports.enum(["github-actions", "temporal"]).default("github-actions"),
@@ -69804,6 +69810,7 @@ var statuses = ["backlog", "ready", "running", "awaiting-pr", "awaiting-approval
 var statusSchema = external_exports.enum(statuses);
 var riskSplitKeyPrefix = "risk-split.";
 var riskSplitPartMarker = "<!-- harness:risk-split-part -->";
+var sizeSplitKeyPrefix = "size-split.";
 var followupSchema = external_exports.strictObject({
   key: external_exports.string().regex(/^[a-z0-9][a-z0-9._-]{2,99}$/),
   title: external_exports.string().min(3).max(200),
@@ -69850,22 +69857,6 @@ var workerResultSchema = external_exports.strictObject({
   error: external_exports.string().max(2e3).nullable(),
   proposedActions: external_exports.array(actionSchema).max(10)
 });
-
-// src/state/identity.ts
-var import_node_crypto = require("node:crypto");
-function canonical(value) {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, canonical(v)]));
-  return value;
-}
-var hash2 = (value) => (0, import_node_crypto.createHash)("sha256").update(JSON.stringify(canonical(value))).digest("hex");
-var taskVersion = (issue2) => hash2({ title: issue2.title, body: issue2.body });
-function actionId(action, policyVersion2) {
-  const { reason: _reason, ...semantic } = action;
-  void _reason;
-  return hash2({ action: semantic, policyVersion: policyVersion2 });
-}
-var executionId = (repo, issue2, attempt) => hash2({ repo, issue: issue2.number, version: taskVersion(issue2), attempt }).slice(0, 32);
 
 // src/merge/contract.ts
 var needsHumanLabel = "sf:needs-human";
@@ -70050,6 +70041,93 @@ function acceptanceCriteria(body) {
   return section.split(/\r?\n/).map((l) => l.replace(/^\s*[-*]\s*(?:\[[ x]\]\s*)?/i, "").trim()).filter(Boolean).slice(0, 20);
 }
 
+// src/state/identity.ts
+var import_node_crypto = require("node:crypto");
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, canonical(v)]));
+  return value;
+}
+var hash2 = (value) => (0, import_node_crypto.createHash)("sha256").update(JSON.stringify(canonical(value))).digest("hex");
+var taskVersion = (issue2) => hash2({ title: issue2.title, body: issue2.body });
+function actionId(action, policyVersion2) {
+  const { reason: _reason, ...semantic } = action;
+  void _reason;
+  return hash2({ action: semantic, policyVersion: policyVersion2 });
+}
+var executionId = (repo, issue2, attempt) => hash2({ repo, issue: issue2.number, version: taskVersion(issue2), attempt }).slice(0, 32);
+
+// src/state/protected-paths.ts
+var pathPatterns = [
+  // `.github`, `.github/workflows/test.yml`, `.gitmodules`; `.gitignore`/`.gitattributes` are ordinary files (controla#124).
+  /(?<![\w.-])\.git(?:hub|modules)(?:\/[\w./*-]*)?(?![\w-])/gi,
+  /(?<![\w.-])\.(?:codex|agents|squad|copilot|claude)\/[\w./*-]*/gi,
+  /(?<![\w.-])(?:AGENTS\.md|CODEOWNERS)(?![\w.-])/gi
+];
+var ciPatterns = [
+  /\b(?:neue[nrs]?|eigene[nrs]?|zusätzliche[nrs]?|separate[nrs]?|weitere[nrs]?)\s+(?:CI|GitHub[- ]Actions)[- ](?:Job|Workflow)s?\b/gi,
+  /\b(?:new|separate|dedicated|additional|own)\s+(?:CI|GitHub Actions)[- ](?:job|workflow)s?\b/gi,
+  /\b(?:add|create|extend|change|modify|edit)(?:s|ing)?\s+(?:a\s+|an\s+|the\s+)?(?:CI|GitHub Actions)[- ](?:job|workflow)s?\b/gi
+];
+var outOfScopeHeading = /^#{1,6}\s*(?:Nicht enthalten|Nicht Teil|Außerhalb des Umfangs|Out of scope|Not in scope|Non-goals|Not included)\b/i;
+var outOfScopeLine = /^\s*(?:[-*]\s*)?(?:\*\*)?(?:Nicht enthalten|Nicht Teil|Out of scope|Not in scope|Not included)\b/i;
+var prohibitionLine = /(?<![\p{L}\d_])(?:nicht ändern|nicht anfassen|nicht verändern|keine (?:Änderungen|Änderung)|unverändert|ändern wir|ergänzen wir|von Hand|beachten|befolgen|do not (?:change|edit|touch|modify)|don't (?:change|edit|touch|modify)|must not (?:change|edit|touch|modify)|never (?:change|edit|touch|modify)|no changes? (?:to|in)|leave [^.]* unchanged|follow)(?![\p{L}\d_])/iu;
+function inScope(text) {
+  const kept = [];
+  let skipping = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^#{1,6}\s/.test(line)) skipping = outOfScopeHeading.test(line);
+    if (!skipping && !outOfScopeLine.test(line) && !prohibitionLine.test(line)) kept.push(line);
+  }
+  return kept.join("\n");
+}
+function protectedPathRequests(text) {
+  const scoped = inScope(text);
+  const found = [];
+  for (const pattern of [...pathPatterns, ...ciPatterns]) for (const m of scoped.matchAll(pattern)) found.push({ at: m.index, value: m[0] });
+  const seen = /* @__PURE__ */ new Set();
+  return found.sort((a, b) => a.at - b.at).map((f) => f.value).filter((v) => !seen.has(v.toLowerCase()) && !!seen.add(v.toLowerCase())).slice(0, 5);
+}
+var protectedPathBlockPrefix = "Task requires changes to protected paths";
+function protectedPathBlockReason(title, body) {
+  const found = protectedPathRequests(`${title}
+${body}`);
+  return found.length ? `${protectedPathBlockPrefix} the coding worker may not edit (${found.map((f) => `\`${f.replaceAll("`", "")}\``).join(", ")})` : void 0;
+}
+
+// src/state/size-split.ts
+var maxSplitParts = 4;
+var markerPattern = /<!-- harness:size-split-part origin=(\d+) part=(\d+) of=(\d+) depth=(\d+)(?: after=(\d+))? -->/;
+function sizeSplitPart(body) {
+  const m = body.match(markerPattern);
+  if (!m) return null;
+  const [origin, part, of, depth] = [m[1], m[2], m[3], m[4]].map(Number);
+  const after = m[5] ? Number(m[5]) : null;
+  if (!origin || part < 1 || of < 2 || of > maxSplitParts || part > of || depth < 1 || after !== null && (after < 1 || after >= part)) return null;
+  return { origin, part, of, depth, after };
+}
+function splitPartsOf(origin, issues) {
+  const parts = /* @__PURE__ */ new Map();
+  for (const issue2 of issues) {
+    const p = sizeSplitPart(issue2.body);
+    if (p?.origin === origin && issue2.authorType === "Bot" && issue2.labels.includes("harness:managed") && issue2.body.includes("<!-- harness:followup:") && !parts.has(p.part)) parts.set(p.part, issue2);
+  }
+  return parts;
+}
+function splitComplete(origin, issues) {
+  const parts = splitPartsOf(origin, issues);
+  const of = [...parts.values()].map((i) => sizeSplitPart(i.body).of)[0];
+  if (!of || parts.size < of) return null;
+  const ordered = Array.from({ length: of }, (_, i) => parts.get(i + 1));
+  return ordered.every(Boolean) ? { of, parts: ordered } : null;
+}
+function waitsForPart(issue2, issues) {
+  const p = sizeSplitPart(issue2.body);
+  if (!p?.after) return null;
+  const previous = splitPartsOf(p.origin, issues).get(p.after);
+  return previous && previous.state === "open" ? previous : null;
+}
+
 // src/state/content-trust.ts
 function untrustedEdit(issue2, since = issue2.managedAt ?? issue2.createdAt) {
   const floor = since ? Date.parse(since) : Number.NEGATIVE_INFINITY;
@@ -70095,10 +70173,13 @@ function evaluate(action, ctx) {
     if (action.status === "ready" && task.blocked) return deny("Task has unresolved dependencies or missing acceptance criteria");
     if (action.status === "ready" && ctx.readyIsGrant && !task.issue.labels.includes("harness:ready")) return deny("harness:ready is a person's grant in this repository; only an authorized person applies it");
   }
-  if (action.kind === "close_issue" && (ctx.source !== "reconcile" || !task.hasClosingMerge || task.executions.some((e) => e.active))) return deny("Closing requires a verified native closing link to a merged PR and no active execution");
+  const replaced = !!task.splitParts && !task.hasOpenPR;
+  if (action.kind === "close_issue" && (ctx.source !== "reconcile" || !task.hasClosingMerge && !replaced || task.executions.some((e) => e.active))) return deny("Closing requires a verified native closing link to a merged PR, or a complete size split, and no active execution");
   if (["start_worker", "retry_worker"].includes(action.kind)) {
     if (!config2.workers.test.enabled && !(config2.workers.coding && config2.workers.coding.enabled)) return deny("All workers disabled");
     if (task.blocked || task.issue.body.length > 2e4) return deny("Task is blocked or exceeds worker input limit");
+    if (task.splitParts || task.splitPending) return deny("Task was split into smaller tasks that replace it");
+    if (task.waitsForPart) return deny(`Size split part waits for the part it builds on: #${task.waitsForPart}`);
     if (task.executions.some((e) => e.active)) return deny("Task already has an active or uncertain execution");
     const rework = action.kind === "retry_worker" && task.reworkable;
     if (task.hasClosingMerge || task.hasOpenPR && !rework) return deny("Task already has implementation PRs");
@@ -70118,10 +70199,13 @@ function evaluate(action, ctx) {
   if (action.kind === "create_followup") {
     if (!action.followup) return deny("Follow-up details are required");
     if (budget.newIssues >= config2.execution.maxNewIssues) return deny("Maximum new issues per run reached");
-    const plannedSplit = ctx.source === "planner" && !task.latest && action.followup.key.startsWith(riskSplitKeyPrefix) && config2.merge.risk.enabled && config2.merge.risk.mode === "enforce" && !action.followup.expandsScope;
+    const plannedSplit = ctx.source === "planner" && !task.latest && !action.followup.expandsScope && (action.followup.key.startsWith(riskSplitKeyPrefix) && config2.merge.risk.enabled && config2.merge.risk.mode === "enforce" || action.followup.key.startsWith(sizeSplitKeyPrefix) && config2.autonomy.splitTasks !== false);
+    const sizePart = action.followup.key.startsWith(sizeSplitKeyPrefix);
+    if (sizePart && config2.autonomy.splitTasks === false) return deny("Size splits are switched off (autonomy.splitTasks)");
     if (!plannedSplit && (!task.latest?.result || !["blocked", "success"].includes(task.latest.result.status))) return deny("Follow-ups require a finished attempt that reported blocked or success; start or retry the task itself");
     if (task.hasOpenPR) return deny("Task has an open pull request; follow-ups wait until it is merged or closed");
-    if (task.openFollowups.length && !budget.followupOrigins?.includes(task.issue.number)) return deny(`Task already has open follow-ups: ${task.openFollowups.map((n) => `#${n}`).join(", ")}`);
+    const continuesSplit = sizePart && !!task.splitPending && task.openFollowups.every((n) => task.splitPending.includes(n));
+    if (task.openFollowups.length && !continuesSplit && !budget.followupOrigins?.includes(task.issue.number)) return deny(`Task already has open follow-ups: ${task.openFollowups.map((n) => `#${n}`).join(", ")}`);
     if (action.followup.expandsScope) {
       const scope = permission(config2, "expand_scope");
       if (scope === "deny") return deny("Scope expansion forbidden");
@@ -70134,6 +70218,171 @@ function evaluate(action, ctx) {
   if (rule === "deny") return deny(`Policy forbids ${action.kind}`);
   if (rule === "approval" && !ctx.approved) return decide("approval", "Maintainer approval required for this exact action and task version");
   return decide("allow", ctx.approved ? "Concrete action approved by a repository maintainer" : "Permitted by configured autonomy policy");
+}
+
+// src/state/reconstruct.ts
+var admissionRejectedSummary = "Runtime admission rejected before start";
+var infrastructureFailureCode = "EXECUTOR_INFRASTRUCTURE_FAILURE";
+var infrastructureFailureSummary = "The coding run failed before the agent started";
+var freeInfrastructureFailures = 3;
+var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
+var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
+var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
+var rescueMarker = "urn:sf-rescue";
+function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
+  const dayAgo = now.getTime() - 24 * 3600 * 1e3;
+  const rescuesToday = [...snapshot2.comments.values()].reduce((n, comments) => n + comments.filter((c) => {
+    const event = c.body.includes(rescueMarker) ? decodeEvent(c, config2.manager.trustedActors) : null;
+    return event?.data.type === "intent" && event.data.input.contextReferences.includes(rescueMarker) && new Date(event.at).getTime() >= dayAgo;
+  }).length, 0);
+  return snapshot2.issues.map((issue2) => {
+    const version2 = taskVersion(issue2);
+    const events = (snapshot2.comments.get(issue2.number) ?? []).flatMap((c) => {
+      const event = decodeEvent(c, config2.manager.trustedActors);
+      return event ? [event] : [];
+    });
+    const executions = [];
+    for (const event of events) {
+      if (event.data.type !== "intent" || executions.some((e) => e.input.executionId === (event.data.type === "intent" ? event.data.input.executionId : ""))) continue;
+      const { input: input2, attempt, actionId: actionId2 } = event.data;
+      if (input2.issueNumber !== issue2.number) continue;
+      const matching = snapshot2.runs.filter((r) => [`Factory worker ${input2.executionId}`, `Harness worker ${input2.executionId}`].includes(r.title));
+      const run = matching.find((r) => r.status !== "completed") ?? matching[0];
+      const runtime = snapshot2.runtimeExecutions?.find((r) => r.executionId === input2.executionId);
+      const found = events.find((e) => e.data.type === "result" && e.data.result.executionId === input2.executionId && e.data.result.issueNumber === issue2.number);
+      let result = runtime?.result ?? (found?.data.type === "result" ? found.data.result : void 0);
+      if (!result && runtime && !["running"].includes(runtime.status)) result = {
+        contractVersion: "1.0",
+        executionId: input2.executionId,
+        issueNumber: issue2.number,
+        status: runtime.status === "cancelled" ? "cancelled" : "failed",
+        summary: "Temporal execution ended without a committed worker result",
+        artifacts: [],
+        error: runtime.status,
+        proposedActions: []
+      };
+      if (!result && run?.status === "completed") {
+        result = {
+          contractVersion: "1.0",
+          executionId: input2.executionId,
+          issueNumber: issue2.number,
+          status: run.conclusion === "cancelled" ? "cancelled" : "failed",
+          summary: "Workflow ended without a valid durable worker result",
+          artifacts: [run.url],
+          error: `Workflow conclusion: ${run.conclusion}`,
+          proposedActions: []
+        };
+      }
+      const elapsed = now.getTime() - new Date(runtime?.createdAt ?? run?.createdAt ?? event.at).getTime();
+      const active = runtime ? runtime.status === "running" : run ? run.status !== "completed" : !result;
+      const rejection = events.find((e) => e.data.type === "admission_rejected" && e.data.executionId === input2.executionId);
+      const rejected = result?.status === "cancelled" && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? "UNKNOWN" : void 0;
+      executions.push({
+        input: input2,
+        attempt,
+        actionId: actionId2,
+        at: event.at,
+        run,
+        runtime,
+        result,
+        active,
+        ...rejected ? { rejected, ...rejection?.data.type === "admission_rejected" ? { rejectedPolicy: rejection.data.policyHash } : {} } : {},
+        orphaned: active && !!runtime && (issue2.state === "closed" || input2.taskVersion !== version2),
+        ambiguous: !runtime && !run && !result && elapsed > config2.execution.dispatchGraceMinutes * 6e4,
+        timedOut: runtime?.phase !== "awaiting-approval" && !!(run || runtime) && active && elapsed > input2.limits.timeoutMinutes * 6e4
+      });
+    }
+    const currentExecutions = executions.filter((e) => e.input.taskVersion === version2);
+    currentExecutions.sort((a, b) => a.attempt - b.attempt);
+    currentExecutions.filter((e) => !e.rejected && e.result?.status === "failed" && e.result.error === infrastructureFailureCode).slice(0, freeInfrastructureFailures).forEach((e) => {
+      e.infrastructure = true;
+    });
+    const real = currentExecutions.filter((e) => !e.rejected);
+    const latest = real.at(-1);
+    const attemptsUsed = real.filter((e) => !e.infrastructure).length;
+    const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
+    const refused = currentExecutions.filter((e) => e.rejected && (!latest || e.attempt > latest.attempt));
+    const lastRefused = refused.at(-1);
+    let refusal;
+    if (lastRefused) {
+      const at = (events.find((e) => e.data.type === "result" && e.data.result.executionId === lastRefused.input.executionId) ?? { at: lastRefused.at }).at;
+      const until = new Date(new Date(at).getTime() + admissionBackoffMinutes(refused.length) * 6e4).toISOString();
+      const cleared = !!snapshot2.clearedRefusals?.includes(lastRefused.rejected);
+      const changed2 = cleared || !!lastRefused.rejectedPolicy && lastRefused.rejectedPolicy !== policyVersion(config2) || !!issue2.readyAt && issue2.readyAt > at || !!issue2.managedAt && issue2.managedAt > at;
+      refusal = { code: lastRefused.rejected, at, refusals: refused.length, until, waiting: !changed2 && now.toISOString() < until };
+    }
+    const criteria = acceptanceCriteria(issue2.body);
+    const deps = dependencies(issue2.body);
+    const unresolved = deps.filter((n) => snapshot2.dependencyStates.get(n) !== true);
+    const automaticBlock = currentAutomaticBlock(issue2, events, config2.manager.trustedActors);
+    const explicitBlock = issue2.labels.includes("harness:blocked") && !automaticBlock;
+    const semanticBlock = automaticBlock?.cause === "planner" && automaticBlock.taskVersion === version2;
+    const protectedPaths = issue2.state === "open" ? protectedPathBlockReason(issue2.title, issue2.body) : void 0;
+    const blockReason = unresolved.length ? `Unresolved dependencies: ${unresolved.map((n) => `#${n}`).join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
+    const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolved.length ? "dependencies" : !criteria.length || protectedPaths ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
+    const linked = snapshot2.prs.filter((p) => p.closingIssues.includes(issue2.number) || p.referencedIssues.includes(issue2.number));
+    const hasOpenPR = linked.some((p) => p.state === "open");
+    const hasClosingMerge = linked.some((p) => p.merged && p.closingIssues.includes(issue2.number) && (!issue2.reopenedAt || !!p.mergedAt && p.mergedAt > issue2.reopenedAt));
+    const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => p.headRefName === `sf/issue-${issue2.number}/${e.input.executionId}`));
+    const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && p.headRefName === `sf/issue-${issue2.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
+    const source = latest ?? carried;
+    const failedValidation = source?.runtime?.validation;
+    const requestedBy = source?.result?.status === "success" && hasOpenPR ? events.flatMap((e) => e.data.type === "merge_changes_requested" && e.data.executionId === source.input.executionId ? [e.data] : []).at(-1) : void 0;
+    const requested = requestedBy?.review;
+    const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
+    const rescue = config2.execution.rescue, coding = config2.workers.coding;
+    const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
+    const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode);
+    const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
+    const attemptLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && attemptsUsed < attemptLimit;
+    const reworkReview = reworkable && source?.result?.status === "success" ? requested : void 0;
+    const reworkFrom = reworkable && !latest ? carried : void 0;
+    let desiredStatus = issueStatus(issue2) ?? "backlog";
+    if (issue2.state === "closed") desiredStatus = "done";
+    else if (explicitBlock) desiredStatus = "blocked";
+    else if (issueStatus(issue2) === "done") desiredStatus = "backlog";
+    else if (executions.some((e) => e.active)) desiredStatus = executions.some((e) => e.ambiguous) ? "blocked" : executions.some((e) => e.runtime?.phase === "awaiting-approval") ? "awaiting-approval" : "running";
+    else if (hasClosingMerge) desiredStatus = "done";
+    else if (blockReason) desiredStatus = "blocked";
+    else if (reworkable) desiredStatus = reworkFrom && snapshot2.readyIsGrant ? "ready" : "failed";
+    else if (snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && latest?.result && ["failed", "cancelled"].includes(latest.result.status) && attemptsUsed < attemptLimit) desiredStatus = "ready";
+    else if (latest?.result) desiredStatus = { success: "awaiting-pr", failed: "failed", cancelled: "failed", blocked: "blocked", needs_approval: "awaiting-approval" }[latest.result.status];
+    else if (hasOpenPR) desiredStatus = "awaiting-pr";
+    else if (snapshot2.readyIsGrant) {
+      if (["backlog", "ready", "blocked", "awaiting-pr"].includes(desiredStatus)) desiredStatus = issue2.labels.includes("harness:ready") ? "ready" : "backlog";
+    } else if (["backlog", "blocked", "awaiting-pr"].includes(desiredStatus)) desiredStatus = "ready";
+    const openFollowups = snapshot2.issues.filter((i) => i.state === "open" && followupOrigin(i.body) === issue2.number).map((i) => i.number);
+    const ownParts = issue2.state === "open" ? [...splitPartsOf(issue2.number, snapshot2.issues).values()].map((i) => i.number) : [];
+    const split = ownParts.length ? splitComplete(issue2.number, snapshot2.issues) : null;
+    const previousPart = issue2.state === "open" ? waitsForPart(issue2, snapshot2.issues) : null;
+    return {
+      issue: issue2,
+      version: version2,
+      status: issueStatus(issue2) ?? "backlog",
+      desiredStatus,
+      events,
+      executions,
+      latest,
+      attemptsUsed,
+      nextAttempt,
+      attemptLimit,
+      ...rescueAvailable ? { rescueDue: true } : {},
+      ...refusal ? { refusal } : {},
+      openFollowups,
+      ...split ? { splitParts: split.parts.map((i) => i.number) } : ownParts.length ? { splitPending: ownParts } : {},
+      ...previousPart ? { waitsForPart: previousPart.number } : {},
+      blocked: !!blockReason,
+      blockReason,
+      automaticBlockCause: reworkable && automaticBlockCause === "worker" ? void 0 : automaticBlockCause,
+      hasOpenPR,
+      hasClosingMerge,
+      criteria,
+      reworkable,
+      ...reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? "review" } : {},
+      ...reworkFrom ? { reworkFrom } : {}
+    };
+  });
 }
 
 // src/workers/execute-delegation.ts
@@ -70258,7 +70507,7 @@ function validateChanges(artifact) {
   }
   if (total > 5e6) throw new Error("Artifact exceeds publication limit");
 }
-var smallPullRequestGuidance = "\n\nFactory working rule, small pull requests: keep this change to the one concern of this task. Change only what the task and its acceptance criteria need: no drive-by refactoring, renaming, reformatting, dependency upgrades or unrelated fixes, even where they look worthwhile; mention them in your summary instead. If the task bundles several independent concerns or is too large for one reviewable change, do not build one large change: make no changes, report `blocked` and name in your summary how to split it into follow-up tasks, one concern each.";
+var smallPullRequestGuidance = "\n\nFactory working rule, small pull requests: keep this change to the one concern of this task. Change only what the task and its acceptance criteria need: no drive-by refactoring, renaming, reformatting, dependency upgrades or unrelated fixes, even where they look worthwhile; mention them in your summary instead. If the task bundles several independent concerns or is too large for one reviewable change, do not build one large change: make no changes, report `blocked` and start your summary with `Split:` followed by the parts in the order they should be built, one concern each; the Factory then creates these tasks and closes this one.";
 var riskIsolationGuidance = "\n\nFactory working rule, isolate risk: pull requests that change authentication, permissions or roles, anything involving money (payments, billing, prices, invoices, credits) or data migrations need a person to approve the merge; everything else merges automatically. If this task mixes such a risky part with routine work that is useful and correct on its own, do not build one mixed change: make no changes, report `blocked` and start your summary with `Risk split:` followed by the routine part and the risky part; the Factory then creates the two tasks. If the risky part cannot be separated, or the task is only the risky part, implement it and keep the risky change as small as possible.";
 var scopeGuidance = (config2) => !config2.workers.coding || !config2.workers.coding.smallPullRequests ? "" : smallPullRequestGuidance + (config2.merge.risk.enabled && config2.merge.risk.mode === "enforce" ? riskIsolationGuidance : "");
 var testSecretGuidance = "\n\nFactory working rule, test secrets: test and example values for tokens, API keys, passwords, private keys, connection strings and similar must be obvious placeholders (for example `test-token`, `dummy-api-key`, `not-a-real-password`) or be assembled at runtime from harmless parts. Never use realistic vendor formats: known key prefixes, high-entropy strings of real key length, PEM blocks or real-looking connection strings with credentials. This applies to tests, fixtures, examples, docs and seed data. If existing code validates a specific secret format, build the test value at runtime (string concatenation or `repeat`) instead of writing a literal that looks real.";
@@ -70582,18 +70831,52 @@ async function authorizeReadyLabel(issue2, events, canApprove, trustedActors, ex
   if (later.length && !consumed && !carried || !issue2.labels.includes("harness:ready") && !consumed && !carried) throw new Error("READY_APPROVAL_REVOKED");
   return proof;
 }
-async function authorizeOriginReady(origin, events, canApprove, trustedActors) {
+async function authorizeOriginReady(origin, events, canApprove, trustedActors, parent) {
   const ordered = [...events].sort((a, b) => a.id - b.id);
   const grant = ordered.filter((e) => e.event === "labeled").at(-1);
   if (!grant) throw new Error("READY_APPROVAL_REQUIRED");
-  const parsed = readyApprovalSchema.safeParse({ eventId: grant.id, actor: grant.actor, createdAt: grant.createdAt });
-  if (!parsed.success || !await canApprove(parsed.data.actor)) throw new Error("READY_ACTOR_NOT_AUTHORIZED");
-  if (untrustedEdit(origin) || untrustedEdit(origin, parsed.data.createdAt)) throw new Error("READY_CONTENT_CHANGED");
   if (ordered.some((e) => e.id > grant.id && !trustedActors.includes(e.actor))) throw new Error("READY_APPROVAL_REVOKED");
-  return parsed.data;
+  const parsed = readyApprovalSchema.safeParse({ eventId: grant.id, actor: grant.actor, createdAt: grant.createdAt });
+  if (parsed.success && await canApprove(parsed.data.actor)) {
+    if (untrustedEdit(origin) || untrustedEdit(origin, parsed.data.createdAt)) throw new Error("READY_CONTENT_CHANGED");
+    return parsed.data;
+  }
+  if (!parent || !trustedActors.includes(grant.actor)) throw new Error("READY_ACTOR_NOT_AUTHORIZED");
+  if (untrustedEdit(origin)) throw new Error("READY_CONTENT_CHANGED");
+  return parent();
 }
-async function authorizeManagedLabel(issue2, events, canApprove, trustedActors, origin) {
-  if (issue2.state !== "open" || !issue2.labels.includes("harness:managed")) throw new Error("MANAGED_GRANT_REQUIRED");
+function inheritedFrom(issue2) {
+  if (!issue2.body.includes(riskSplitPartMarker) && !sizeSplitPart(issue2.body)) return null;
+  const origin = followupOrigin(issue2.body);
+  return origin && origin !== issue2.number ? origin : null;
+}
+var maxInheritance = 3;
+async function readyApprovalOf(number4, source, trustedActors, expected, rework) {
+  const issue2 = await source.getIssue(number4);
+  const canApprove = (actor) => source.canApprove(actor);
+  const originGrant = (n, depth) => async () => {
+    const origin2 = await source.getIssue(n), above = inheritedFrom(origin2);
+    return authorizeOriginReady(
+      origin2,
+      await source.readyEvents(n),
+      canApprove,
+      trustedActors,
+      above && depth < maxInheritance ? originGrant(above, depth + 1) : void 0
+    );
+  };
+  const origin = inheritedFrom(issue2);
+  return authorizeReadyLabel(
+    issue2,
+    await source.readyEvents(number4),
+    canApprove,
+    trustedActors,
+    expected,
+    rework,
+    origin ? originGrant(origin, 1) : void 0
+  );
+}
+async function authorizeManagedLabel(issue2, events, canApprove, trustedActors, origin, asOrigin = false) {
+  if (issue2.state !== "open" && !asOrigin || !issue2.labels.includes("harness:managed")) throw new Error("MANAGED_GRANT_REQUIRED");
   const grant = [...events].sort((a, b) => a.id - b.id).filter((e) => e.event === "labeled").at(-1);
   if (!grant) throw new Error("MANAGED_GRANT_REQUIRED");
   const parsed = readyApprovalSchema.safeParse({ eventId: grant.id, actor: grant.actor, createdAt: grant.createdAt });
@@ -70604,204 +70887,6 @@ async function authorizeManagedLabel(issue2, events, canApprove, trustedActors, 
   if (!origin || !trustedActors.includes(grant.actor)) throw new Error("MANAGED_ACTOR_NOT_AUTHORIZED");
   if (untrustedEdit(issue2)) throw new Error("MANAGED_CONTENT_CHANGED");
   return origin();
-}
-
-// src/state/protected-paths.ts
-var pathPatterns = [
-  // `.github`, `.github/workflows/test.yml`, `.gitmodules`; `.gitignore`/`.gitattributes` are ordinary files (controla#124).
-  /(?<![\w.-])\.git(?:hub|modules)(?:\/[\w./*-]*)?(?![\w-])/gi,
-  /(?<![\w.-])\.(?:codex|agents|squad|copilot|claude)\/[\w./*-]*/gi,
-  /(?<![\w.-])(?:AGENTS\.md|CODEOWNERS)(?![\w.-])/gi
-];
-var ciPatterns = [
-  /\b(?:neue[nrs]?|eigene[nrs]?|zusätzliche[nrs]?|separate[nrs]?|weitere[nrs]?)\s+(?:CI|GitHub[- ]Actions)[- ](?:Job|Workflow)s?\b/gi,
-  /\b(?:new|separate|dedicated|additional|own)\s+(?:CI|GitHub Actions)[- ](?:job|workflow)s?\b/gi,
-  /\b(?:add|create|extend|change|modify|edit)(?:s|ing)?\s+(?:a\s+|an\s+|the\s+)?(?:CI|GitHub Actions)[- ](?:job|workflow)s?\b/gi
-];
-var outOfScopeHeading = /^#{1,6}\s*(?:Nicht enthalten|Nicht Teil|Außerhalb des Umfangs|Out of scope|Not in scope|Non-goals|Not included)\b/i;
-var outOfScopeLine = /^\s*(?:[-*]\s*)?(?:\*\*)?(?:Nicht enthalten|Nicht Teil|Out of scope|Not in scope|Not included)\b/i;
-var prohibitionLine = /(?<![\p{L}\d_])(?:nicht ändern|nicht anfassen|nicht verändern|keine (?:Änderungen|Änderung)|unverändert|ändern wir|ergänzen wir|von Hand|beachten|befolgen|do not (?:change|edit|touch|modify)|don't (?:change|edit|touch|modify)|must not (?:change|edit|touch|modify)|never (?:change|edit|touch|modify)|no changes? (?:to|in)|leave [^.]* unchanged|follow)(?![\p{L}\d_])/iu;
-function inScope(text) {
-  const kept = [];
-  let skipping = false;
-  for (const line of text.split(/\r?\n/)) {
-    if (/^#{1,6}\s/.test(line)) skipping = outOfScopeHeading.test(line);
-    if (!skipping && !outOfScopeLine.test(line) && !prohibitionLine.test(line)) kept.push(line);
-  }
-  return kept.join("\n");
-}
-function protectedPathRequests(text) {
-  const scoped = inScope(text);
-  const found = [];
-  for (const pattern of [...pathPatterns, ...ciPatterns]) for (const m of scoped.matchAll(pattern)) found.push({ at: m.index, value: m[0] });
-  const seen = /* @__PURE__ */ new Set();
-  return found.sort((a, b) => a.at - b.at).map((f) => f.value).filter((v) => !seen.has(v.toLowerCase()) && !!seen.add(v.toLowerCase())).slice(0, 5);
-}
-var protectedPathBlockPrefix = "Task requires changes to protected paths";
-function protectedPathBlockReason(title, body) {
-  const found = protectedPathRequests(`${title}
-${body}`);
-  return found.length ? `${protectedPathBlockPrefix} the coding worker may not edit (${found.map((f) => `\`${f.replaceAll("`", "")}\``).join(", ")})` : void 0;
-}
-
-// src/state/reconstruct.ts
-var admissionRejectedSummary = "Runtime admission rejected before start";
-var infrastructureFailureCode = "EXECUTOR_INFRASTRUCTURE_FAILURE";
-var infrastructureFailureSummary = "The coding run failed before the agent started";
-var freeInfrastructureFailures = 3;
-var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
-var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
-var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
-var rescueMarker = "urn:sf-rescue";
-function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
-  const dayAgo = now.getTime() - 24 * 3600 * 1e3;
-  const rescuesToday = [...snapshot2.comments.values()].reduce((n, comments) => n + comments.filter((c) => {
-    const event = c.body.includes(rescueMarker) ? decodeEvent(c, config2.manager.trustedActors) : null;
-    return event?.data.type === "intent" && event.data.input.contextReferences.includes(rescueMarker) && new Date(event.at).getTime() >= dayAgo;
-  }).length, 0);
-  return snapshot2.issues.map((issue2) => {
-    const version2 = taskVersion(issue2);
-    const events = (snapshot2.comments.get(issue2.number) ?? []).flatMap((c) => {
-      const event = decodeEvent(c, config2.manager.trustedActors);
-      return event ? [event] : [];
-    });
-    const executions = [];
-    for (const event of events) {
-      if (event.data.type !== "intent" || executions.some((e) => e.input.executionId === (event.data.type === "intent" ? event.data.input.executionId : ""))) continue;
-      const { input: input2, attempt, actionId: actionId2 } = event.data;
-      if (input2.issueNumber !== issue2.number) continue;
-      const matching = snapshot2.runs.filter((r) => [`Factory worker ${input2.executionId}`, `Harness worker ${input2.executionId}`].includes(r.title));
-      const run = matching.find((r) => r.status !== "completed") ?? matching[0];
-      const runtime = snapshot2.runtimeExecutions?.find((r) => r.executionId === input2.executionId);
-      const found = events.find((e) => e.data.type === "result" && e.data.result.executionId === input2.executionId && e.data.result.issueNumber === issue2.number);
-      let result = runtime?.result ?? (found?.data.type === "result" ? found.data.result : void 0);
-      if (!result && runtime && !["running"].includes(runtime.status)) result = {
-        contractVersion: "1.0",
-        executionId: input2.executionId,
-        issueNumber: issue2.number,
-        status: runtime.status === "cancelled" ? "cancelled" : "failed",
-        summary: "Temporal execution ended without a committed worker result",
-        artifacts: [],
-        error: runtime.status,
-        proposedActions: []
-      };
-      if (!result && run?.status === "completed") {
-        result = {
-          contractVersion: "1.0",
-          executionId: input2.executionId,
-          issueNumber: issue2.number,
-          status: run.conclusion === "cancelled" ? "cancelled" : "failed",
-          summary: "Workflow ended without a valid durable worker result",
-          artifacts: [run.url],
-          error: `Workflow conclusion: ${run.conclusion}`,
-          proposedActions: []
-        };
-      }
-      const elapsed = now.getTime() - new Date(runtime?.createdAt ?? run?.createdAt ?? event.at).getTime();
-      const active = runtime ? runtime.status === "running" : run ? run.status !== "completed" : !result;
-      const rejection = events.find((e) => e.data.type === "admission_rejected" && e.data.executionId === input2.executionId);
-      const rejected = result?.status === "cancelled" && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? "UNKNOWN" : void 0;
-      executions.push({
-        input: input2,
-        attempt,
-        actionId: actionId2,
-        at: event.at,
-        run,
-        runtime,
-        result,
-        active,
-        ...rejected ? { rejected, ...rejection?.data.type === "admission_rejected" ? { rejectedPolicy: rejection.data.policyHash } : {} } : {},
-        orphaned: active && !!runtime && (issue2.state === "closed" || input2.taskVersion !== version2),
-        ambiguous: !runtime && !run && !result && elapsed > config2.execution.dispatchGraceMinutes * 6e4,
-        timedOut: runtime?.phase !== "awaiting-approval" && !!(run || runtime) && active && elapsed > input2.limits.timeoutMinutes * 6e4
-      });
-    }
-    const currentExecutions = executions.filter((e) => e.input.taskVersion === version2);
-    currentExecutions.sort((a, b) => a.attempt - b.attempt);
-    currentExecutions.filter((e) => !e.rejected && e.result?.status === "failed" && e.result.error === infrastructureFailureCode).slice(0, freeInfrastructureFailures).forEach((e) => {
-      e.infrastructure = true;
-    });
-    const real = currentExecutions.filter((e) => !e.rejected);
-    const latest = real.at(-1);
-    const attemptsUsed = real.filter((e) => !e.infrastructure).length;
-    const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
-    const refused = currentExecutions.filter((e) => e.rejected && (!latest || e.attempt > latest.attempt));
-    const lastRefused = refused.at(-1);
-    let refusal;
-    if (lastRefused) {
-      const at = (events.find((e) => e.data.type === "result" && e.data.result.executionId === lastRefused.input.executionId) ?? { at: lastRefused.at }).at;
-      const until = new Date(new Date(at).getTime() + admissionBackoffMinutes(refused.length) * 6e4).toISOString();
-      const cleared = !!snapshot2.clearedRefusals?.includes(lastRefused.rejected);
-      const changed2 = cleared || !!lastRefused.rejectedPolicy && lastRefused.rejectedPolicy !== policyVersion(config2) || !!issue2.readyAt && issue2.readyAt > at || !!issue2.managedAt && issue2.managedAt > at;
-      refusal = { code: lastRefused.rejected, at, refusals: refused.length, until, waiting: !changed2 && now.toISOString() < until };
-    }
-    const criteria = acceptanceCriteria(issue2.body);
-    const deps = dependencies(issue2.body);
-    const unresolved = deps.filter((n) => snapshot2.dependencyStates.get(n) !== true);
-    const automaticBlock = currentAutomaticBlock(issue2, events, config2.manager.trustedActors);
-    const explicitBlock = issue2.labels.includes("harness:blocked") && !automaticBlock;
-    const semanticBlock = automaticBlock?.cause === "planner" && automaticBlock.taskVersion === version2;
-    const protectedPaths = issue2.state === "open" ? protectedPathBlockReason(issue2.title, issue2.body) : void 0;
-    const blockReason = unresolved.length ? `Unresolved dependencies: ${unresolved.map((n) => `#${n}`).join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
-    const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolved.length ? "dependencies" : !criteria.length || protectedPaths ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
-    const linked = snapshot2.prs.filter((p) => p.closingIssues.includes(issue2.number) || p.referencedIssues.includes(issue2.number));
-    const hasOpenPR = linked.some((p) => p.state === "open");
-    const hasClosingMerge = linked.some((p) => p.merged && p.closingIssues.includes(issue2.number) && (!issue2.reopenedAt || !!p.mergedAt && p.mergedAt > issue2.reopenedAt));
-    const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => p.headRefName === `sf/issue-${issue2.number}/${e.input.executionId}`));
-    const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && p.headRefName === `sf/issue-${issue2.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
-    const source = latest ?? carried;
-    const failedValidation = source?.runtime?.validation;
-    const requestedBy = source?.result?.status === "success" && hasOpenPR ? events.flatMap((e) => e.data.type === "merge_changes_requested" && e.data.executionId === source.input.executionId ? [e.data] : []).at(-1) : void 0;
-    const requested = requestedBy?.review;
-    const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
-    const rescue = config2.execution.rescue, coding = config2.workers.coding;
-    const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode);
-    const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
-    const attemptLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
-    const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && attemptsUsed < attemptLimit;
-    const reworkReview = reworkable && source?.result?.status === "success" ? requested : void 0;
-    const reworkFrom = reworkable && !latest ? carried : void 0;
-    let desiredStatus = issueStatus(issue2) ?? "backlog";
-    if (issue2.state === "closed") desiredStatus = "done";
-    else if (explicitBlock) desiredStatus = "blocked";
-    else if (issueStatus(issue2) === "done") desiredStatus = "backlog";
-    else if (executions.some((e) => e.active)) desiredStatus = executions.some((e) => e.ambiguous) ? "blocked" : executions.some((e) => e.runtime?.phase === "awaiting-approval") ? "awaiting-approval" : "running";
-    else if (hasClosingMerge) desiredStatus = "done";
-    else if (blockReason) desiredStatus = "blocked";
-    else if (reworkable) desiredStatus = reworkFrom && snapshot2.readyIsGrant ? "ready" : "failed";
-    else if (snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && latest?.result && ["failed", "cancelled"].includes(latest.result.status) && attemptsUsed < attemptLimit) desiredStatus = "ready";
-    else if (latest?.result) desiredStatus = { success: "awaiting-pr", failed: "failed", cancelled: "failed", blocked: "blocked", needs_approval: "awaiting-approval" }[latest.result.status];
-    else if (hasOpenPR) desiredStatus = "awaiting-pr";
-    else if (snapshot2.readyIsGrant) {
-      if (["backlog", "ready", "blocked", "awaiting-pr"].includes(desiredStatus)) desiredStatus = issue2.labels.includes("harness:ready") ? "ready" : "backlog";
-    } else if (["backlog", "blocked", "awaiting-pr"].includes(desiredStatus)) desiredStatus = "ready";
-    const openFollowups = snapshot2.issues.filter((i) => i.state === "open" && followupOrigin(i.body) === issue2.number).map((i) => i.number);
-    return {
-      issue: issue2,
-      version: version2,
-      status: issueStatus(issue2) ?? "backlog",
-      desiredStatus,
-      events,
-      executions,
-      latest,
-      attemptsUsed,
-      nextAttempt,
-      attemptLimit,
-      ...rescueAvailable ? { rescueDue: true } : {},
-      ...refusal ? { refusal } : {},
-      openFollowups,
-      blocked: !!blockReason,
-      blockReason,
-      automaticBlockCause: reworkable && automaticBlockCause === "worker" ? void 0 : automaticBlockCause,
-      hasOpenPR,
-      hasClosingMerge,
-      criteria,
-      reworkable,
-      ...reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? "review" } : {},
-      ...reworkFrom ? { reworkFrom } : {}
-    };
-  });
 }
 
 // src/github/client.ts
@@ -70895,17 +70980,12 @@ var GitHubClient = class {
     }
   }
   async readyApproval(number4, trustedActors, expected, rework) {
-    const issue2 = await this.getIssue(number4);
-    const events = await this.readyEvents(number4);
-    const origin = issue2.body.includes(riskSplitPartMarker) ? followupOrigin(issue2.body) : null;
-    return authorizeReadyLabel(
-      issue2,
-      events,
-      (actor) => this.canApprove(actor),
+    return readyApprovalOf(
+      number4,
+      { getIssue: (n) => this.getIssue(n), readyEvents: (n) => this.readyEvents(n), canApprove: (actor) => this.canApprove(actor) },
       trustedActors,
       expected,
-      rework,
-      origin && origin !== number4 ? async () => authorizeOriginReady(await this.getIssue(origin), await this.readyEvents(origin), (actor) => this.canApprove(actor), trustedActors) : void 0
+      rework
     );
   }
   async readyEvents(number4) {
@@ -70929,7 +71009,8 @@ var GitHubClient = class {
       events,
       (actor) => this.canApprove(actor),
       trustedActors,
-      origin && origin !== number4 && depth < 3 ? () => this.managedApproval(origin, trustedActors, depth + 1) : void 0
+      origin && origin !== number4 && depth < 3 ? () => this.managedApproval(origin, trustedActors, depth + 1) : void 0,
+      depth > 0
     );
   }
   async runs(workflow) {
@@ -71011,7 +71092,8 @@ var GitHubClient = class {
     else await this.api.issues.updateComment({ ...this.target, comment_id: id, body });
   }
   async updateIssue(issue2, update) {
-    await this.api.issues.update({ ...this.target, issue_number: issue2, ...update });
+    const { stateReason, ...rest } = update;
+    await this.api.issues.update({ ...this.target, issue_number: issue2, ...rest, ...stateReason ? { state_reason: stateReason } : {} });
   }
   async createIssue(title, body, labels2) {
     return normalizeIssue((await this.api.issues.create({ ...this.target, title, body, labels: labels2 })).data);
@@ -71190,6 +71272,8 @@ function reconciliationPlan(tasks) {
     else if (t.executions.some((e) => e.orphaned)) actions.push(proposal(t, "cancel_worker", "Task was closed or revised while its worker was running"));
     if (t.issue.state === "open" && t.hasClosingMerge && !t.executions.some((e) => e.active)) {
       actions.push(proposal(t, "close_issue", "Verified native closing reference to a merged pull request"));
+    } else if (t.issue.state === "open" && t.splitParts && !t.hasOpenPR && !t.executions.some((e) => e.active)) {
+      actions.push(proposal(t, "close_issue", `Size split: the parts ${t.splitParts.map((n) => `#${n}`).join(", ")} replace this task`));
     } else if (!t.issue.labels.includes(`harness:${t.desiredStatus}`) || t.issue.labels.filter((l) => lifecycleLabels.includes(l)).length !== 1 || t.executions.some((e) => e.result && !t.events.some((event) => event.data.type === "result" && event.data.result.executionId === e.input.executionId))) {
       actions.push(proposal(t, "transition", "Reconcile lifecycle with GitHub facts", { status: t.desiredStatus }));
     }
@@ -71958,9 +72042,25 @@ var Manager = class {
         await this.github.updateIssue(live2.number, { labels: labels2 });
         return true;
       }
-      case "close_issue":
+      case "close_issue": {
+        if (!task.hasClosingMerge && task.splitParts) {
+          const marker2 = "<!-- harness:size-split-closed -->";
+          if (this.github.writeComment && !(snapshot2.comments.get(live2.number) ?? []).some((c) => c.body.includes(marker2) && this.config.manager.trustedActors.includes(c.author))) {
+            const parts = task.splitParts.map((n, i) => `${i + 1}. #${n}${snapshot2.issues.find((x) => x.number === n)?.title ? ` ${snapshot2.issues.find((x) => x.number === n).title}` : ""}`);
+            await this.github.writeComment(live2.number, `Die Software Factory hat diese Aufgabe als zu gro\xDF f\xFCr einen Lauf eingestuft und in ${parts.length} kleinere Aufgaben geschnitten, die sie ersetzen:
+
+${parts.join("\n")}
+
+Die Teile werden in dieser Reihenfolge umgesetzt; ein Teil, der auf dem vorherigen aufbaut, startet erst, wenn dieser erledigt ist. Diese Aufgabe wird deshalb geschlossen.
+
+${marker2}`);
+          }
+          await this.github.updateIssue(live2.number, { state: "closed", stateReason: "not_planned", labels: withStatus(live2, "done") });
+          return true;
+        }
         await this.github.updateIssue(live2.number, { state: "closed", labels: withStatus(live2, "done") });
         return true;
+      }
       case "approve_task": {
         if (snapshot2.readyIsGrant) return false;
         const labels2 = withStatus(live2, "ready");
@@ -71998,7 +72098,7 @@ Origin: #${task.issue.number}
 Decision: ${actionId(action, policyVersion(this.config))}
 
 ${marker2}`;
-        const inherits = !!snapshot2.readyIsGrant && f.key.startsWith(riskSplitKeyPrefix) && f.context.includes(riskSplitPartMarker);
+        const inherits = !!snapshot2.readyIsGrant && (f.key.startsWith(riskSplitKeyPrefix) && f.context.includes(riskSplitPartMarker) || f.key.startsWith(sizeSplitKeyPrefix) && sizeSplitPart(f.context)?.origin === task.issue.number);
         await this.github.createIssue(f.title, body, [managedLabel, inherits ? "harness:ready" : "harness:backlog"]);
         return true;
       }
@@ -72091,6 +72191,7 @@ ${marker2}`;
     for (const t of tasks) {
       const n = t.issue.number;
       if (run.started.has(n) || refused.has(n) || !startable(t, !!snapshot2.readyIsGrant)) continue;
+      if (t.splitParts || t.splitPending || t.waitsForPart) continue;
       const proposed = proposals.filter((a) => a.issueNumber === n);
       const code = run.outcomes.get(n) ?? (proposed.some((a) => a.kind === "transition" && a.status === "blocked") ? "PLANNER_HELD" : proposed.some((a) => ["start_worker", "retry_worker"].includes(a.kind)) ? run.aborted ? "RECONCILIATION_ABORTED" : "START_NOT_EXECUTED" : run.planningFailure ? `PLANNING_${run.planningFailure}`.slice(0, 64) : run.aborted ? "RECONCILIATION_ABORTED" : "PLANNER_NOT_PROPOSED");
       if (code !== "WAITS_FOR_SLOT") holds.set(n, code);
@@ -72143,7 +72244,7 @@ ${marker2}`;
       if (t.issue.state === "open" && t.latest?.result && ["failed", "cancelled"].includes(t.latest.result.status) && t.attemptsUsed >= t.attemptLimit) report.blockers.push(`#${t.issue.number}: retry budget exhausted`);
     }
     const entries = reconciliationPlan(tasks).map((action) => ({ action, source: "reconcile" }));
-    const eligible = tasks.filter((t) => t.issue.state === "open" && !t.blocked && !t.hasClosingMerge && !t.executions.some((e) => e.active));
+    const eligible = tasks.filter((t) => t.issue.state === "open" && !t.blocked && !t.hasClosingMerge && !t.executions.some((e) => e.active) && !t.splitParts && !t.waitsForPart);
     const outcomes2 = /* @__PURE__ */ new Map(), started = /* @__PURE__ */ new Set();
     let planningFailure, aborted2 = false;
     if (eligible.length && this.config.llm.maxCalls > 0) {

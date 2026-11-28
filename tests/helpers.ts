@@ -58,7 +58,7 @@ export class MemoryGitHub implements GitHubPort {
     if (blocked) task.labels.push('harness:blocked');
   }
   async createIssue(title: string, body: string, labels: string[]): Promise<Issue> {
-    const next = { ...issue(this.state.issues.length + 1, labels), title, body };
+    const next = { ...issue(this.state.issues.length + 1, labels), title, body, authorType: 'Bot' };
     this.state.issues.push(next); this.mutations.push(`create:${next.number}`); return structuredClone(next);
   }
   async bootstrap(): Promise<string[]> { return []; }
