@@ -48,13 +48,13 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
     // The label would carry the Factory's own identity, which the runtime refuses as a grant (READY_ACTOR_NOT_AUTHORIZED, software-factory#109).
     if (action.status === 'ready' && ctx.readyIsGrant && !task.issue.labels.includes('harness:ready')) return deny('harness:ready is a person\'s grant in this repository; only an authorized person applies it');
   }
-  // A size split replaces its origin once every part exists (SF #SPLIT); a closing merge still wins.
+  // A size split replaces its origin once every part exists (SF #315); a closing merge still wins.
   const replaced = !!task.splitParts && !task.hasOpenPR;
   if (action.kind === 'close_issue' && (ctx.source !== 'reconcile' || !task.hasClosingMerge && !replaced || task.executions.some(e => e.active))) return deny('Closing requires a verified native closing link to a merged PR, or a complete size split, and no active execution');
   if (['start_worker', 'retry_worker'].includes(action.kind)) {
     if (!config.workers.test.enabled && !(config.workers.coding && config.workers.coding.enabled)) return deny('All workers disabled');
     if (task.blocked || task.issue.body.length > 20000) return deny('Task is blocked or exceeds worker input limit');
-    // The parts of its size split replace the task; a part that builds on another waits until that one is done (SF #SPLIT).
+    // The parts of its size split replace the task; a part that builds on another waits until that one is done (SF #315).
     if (task.splitParts || task.splitPending) return deny('Task was split into smaller tasks that replace it');
     if (task.waitsForPart) return deny(`Size split part waits for the part it builds on: #${task.waitsForPart}`);
     if (task.executions.some(e => e.active)) return deny('Task already has an active or uncertain execution');

@@ -18,7 +18,7 @@ Generated JSON schemas share the executable Zod source.
 | `autonomy.profile` | `supervised` | `advisory`, `supervised`, `autonomous` |
 | `autonomy.overrides` | `{}` | Per-action `allow`, `deny`, `approval`; unknown actions fail |
 | `autonomy.startGrant` | `ready-label` | Repositories the SF Manager registered: `ready-label` starts a run only on `harness:ready` applied by a person with write access; `managed-label` takes `harness:managed` applied by a person with write access as the grant, and follow-ups the Factory creates inherit their origin's grant (at most three levels); `none` needs no grant, every managed runnable task starts within the policy and execution limits. Labels can only be set by people with write access either way. Switching back to `ready-label` does not turn a `harness:ready` the Factory applied meanwhile into a grant |
-| `autonomy.splitTasks` | (on) | Size split (SF #SPLIT): a task that the Jev planner judges `too-large`, or whose run ended `blocked` with a summary starting `Split:`, is cut by the Factory into 2–4 smaller tasks that replace it; see [Size split](#size-split). `false` switches it off. It also needs `create_followup` to be permitted, so repositories that deny follow-ups never split. No default is written, so the configuration hash of running tasks stays the same |
+| `autonomy.splitTasks` | (on) | Size split (SF #315): a task that the Jev planner judges `too-large`, or whose run ended `blocked` with a summary starting `Split:`, is cut by the Factory into 2–4 smaller tasks that replace it; see [Size split](#size-split). `false` switches it off. It also needs `create_followup` to be permitted, so repositories that deny follow-ups never split. No default is written, so the configuration hash of running tasks stays the same |
 | `execution.dryRun` | `false` | Evaluate without writes/dispatch; manual dry-run also enables this |
 | `execution.maxParallelWorkers` | `1` | Active/uncertain executions, including old task versions, 1–20 |
 | `execution.maxRetries` | `2` | Retries after initial attempt, 0–5; separately approved per attempt. A start the runtime refused before it ran does not count |
@@ -316,7 +316,7 @@ startable tasks and lets TypeSafe Jev, the model router's decision model, make t
 
 ### Size split
 
-A task that is too large for one run is cut by the Factory itself (Johannes, 2026-11-28, SF #SPLIT):
+A task that is too large for one run is cut by the Factory itself (Johannes, 2026-11-28, SF #315):
 
 1. **Signal.** The Jev planner's readiness verdict `too-large` before the run (`llm.provider: jev`), or, with any planner,
    a run that ended `blocked` with a summary starting `Split:` (the small pull request rule asks the coding agent for

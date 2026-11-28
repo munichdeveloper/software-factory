@@ -1,7 +1,7 @@
 import type { Issue } from '../types.js';
 
 /**
- * Size split (Johannes, 2026-11-28, SF #SPLIT): a task that is too large for one run is cut by the Factory into a few
+ * Size split (Johannes, 2026-11-28, SF #315): a task that is too large for one run is cut by the Factory into a few
  * smaller tasks, which replace it. Each part carries one marker line with its place in the split:
  * `<!-- harness:size-split-part origin=12 part=2 of=3 depth=1 after=1 -->`
  * - origin: the task the part replaces (also named by `Origin: #12`);

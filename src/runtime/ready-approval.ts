@@ -20,7 +20,7 @@ export async function authorizeReadyLabel(issue: Issue, events: BlockLabelEvent[
     // The grant covers the text as it was when the label was applied, and no later change by someone without write access.
     if (untrustedEdit(issue) || untrustedEdit(issue, proof.createdAt)) throw new Error('READY_CONTENT_CHANGED');
   } else if (origin && trustedActors.includes(grant.actor)) {
-    // A part of a risk or size split, labelled ready by the Factory itself, carries the grant of the task it was split from (SF #210, #SPLIT).
+    // A part of a risk or size split, labelled ready by the Factory itself, carries the grant of the task it was split from (SF #210, #315).
     if (untrustedEdit(issue)) throw new Error('READY_CONTENT_CHANGED');
     proof = await origin();
   } else throw new Error('READY_ACTOR_NOT_AUTHORIZED');
@@ -53,13 +53,13 @@ export async function authorizeOriginReady(origin: Issue, events: BlockLabelEven
     if (untrustedEdit(origin) || untrustedEdit(origin, parsed.data.createdAt)) throw new Error('READY_CONTENT_CHANGED');
     return parsed.data;
   }
-  // The origin is itself a split part the Factory labelled ready (a part of a part, SF #SPLIT): its own origin's grant.
+  // The origin is itself a split part the Factory labelled ready (a part of a part, SF #315): its own origin's grant.
   if (!parent || !trustedActors.includes(grant.actor)) throw new Error('READY_ACTOR_NOT_AUTHORIZED');
   if (untrustedEdit(origin)) throw new Error('READY_CONTENT_CHANGED');
   return parent();
 }
 
-/** The task a Factory split part inherits its grant from: the origin of a risk split (SF #210) or a size split (SF #SPLIT) part. */
+/** The task a Factory split part inherits its grant from: the origin of a risk split (SF #210) or a size split (SF #315) part. */
 export function inheritedFrom(issue: Issue): number | null {
   if (!issue.body.includes(riskSplitPartMarker) && !sizeSplitPart(issue.body)) return null;
   const origin = followupOrigin(issue.body);
@@ -94,7 +94,7 @@ export async function readyApprovalOf(number: number, source: ReadySource, trust
  */
 export async function authorizeManagedLabel(issue: Issue, events: BlockLabelEvent[], canApprove: (actor: string) => Promise<boolean>,
   trustedActors: string[], origin?: () => Promise<ReadyApproval>, asOrigin = false): Promise<ReadyApproval> {
-  // A size split closes the task it replaces (SF #SPLIT); as the origin of a part it still holds the grant.
+  // A size split closes the task it replaces (SF #315); as the origin of a part it still holds the grant.
   if (issue.state !== 'open' && !asOrigin || !issue.labels.includes('harness:managed')) throw new Error('MANAGED_GRANT_REQUIRED');
   const grant = [...events].sort((a, b) => a.id - b.id).filter(e => e.event === 'labeled').at(-1);
   if (!grant) throw new Error('MANAGED_GRANT_REQUIRED');

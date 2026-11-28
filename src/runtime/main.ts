@@ -261,7 +261,7 @@ export async function main(args = process.argv.slice(2)) {
       // Risk isolation (SF #210): the split texts come from the planner's Claude model (they write tasks), Claude first.
       const plainSplitter = new OpenAIRiskSplitter(process.env.OPENAI_API_KEY ?? '');
       const splitter = new CachedRiskSplitter(claude ? new FallbackRiskSplitter(new ClaudeRiskSplitter(claude, models.planner), plainSplitter) : plainSplitter);
-      // Size split (SF #SPLIT): the same models cut a task that is too large for one run into the tasks that replace it.
+      // Size split (SF #315): the same models cut a task that is too large for one run into the tasks that replace it.
       const plainSizeSplitter = new OpenAISizeSplitter(process.env.OPENAI_API_KEY ?? '');
       const sizeSplitter = new CachedSizeSplitter(claude ? new FallbackSizeSplitter(new ClaudeSizeSplitter(claude, models.planner), plainSizeSplitter) : plainSizeSplitter);
       const sized = (inner: Planner) => new SizeSplitPlanner(new RiskSplitPlanner(inner, splitter), sizeSplitter);

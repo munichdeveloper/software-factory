@@ -8,7 +8,7 @@ export type Status = z.infer<typeof statusSchema>;
 export const riskSplitKeyPrefix = 'risk-split.';
 /** Marks the issues of a risk split (SF #210): never split again, and under the ready-label grant they inherit their origin's. */
 export const riskSplitPartMarker = '<!-- harness:risk-split-part -->';
-/** Prefix of the follow-up keys of a size split (SF #SPLIT); the policy admits these before a run. */
+/** Prefix of the follow-up keys of a size split (SF #315); the policy admits these before a run. */
 export const sizeSplitKeyPrefix = 'size-split.';
 export const followupSchema = z.strictObject({
   key: z.string().regex(/^[a-z0-9][a-z0-9._-]{2,99}$/), title: z.string().min(3).max(200),

@@ -53,7 +53,7 @@ describe('native ready-label authorization', () => {
     await expect(authorizeReadyLabel(part, [event(7, 'stranger')], permission, bot, undefined, undefined, inherit)).rejects.toThrow('READY_ACTOR_NOT_AUTHORIZED');
     await expect(authorizeReadyLabel(part, [event(7, 'manager[bot]')], permission, bot, undefined, undefined, async () => { throw new Error('READY_APPROVAL_REVOKED'); })).rejects.toThrow('READY_APPROVAL_REVOKED');
   });
-  it('lets a part of a size split part inherit the grant up the chain of splits, also from closed origins (SF #SPLIT)', async () => {
+  it('lets a part of a size split part inherit the grant up the chain of splits, also from closed origins (SF #315)', async () => {
     const bot = ['manager[bot]'];
     const partOf = (n: number, origin: number, depth: number) => { const i = issue(n, ['harness:managed', 'harness:ready']);
       i.body += `\n\nOrigin: #${origin}\n\n<!-- harness:followup:${'c'.repeat(64)} -->\n${sizeSplitMarker({ origin, part: 1, of: 2, depth, after: null })}`; return i; };

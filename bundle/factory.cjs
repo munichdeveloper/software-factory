@@ -65503,7 +65503,7 @@ var configSchema = external_exports.strictObject({
     startGrant: external_exports.enum(["ready-label", "managed-label", "none"]).default("ready-label"),
     /**
      * A task the planner (Jev: too-large) or the coding agent (`Split:` result) finds too large for one run is cut by the
-     * Factory into a few smaller tasks that replace it (SF #SPLIT). On unless false; it also needs `create_followup`
+     * Factory into a few smaller tasks that replace it (SF #315). On unless false; it also needs `create_followup`
      * to be permitted. No default: the configuration hash of running tasks stays the same.
      */
     splitTasks: external_exports.boolean().optional()

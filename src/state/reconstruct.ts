@@ -74,7 +74,7 @@ export interface Task {
   automaticBlockCause?: BlockCause;
   /** Open follow-up issues the Factory created from this task (`Origin: #n`). */
   openFollowups: number[];
-  /** Every part of this task's size split exists (SF #SPLIT): their issue numbers in build order. */
+  /** Every part of this task's size split exists (SF #315): their issue numbers in build order. */
   splitParts?: number[];
   /** Some, not all, parts of this task's size split exist (their issue numbers): the split is completed, the task itself never starts. */
   splitPending?: number[];

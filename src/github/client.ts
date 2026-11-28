@@ -90,7 +90,7 @@ export class GitHubClient implements GitHubPort {
     } catch { return false; }
   }
   async readyApproval(number: number, trustedActors: string[], expected?: ReadyApproval, rework?: ReadyApproval): Promise<ReadyApproval> {
-    // A risk or size split part inherits its origin's ready grant (SF #210, #SPLIT).
+    // A risk or size split part inherits its origin's ready grant (SF #210, #315).
     return readyApprovalOf(number, { getIssue: n => this.getIssue(n), readyEvents: n => this.readyEvents(n), canApprove: actor => this.canApprove(actor) },
       trustedActors, expected, rework);
   }

@@ -37,7 +37,7 @@ function workerSetup(split: CachedSizeSplitter) {
   return { github, cfg, run };
 }
 
-describe('size split of too large tasks (SF #SPLIT)', () => {
+describe('size split of too large tasks (SF #315)', () => {
   it('splits a task whose run ended blocked with "Split:", closes it with links and never duplicates a part', async () => {
     const s = splitter(() => threeParts), { github, run } = workerSetup(s.cached);
     github.state.issues.push(issue(1));

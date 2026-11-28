@@ -231,7 +231,7 @@ export class Manager {
       }
       case 'close_issue': {
         if (!task.hasClosingMerge && task.splitParts) {
-          // The parts of a size split replace the task (SF #SPLIT): say so with links, then close it as not planned.
+          // The parts of a size split replace the task (SF #315): say so with links, then close it as not planned.
           const marker = '<!-- harness:size-split-closed -->';
           if (this.github.writeComment && !(snapshot.comments.get(live.number) ?? []).some(c => c.body.includes(marker) && this.config.manager.trustedActors.includes(c.author))) {
             const parts = task.splitParts.map((n, i) => `${i + 1}. #${n}${snapshot.issues.find(x => x.number === n)?.title ? ` ${snapshot.issues.find(x => x.number === n)!.title}` : ''}`);
@@ -263,7 +263,7 @@ export class Manager {
         const body = `${f.context}\n\n## Goal\n${f.goal}\n\n## Acceptance criteria\n${f.acceptanceCriteria.map(c => `- ${c}`).join('\n')}\n\nDepends on: ${f.dependencies.map(n => `#${n}`).join(', ') || 'none'}\n\nOrigin: #${task.issue.number}\nDecision: ${actionId(action, policyVersion(this.config))}\n\n${marker}`;
         // Under the ready-label grant the parts of a risk split start like their origin did: the Factory labels them ready
         // and the runtime admits them only on the origin's grant by a person (SF #210, Johannes 2026-11-21).
-        // The parts of a size split do the same (SF #SPLIT).
+        // The parts of a size split do the same (SF #315).
         const inherits = !!snapshot.readyIsGrant && (f.key.startsWith(riskSplitKeyPrefix) && f.context.includes(riskSplitPartMarker) ||
           f.key.startsWith(sizeSplitKeyPrefix) && sizeSplitPart(f.context)?.origin === task.issue.number);
         await this.github.createIssue(f.title, body, [managedLabel, inherits ? 'harness:ready' : 'harness:backlog']); return true;
@@ -353,7 +353,7 @@ export class Manager {
     for (const t of tasks) {
       const n = t.issue.number;
       if (run.started.has(n) || refused.has(n) || !startable(t, !!snapshot.readyIsGrant)) continue;
-      // Replaced by its size split, or a part waiting for the part it builds on: expected, not a hold (SF #SPLIT).
+      // Replaced by its size split, or a part waiting for the part it builds on: expected, not a hold (SF #315).
       if (t.splitParts || t.splitPending || t.waitsForPart) continue;
       const proposed = proposals.filter(a => a.issueNumber === n);
       const code = run.outcomes.get(n)

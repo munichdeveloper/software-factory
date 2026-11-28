@@ -9,7 +9,7 @@ import { claudeEffort, logFallback, type ClaudeCall } from './claude.js';
 import { openaiTokens, recordLlmCall } from './analytics.js';
 
 /**
- * Size split (Johannes, 2026-11-28, SF #SPLIT): a task that is too large for one run is cut by the Factory itself into
+ * Size split (Johannes, 2026-11-28, SF #315): a task that is too large for one run is cut by the Factory itself into
  * two to four smaller tasks, which replace it. The Factory creates them, closes the original with links to them, and
  * releases them for implementation under the repository's start grant (a part inherits its origin's grant).
  *

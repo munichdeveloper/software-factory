@@ -15,7 +15,7 @@ import { sizeSplitActions, splittable, type CachedSizeSplitter } from './size-sp
  *   `harness:blocked` overrides Jev for that text. With risk-based merging (merge.risk enabled) a fourth verdict,
  *   mixed-risk, blocks a task that mixes a risky part (authentication, permissions, money, data migrations) with routine
  *   work, so it is split first and only the small risky part waits for a person (SF #210). A too large task is cut by the
- *   Factory into smaller tasks that replace it (SF #SPLIT); only when that split fails is it blocked as before.
+ *   Factory into smaller tasks that replace it (SF #315); only when that split fails is it blocked as before.
  * Every skip of the router (no key, unreachable, invalid answer, below router.minConfidence) keeps the static plan.
  * Answers are cached per task version and per candidate set, so Jev is asked on changes, not on every reconciliation.
  */
@@ -96,7 +96,7 @@ export class JevPlanner implements Planner {
         }
       }
       if (verdict && verdict.record.used && verdict.record.choice === 'too-large' && this.sizeSplitter && splittable(task, config)) {
-        // The Factory cuts the task itself (Johannes, 2026-11-28, SF #SPLIT): the parts replace it, and it closes once all exist.
+        // The Factory cuts the task itself (Johannes, 2026-11-28, SF #315): the parts replace it, and it closes once all exist.
         const split = await this.sizeSplitter.split(task, config);
         if (split && !split.split) {
           actions.push(proposal(task, 'start_worker', `Jev planner: too-large (${pct(verdict.record.confidence)}), but the task cannot be split sensibly: ${split.reason}`.slice(0, 2000)));
