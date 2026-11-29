@@ -1,14 +1,22 @@
 import { Octokit } from '@octokit/rest';
 import { parse } from 'yaml';
-import { needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, type ReviewInput } from './contract.js';
+import { needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, type ReviewComment, type ReviewInput } from './contract.js';
+import { findingMarker } from './review-comments.js';
 import { isWorkflowFile } from './workflow-risk.js';
 import { isLockfile, lockfileSummary } from './lockfile.js';
 import { stackBranch, stackBranchOrigin } from '../state/stack.js';
 
+type ThreadAuthor = { login: string; __typename: string } | null;
+type ThreadPage = { nodes: { isResolved: boolean; comments: { nodes: { body: string; author: ThreadAuthor }[] } }[]; pageInfo: { hasNextPage: boolean; endCursor?: string | null } };
+const threadFields = 'nodes { isResolved comments(first:10) { nodes { body author { login __typename } } } } pageInfo { hasNextPage endCursor }';
+/** At most this many pages of 100 review threads are read; beyond that the evidence counts as incomplete. */
+const maxThreadPages = 10;
 const forbidden = (error: unknown) => !!error && typeof error === 'object' && 'status' in error && error.status === 403;
 
 export class GitHubMergePort implements MergePort {
   private api: Octokit;
+  /** Per pull request, from the last facts(): whether a ruleset requires resolved conversations before merging. */
+  private threadResolution = new Map<number, boolean>();
   private target: { owner: string; repo: string };
   /**
    * `token` is an Actions token or an already scoped client (the Temporal broker's installation client).
@@ -16,7 +24,9 @@ export class GitHubMergePort implements MergePort {
    * follow-up work may still be open. Without it every listed pull request is a candidate (the Actions merge job).
    */
   constructor(readonly repository: string, token: string | Octokit, private scope: string, private adoptLabel = 'sf:automerge', fetcher: typeof fetch = fetch,
-    private settledAfterMs?: number, private now: () => number = Date.now) {
+    private settledAfterMs?: number, private now: () => number = Date.now,
+    /** Logins whose inline comments with the finding marker are the Factory's own (manager.trustedActors); those threads are no review discussion. */
+    private ownAuthors: string[] = []) {
     const [owner, repo] = repository.split('/') as [string, string]; this.target = { owner, repo };
     this.api = typeof token === 'string' ? new Octokit({ auth: token, request: { timeout: 30000, fetch: fetcher }, log: { debug() {}, info() {}, warn() {}, error() {} } }) : token;
   }
@@ -51,16 +61,25 @@ export class GitHubMergePort implements MergePort {
       this.api.paginate(this.api.repos.listCommitStatusesForRef, { ...this.target, ref: pr.head.sha, per_page: 100 })
         .catch((error: unknown) => { if (forbidden(error)) return [] as { context: string; state: string }[]; throw error; }),
       this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: pr.head.sha, event: 'pull_request', status: 'action_required', per_page: 100 }),
-      this.api.graphql<{ repository: { pullRequest: { mergeStateStatus: string; reviewDecision: string | null; mergedBy: { __typename: string } | null;
-        reviewThreads: { nodes: { isResolved: boolean; comments: { nodes: { body: string }[] } }[]; pageInfo: { hasNextPage: boolean } } } } }>(`
+      this.api.graphql<{ repository: { pullRequest: { mergeStateStatus: string; reviewDecision: string | null; mergedBy: { __typename: string } | null; reviewThreads: ThreadPage } } }>(`
         query($owner:String!,$repo:String!,$number:Int!) { repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
-          mergeStateStatus reviewDecision mergedBy { __typename } reviewThreads(first:100) { nodes { isResolved comments(first:10) { nodes { body } } } pageInfo { hasNextPage } }
+          mergeStateStatus reviewDecision mergedBy { __typename } reviewThreads(first:100) { ${threadFields} }
         } } }`, { ...this.target, number })
     ]);
     const native = graph.repository.pullRequest;
+    // Every thread, page by page: each fresh review adds up to 15 Factory threads, so a long-running PR passes 100.
+    const threads = [...native.reviewThreads.nodes];
+    for (let page = native.reviewThreads.pageInfo, pages = 1; page.hasNextPage; pages++) {
+      if (pages >= maxThreadPages) throw new Error('Too many review threads to verify');
+      const next = (await this.api.graphql<{ repository: { pullRequest: { reviewThreads: ThreadPage } } }>(`
+        query($owner:String!,$repo:String!,$number:Int!,$after:String) { repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
+          reviewThreads(first:100, after:$after) { ${threadFields} } } } }`, { ...this.target, number, after: page.endCursor ?? null })).repository.pullRequest.reviewThreads;
+      threads.push(...next.nodes); page = next.pageInfo;
+    }
     // Whether the head contains the current base, from immutable commit IDs (GitHub reports BEHIND only under strict rules).
     const behindBy = pr.state === 'open' ? (await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${ref.data.object.sha}...${pr.head.sha}`, per_page: 1 })).data.behind_by : null;
-    if (native.reviewThreads.pageInfo.hasNextPage) throw new Error('Too many review threads to verify');
+    // A ruleset that requires resolved conversations: GitHub then blocks the merge on any open thread, the Factory's own too.
+    this.threadResolution.set(number, rules.some(r => r.type === 'pull_request' && !!(r.parameters as { required_review_thread_resolution?: boolean } | undefined)?.required_review_thread_resolution));
     const required = rules.filter(r => r.type === 'required_status_checks');
     const latestStatuses = new Map<string, string>();
     for (const status of statuses) if (!latestStatuses.has(status.context)) latestStatuses.set(status.context, status.state);
@@ -68,7 +87,7 @@ export class GitHubMergePort implements MergePort {
       headBranch: pr.head.ref, baseBranch: pr.base.ref, state: pr.state, draft: pr.draft ?? false,
       sameRepository: pr.head.repo?.full_name.toLowerCase() === this.repository.toLowerCase() && (pr.base.ref === repo.default_branch || stacked),
       labels: pr.labels.map(l => l.name ?? ''), mergeState: native.mergeStateStatus, reviewDecision: native.reviewDecision,
-      unresolvedThreads: native.reviewThreads.nodes.filter(t => !t.isResolved).map(t => t.comments.nodes.map(c => c.body).join('\n')),
+      unresolvedThreads: threads.filter(t => !t.isResolved && !this.ownThread(t.comments.nodes)).map(t => t.comments.nodes.map(c => c.body).join('\n')),
       mergeSha: pr.merged ? pr.merge_commit_sha : null, mergeActorType: native.mergedBy?.__typename ?? null,
       checks: [...checks,
         ...runs.filter(r => r.head_sha === pr.head.sha && r.conclusion === 'action_required' && r.pull_requests?.some(p => p.number === number))
@@ -77,6 +96,29 @@ export class GitHubMergePort implements MergePort {
       strictChecks: required.some(r => r.parameters?.strict_required_status_checks_policy) && rules.some(r => r.type === 'pull_request'),
       nativeRequiredChecks: required.flatMap(r => r.parameters?.required_status_checks.map(c => c.context) ?? []),
       comments: comments.map(c => ({ id: c.id, author: c.user?.login ?? '', body: c.body ?? '', createdAt: c.created_at })), behindBy };
+  }
+  /**
+   * A thread of the Factory's own review (an inline finding): every comment carries the marker and comes from a trusted
+   * author. Its blocking findings already reach rework through the journaled review; a reply by anyone else makes it a
+   * review discussion again.
+   */
+  private ownThread(comments: { body: string; author: ThreadAuthor }[]) {
+    // GraphQL names an App bot without the "[bot]" suffix that REST logins (and manager.trustedActors) carry.
+    const login = (a: ThreadAuthor) => a ? (a.__typename === 'Bot' && !a.login.endsWith('[bot]') ? `${a.login}[bot]` : a.login) : '';
+    return comments.length > 0 && comments.every(c => c.body.startsWith(findingMarker) && this.ownAuthors.includes(login(c.author)));
+  }
+  async review(number: number, head: string, body: string, comments: ReviewComment[], fallbackBody: string) {
+    // Under "require conversation resolution" every inline comment would block GitHub's own merge (mergeState BLOCKED)
+    // until someone resolves it; the findings then go into the body only. Unknown (no facts read) counts as required.
+    if (comments.length && this.threadResolution.get(number) !== false) { comments = []; body = fallbackBody; }
+    const post = (text: string, inline: ReviewComment[]) => this.api.pulls.createReview({ ...this.target, pull_number: number, commit_id: head, event: 'COMMENT', body: text,
+      ...(inline.length ? { comments: inline.map(c => ({ path: c.path, line: c.line, side: 'RIGHT' as const, body: c.body })) } : {}) });
+    try { await post(body, comments); }
+    catch (error) {
+      // 422: GitHub refuses a line it does not show in the diff of this head; the findings then go into the body.
+      if (!(comments.length && error && typeof error === 'object' && 'status' in error && error.status === 422)) throw error;
+      await post(fallbackBody, []);
+    }
   }
   /** The latest attempt of every Actions job on `head`, named and reported like its check run. */
   private async actionJobs(head: string) {

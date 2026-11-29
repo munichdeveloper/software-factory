@@ -8,6 +8,25 @@ export const mergeReviewSchema = z.strictObject({ decision: z.enum(['merge', 'up
     path: z.string().max(500), severity: z.enum(['blocking', 'warning']), explanation: z.string().min(1).max(2000)
   })).max(15) });
 export type MergeReview = z.infer<typeof mergeReviewSchema>;
+/**
+ * Where a finding points to in the head version (issue: inline review comments). Only the review's own output carries it;
+ * the journaled review (mergeReviewSchema) stays unchanged, so older releases keep reading the journal. `line`: line number
+ * in the head version of the file, `excerpt`: a short exact copy of that line; both null when the finding has no line.
+ */
+const findingLocation = { line: z.number().int().min(1).max(1000000).nullable(), excerpt: z.string().max(300).nullable() };
+/** What the model returns: the journaled review plus the location of every finding (all keys required for strict output). */
+export const reviewOutputSchema = z.strictObject({ ...mergeReviewSchema.shape,
+  findings: z.array(z.strictObject({ ...mergeReviewSchema.shape.findings.element.shape, ...findingLocation })).max(15) });
+/** A review with or without locations: what a reviewer may return and what the merge manager reads. */
+export const locatedReviewSchema = z.strictObject({ ...mergeReviewSchema.shape,
+  findings: z.array(z.strictObject({ ...mergeReviewSchema.shape.findings.element.shape,
+    line: findingLocation.line.optional(), excerpt: findingLocation.excerpt.optional() })).max(15) });
+export type LocatedReview = z.infer<typeof locatedReviewSchema>;
+/** The review as journaled: the locations are dropped (they only place the GitHub review's inline comments). */
+export const plainReview = (review: LocatedReview): MergeReview => ({ decision: review.decision, reason: review.reason,
+  findings: review.findings.map(({ path, severity, explanation }) => ({ path, severity, explanation })) });
+/** One inline comment of the GitHub pull request review, on a line of the head version that the diff shows. */
+export interface ReviewComment { path: string; line: number; body: string }
 export interface MergeFacts {
   number: number; title: string; body: string; head: string; base: string; headBranch: string; baseBranch: string;
   state: string; draft: boolean; sameRepository: boolean; labels: string[]; mergeState: string; reviewDecision: string | null;
@@ -33,7 +52,7 @@ export interface ReviewInput { facts: MergeFacts; trustedScope: string; trustedI
   validationNote?: string;
   /** Set when a large change set is reviewed in parts: which part this is and the pull request's other changed files. */
   part?: { index: number; total: number; otherFiles: { path: string; status: string; lines: number; patch?: string }[] } }
-export interface MergeReviewer { review(input: ReviewInput): Promise<MergeReview> }
+export interface MergeReviewer { review(input: ReviewInput): Promise<MergeReview | LocatedReview> }
 /** A predecessor named by `Depends on:` in a pull request text: a pull request or an issue of the repository. */
 export interface Predecessor { kind: 'pr' | 'issue'; state: 'open' | 'closed'; merged: boolean; body: string }
 export interface MergePort {
@@ -80,4 +99,11 @@ export interface MergePort {
   stackPullRequest?(origin: number, title: string, body: string): Promise<number | null>;
   /** Comments on the issue and closes it as completed (a stack part merged into its stack branch). */
   closeIssue?(number: number, body: string): Promise<void>;
+  /**
+   * Publishes a fresh AI review as a GitHub pull request review of `head` with event COMMENT (display only; the journal
+   * comment stays the record). `comments` are inline comments on lines the diff shows; when GitHub refuses one of them,
+   * the whole review is posted again with `fallbackBody` (every finding in the text). Without a facts() read of the pull
+   * request, or where a ruleset requires resolved conversations, no inline comment is posted at all (`fallbackBody` only).
+   */
+  review?(number: number, head: string, body: string, comments: ReviewComment[], fallbackBody: string): Promise<void>;
 }

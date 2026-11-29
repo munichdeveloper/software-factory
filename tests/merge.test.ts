@@ -648,4 +648,26 @@ it('opens the stack pull request to main only when every announced part is done'
   x.task.state = 'closed'; await x.run(); expect(x.stackPullRequest).not.toHaveBeenCalled();
   second.state = 'closed'; await x.run();
   expect(x.stackPullRequest).toHaveBeenCalledWith(60, 'Stack #60: Test und Echt trennen', expect.stringContaining('- #7 Task 7\n- #8 Task 8'));
+it('publishes a fresh AI review once as a GitHub review with inline findings; a failed publication never holds the merge back', async () => {
+  const x = fixture('merge');
+  x.reviewer.review.mockImplementation(async () => ({ decision: 'merge', reason: 'Gut.', findings: [
+    { path: 'file.txt', severity: 'warning', explanation: 'Bitte umbenennen', line: 1, excerpt: 'new' }] }) as never);
+  vi.mocked(x.api.context).mockImplementation(async facts => ({ facts, trustedScope: 'Community', trustedInstructions: '', changes: [
+    { path: 'file.txt', status: 'modified', patch: '@@ -1 +1 @@\n-old\n+new', content: 'new' }] }));
+  x.api.review = vi.fn(async () => { throw Object.assign(new Error('Forbidden'), { status: 403 }); });
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  expect((await x.run()).merged).toBe(1);
+  expect(x.api.review).toHaveBeenCalledTimes(1);
+  const [number, head, , comments] = vi.mocked(x.api.review).mock.calls[0]!;
+  expect([number, head]).toEqual([52, 'a'.repeat(40)]);
+  expect(comments).toEqual([{ path: 'file.txt', line: 1, body: expect.stringContaining('Bitte umbenennen') }]);
+  // The journal keeps the review without locations.
+  const journaled = x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)).find(e => e?.data.type === 'merge_review');
+  expect(journaled?.data.type === 'merge_review' && journaled.data.review.findings[0]).toEqual({ path: 'file.txt', severity: 'warning', explanation: 'Bitte umbenennen' });
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining('merge-review-publish-failed')); warn.mockRestore();
+});
+it('does not publish a GitHub review again for a cached review', async () => {
+  const x = fixture('defer'); x.api.review = vi.fn(async () => {});
+  await x.run(); await x.run();
+  expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(x.api.review).toHaveBeenCalledTimes(1);
 });
