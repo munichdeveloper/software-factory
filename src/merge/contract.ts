@@ -95,7 +95,8 @@ export interface MergePort {
   /**
    * Publishes a fresh AI review as a GitHub pull request review of `head` with event COMMENT (display only; the journal
    * comment stays the record). `comments` are inline comments on lines the diff shows; when GitHub refuses one of them,
-   * the whole review is posted again with everything in `body` and `fallbackBody`.
+   * the whole review is posted again with `fallbackBody` (every finding in the text). Without a facts() read of the pull
+   * request, or where a ruleset requires resolved conversations, no inline comment is posted at all (`fallbackBody` only).
    */
   review?(number: number, head: string, body: string, comments: ReviewComment[], fallbackBody: string): Promise<void>;
 }

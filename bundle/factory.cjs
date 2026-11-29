@@ -72895,6 +72895,8 @@ function lockfileSummary(path4, before, after, patchLines) {
 }
 
 // src/merge/github.ts
+var threadFields = "nodes { isResolved comments(first:10) { nodes { body author { login __typename } } } } pageInfo { hasNextPage endCursor }";
+var maxThreadPages = 10;
 var forbidden = (error62) => !!error62 && typeof error62 === "object" && "status" in error62 && error62.status === 403;
 var GitHubMergePort = class {
   /**
@@ -72924,6 +72926,8 @@ var GitHubMergePort = class {
   now;
   ownAuthors;
   api;
+  /** Per pull request, from the last facts(): whether a ruleset requires resolved conversations before merging. */
+  threadResolution = /* @__PURE__ */ new Map();
   target;
   async candidates() {
     const { data: listed } = await this.api.pulls.list({ ...this.target, state: "all", sort: "updated", direction: "desc", per_page: 100 });
@@ -72962,12 +72966,21 @@ var GitHubMergePort = class {
       this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: pr.head.sha, event: "pull_request", status: "action_required", per_page: 100 }),
       this.api.graphql(`
         query($owner:String!,$repo:String!,$number:Int!) { repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
-          mergeStateStatus reviewDecision mergedBy { __typename } reviewThreads(first:100) { nodes { isResolved comments(first:10) { nodes { body author { login __typename } } } } pageInfo { hasNextPage } }
+          mergeStateStatus reviewDecision mergedBy { __typename } reviewThreads(first:100) { ${threadFields} }
         } } }`, { ...this.target, number: number4 })
     ]);
     const native = graph.repository.pullRequest;
+    const threads = [...native.reviewThreads.nodes];
+    for (let page = native.reviewThreads.pageInfo, pages = 1; page.hasNextPage; pages++) {
+      if (pages >= maxThreadPages) throw new Error("Too many review threads to verify");
+      const next = (await this.api.graphql(`
+        query($owner:String!,$repo:String!,$number:Int!,$after:String) { repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
+          reviewThreads(first:100, after:$after) { ${threadFields} } } } }`, { ...this.target, number: number4, after: page.endCursor ?? null })).repository.pullRequest.reviewThreads;
+      threads.push(...next.nodes);
+      page = next.pageInfo;
+    }
     const behindBy = pr.state === "open" ? (await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${ref.data.object.sha}...${pr.head.sha}`, per_page: 1 })).data.behind_by : null;
-    if (native.reviewThreads.pageInfo.hasNextPage) throw new Error("Too many review threads to verify");
+    this.threadResolution.set(number4, rules.some((r) => r.type === "pull_request" && !!r.parameters?.required_review_thread_resolution));
     const required2 = rules.filter((r) => r.type === "required_status_checks");
     const latestStatuses = /* @__PURE__ */ new Map();
     for (const status of statuses2) if (!latestStatuses.has(status.context)) latestStatuses.set(status.context, status.state);
@@ -72985,7 +72998,7 @@ var GitHubMergePort = class {
       labels: pr.labels.map((l) => l.name ?? ""),
       mergeState: native.mergeStateStatus,
       reviewDecision: native.reviewDecision,
-      unresolvedThreads: native.reviewThreads.nodes.filter((t) => !t.isResolved && !this.ownThread(t.comments.nodes)).map((t) => t.comments.nodes.map((c) => c.body).join("\n")),
+      unresolvedThreads: threads.filter((t) => !t.isResolved && !this.ownThread(t.comments.nodes)).map((t) => t.comments.nodes.map((c) => c.body).join("\n")),
       mergeSha: pr.merged ? pr.merge_commit_sha : null,
       mergeActorType: native.mergedBy?.__typename ?? null,
       checks: [
@@ -73009,6 +73022,10 @@ var GitHubMergePort = class {
     return comments.length > 0 && comments.every((c) => c.body.startsWith(findingMarker) && this.ownAuthors.includes(login(c.author)));
   }
   async review(number4, head, body, comments, fallbackBody) {
+    if (comments.length && this.threadResolution.get(number4) !== false) {
+      comments = [];
+      body = fallbackBody;
+    }
     const post = (text, inline) => this.api.pulls.createReview({
       ...this.target,
       pull_number: number4,

@@ -190,31 +190,47 @@ it.each([
   ['on: workflow_dispatch', true], ['on: [push, workflow_dispatch]', true], ['on:\n  workflow_dispatch:\n    inputs: {}', true],
   ['on:\n  workflow_dispatch:', true], ['on: [push, pull_request]', false], ['on:\n  pull_request:\n  push:', false], ['name: x', false], ['on: [', false]
 ])('reads the workflow_dispatch trigger of %j', (source, expected) => { expect(dispatchTrigger(source)).toBe(expected); });
-it('ignores unresolved threads of the Factory\'s own inline findings, but not when someone else replied or the author is not trusted', async () => {
-  const own = { body: '<!-- sf-review-finding v1 -->\n**Warnung:** x', author: { login: 'sf-app', __typename: 'Bot' } };
-  const thread = (comments: unknown[]) => ({ isResolved: false, comments: { nodes: comments } });
-  const x = routes({
-    '/graphql': () => ({ data: { repository: { pullRequest: { mergeStateStatus: 'CLEAN', reviewDecision: null, mergedBy: null, reviewThreads: { nodes: [
-      thread([own]),
-      thread([own, { body: 'Stimmt nicht, bitte ändern', author: { login: 'maintainer', __typename: 'User' } }]),
-      thread([{ ...own, author: { login: 'other-app', __typename: 'Bot' } }]),
-      thread([{ body: 'Please check', author: { login: 'maintainer', __typename: 'User' } }])], pageInfo: { hasNextPage: false } } } } } }),
-    '/rules/branches/main': () => [],
+const own = { body: '<!-- sf-review-finding v1 -->\n**Warnung:** x', author: { login: 'sf-app', __typename: 'Bot' } };
+const thread = (comments: unknown[]) => ({ isResolved: false, comments: { nodes: comments } });
+/** Facts routes with the given review-thread pages (cursor = page index) and branch rules. */
+function threadRoutes(pages: unknown[][], rules: unknown[] = [], extra: Record<string, (body: Record<string, unknown>, method: string) => unknown> = {}) {
+  const page = (i: number) => ({ nodes: pages[i], pageInfo: { hasNextPage: i < pages.length - 1, endCursor: String(i + 1) } });
+  return routes({ ...extra,
+    '/graphql': body => {
+      const after = (body.variables as { after?: string }).after;
+      return after ? { data: { repository: { pullRequest: { reviewThreads: page(Number(after)) } } } }
+        : { data: { repository: { pullRequest: { mergeStateStatus: 'CLEAN', reviewDecision: null, mergedBy: null, reviewThreads: page(0) } } } };
+    },
+    '/rules/branches/main': () => rules,
     '/pulls/52': () => ({ number: 52, title: 'F', body: '', state: 'open', draft: false, labels: [], merged: false, head: { sha: head, ref: 'sf/issue-7/x', repo: { full_name: 'owner/target' } }, base: { ref: 'main' } }),
     '/comments': () => [], '/git/ref/heads/main': () => ({ object: { sha: base } }),
     '/check-runs': () => ({ total_count: 0, check_runs: [] }), '/statuses': () => [], '/actions/runs': () => ({ total_count: 0, workflow_runs: [] }),
     [`/compare/${base}...${head}`]: () => ({ behind_by: 0, files: [] }), '/repos/owner/target': () => ({ default_branch: 'main' }) });
+}
+it('ignores unresolved threads of the Factory\'s own inline findings, but not when someone else replied or the author is not trusted', async () => {
+  const x = threadRoutes([[
+    thread([own]),
+    thread([own, { body: 'Stimmt nicht, bitte ändern', author: { login: 'maintainer', __typename: 'User' } }]),
+    thread([{ ...own, author: { login: 'other-app', __typename: 'Bot' } }]),
+    thread([{ body: 'Please check', author: { login: 'maintainer', __typename: 'User' } }])]]);
   const facts = await new GitHubMergePort('owner/target', 'token', 'C', 'sf:automerge', x.fetcher, undefined, Date.now, ['sf-app[bot]']).facts(52);
   expect(facts.unresolvedThreads).toHaveLength(3);
   expect(facts.unresolvedThreads.some(t => t.includes('Stimmt nicht'))).toBe(true);
   expect(facts.unresolvedThreads).toContain('Please check');
 });
+it('reads every page of review threads, so an open human thread behind 100 Factory threads still counts', async () => {
+  const x = threadRoutes([Array.from({ length: 100 }, () => thread([own])), [thread([{ body: 'Bitte Rechte prüfen', author: { login: 'maintainer', __typename: 'User' } }])]]);
+  const facts = await new GitHubMergePort('owner/target', 'token', 'C', 'sf:automerge', x.fetcher, undefined, Date.now, ['sf-app[bot]']).facts(52);
+  expect(facts.unresolvedThreads).toEqual(['Bitte Rechte prüfen']);
+  expect(x.calls.filter(c => c.path === '/graphql').map(c => (c.body.variables as { after?: string }).after)).toEqual([undefined, '1']);
+});
 it('posts the AI review as a COMMENT review with inline comments and falls back to the body when GitHub refuses a line', async () => {
   let refuse = false;
-  const x = routes({ '/pulls/52/reviews': () => refuse
+  const x = threadRoutes([[]], [{ type: 'pull_request', parameters: { required_review_thread_resolution: false } }], { '/pulls/52/reviews': () => refuse
     ? new Response('{"message":"Unprocessable Entity","errors":["Line could not be resolved"]}', { status: 422, headers: { 'content-type': 'application/json' } })
     : { id: 1 } });
   const api = new GitHubMergePort('owner/target', 'token', 'C', 'sf:automerge', x.fetcher);
+  await api.facts(52); x.calls.length = 0;
   await api.review(52, head, 'body', [{ path: 'src/a.ts', line: 3, body: 'finding' }], 'fallback');
   expect(x.calls[0]!.body).toEqual({ commit_id: head, event: 'COMMENT', body: 'body', comments: [{ path: 'src/a.ts', line: 3, side: 'RIGHT', body: 'finding' }] });
   refuse = true; await expect(api.review(52, head, 'body', [{ path: 'src/a.ts', line: 3, body: 'finding' }], 'fallback')).rejects.toThrow();
@@ -222,4 +238,18 @@ it('posts the AI review as a COMMENT review with inline comments and falls back 
   expect(x.calls.slice(1).map(c => c.body)).toEqual([expect.objectContaining({ comments: expect.any(Array) }), { commit_id: head, event: 'COMMENT', body: 'fallback' }]);
   x.calls.length = 0; refuse = false; await api.review(52, head, 'only body', [], 'fallback');
   expect(x.calls).toHaveLength(1); expect(x.calls[0]!.body).toEqual({ commit_id: head, event: 'COMMENT', body: 'only body' });
+});
+it.each([
+  ['a ruleset requires resolved conversations', [{ type: 'pull_request', parameters: { required_review_thread_resolution: true } }], true],
+  ['the pull request was not read', null, true],
+  ['no rule requires it', [{ type: 'pull_request', parameters: { required_review_thread_resolution: false } }], false]
+] as const)('posts no inline comment where %s', async (_case, rules, bodyOnly) => {
+  const x = threadRoutes([[]], rules ? [...rules] : [], { '/pulls/52/reviews': () => ({ id: 1 }) });
+  const api = new GitHubMergePort('owner/target', 'token', 'C', 'sf:automerge', x.fetcher);
+  if (rules) await api.facts(52);
+  x.calls.length = 0;
+  await api.review(52, head, 'body', [{ path: 'src/a.ts', line: 3, body: 'finding' }], 'fallback');
+  expect(x.calls).toHaveLength(1);
+  expect(x.calls[0]!.body).toEqual(bodyOnly ? { commit_id: head, event: 'COMMENT', body: 'fallback' }
+    : expect.objectContaining({ body: 'body', comments: [expect.objectContaining({ line: 3 })] }));
 });
