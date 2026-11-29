@@ -603,3 +603,49 @@ it('detects a dependency cycle and reports it as a block', async () => {
   expect(x.f.comments.at(-1)!.body).toContain('Zyklus');
   expect(x.api.needsHuman).toHaveBeenCalledWith(52, true);
 });
+
+// Stacks (state/stack.ts, Johannes 2026-11-29): parts of a split task merge into their stack branch only, without a
+// person's approval; the stack's one pull request to main carries the risk gate.
+function stacked() {
+  const x = temporal(); x.f.draft = false; x.cfg.merge.risk.enabled = true; x.cfg.merge.postMergeWorkflows = ['publish.yml'];
+  const task = x.snapshot.issues.find(i => i.number === 7)!;
+  task.body += '\nStack: #60 (1/2)\n';
+  x.f.baseBranch = 'sf/stack-60';
+  const assessor = { assess: vi.fn(async () => ({ class: 'high' as const, reason: 'Migration.', factors: [] })) };
+  const closeIssue = vi.fn(async (n: number) => { const i = x.snapshot.issues.find(t => t.number === n)!; i.state = 'closed'; });
+  const stackPullRequest = vi.fn(async () => 90);
+  Object.assign(x.api, { closeIssue, stackPullRequest });
+  const run = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor }).run(structuredClone(x.snapshot));
+  return { ...x, task, closeIssue, stackPullRequest, run };
+}
+it('merges a stack part into its stack branch without approval despite high risk, closes its task and deploys nothing', async () => {
+  const x = stacked();
+  expect((await x.run()).merged).toBe(1);
+  expect(x.api.merge).toHaveBeenCalledWith(52, 'a'.repeat(40), 'squash');
+  expect(x.f.comments.some(c => c.body.includes('/harness approve'))).toBe(false);
+  expect(x.closeIssue).toHaveBeenCalledWith(7, expect.stringContaining('Stack-Branch `sf/stack-60`'));
+  expect(x.api.dispatch).not.toHaveBeenCalledWith('publish.yml', expect.anything());
+});
+it('never merges a stack part into main, and nothing that is no part into a stack branch', async () => {
+  const x = stacked(); x.f.baseBranch = 'main';
+  await x.run(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.reviewer.review).not.toHaveBeenCalled();
+  expect(x.f.comments.at(-1)!.body).toContain('Teil des Stacks von #60');
+  const y = stacked(); y.task.body = y.task.body.replace('Stack: #60 (1/2)', '');
+  await y.run(); expect(y.api.merge).not.toHaveBeenCalled();
+  expect(y.f.comments.at(-1)!.body).toContain('gehört aber zu keinem Teil dieses Stacks');
+  const z = stacked(); z.task.body = z.task.body.replace('#60', '#61');
+  await z.run(); expect(z.api.merge).not.toHaveBeenCalled();
+});
+it('closes the task of a part a person merged into its stack branch', async () => {
+  const x = stacked(); x.f.state = 'closed'; x.f.mergeSha = 'd'.repeat(40); x.f.mergeActorType = 'User';
+  await x.run(); expect(x.closeIssue).toHaveBeenCalledWith(7, expect.any(String)); expect(x.api.merge).not.toHaveBeenCalled();
+});
+it('opens the stack pull request to main only when every announced part is done', async () => {
+  const x = stacked(); const second = issue(8); second.body += '\nStack: #60 (2/2)\n'; x.snapshot.issues.push(second);
+  const origin = issue(60, []); origin.title = 'Test und Echt trennen'; x.snapshot.issues.push(origin);
+  vi.mocked(x.api.candidates).mockResolvedValue([]);
+  await x.run(); expect(x.stackPullRequest).not.toHaveBeenCalled();
+  x.task.state = 'closed'; await x.run(); expect(x.stackPullRequest).not.toHaveBeenCalled();
+  second.state = 'closed'; await x.run();
+  expect(x.stackPullRequest).toHaveBeenCalledWith(60, 'Stack #60: Test und Echt trennen', expect.stringContaining('- #7 Task 7\n- #8 Task 8'));
+});

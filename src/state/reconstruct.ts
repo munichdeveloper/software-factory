@@ -7,6 +7,7 @@ import { acceptanceCriteria, dependencies, issueStatus } from './lifecycle.js';
 import { taskVersion } from './identity.js';
 import { protectedPathBlockReason } from './protected-paths.js';
 import { splitComplete, splitPartsOf, waitsForPart } from './size-split.js';
+import { stackOf } from './stack.js';
 import { policyVersion } from '../policies/engine.js';
 import type { MergeReview } from '../merge/contract.js';
 
@@ -80,6 +81,10 @@ export interface Task {
   splitPending?: number[];
   /** This size split part builds on the open part with this issue number and waits for it. */
   waitsForPart?: number;
+  /** The origin of the stack this task is a part of: it is built on, and merged into, the stack branch. */
+  stack?: number;
+  /** Another part of the same stack (this issue number) has an open pull request or a running attempt: this one waits. */
+  stackWaits?: number;
 }
 /** A Factory follow-up names its origin task and carries the follow-up marker. */
 export const followupOrigin = (body: string): number | null =>
@@ -93,7 +98,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const event = c.body.includes(rescueMarker) ? decodeEvent(c, config.manager.trustedActors) : null;
     return event?.data.type === 'intent' && event.data.input.contextReferences.includes(rescueMarker) && new Date(event.at).getTime() >= dayAgo;
   }).length, 0);
-  return snapshot.issues.map(issue => {
+  const tasks: Task[] = snapshot.issues.map((issue): Task => {
     const version = taskVersion(issue);
     const events = (snapshot.comments.get(issue.number) ?? []).flatMap(c => {
       const event = decodeEvent(c, config.manager.trustedActors);
@@ -217,11 +222,20 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const ownParts = issue.state === 'open' ? [...splitPartsOf(issue.number, snapshot.issues).values()].map(i => i.number) : [];
     const split = ownParts.length ? splitComplete(issue.number, snapshot.issues) : null;
     const previousPart = issue.state === 'open' ? waitsForPart(issue, snapshot.issues) : null;
+    const member = stackOf(issue);
     return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
       ...(refusal ? { refusal } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
       blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, reworkable,
-      ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}) };
+      ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}),
+      ...(member ? { stack: member.origin } : {}) };
   });
+  // One part of a stack at a time: the stack branch never moves under a run, and each part builds on the ones before it.
+  for (const task of tasks) {
+    if (task.stack === undefined || task.issue.state !== 'open') continue;
+    const busy = tasks.find(t => t !== task && t.stack === task.stack && t.issue.state === 'open' && (t.hasOpenPR || t.executions.some(e => e.active)));
+    if (busy && !task.hasOpenPR && !task.executions.some(e => e.active)) task.stackWaits = busy.issue.number;
+  }
+  return tasks;
 }

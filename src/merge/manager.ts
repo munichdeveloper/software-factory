@@ -5,6 +5,7 @@ import { untrustedEdit } from '../state/content-trust.js';
 import { hash, taskVersion } from '../state/identity.js';
 import type { GitHubPort } from '../github/port.js';
 import { permission, policyVersion } from '../policies/engine.js';
+import { stackBranch, stackBranchOrigin, stackComplete, stackOf } from '../state/stack.js';
 import { mergeReviewSchema, needsHumanLabel, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
 import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
@@ -348,7 +349,37 @@ export class MergeManager {
     await this.event(f, key, { type: 'workflow_dispatch', workflow, ref, sha });
   }
   private async postMerge(f: MergeFacts, sha: string) {
+    // Nothing of a stack is deployed before its pull request to the default branch merged.
+    if (stackBranchOrigin(f.baseBranch) !== null) return;
     for (const workflow of new Set(this.config.merge.postMergeWorkflows)) await this.dispatch(f, workflow, f.baseBranch, sha);
+  }
+  /** Closes the task of a part merged into its stack branch, once, with a note where its change is now. */
+  private async closeStackPart(f: MergeFacts, snapshot: Snapshot) {
+    const task = this.owned(f, snapshot), origin = stackBranchOrigin(f.baseBranch);
+    if (!task || origin === null || !this.api.closeIssue) return;
+    const live = this.tasks ? await this.tasks.getIssue(task.number) : task;
+    if (live.state !== 'open' || stackOf(live)?.origin !== origin) return;
+    await this.api.closeIssue(task.number, `### Software Factory – Stack\n\n${safe(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\` gemergt, noch nicht nach ${snapshot.defaultBranch || 'main'}. Er geht zusammen mit den übrigen Teilen des Stacks von #${origin} über einen gemeinsamen PR nach ${snapshot.defaultBranch || 'main'}, sobald alle Teile erledigt sind.`)}`);
+  }
+  /**
+   * Opens the pull request of every complete stack (all parts done) from its stack branch to the default branch, with the
+   * adopt label: from there it is reviewed, risk-assessed and merged like any adopted pull request, all parts at once.
+   */
+  private async stacks(snapshot: Snapshot, report: { errors: string[] }) {
+    if (!this.api.stackPullRequest) return;
+    const origins = new Set(snapshot.issues.flatMap(i => { const m = stackOf(i); return m ? [m.origin] : []; }));
+    for (const origin of origins) {
+      const parts = stackComplete(origin, snapshot.issues);
+      if (!parts) continue;
+      const originIssue = snapshot.issues.find(i => i.number === origin);
+      const base = snapshot.defaultBranch || 'main';
+      const title = `Stack #${origin}: ${(originIssue?.title ?? parts[0]!.title).slice(0, 180)}`;
+      const body = [`Alle Teile des Stacks von #${origin} sind erledigt und liegen im Stack-Branch \`${stackBranch(origin)}\`. Dieser PR bringt sie gemeinsam nach ${base}; erst sein Merge liefert sie aus.`,
+        '', 'Teile:', ...parts.map(p => `- #${p.number} ${p.title.slice(0, 200)}`), '',
+        'Review, Risikobewertung und gegebenenfalls die menschliche Freigabe gelten für die gesamte Änderung.'].join('\n');
+      try { await this.api.stackPullRequest(origin, title, body); }
+      catch (error) { report.errors.push(`Stack #${origin}: pull request not created (${error instanceof Error && 'status' in error ? String(error.status) : 'unavailable'})`); }
+    }
   }
   /** One merge pass; its model calls are recorded for analytics under the pull request (and issue) they review. */
   run(snapshot: Snapshot) { return withLlmContext({}, () => this.pass(snapshot)); }
@@ -356,6 +387,7 @@ export class MergeManager {
     const report: { reviewed: number; updated: number; merged: number; errors: string[] } = { reviewed: 0, updated: 0, merged: 0, errors: [] };
     if (!this.config.factory.enabled || !this.config.merge.enabled || this.config.execution.dryRun || this.config.autonomy.profile === 'advisory') return report;
     if (permission(this.config, 'merge_pr') === 'deny') return report;
+    await this.stacks(snapshot, report);
     for (const number of await this.api.candidates()) {
       setLlmSubject({ repository: this.api.repository, prNumber: number, issueNumber: snapshot.prs.find(p => p.number === number)?.closingIssues[0] ?? null });
       if (report.reviewed >= this.config.merge.maxReviewsPerRun || report.updated + report.merged >= this.config.merge.maxActionsPerRun) break;
@@ -369,6 +401,8 @@ export class MergeManager {
           // Nobody waits for an approval any more, also when a person merged or closed the pull request themselves.
           phase = 'Übergabe-Label entfernen';
           await this.needsHuman(f, false, this.owned(f, snapshot));
+          // A part merged into its stack branch (by the Factory or a person) is done; GitHub closes issues only on the default branch.
+          if (f.mergeSha && stackBranchOrigin(f.baseBranch) !== null) { phase = 'Stack-Teil abschließen'; await this.closeStackPart(f, snapshot); }
           if (f.mergeSha && f.mergeActorType === 'Bot' && this.events(f).some(e => e.data.type === 'merge_intent' && e.data.head === f!.head)) {
             await this.event(f, `merge-completed:${f.head}`, { type: 'merge_completed', prNumber: number, head: f.head, mergeSha: f.mergeSha });
             await this.postMerge(f, f.mergeSha);
@@ -376,6 +410,13 @@ export class MergeManager {
           continue;
         }
         const ownership = this.ownership(f, snapshot), owner = ownership?.task;
+        // Stacks (state/stack.ts): a part goes into its stack branch only, and nothing else goes into a stack branch.
+        const stackOrigin = stackBranchOrigin(f.baseBranch), member = owner ? stackOf(owner) : null;
+        if (member ? stackOrigin !== member.origin : stackOrigin !== null) {
+          const why = member ? `Die Aufgabe #${owner!.number} ist Teil des Stacks von #${member.origin}: sie geht nur über den Stack-Branch \`${stackBranch(member.origin)}\` und den gemeinsamen Stack-PR nach ${snapshot.defaultBranch || 'main'}, nie einzeln. Die Factory mergt diesen PR nicht.`
+            : `Der PR zielt auf den Stack-Branch \`${f.baseBranch}\`, gehört aber zu keinem Teil dieses Stacks. Die Factory mergt ihn nicht.`;
+          this.note(number, 'stopped', why); await this.explain(f, why); continue;
+        }
         // Predecessors first: no review, no risk assessment and no merge while one is open (a person gets a closed or cyclic one).
         phase = 'Vorgänger prüfen';
         const predecessor = await this.predecessors(f);
@@ -585,7 +626,9 @@ export class MergeManager {
         // The risk class only tightens 'allow': above the threshold a person approves (or merges) instead of the Factory.
         // A deferral a person overrules counts like a merge decision here, so one approval covers both gates.
         const deferred = review.decision === 'defer' && !blocked;
-        const riskGate = !!riskKey && !!riskRecord && risk.mode === 'enforce' && (review.decision === 'merge' || deferred) &&
+        // A part merged into its stack branch reaches nobody: the stack's pull request to the default branch carries the
+        // risk gate for the whole change (Johannes, 2026-11-29). Its risk is still assessed and shown.
+        const riskGate = stackOrigin === null && !!riskKey && !!riskRecord && risk.mode === 'enforce' && (review.decision === 'merge' || deferred) &&
           permission(this.config, 'merge_pr') === 'allow' && aboveThreshold(riskRecord.class, risk);
         // A person may overrule a deferral, never a request for changes or a blocking finding, and never where the Factory
         // does not merge at all (critical or aboveThreshold: block).
@@ -688,6 +731,7 @@ export class MergeManager {
         f.state = 'closed'; f.mergeSha = sha;
         await this.event(live, `merge-completed:${f.head}`, { type: 'merge_completed', prNumber: number, head: f.head, mergeSha: sha },
           `**Gemergt.** Die KI hat den geprüften Commit freigegeben; GitHub hat den Merge bestätigt: \`${sha}\`.`);
+        if (stackOrigin !== null) { phase = 'Stack-Teil abschließen'; await this.closeStackPart(live, snapshot); continue; }
         phase = 'Workflows nach Merge';
         await this.postMerge(live, sha);
       } catch (error) {

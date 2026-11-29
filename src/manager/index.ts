@@ -354,7 +354,7 @@ export class Manager {
       const n = t.issue.number;
       if (run.started.has(n) || refused.has(n) || !startable(t, !!snapshot.readyIsGrant)) continue;
       // Replaced by its size split, or a part waiting for the part it builds on: expected, not a hold (SF #315).
-      if (t.splitParts || t.splitPending || t.waitsForPart) continue;
+      if (t.splitParts || t.splitPending || t.waitsForPart || t.stackWaits) continue;
       const proposed = proposals.filter(a => a.issueNumber === n);
       const code = run.outcomes.get(n)
         ?? (proposed.some(a => a.kind === 'transition' && a.status === 'blocked') ? 'PLANNER_HELD'
@@ -389,7 +389,7 @@ export class Manager {
       if (t.issue.state === 'open' && t.latest?.result && ['failed', 'cancelled'].includes(t.latest.result.status) && t.attemptsUsed >= t.attemptLimit) report.blockers.push(`#${t.issue.number}: retry budget exhausted`);
     }
     const entries: { action: Action; source: 'reconcile' | 'planner' | 'worker' }[] = reconciliationPlan(tasks).map(action => ({ action, source: 'reconcile' }));
-    const eligible = tasks.filter(t => t.issue.state === 'open' && !t.blocked && !t.hasClosingMerge && !t.executions.some(e => e.active) && !t.splitParts && !t.waitsForPart);
+    const eligible = tasks.filter(t => t.issue.state === 'open' && !t.blocked && !t.hasClosingMerge && !t.executions.some(e => e.active) && !t.splitParts && !t.waitsForPart && !t.stackWaits);
     // What kept a startable task back in this run, by issue (software-factory#313); see heldStarts.
     const outcomes = new Map<number, string>(), started = new Set<number>();
     let planningFailure: string | undefined, aborted = false;

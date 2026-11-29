@@ -60,7 +60,7 @@ describe('size split of too large tasks (SF #315)', () => {
     await run(); await run();
     expect(parts(github)).toHaveLength(3); expect(s.inner.split).toHaveBeenCalledTimes(1);
   });
-  it('starts the first part, holds the part that builds on it until it is done, and starts independent parts', async () => {
+  it('starts the first part and holds the others of its stack, the dependent and the independent one, until it is done', async () => {
     const s = splitter(() => threeParts), { github, cfg, run } = workerSetup(s.cached);
     cfg.execution.maxParallelWorkers = 3;
     github.state.issues.push(issue(1));
@@ -69,11 +69,13 @@ describe('size split of too large tasks (SF #315)', () => {
     const [a, b, c] = parts(github);
     const report = await run();
     const started = report.decisions.filter(d => d.action.kind === 'start_worker' && d.executed).map(d => d.action.issueNumber);
-    expect(started).toContain(a!.number); expect(started).toContain(c!.number); expect(started).not.toContain(b!.number);
+    // One part of a stack at a time (state/stack.ts): even the independent part waits for the stack branch.
+    expect(started).toEqual([a!.number]);
     expect(report.blockers.join('\n')).not.toContain(`#${b!.number}: startable but not started`);
+    expect(report.blockers.join('\n')).not.toContain(`#${c!.number}: startable but not started`);
     github.state.issues.find(i => i.number === a!.number)!.state = 'closed';
     const next = await run();
-    expect(next.decisions.some(d => d.action.kind === 'start_worker' && d.action.issueNumber === b!.number && d.executed)).toBe(true);
+    expect(next.decisions.filter(d => d.action.kind === 'start_worker' && d.executed).map(d => d.action.issueNumber)).toEqual([b!.number]);
   });
   it('completes a split whose new-issue budget ran out in the next run, without duplicates, and never starts the original', async () => {
     const s = splitter(() => threeParts), { github, cfg, run } = workerSetup(s.cached);

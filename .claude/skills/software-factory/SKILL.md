@@ -84,7 +84,14 @@ Template:
 - <what not to touch>
 
 Depends on: #<n>   (only if needed; omit the line otherwise)
+Stack: #<origin> (<part>/<parts>)   (only for parts of one feature split by hand; omit otherwise)
 ```
+
+**Splitting a feature by hand**: give every part the line `Stack: #<origin> (<i>/<n>)` (origin = the umbrella issue,
+n = number of parts, all parts created at once). The Factory then builds the parts one after another on
+`sf/stack-<origin>`, merges them there without approval and opens one PR to main once all are done (that PR gets the
+risk gate). Without the line every part merges and deploys on its own, so half features reach production (letterflow
+Design B and Test/Echt, 2026-11-28). Only parts that are each releasable alone may go without it.
 
 Labels at creation: `harness:managed` (+ `harness:ready` only if the repo uses `ready-label` and Johannes wants it to
 start now). Optional priority: `harness:priority-high|normal|low` (planner orders priority, then issue number).
@@ -101,7 +108,7 @@ start now). Optional priority: `harness:priority-high|normal|low` (planner order
   (controla#133). Describe in words.
 - **Too large**: `workers.coding.smallPullRequests` is on; the worker reports `blocked` with a proposed split. Diffs
   >5000 lines / >100 files are risk ≥ high; review context above `merge.review.maxContextBytes` is split into ≤4 parts.
-  Cut work into small, independent issues chained with `Depends on:`.
+  Cut work into small issues chained with `Depends on:`; parts of one feature also get `Stack: #<origin> (i/n)`.
 - **New npm dependencies**: allowed (harness resolves `package-lock.json` after the agent since 0.25.0), but say so in
   the issue.
 - **Binary assets** (ZIP, images): put them in their own PR, merged before the Factory issue that needs them.

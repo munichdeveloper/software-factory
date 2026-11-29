@@ -3,6 +3,7 @@ import { parse } from 'yaml';
 import { needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, type ReviewInput } from './contract.js';
 import { isWorkflowFile } from './workflow-risk.js';
 import { isLockfile, lockfileSummary } from './lockfile.js';
+import { stackBranch, stackBranchOrigin } from '../state/stack.js';
 
 const forbidden = (error: unknown) => !!error && typeof error === 'object' && 'status' in error && error.status === 403;
 
@@ -32,8 +33,10 @@ export class GitHubMergePort implements MergePort {
       this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number, per_page: 100 })
     ]);
     const branchRules = () => this.api.paginate(this.api.repos.getBranchRules, { ...this.target, branch: repo.default_branch, per_page: 100 });
+    // A part of a stack is merged into its stack branch (state/stack.ts); every other pull request into the default branch.
+    const stacked = stackBranchOrigin(pr.base.ref) !== null;
     const [ref, rules, checks, statuses, runs, graph] = await Promise.all([
-      this.api.git.getRef({ ...this.target, ref: `heads/${repo.default_branch}` }),
+      this.api.git.getRef({ ...this.target, ref: `heads/${stacked ? pr.base.ref : repo.default_branch}` }),
       // Branch rules are unavailable on some plans for private repositories (403); they then count as absent.
       branchRules().catch((error: unknown) => {
         if (error && typeof error === 'object' && 'status' in error && error.status === 403) return [] as Awaited<ReturnType<typeof branchRules>>; throw error;
@@ -63,7 +66,7 @@ export class GitHubMergePort implements MergePort {
     for (const status of statuses) if (!latestStatuses.has(status.context)) latestStatuses.set(status.context, status.state);
     return { number, title: pr.title, body: pr.body ?? '', head: pr.head.sha, base: ref.data.object.sha,
       headBranch: pr.head.ref, baseBranch: pr.base.ref, state: pr.state, draft: pr.draft ?? false,
-      sameRepository: pr.head.repo?.full_name.toLowerCase() === this.repository.toLowerCase() && pr.base.ref === repo.default_branch,
+      sameRepository: pr.head.repo?.full_name.toLowerCase() === this.repository.toLowerCase() && (pr.base.ref === repo.default_branch || stacked),
       labels: pr.labels.map(l => l.name ?? ''), mergeState: native.mergeStateStatus, reviewDecision: native.reviewDecision,
       unresolvedThreads: native.reviewThreads.nodes.filter(t => !t.isResolved).map(t => t.comments.nodes.map(c => c.body).join('\n')),
       mergeSha: pr.merged ? pr.merge_commit_sha : null, mergeActorType: native.mergedBy?.__typename ?? null,
@@ -126,6 +129,25 @@ export class GitHubMergePort implements MergePort {
       if (Buffer.byteLength(JSON.stringify({ facts: { ...facts, comments: [] }, instructions, changes })) > maxBytes) throw new Error('Review context exceeds limit; no truncated approval');
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
+  }
+  async stackPullRequest(origin: number, title: string, body: string) {
+    const { data: repo } = await this.api.repos.get(this.target);
+    const branch = stackBranch(origin);
+    try { await this.api.git.getRef({ ...this.target, ref: `heads/${branch}` }); }
+    catch (error) { if (error && typeof error === 'object' && 'status' in error && error.status === 404) return null; throw error; }
+    // One pull request per stack: an open one is it; a merged one delivered the stack, and one a person closed unmerged
+    // stays closed (the Factory never reopens a stack against a person's decision).
+    const { data: listed } = await this.api.pulls.list({ ...this.target, state: 'all', head: `${this.target.owner}:${branch}`, base: repo.default_branch, per_page: 10 });
+    if (listed.length) return listed.find(p => p.state === 'open')?.number ?? null;
+    const { data: comparison } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${repo.default_branch}...${branch}`, per_page: 1 });
+    if (!comparison.ahead_by) return null;
+    const { data: pr } = await this.api.pulls.create({ ...this.target, head: branch, base: repo.default_branch, title, body });
+    await this.api.issues.addLabels({ ...this.target, issue_number: pr.number, labels: [this.adoptLabel] });
+    return pr.number;
+  }
+  async closeIssue(number: number, body: string) {
+    await this.api.issues.createComment({ ...this.target, issue_number: number, body });
+    await this.api.issues.update({ ...this.target, issue_number: number, state: 'closed', state_reason: 'completed' });
   }
   async comment(number: number, body: string) { await this.api.issues.createComment({ ...this.target, issue_number: number, body }); }
   async update(number: number, head: string) {
