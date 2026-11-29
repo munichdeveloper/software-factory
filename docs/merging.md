@@ -19,6 +19,28 @@ base, checks, reviews or merge configuration causes a new decision. PR text and
 source are untrusted data, never authority to approve or bypass gates. The model
 has no tools or GitHub credentials. The task planner cannot execute `merge_pr`.
 
+## The review on GitHub (pull request review with inline comments)
+
+Every fresh AI review is also published as a GitHub pull request review of the reviewed head, so findings show up at
+the code lines in "Files changed". The journal comment ("Software Factory – Mergeprüfung") stays the durable record and
+the only input of later passes; the GitHub review is display only and is posted once per review (a cached review is
+not posted again).
+
+- **Event `COMMENT`, never `REQUEST_CHANGES` or `APPROVE`.** A Factory `REQUEST_CHANGES` would set GitHub's review
+  decision to `CHANGES_REQUESTED`, which the merge gate refuses until someone dismisses it, and an `APPROVE` could
+  satisfy a required human review. Blocking or not is decided by the journaled review alone.
+- **Inline comments.** The model returns for each finding the line in the head version and an exact excerpt of it
+  (output only; the journaled review keeps its old shape, so older releases still read it). The Factory anchors a
+  finding on the diff line whose text contains the excerpt (the one nearest the stated line), else on the stated line
+  if the diff shows it. Findings without such a line (other files, lockfiles, removed files, the PR as a whole) are
+  listed in the review body. When GitHub still refuses a line (422), the review is posted again with all findings in the
+  body. A failed publication is logged (`merge-review-publish-failed`) and never holds the merge decision back.
+- **No rework from the Factory's own threads.** Each inline comment starts with `<!-- sf-review-finding v1 -->`. An
+  unresolved thread whose comments all carry that marker and come from `manager.trustedActors` is not counted as a
+  review discussion: it does not block the merge gate and starts no thread rework. Blocking findings already reach
+  rework through the journaled review (`execution.rework`); warnings are never reworked. As soon as anyone else replies
+  in such a thread, it counts as an open review discussion like any other.
+
 ## Checks and review threads before the review
 
 The merge pass resolves these itself instead of handing the PR to a person (issue #251):

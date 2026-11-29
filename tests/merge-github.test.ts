@@ -190,3 +190,36 @@ it.each([
   ['on: workflow_dispatch', true], ['on: [push, workflow_dispatch]', true], ['on:\n  workflow_dispatch:\n    inputs: {}', true],
   ['on:\n  workflow_dispatch:', true], ['on: [push, pull_request]', false], ['on:\n  pull_request:\n  push:', false], ['name: x', false], ['on: [', false]
 ])('reads the workflow_dispatch trigger of %j', (source, expected) => { expect(dispatchTrigger(source)).toBe(expected); });
+it('ignores unresolved threads of the Factory\'s own inline findings, but not when someone else replied or the author is not trusted', async () => {
+  const own = { body: '<!-- sf-review-finding v1 -->\n**Warnung:** x', author: { login: 'sf-app', __typename: 'Bot' } };
+  const thread = (comments: unknown[]) => ({ isResolved: false, comments: { nodes: comments } });
+  const x = routes({
+    '/graphql': () => ({ data: { repository: { pullRequest: { mergeStateStatus: 'CLEAN', reviewDecision: null, mergedBy: null, reviewThreads: { nodes: [
+      thread([own]),
+      thread([own, { body: 'Stimmt nicht, bitte ändern', author: { login: 'maintainer', __typename: 'User' } }]),
+      thread([{ ...own, author: { login: 'other-app', __typename: 'Bot' } }]),
+      thread([{ body: 'Please check', author: { login: 'maintainer', __typename: 'User' } }])], pageInfo: { hasNextPage: false } } } } } }),
+    '/rules/branches/main': () => [],
+    '/pulls/52': () => ({ number: 52, title: 'F', body: '', state: 'open', draft: false, labels: [], merged: false, head: { sha: head, ref: 'sf/issue-7/x', repo: { full_name: 'owner/target' } }, base: { ref: 'main' } }),
+    '/comments': () => [], '/git/ref/heads/main': () => ({ object: { sha: base } }),
+    '/check-runs': () => ({ total_count: 0, check_runs: [] }), '/statuses': () => [], '/actions/runs': () => ({ total_count: 0, workflow_runs: [] }),
+    [`/compare/${base}...${head}`]: () => ({ behind_by: 0, files: [] }), '/repos/owner/target': () => ({ default_branch: 'main' }) });
+  const facts = await new GitHubMergePort('owner/target', 'token', 'C', 'sf:automerge', x.fetcher, undefined, Date.now, ['sf-app[bot]']).facts(52);
+  expect(facts.unresolvedThreads).toHaveLength(3);
+  expect(facts.unresolvedThreads.some(t => t.includes('Stimmt nicht'))).toBe(true);
+  expect(facts.unresolvedThreads).toContain('Please check');
+});
+it('posts the AI review as a COMMENT review with inline comments and falls back to the body when GitHub refuses a line', async () => {
+  let refuse = false;
+  const x = routes({ '/pulls/52/reviews': () => refuse
+    ? new Response('{"message":"Unprocessable Entity","errors":["Line could not be resolved"]}', { status: 422, headers: { 'content-type': 'application/json' } })
+    : { id: 1 } });
+  const api = new GitHubMergePort('owner/target', 'token', 'C', 'sf:automerge', x.fetcher);
+  await api.review(52, head, 'body', [{ path: 'src/a.ts', line: 3, body: 'finding' }], 'fallback');
+  expect(x.calls[0]!.body).toEqual({ commit_id: head, event: 'COMMENT', body: 'body', comments: [{ path: 'src/a.ts', line: 3, side: 'RIGHT', body: 'finding' }] });
+  refuse = true; await expect(api.review(52, head, 'body', [{ path: 'src/a.ts', line: 3, body: 'finding' }], 'fallback')).rejects.toThrow();
+  // The refused inline review was followed by one plain review with the fallback body (refused here too, so it throws).
+  expect(x.calls.slice(1).map(c => c.body)).toEqual([expect.objectContaining({ comments: expect.any(Array) }), { commit_id: head, event: 'COMMENT', body: 'fallback' }]);
+  x.calls.length = 0; refuse = false; await api.review(52, head, 'only body', [], 'fallback');
+  expect(x.calls).toHaveLength(1); expect(x.calls[0]!.body).toEqual({ commit_id: head, event: 'COMMENT', body: 'only body' });
+});

@@ -154,7 +154,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       if (!config.merge.enabled || config.execution.dryRun || config.autonomy.profile === 'advisory') {
         console.log(JSON.stringify({ outcome: 'merge-disabled' })); return;
       }
-      const report = await new MergeManager(new GitHubMergePort(repository, process.env.GITHUB_TOKEN ?? '', config.factory.scope, config.merge.adoptLabel),
+      const report = await new MergeManager(new GitHubMergePort(repository, process.env.GITHUB_TOKEN ?? '', config.factory.scope, config.merge.adoptLabel, fetch, undefined, Date.now, config.manager.trustedActors),
         config, new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? '', config), correlationId, github,
         { assessor: new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? '', config) }).run(await github.snapshot(config.manager.workflow));
       console.log(JSON.stringify({ correlationId, ...report }));

@@ -5,7 +5,8 @@ import { untrustedEdit } from '../state/content-trust.js';
 import { hash, taskVersion } from '../state/identity.js';
 import type { GitHubPort } from '../github/port.js';
 import { permission, policyVersion } from '../policies/engine.js';
-import { mergeReviewSchema, needsHumanLabel, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
+import { locatedReviewSchema, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
+import { pullRequestReview } from './review-comments.js';
 import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
 import { combineReviews, contextLimitError, defaultMaxParts, partsLimitError, reviewParts } from './parts.js';
@@ -40,7 +41,7 @@ export function mergeGate(f: MergeFacts, config: Config): string | null {
 }
 
 /** A review that stops the merge of its head: changes requested, deferred to a person, or a blocking finding. */
-const rejects = (review: MergeReview) => review.findings.some(x => x.severity === 'blocking') || ['request_changes', 'defer'].includes(review.decision);
+const rejects = (review: MergeReview | LocatedReview) => review.findings.some(x => x.severity === 'blocking') || ['request_changes', 'defer'].includes(review.decision);
 const failedCheck = (state: string) => ['failure', 'timed_out', 'cancelled', 'startup_failure', 'error'].includes(state);
 const blockedLabel = (f: MergeFacts) => f.labels.some(l => ['sf:blocked', 'harness:blocked'].includes(l));
 /** What a conflict rework tells the coding worker; the executor leaves the conflicting merge in its workspace. */
@@ -541,21 +542,25 @@ export class MergeManager {
         const assessor: RiskAssessor | undefined = configuredAssessor && { assess: async i => {
           const assessed = await configuredAssessor.assess({ ...i, pullRequest: number }); riskNote = routeNoteDe(routeOutcome(assessed)); return assessed; } };
         // Review and risk assessment are independent and run in parallel; the assessment never rejects (failures are critical).
+        // The fresh review with the locations of its findings (only for the GitHub review's inline comments).
+        let located: LocatedReview | undefined;
         const reviewing: Promise<MergeReview> = cached?.data.type === 'merge_review' ? Promise.resolve(cached.data.review) : (async () => {
           report.reviewed++;
           phase = 'Vollständigen Änderungskontext laden';
           const parts = await plan();
           phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : 'KI-Review';
           this.note(number, 'review', parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
-          const reviews: MergeReview[] = [];
+          const reviews: LocatedReview[] = [];
           for (const part of parts) {
             const reviewed = await this.reviewer.review(part);
             reviewNote = routeNoteDe(routeOutcome(reviewed));
-            const parsed = mergeReviewSchema.parse(reviewed); reviews.push(parsed);
+            const parsed = locatedReviewSchema.parse(reviewed); reviews.push(parsed);
             // A part that does not approve decides for the whole pull request; the remaining parts are not reviewed.
             if (rejects(parsed)) break;
           }
-          const result = parts.length > 1 ? mergeReviewSchema.parse(combineReviews(reviews, parts.length)) : reviews[0]!;
+          located = parts.length > 1 ? locatedReviewSchema.parse(combineReviews(reviews, parts.length)) : reviews[0]!;
+          // The journal keeps the review without locations, readable by every release.
+          const result = mergeReviewSchema.parse(plainReview(located));
           // Router evaluation: the verdict on what the (routed) coding model wrote, once per fresh review.
           recordLlmVerdict('review', result.decision, rejects(result));
           return result;
@@ -568,6 +573,14 @@ export class MergeManager {
         const [review, riskRecord] = await Promise.all([reviewing, assessing]);
         await this.event(f, `merge-review:${reviewKey}`, { type: 'merge_review', head: f.head, base: f.base, reviewKey, review, verdictKey },
           `**KI-Entscheidung: ${review.decision}**\n\n${review.reason}\n\n${review.findings.map(x => `- ${x.severity}: ${x.path} – ${x.explanation}`).join('\n')}\n\n${reviewNote ? `${reviewNote}\n\n` : ''}Head: \`${f.head}\`; Basis: \`${f.base}\`.`);
+        if (located && this.api.review) {
+          phase = 'GitHub-Review veröffentlichen';
+          // Display only, once per fresh review: a refused or failed review never holds the merge decision back.
+          const { body, comments, fallbackBody } = pullRequestReview(located, (await load()).changes, f.head, reviewNote);
+          await this.api.review(number, f.head, body, comments, fallbackBody)
+            .catch((error: unknown) => console.warn(JSON.stringify({ event: 'merge-review-publish-failed', repository: this.api.repository, pullRequest: number,
+              status: error && typeof error === 'object' && 'status' in error ? error.status : null, message: error instanceof Error ? error.message.slice(0, 300) : 'unknown' })));
+        }
         this.note(number, 'review', null, riskRecord && riskRecord.source !== 'error' ? riskRecord.class : null);
         if (riskKey && riskRecord) {
           // A failed assessment is not journaled, so the next pass assesses again; until then it counts as critical.
