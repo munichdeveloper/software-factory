@@ -241,6 +241,33 @@ merge:
 
 The concept and its reasoning are in [risk-based-merge.md](risk-based-merge.md).
 
+## Held-back GitHub folder changes (software-factory#320)
+
+A coding run may change files under `.github/` (CI workflows, Dependabot, templates). Still off limits for it: the files
+the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`, Factory wrapper
+workflows that `uses:` `munichdeveloper/software-factory`), agent instruction files, `CODEOWNERS` and `.git*` internals.
+
+A workflow file runs with the repository secrets as soon as any branch holds it, so the broker never pushes these files
+with the pull request:
+
+1. The publisher opens the pull request without them (with only GitHub folder files: a commit with the base tree) and
+   names their id in the pull request text (`<!-- sf-held-back:<id> -->`).
+2. It posts one comment "Ausstehende Änderungen im GitHub-Ordner" with a diff per file, the line
+   `/harness approve <id>` and, hidden, the exact content. The id is a hash over paths, modes and contents. A change
+   whose comment would exceed 60000 characters is not published (`HELD_BACK_TOO_LARGE`).
+3. The merge pass neither reviews nor merges the pull request. It waits for `/harness approve <id>` from a person with
+   write access (or the check-run / monitor "Freigeben" button) and marks it `sf:needs-human`, also on the task.
+4. After the approval it pushes exactly that content as one commit on the head, using a token that also requests
+   `workflows: write` (only for this push). A branch on which a held file changed since publication is not
+   overwritten (`HELD_BACK_STALE`, handed over). Without the App permission the pull request gets `sf:needs-human`.
+5. Required checks, validation and the AI review run on the new head. The pull request is always `critical`; the given
+   approval covers exactly the pushed head, so it merges without a second approval. Any later commit needs a new
+   `/harness approve` for the then shown id.
+
+Stacks: a stack pull request that brings GitHub folder files to the default branch is `critical` too.
+
+Required GitHub App permission: repository permission **Workflows: Read and write**, accepted on the installation.
+
 ## Check run on the pull request
 
 The broker shows the merge pass as the check run **Software Factory / Merge** on the head of each pull request it

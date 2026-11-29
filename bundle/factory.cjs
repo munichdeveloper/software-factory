@@ -13290,17 +13290,17 @@ var require_sha256 = __commonJS({
       exports3.HMAC = HMAC;
       function hash3(data) {
         var h = new Hash().update(data);
-        var digest3 = h.digest();
+        var digest4 = h.digest();
         h.clean();
-        return digest3;
+        return digest4;
       }
       exports3.hash = hash3;
       exports3["default"] = hash3;
       function hmac(key, data) {
         var h = new HMAC(key).update(data);
-        var digest3 = h.digest();
+        var digest4 = h.digest();
         h.clean();
-        return digest3;
+        return digest4;
       }
       exports3.hmac = hmac;
       function fillBuffer(buffer, hmac2, info, counter) {
@@ -15357,7 +15357,7 @@ async function openRegularFile(relPath, dest) {
   return handle;
 }
 async function hashFile(full) {
-  const digest3 = crypto.createHash("sha256");
+  const digest4 = crypto.createHash("sha256");
   const handle = await openRegularFile(path2.basename(full), full);
   const buf = new Uint8Array(1024 * 1024);
   try {
@@ -15365,12 +15365,12 @@ async function hashFile(full) {
       const { bytesRead } = await handle.read(buf, 0, buf.length);
       if (bytesRead === 0)
         break;
-      digest3.update(buf.subarray(0, bytesRead));
+      digest4.update(buf.subarray(0, bytesRead));
     }
   } finally {
     await handle.close();
   }
-  return digest3.digest("hex");
+  return digest4.digest("hex");
 }
 async function filenamesInDir(root, under, base) {
   if (!await requireDir(under, base))
@@ -15580,9 +15580,9 @@ var init_file_store = __esm({
           const walkStartNs = _internals.nowNs();
           const out = /* @__PURE__ */ Object.create(null);
           for (const [rel, full] of await filenamesInDir(this.rootPath, under, base)) {
-            const sha5 = await this.hashViaCache(rel, full, walkStartNs);
-            if (sha5 !== null)
-              out[rel] = sha5;
+            const sha6 = await this.hashViaCache(rel, full, walkStartNs);
+            if (sha6 !== null)
+              out[rel] = sha6;
           }
           return out;
         }
@@ -15672,12 +15672,12 @@ var init_file_store = __esm({
           if (!st.isFile())
             return null;
           const cached2 = this.hashes.get(rel);
-          let sha5;
+          let sha6;
           if (cached2 !== void 0 && unchangedSinceHashed(cached2, st)) {
-            sha5 = cached2.sha;
+            sha6 = cached2.sha;
           } else {
             try {
-              sha5 = await _internals.hashFile(full);
+              sha6 = await _internals.hashFile(full);
             } catch (e) {
               const code = e.code;
               if (code === "ENOENT" || e instanceof FileStoreError)
@@ -15688,9 +15688,9 @@ var init_file_store = __esm({
             }
           }
           if (oldEnoughToCache(st, walkStartNs)) {
-            this.hashes.set(rel, { mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, size: st.size, sha: sha5 });
+            this.hashes.set(rel, { mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, size: st.size, sha: sha6 });
           }
-          return sha5;
+          return sha6;
         }
       }
       FileStore2.isPathLegal = isPathLegal;
@@ -16003,14 +16003,14 @@ var init_memories = __esm({
             const remoteItem = remote.get(rel);
             const localSha = local[rel];
             const baseSha = store.baseline.get(rel);
-            let sha5;
+            let sha6;
             if (localSha === void 0 && baseSha !== void 0 && remoteItem !== void 0 && remoteItem.content_sha256 === baseSha && !store.readOnly) {
-              sha5 = await __classPrivateFieldGet(this, _SessionMemoryStores_instances, "m", _SessionMemoryStores_corroboratedDelete).call(this, store, rel, remoteItem, baseSha, deletes);
+              sha6 = await __classPrivateFieldGet(this, _SessionMemoryStores_instances, "m", _SessionMemoryStores_corroboratedDelete).call(this, store, rel, remoteItem, baseSha, deletes);
             } else {
-              sha5 = await __classPrivateFieldGet(this, _SessionMemoryStores_instances, "m", _SessionMemoryStores_syncPath).call(this, store, rel, remoteItem, localSha, pulls);
+              sha6 = await __classPrivateFieldGet(this, _SessionMemoryStores_instances, "m", _SessionMemoryStores_syncPath).call(this, store, rel, remoteItem, localSha, pulls);
             }
-            if (sha5 !== void 0)
-              baseline.set(rel, sha5);
+            if (sha6 !== void 0)
+              baseline.set(rel, sha6);
           }
           store.baseline = baseline;
           await __classPrivateFieldGet(this, _SessionMemoryStores_instances, "m", _SessionMemoryStores_pullAll).call(this, store, pulls);
@@ -16040,10 +16040,10 @@ var init_memories = __esm({
             });
             return;
           }
-          for (const [rel, sha5] of Object.entries(scan.files)) {
-            const changed2 = sha5 !== store.baseline.get(rel) || store.sentShas.has(rel);
-            if (changed2 && store.refusedShas.get(rel) !== sha5) {
-              dirty.set(rel, sha5);
+          for (const [rel, sha6] of Object.entries(scan.files)) {
+            const changed2 = sha6 !== store.baseline.get(rel) || store.sentShas.has(rel);
+            if (changed2 && store.refusedShas.get(rel) !== sha6) {
+              dirty.set(rel, sha6);
               unsent.add(rel);
             }
           }
@@ -16099,9 +16099,9 @@ var init_memories = __esm({
         await store.files.createRoot();
         await __classPrivateFieldGet(this, _SessionMemoryStores_instances, "m", _SessionMemoryStores_stampAndPull).call(this, store);
       }, _SessionMemoryStores_settleSent = function _SessionMemoryStores_settleSent2(store, remote) {
-        for (const [rel, sha5] of store.sentShas) {
-          if (remote.get(rel)?.content_sha256 === sha5)
-            store.baseline.set(rel, sha5);
+        for (const [rel, sha6] of store.sentShas) {
+          if (remote.get(rel)?.content_sha256 === sha6)
+            store.baseline.set(rel, sha6);
         }
         store.sentShas.clear();
       }, _SessionMemoryStores_stampAndPull = /**
@@ -16299,10 +16299,10 @@ ${store.memoryStoreId}`);
           for (const [rel, localSha, existing] of queue) {
             if (signal?.aborted)
               return;
-            const sha5 = await __classPrivateFieldGet(this, _SessionMemoryStores_instances, "m", _SessionMemoryStores_upload).call(this, store, rel, localSha, existing);
+            const sha6 = await __classPrivateFieldGet(this, _SessionMemoryStores_instances, "m", _SessionMemoryStores_upload).call(this, store, rel, localSha, existing);
             unsent.delete(rel);
-            if (sha5 !== void 0)
-              store.baseline.set(rel, sha5);
+            if (sha6 !== void 0)
+              store.baseline.set(rel, sha6);
           }
         };
         await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, uploads.length) }, worker2));
@@ -16412,11 +16412,11 @@ ${store.memoryStoreId}`);
           });
           return baseSha;
         }
-        const sha5 = await __classPrivateFieldGet(this, _SessionMemoryStores_instances, "m", _SessionMemoryStores_deleteRemote).call(this, store, rel, remote, baseSha);
-        if (sha5 === void 0) {
+        const sha6 = await __classPrivateFieldGet(this, _SessionMemoryStores_instances, "m", _SessionMemoryStores_deleteRemote).call(this, store, rel, remote, baseSha);
+        if (sha6 === void 0) {
           store.pendingDeletes.delete(rel);
         }
-        return sha5;
+        return sha6;
       }, _SessionMemoryStores_deleteRemote = async function _SessionMemoryStores_deleteRemote2(store, rel, remote, baseSha) {
         try {
           await __classPrivateFieldGet(this, _SessionMemoryStores_client, "f").beta.memoryStores.memories.delete(remote.id, {
@@ -45162,7 +45162,7 @@ var require__ = __commonJS({
 
 // src/cli.ts
 var import_promises6 = require("node:fs/promises");
-var import_node_crypto3 = require("node:crypto");
+var import_node_crypto4 = require("node:crypto");
 var import_node_util2 = require("node:util");
 var import_node_url = require("node:url");
 
@@ -69952,6 +69952,15 @@ var eventSchema = external_exports.strictObject({
       approver: external_exports.string().max(100),
       deliveryId: external_exports.string().max(100)
     }),
+    // Written once when the broker pushed held-back GitHub folder files after a person approved them (software-factory#320).
+    // `head` is the pushed commit: the approval covers exactly that head, a later commit needs a new approval.
+    external_exports.strictObject({
+      type: external_exports.literal("held_back_pushed"),
+      prNumber: external_exports.number().int().positive(),
+      heldBackId: external_exports.string().regex(/^[a-f0-9]{64}$/),
+      head: external_exports.string().length(40),
+      approver: external_exports.string().max(100)
+    }),
     // Written once per head and base when a risk class above the threshold with `aboveThreshold: block` stops a pull request
     // (a person merges it themselves); the Slack notice risk_handover_required reads it.
     external_exports.strictObject({
@@ -70077,15 +70086,12 @@ var executionId = (repo, issue2, attempt) => hash2({ repo, issue: issue2.number,
 
 // src/state/protected-paths.ts
 var pathPatterns = [
-  // `.github`, `.github/workflows/test.yml`, `.gitmodules`; `.gitignore`/`.gitattributes` are ordinary files (controla#124).
-  /(?<![\w.-])\.git(?:hub|modules)(?:\/[\w./*-]*)?(?![\w-])/gi,
+  // `.gitmodules`; `.gitignore`/`.gitattributes` are ordinary files (controla#124), `.github/` is held back (#320).
+  /(?<![\w.-])\.gitmodules(?![\w-])/gi,
+  // The Factory files of the GitHub folder: the SF Manager changes them (config changes, rollouts).
+  /(?<![\w.-])\.github\/software-factory(?:\.validation)?\.(?:ya?ml|json)(?![\w-])/gi,
   /(?<![\w.-])\.(?:codex|agents|squad|copilot|claude)\/[\w./*-]*/gi,
   /(?<![\w.-])(?:AGENTS\.md|CODEOWNERS)(?![\w.-])/gi
-];
-var ciPatterns = [
-  /\b(?:neue[nrs]?|eigene[nrs]?|zusätzliche[nrs]?|separate[nrs]?|weitere[nrs]?)\s+(?:CI|GitHub[- ]Actions)[- ](?:Job|Workflow)s?\b/gi,
-  /\b(?:new|separate|dedicated|additional|own)\s+(?:CI|GitHub Actions)[- ](?:job|workflow)s?\b/gi,
-  /\b(?:add|create|extend|change|modify|edit)(?:s|ing)?\s+(?:a\s+|an\s+|the\s+)?(?:CI|GitHub Actions)[- ](?:job|workflow)s?\b/gi
 ];
 var outOfScopeHeading = /^#{1,6}\s*(?:Nicht enthalten|Nicht Teil|Außerhalb des Umfangs|Out of scope|Not in scope|Non-goals|Not included)\b/i;
 var outOfScopeLine = /^\s*(?:[-*]\s*)?(?:\*\*)?(?:Nicht enthalten|Nicht Teil|Out of scope|Not in scope|Not included)\b/i;
@@ -70102,7 +70108,7 @@ function inScope(text) {
 function protectedPathRequests(text) {
   const scoped = inScope(text);
   const found = [];
-  for (const pattern of [...pathPatterns, ...ciPatterns]) for (const m of scoped.matchAll(pattern)) found.push({ at: m.index, value: m[0] });
+  for (const pattern of pathPatterns) for (const m of scoped.matchAll(pattern)) found.push({ at: m.index, value: m[0] });
   const seen = /* @__PURE__ */ new Set();
   return found.sort((a, b) => a.at - b.at).map((f) => f.value).filter((v) => !seen.has(v.toLowerCase()) && !!seen.add(v.toLowerCase())).slice(0, 5);
 }
@@ -70543,15 +70549,23 @@ var codingArtifactSchema = external_exports.strictObject({
 });
 var protectedPathSegment = /^(\.git.*|\.codex|\.agents|\.squad|\.copilot|\.claude|agents\.md|codeowners)$/i;
 var allowedGitFile = /^\.git(ignore|attributes)$/i;
+var protectedSegment = (p) => protectedPathSegment.test(p) && !allowedGitFile.test(p);
+var isGitHubFolderPath = (path4) => path4.startsWith(".github/");
+var managerOwnedPaths = /* @__PURE__ */ new Set([".github/software-factory.yml", ".github/software-factory.validation.json"]);
+var factoryWrapperContent = /^\s*-?\s*uses:\s*['"]?munichdeveloper\/software-factory[/@'"\s]/im;
+var protectedPathError = (path4) => `PROTECTED_PATH_REQUIRED: the coding worker may not change ${JSON.stringify(path4)}`;
 function isProtectedArtifactPath(path4) {
-  return path4.split("/").some((p) => protectedPathSegment.test(p) && !allowedGitFile.test(p));
+  if (isGitHubFolderPath(path4)) return managerOwnedPaths.has(path4) || path4.split("/").slice(1).some(protectedSegment);
+  return path4.split("/").some(protectedSegment);
 }
+var isProtectedRegeneratedPath = (path4) => isProtectedArtifactPath(path4) || path4.split("/").some(protectedSegment);
 function validateChanges(artifact) {
   const seen = /* @__PURE__ */ new Set();
   let total = 0;
   for (const change of artifact.changes) {
     const parts = change.path.split("/");
-    if (change.path.includes("\\") || change.path.includes(":") || [...change.path].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127) || parts.some((p) => !p || p === "." || p === ".." || p.endsWith(".") || p.endsWith(" ") || protectedPathSegment.test(p) && !allowedGitFile.test(p))) throw new Error(`Protected or invalid artifact path: ${JSON.stringify(change.path)}`);
+    if (change.path.includes("\\") || change.path.includes(":") || [...change.path].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127) || parts.some((p) => !p || p === "." || p === ".." || p.endsWith(".") || p.endsWith(" "))) throw new Error(`Protected or invalid artifact path: ${JSON.stringify(change.path)}`);
+    if (isProtectedArtifactPath(change.path)) throw new Error(`Protected or invalid artifact path: ${JSON.stringify(change.path)} (${protectedPathError(change.path)})`);
     const key = change.path.toLowerCase();
     if (seen.has(key)) throw new Error("Duplicate artifact path");
     seen.add(key);
@@ -70559,6 +70573,8 @@ function validateChanges(artifact) {
       const bytes = Buffer.from(change.content, "base64");
       if (bytes.toString("base64") !== change.content) throw new Error("Invalid artifact encoding");
       total += bytes.length;
+      if (isGitHubFolderPath(change.path) && factoryWrapperContent.test(bytes.toString("utf8")))
+        throw new Error(`Protected or invalid artifact path: ${JSON.stringify(change.path)} (${protectedPathError(change.path)}: Factory wrapper)`);
     }
   }
   if (total > 5e6) throw new Error("Artifact exceeds publication limit");
@@ -70607,6 +70623,7 @@ async function publishCoding(github, config2, repository, issue2, id, correlatio
       const artifact = codingArtifactSchema.parse(source);
       if (artifact.baseSha !== base.sha || artifact.result.executionId !== id || artifact.result.taskVersion !== auth2.input.taskVersion || artifact.result.taskId !== taskId(github.repository, issue2)) throw new Error("Unrelated coding artifact");
       validateChanges(artifact);
+      if (artifact.changes.some((c) => isGitHubFolderPath(c.path))) throw new Error("GitHub folder changes need the Temporal broker");
       const status = artifact.result.status === "timed_out" ? "failed" : artifact.result.status;
       const artifacts = [];
       if (status === "success" && artifact.changes.length) artifacts.push(await repository.publish(
@@ -70654,7 +70671,7 @@ var generatedEntry = external_exports.strictObject({
    * the changes inside `paths` into the same change (SF #281). No default: plans without it keep their hash.
    */
   regenerate: external_exports.literal(true).optional()
-}).refine((e) => !e.regenerate || !e.paths.some(isProtectedArtifactPath), "Regenerated paths may not name protected files (.github, agent instructions, CODEOWNERS)");
+}).refine((e) => !e.regenerate || !e.paths.some(isProtectedRegeneratedPath), "Regenerated paths may not name protected files (.github, agent instructions, CODEOWNERS)");
 var environmentKey = external_exports.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/).refine((k) => !reserved.test(k), "Reserved validation environment key");
 var postgresService = external_exports.strictObject({ version: external_exports.number().int().min(12).max(18), env: environmentKey });
 var validationPlanSchema = external_exports.strictObject({
@@ -71775,7 +71792,7 @@ function statusView(task, config2, context2) {
   } else if (task.blockReason && !(result?.status === "blocked" && task.automaticBlockCause === "worker")) {
     state = [`**Blocked: ${task.blockReason}.**`];
     stage = "blocked";
-    needs = task.blockReason.startsWith("Unresolved dependencies") ? "Close the issues this task depends on, or remove them from its `Depends on:` line." : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change CI workflows (`.github/`), agent instruction files or CODEOWNERS. A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
+    needs = task.blockReason.startsWith("Unresolved dependencies") ? "Close the issues this task depends on, or remove them from its `Depends on:` line." : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
   } else if (rejection) {
     const ready = rejection.startsWith("READY_");
     const previous = result && ["failed", "cancelled"].includes(result.status) ? `The last run ${result.status === "cancelled" ? "was cancelled" : "failed"} (attempt ${task.attemptsUsed} of ${task.attemptLimit}). ` : "";
@@ -72809,6 +72826,46 @@ Software Factory execution: \`${id}\`. Generated by the isolated Codex Harness. 
   }
 };
 
+// src/merge/held-back.ts
+var import_node_crypto3 = require("node:crypto");
+var heldBackFileSchema = external_exports.strictObject({
+  path: external_exports.string().min(1).max(500).refine((p) => p.startsWith(".github/"), "not a GitHub folder path"),
+  mode: external_exports.enum(["100644", "100755"]),
+  /** Base64 content of the head version; null deletes the file. */
+  content: external_exports.string().max(2e5).nullable()
+});
+var sha5 = external_exports.string().regex(/^[a-f0-9]{40}$/);
+var digest3 = external_exports.string().regex(/^[a-f0-9]{64}$/);
+var heldBackDataSchema = external_exports.strictObject({
+  version: external_exports.literal(1),
+  id: digest3,
+  /** The pull request head the files go on top of (the published commit). */
+  head: sha5,
+  files: heldBackFileSchema.array().min(1).max(50)
+});
+function heldBackId(files2) {
+  const canonical2 = [...files2].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0).map((f) => [f.path, f.mode, f.content]);
+  return (0, import_node_crypto3.createHash)("sha256").update(JSON.stringify(["sf-held-back-v1", canonical2])).digest("hex");
+}
+var heldBackBodyMarker = (id) => `<!-- sf-held-back:${id} -->`;
+var bodyMarker = /<!-- sf-held-back:([a-f0-9]{64}) -->/;
+var heldBackIdIn = (body) => body.match(bodyMarker)?.[1] ?? null;
+var dataPrefix = "<!-- sf-held-back-data:";
+var dataSuffix = " -->";
+var heldBackTrailer = (id) => `Held-back: ${id}`;
+function parseHeldBack(body) {
+  const start = body.lastIndexOf(dataPrefix);
+  if (start < 0) return null;
+  const end = body.indexOf(dataSuffix, start + dataPrefix.length);
+  if (end < 0) return null;
+  try {
+    const data = heldBackDataSchema.parse(JSON.parse(Buffer.from(body.slice(start + dataPrefix.length, end), "base64").toString("utf8")));
+    return heldBackId(data.files) === data.id && body.startsWith(heldBackBodyMarker(data.id)) ? data : null;
+  } catch {
+    return null;
+  }
+}
+
 // src/merge/github.ts
 var import_yaml3 = __toESM(require_dist(), 1);
 
@@ -72942,13 +72999,14 @@ var GitHubMergePort = class {
    * `settledAfterMs`: closed pull requests last updated longer ago are no candidates; only needed while a merge's
    * follow-up work may still be open. Without it every listed pull request is a candidate (the Actions merge job).
    */
-  constructor(repository, token, scope, adoptLabel = "sf:automerge", fetcher = fetch, settledAfterMs2, now = Date.now, ownAuthors = []) {
+  constructor(repository, token, scope, adoptLabel = "sf:automerge", fetcher = fetch, settledAfterMs2, now = Date.now, ownAuthors = [], workflowsApi) {
     this.repository = repository;
     this.scope = scope;
     this.adoptLabel = adoptLabel;
     this.settledAfterMs = settledAfterMs2;
     this.now = now;
     this.ownAuthors = ownAuthors;
+    this.workflowsApi = workflowsApi;
     const [owner, repo] = repository.split("/");
     this.target = { owner, repo };
     this.api = typeof token === "string" ? new Octokit2({ auth: token, request: { timeout: 3e4, fetch: fetcher }, log: { debug() {
@@ -72963,6 +73021,7 @@ var GitHubMergePort = class {
   settledAfterMs;
   now;
   ownAuthors;
+  workflowsApi;
   api;
   /** Per pull request, from the last facts(): whether a ruleset requires resolved conversations before merging. */
   threadResolution = /* @__PURE__ */ new Map();
@@ -73239,6 +73298,39 @@ var GitHubMergePort = class {
     }
     if (status !== "ahead") return null;
     return commits.map((c) => c.author?.login ?? c.committer?.login ?? "");
+  }
+  async pushHeldBack(facts, data, approver) {
+    const api = this.workflowsApi;
+    if (!api) throw new Error("HELD_BACK_NO_WORKFLOWS_TOKEN");
+    const head = (await this.api.git.getCommit({ ...this.target, commit_sha: facts.head })).data;
+    if (head.message.includes(heldBackTrailer(data.id))) return facts.head;
+    if (facts.head !== data.head) {
+      const { data: compare } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${data.head}...${facts.head}`, per_page: 1 });
+      if (compare.status !== "ahead") throw new Error("HELD_BACK_STALE");
+      const entries = async (sha6) => {
+        const { data: tree2 } = await this.api.git.getTree({ ...this.target, tree_sha: (await this.api.git.getCommit({ ...this.target, commit_sha: sha6 })).data.tree.sha, recursive: "1" });
+        if (tree2.truncated) throw new Error("HELD_BACK_STALE");
+        return new Map(tree2.tree.filter((e) => data.files.some((f) => f.path === e.path)).map((e) => [e.path, `${e.mode} ${e.sha}`]));
+      };
+      const [then, now] = await Promise.all([entries(data.head), entries(facts.head)]);
+      if (data.files.some((f) => then.get(f.path) !== now.get(f.path))) throw new Error("HELD_BACK_STALE");
+    }
+    const tree = [];
+    for (const file2 of data.files) tree.push({
+      path: file2.path,
+      mode: file2.mode,
+      type: "blob",
+      sha: file2.content === null ? null : (await api.git.createBlob({ ...this.target, content: file2.content, encoding: "base64" })).data.sha
+    });
+    const newTree = (await api.git.createTree({ ...this.target, base_tree: head.tree.sha, tree })).data.sha;
+    const message = `Add the approved GitHub folder changes of #${facts.number}
+
+Approved by @${approver.replaceAll("@", "")}.
+
+${heldBackTrailer(data.id)}`;
+    const commit = (await api.git.createCommit({ ...this.target, message, tree: newTree, parents: [facts.head] })).data.sha;
+    await api.git.updateRef({ ...this.target, ref: `heads/${facts.headBranch}`, sha: commit, force: false });
+    return commit;
   }
   async needsHuman(number4, on) {
     if (on) {
@@ -73639,6 +73731,84 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
    * merge the pull request itself anyway: the new head then goes through the required checks, the validation workflow
    * and a fresh review like any other head. Returns why the head is refused, or null when it is adopted.
    */
+  /**
+   * Held-back GitHub folder files of a Factory pull request (merge/held-back.ts, #320): the id its text names and the data of
+   * the Factory's comment with that id. `data` is null when the text names an id but no trusted comment carries it.
+   */
+  heldBack(f) {
+    const id = heldBackIdIn(f.body);
+    if (!id) return null;
+    const data = f.comments.filter((c) => this.config.manager.trustedActors.includes(c.author)).map((c) => parseHeldBack(c.body)).find((d) => d?.id === id) ?? null;
+    return { id, data };
+  }
+  /** The person whose last approve/revoke comment or check-run click with `id` decides; null when none approves. */
+  async approverOf(comments, id) {
+    let by = null;
+    for (const c of comments) {
+      const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
+      if (click?.type === "merge_check_approval") {
+        if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver;
+        continue;
+      }
+      const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
+      if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === "approve" ? c.author : null;
+    }
+    return by;
+  }
+  /**
+   * Held-back files not pushed yet: wait for a person's approval of exactly their id, then push them (with the workflows
+   * token) and let the next pass check, review and merge the new head. Returns whether it pushed.
+   */
+  async holdBack(f, held, task, snapshot2) {
+    const { id, data } = held;
+    if (!data) {
+      const why = "Der PR nennt zur\xFCckgehaltene \xC4nderungen im GitHub-Ordner, aber kein Kommentar der Factory enth\xE4lt sie (passend zur Kennung). Die Factory pusht und mergt nichts; bitte selbst pr\xFCfen.";
+      this.note(f.number, "handover", why);
+      await this.needsHuman(f, true, task);
+      await this.explain(f, why);
+      return false;
+    }
+    const approver = await this.approverOf(f.comments, id);
+    if (!approver) {
+      const line = `/harness approve ${id}`;
+      this.note(f.number, "approval-required", `\xC4nderungen im GitHub-Ordner warten auf Freigabe (critical). Freigeben mit diesem Kommentar am PR: ${line}`, "critical", { id, overrule: false });
+      const request2 = {
+        type: "merge_approval_required",
+        prNumber: f.number,
+        head: f.head,
+        base: f.base,
+        approvalId: id,
+        riskClass: "critical",
+        autoMergeUpTo: this.config.merge.risk.autoMergeUpTo
+      };
+      await this.event(f, `merge-approval-required:${id}`, request2);
+      await this.needsHuman(f, true, task);
+      if (task) await this.approvalOnTask(task, snapshot2, request2);
+      await this.explain(f, `\xC4nderungen im GitHub-Ordner warten auf Freigabe (critical): ${data.files.map((x) => `\`${x.path.replaceAll("`", "")}\``).join(", ")}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
+      return false;
+    }
+    let pushed;
+    try {
+      if (!this.api.pushHeldBack) throw new Error("HELD_BACK_NO_WORKFLOWS_TOKEN");
+      pushed = await this.api.pushHeldBack(f, data, approver);
+    } catch (error62) {
+      const message = error62 instanceof Error ? error62.message : "", status = error62 && typeof error62 === "object" && "status" in error62 ? Number(error62.status) : null;
+      const why = message === "HELD_BACK_STALE" ? "Freigegeben, aber nicht gepusht: Der Branch hat sich seit der Ver\xF6ffentlichung so ver\xE4ndert, dass die zur\xFCckgehaltenen Dateien nicht mehr passen (eine davon wurde inzwischen ge\xE4ndert). Die Factory \xFCberschreibt nichts; bitte selbst \xFCbernehmen." : message === "HELD_BACK_NO_WORKFLOWS_TOKEN" || status === 403 || status === 422 || /permission|workflow/i.test(message) ? "Freigegeben, aber nicht gepusht: Die GitHub-App der Factory braucht das Repository-Recht \u201EWorkflows: Read and write\u201C, und die Installation muss es best\xE4tigen (GitHub \u2192 Settings \u2192 Applications \u2192 Installed GitHub Apps). Danach pusht die Factory im n\xE4chsten Durchlauf." : `Freigegeben, aber der Push der zur\xFCckgehaltenen Dateien ist fehlgeschlagen (${status ?? "unbekannt"}). Der n\xE4chste Durchlauf versucht es erneut.`;
+      this.note(f.number, "handover", why);
+      await this.needsHuman(f, true, task);
+      await this.explain(f, why);
+      return false;
+    }
+    await this.event(
+      f,
+      `held-back-pushed:${id}`,
+      { type: "held_back_pushed", prNumber: f.number, heldBackId: id, head: pushed, approver },
+      `**Freigegeben von @${approver}.** Die zur\xFCckgehaltenen \xC4nderungen im GitHub-Ordner sind als Commit \`${pushed}\` auf dem Branch. Pflichtpr\xFCfungen und KI-Review folgen; die Freigabe gilt genau f\xFCr diesen Head.`
+    );
+    this.note(f.number, "checks", "Freigegebene \xC4nderungen im GitHub-Ordner gepusht; Pr\xFCfungen folgen.");
+    await this.needsHuman(f, false, task);
+    return true;
+  }
   async laterCommits(f, publishedHead) {
     const refused = "Der Head entspricht nicht dem ver\xF6ffentlichten, validierten Commit; die Factory mergt keine fremden \xC4nderungen.";
     if (!this.api.pushedSince) return refused;
@@ -73838,17 +74008,17 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
    * Starts `workflow` on `ref` once per commit. A workflow without a workflow_dispatch trigger on `ref` is skipped: GitHub
    * would refuse it with 422 in every pass, and the pull_request checks of the new head run without it (issue #195).
    */
-  async dispatch(f, workflow, ref, sha5) {
+  async dispatch(f, workflow, ref, sha6) {
     if (!workflow) return;
-    const key = `merge-ci:${hash2({ workflow, ref, sha: sha5 })}`;
+    const key = `merge-ci:${hash2({ workflow, ref, sha: sha6 })}`;
     if (this.events(f).some((e) => e.key === key)) return;
     if (!await this.api.workflowAvailable(workflow, ref)) return;
     await this.api.dispatch(workflow, ref);
-    await this.event(f, key, { type: "workflow_dispatch", workflow, ref, sha: sha5 });
+    await this.event(f, key, { type: "workflow_dispatch", workflow, ref, sha: sha6 });
   }
-  async postMerge(f, sha5) {
+  async postMerge(f, sha6) {
     if (stackBranchOrigin(f.baseBranch) !== null) return;
-    for (const workflow of new Set(this.config.merge.postMergeWorkflows)) await this.dispatch(f, workflow, f.baseBranch, sha5);
+    for (const workflow of new Set(this.config.merge.postMergeWorkflows)) await this.dispatch(f, workflow, f.baseBranch, sha6);
   }
   /** Closes the task of a part merged into its stack branch, once, with a note where its change is now. */
   async closeStackPart(f, snapshot2) {
@@ -73974,6 +74144,14 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
             continue;
           }
         }
+        const held = ownership && !adopted ? this.heldBack(f) : null;
+        const heldPushed = held ? this.events(f).flatMap((e) => e.data.type === "held_back_pushed" && e.data.heldBackId === held.id ? [e.data] : [])[0] : void 0;
+        if (held && !heldPushed && f.state === "open" && !f.draft) {
+          phase = "Zur\xFCckgehaltene \xC4nderungen im GitHub-Ordner";
+          if (await this.holdBack(f, held, owner, snapshot2)) report.updated++;
+          continue;
+        }
+        const heldGate = !!held && f.head !== heldPushed?.head;
         if (f.state === "open" && !f.draft && f.sameRepository && !blockedLabel(f) && f.mergeState === "DIRTY") {
           phase = "Merge-Konflikt behandeln";
           this.note(number4, "conflict");
@@ -74133,9 +74311,9 @@ Gepr\xFCfter Head: \`${f.head}\`.`
         let reviewNote = "", riskNote = "";
         const configuredAssessor = this.options.assessor;
         const assessor = configuredAssessor && { assess: async (i) => {
-          const assessed = await configuredAssessor.assess({ ...i, pullRequest: number4 });
-          riskNote = routeNoteDe(routeOutcome(assessed));
-          return assessed;
+          const assessed2 = await configuredAssessor.assess({ ...i, pullRequest: number4 });
+          riskNote = routeNoteDe(routeOutcome(assessed2));
+          return assessed2;
         } };
         let located;
         const reviewing = cached2?.data.type === "merge_review" ? Promise.resolve(cached2.data.review) : (async () => {
@@ -74161,7 +74339,9 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           (input2) => plan().then((parts) => parts.map((p) => p.changes), () => [input2.changes]).then((parts) => classifyRisk(input2.changes, risk, assessor, parts, this.config.merge)),
           () => classifyRisk([], risk, { assess: () => Promise.reject(new Error("No context")) })
         );
-        const [review, riskRecord] = await Promise.all([reviewing, assessing]);
+        const [review, assessed] = await Promise.all([reviewing, assessing]);
+        const writtenByFactory = !!held || /^sf\/stack-\d+$/.test(f.headBranch) && (await load2().then((i) => i.changes, () => [])).some((c) => isGitHubFolderPath(c.path));
+        const riskRecord = assessed && writtenByFactory && assessed.class !== "critical" ? { ...assessed, class: "critical" } : assessed;
         await this.event(
           f,
           `merge-review:${reviewKey}`,
@@ -74309,9 +74489,9 @@ ${riskNote ? `${riskNote}
           await this.explain(live2, `Risiko ${riskRecord.class} liegt \xFCber der Schwelle ${risk.autoMergeUpTo}; die Factory mergt diesen PR nicht. Bitte selbst pr\xFCfen und mergen.`);
           continue;
         }
-        if (permission(this.config, "merge_pr") === "approval" || riskGate) {
+        if (permission(this.config, "merge_pr") === "approval" || riskGate || heldGate) {
           const approvalId = approvalFor();
-          const approved = !!await approverIn(live2.comments);
+          const approved = !!heldPushed && f.head === heldPushed.head || !!await approverIn(live2.comments);
           if (!approved) {
             this.note(
               number4,
@@ -74366,16 +74546,16 @@ ${riskNote ? `${riskNote}
         await this.event(live2, `merge-intent:${reviewKey}`, { type: "merge_intent", prNumber: number4, head: f.head, base: f.base, reviewKey });
         phase = "GitHub-Merge";
         this.note(number4, "merging");
-        const sha5 = await this.api.merge(number4, f.head, this.config.merge.method);
+        const sha6 = await this.api.merge(number4, f.head, this.config.merge.method);
         report.merged++;
         this.note(number4, "merged");
         f.state = "closed";
-        f.mergeSha = sha5;
+        f.mergeSha = sha6;
         await this.event(
           live2,
           `merge-completed:${f.head}`,
-          { type: "merge_completed", prNumber: number4, head: f.head, mergeSha: sha5 },
-          `**Gemergt.** Die KI hat den gepr\xFCften Commit freigegeben; GitHub hat den Merge best\xE4tigt: \`${sha5}\`.`
+          { type: "merge_completed", prNumber: number4, head: f.head, mergeSha: sha6 },
+          `**Gemergt.** Die KI hat den gepr\xFCften Commit freigegeben; GitHub hat den Merge best\xE4tigt: \`${sha6}\`.`
         );
         if (stackOrigin !== null) {
           phase = "Stack-Teil abschlie\xDFen";
@@ -74383,7 +74563,7 @@ ${riskNote ? `${riskNote}
           continue;
         }
         phase = "Workflows nach Merge";
-        await this.postMerge(live2, sha5);
+        await this.postMerge(live2, sha6);
       } catch (error62) {
         const status = error62 instanceof Error && "status" in error62 ? String(error62.status) : "unavailable";
         report.errors.push(`PR #${number4}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
@@ -74441,14 +74621,14 @@ var GitHubDeployPort = class {
     const { data: ref } = await this.api.git.getRef({ ...this.target, ref: `heads/${repo.default_branch}` });
     return { name: repo.default_branch, sha: ref.object.sha };
   }
-  async workflowRuns(sha5) {
-    const rows = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: sha5, per_page: 100 });
+  async workflowRuns(sha6) {
+    const rows = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: sha6, per_page: 100 });
     return rows.map((r) => ({ name: r.name ?? "", event: r.event, status: r.status ?? "unknown", conclusion: r.conclusion, createdAt: r.created_at }));
   }
-  async createDeployment(sha5, environment, description) {
+  async createDeployment(sha6, environment, description) {
     const { data } = await this.api.repos.createDeployment({
       ...this.target,
-      ref: sha5,
+      ref: sha6,
       environment,
       description,
       auto_merge: false,
@@ -74704,33 +74884,33 @@ async function planDeploy(config2, event, port) {
   const deploy = config2.deploy;
   if (!deploy.enabled) return { deploy: false, reason: "disabled" };
   const branch = await port.defaultBranch();
-  let sha5;
+  let sha6;
   let source = event.name;
-  if (event.name === "workflow_dispatch") sha5 = branch.sha;
+  if (event.name === "workflow_dispatch") sha6 = branch.sha;
   else if (event.name === "push") {
     if (deploy.trigger !== "push") return { deploy: false, reason: "waiting-for-checks" };
     if (event.ref !== `refs/heads/${branch.name}`) return { deploy: false, reason: "not-default-branch" };
-    sha5 = String(event.payload.after ?? "");
+    sha6 = String(event.payload.after ?? "");
   } else if (event.name === "workflow_run") {
     if (deploy.trigger !== "checks") return { deploy: false, reason: "push-trigger-configured" };
     const run = event.payload.workflow_run ?? {};
     if (run.event !== "push" || run.head_branch !== branch.name) return { deploy: false, reason: "not-default-branch" };
     if (!deploy.workflows.includes(String(run.name))) return { deploy: false, reason: "unrelated-workflow" };
     if (run.conclusion !== "success") return { deploy: false, reason: "checks-failed", sha: String(run.head_sha ?? "") };
-    sha5 = String(run.head_sha ?? "");
+    sha6 = String(run.head_sha ?? "");
     source = `workflow_run:${String(run.name)}`;
   } else return { deploy: false, reason: "unsupported-event" };
-  if (!SHA.test(sha5)) return { deploy: false, reason: "invalid-commit" };
-  if (sha5 !== branch.sha) return { deploy: false, reason: "superseded", sha: sha5 };
+  if (!SHA.test(sha6)) return { deploy: false, reason: "invalid-commit" };
+  if (sha6 !== branch.sha) return { deploy: false, reason: "superseded", sha: sha6 };
   if (deploy.trigger === "checks") {
-    const runs = await port.workflowRuns(sha5);
+    const runs = await port.workflowRuns(sha6);
     for (const name of deploy.workflows) {
       const latest = runs.filter((r) => r.name === name && r.event === "push").sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-      if (!latest || latest.status !== "completed") return { deploy: false, reason: "checks-pending", sha: sha5 };
-      if (latest.conclusion !== "success") return { deploy: false, reason: "checks-failed", sha: sha5 };
+      if (!latest || latest.status !== "completed") return { deploy: false, reason: "checks-pending", sha: sha6 };
+      if (latest.conclusion !== "success") return { deploy: false, reason: "checks-failed", sha: sha6 };
     }
   }
-  return { deploy: true, sha: sha5, source };
+  return { deploy: true, sha: sha6, source };
 }
 var ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 function parseDeployEnvironment(text) {
@@ -74772,32 +74952,32 @@ function archive(sourceDir) {
   return { stream: stream2, done };
 }
 async function executeDeploy(context2) {
-  const { config: config2, sha: sha5, sourceDir, transport, port, logUrl } = context2;
+  const { config: config2, sha: sha6, sourceDir, transport, port, logUrl } = context2;
   const deploy = config2.deploy;
   const log = context2.log ?? (() => {
   });
   const head = await runProcess("git", ["-C", sourceDir, "rev-parse", "HEAD"]);
-  if (head.code !== 0 || head.stdout.trim() !== sha5) throw new Error("Deployment source does not match the planned commit");
+  if (head.code !== 0 || head.stdout.trim() !== sha6) throw new Error("Deployment source does not match the planned commit");
   let deploymentId = null;
   const status = async (state, description) => {
     if (deploymentId !== null) await port.setDeploymentStatus(deploymentId, state, description, logUrl).catch(() => log("Deployment status could not be recorded"));
   };
   if (deploy.githubDeployment) {
-    deploymentId = await port.createDeployment(sha5, deploy.environment, `Software Factory docker-ssh deploy of ${sha5.slice(0, 12)}`);
+    deploymentId = await port.createDeployment(sha6, deploy.environment, `Software Factory docker-ssh deploy of ${sha6.slice(0, 12)}`);
     await status("in_progress", "Uploading release");
   }
   const timeoutMs = deploy.timeoutMinutes * 6e4;
   try {
     const tar = archive(sourceDir);
-    const upload = await transport.run(uploadScript, [deploy.path, sha5], tar.stream, timeoutMs);
-    if (await tar.done !== 0 || upload.code !== 0 || remoteValue(upload.stdout, "SF_DEPLOY_UPLOADED") !== sha5) {
+    const upload = await transport.run(uploadScript, [deploy.path, sha6], tar.stream, timeoutMs);
+    if (await tar.done !== 0 || upload.code !== 0 || remoteValue(upload.stdout, "SF_DEPLOY_UPLOADED") !== sha6) {
       log(upload.stderr.trim());
       throw new Error(`Deployment upload failed (exit ${upload.code})`);
     }
-    log(`Uploaded ${sha5} to ${deploy.path}/releases/${sha5}`);
+    log(`Uploaded ${sha6} to ${deploy.path}/releases/${sha6}`);
     const environment = context2.environment ?? { values: [], empty: [] };
-    const written = await transport.run(environmentScript, [deploy.path, sha5], import_node_stream.Readable.from([renderDeployEnvironment(environment)]), timeoutMs);
-    if (written.code !== 0 || remoteValue(written.stdout, "SF_DEPLOY_ENVIRONMENT") !== sha5) {
+    const written = await transport.run(environmentScript, [deploy.path, sha6], import_node_stream.Readable.from([renderDeployEnvironment(environment)]), timeoutMs);
+    if (written.code !== 0 || remoteValue(written.stdout, "SF_DEPLOY_ENVIRONMENT") !== sha6) {
       log(written.stderr.trim());
       throw new Error(`Deployment environment could not be written (exit ${written.code})`);
     }
@@ -74806,7 +74986,7 @@ async function executeDeploy(context2) {
     const project = deploy.project ?? deploy.path.split("/").at(-1).toLowerCase().replace(/[^a-z0-9_-]/g, "-");
     const result = await transport.run(activateScript, [
       deploy.path,
-      sha5,
+      sha6,
       project,
       deploy.composeFile,
       deploy.envFile ?? "",
@@ -74826,13 +75006,13 @@ async function executeDeploy(context2) {
     const error62 = remoteValue(result.stdout, "SF_DEPLOY_ERROR");
     const outcome = remoteValue(result.stdout, "SF_DEPLOY_RESULT");
     if (result.code === 0 && outcome === "deployed") {
-      await status("success", `Deployed ${sha5.slice(0, 12)}`);
-      return { outcome: "deployed", sha: sha5, previous, deploymentId, detail: "Release started and verified" };
+      await status("success", `Deployed ${sha6.slice(0, 12)}`);
+      return { outcome: "deployed", sha: sha6, previous, deploymentId, detail: "Release started and verified" };
     }
     const verifyFailed = remoteValue(result.stdout, "SF_DEPLOY_VERIFY") === "failed";
     const detail = error62 ? `Precondition failed: ${error62}` : outcome === "verify-failed" ? "Release started but its verification failed; the release stays active" : outcome === "rolled-back" ? `Release ${verifyFailed ? "failed its verification" : "failed"}; previous release ${previous?.slice(0, 12)} restored` : outcome === "rollback-failed" ? "Release failed and the rollback also failed" : `Release failed (exit ${result.code})`;
     await status("failure", detail);
-    return { outcome: outcome === "rolled-back" ? "rolled-back" : outcome === "verify-failed" ? "verify-failed" : "failed", sha: sha5, previous, deploymentId, detail };
+    return { outcome: outcome === "rolled-back" ? "rolled-back" : outcome === "verify-failed" ? "verify-failed" : "failed", sha: sha6, previous, deploymentId, detail };
   } catch (error62) {
     await status("error", error62 instanceof Error ? error62.message : "Deployment failed");
     throw error62;
@@ -75671,7 +75851,7 @@ ${result.regenerated.map((p) => `- ${p}`).join("\n")}
   if (process.env.GITHUB_ACTIONS !== "true" && !values["allow-local-writes"] && !config2.execution.dryRun && config2.autonomy.profile !== "advisory") {
     throw new Error("Local mutations require --allow-local-writes and an exclusive operator session; prefer the serialized GitHub workflow");
   }
-  const correlationId = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT ?? "1"}` : (0, import_node_crypto3.randomUUID)();
+  const correlationId = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT ?? "1"}` : (0, import_node_crypto4.randomUUID)();
   const timer = setTimeout(() => {
     console.error(JSON.stringify({ correlationId, error: "Hard execution time limit reached; next run will recover durable state" }));
     process.exit(1);

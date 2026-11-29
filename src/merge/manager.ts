@@ -15,6 +15,8 @@ import { recordLlmVerdict, setLlmSubject, withLlmContext } from '../llm/analytic
 import { reconstruct } from '../state/reconstruct.js';
 import type { MergeObserver } from '../runtime/merge.js';
 import { dependencies } from '../state/lifecycle.js';
+import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
+import { isGitHubFolderPath } from '../workers/coding.js';
 import { approvalIdentifier, checkRunName, checkRunView, type CheckApprovals, type MergeCheckRuns } from './check-run.js';
 
 const safe = (s: string) => s.replaceAll('@', '@\u200b').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -169,6 +171,68 @@ export class MergeManager {
    * merge the pull request itself anyway: the new head then goes through the required checks, the validation workflow
    * and a fresh review like any other head. Returns why the head is refused, or null when it is adopted.
    */
+  /**
+   * Held-back GitHub folder files of a Factory pull request (merge/held-back.ts, #320): the id its text names and the data of
+   * the Factory's comment with that id. `data` is null when the text names an id but no trusted comment carries it.
+   */
+  private heldBack(f: MergeFacts): { id: string; data: HeldBackData | null } | null {
+    const id = heldBackIdIn(f.body);
+    if (!id) return null;
+    const data = f.comments.filter(c => this.config.manager.trustedActors.includes(c.author)).map(c => parseHeldBack(c.body)).find(d => d?.id === id) ?? null;
+    return { id, data };
+  }
+  /** The person whose last approve/revoke comment or check-run click with `id` decides; null when none approves. */
+  private async approverOf(comments: MergeFacts['comments'], id: string) {
+    let by: string | null = null;
+    for (const c of comments) {
+      const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
+      if (click?.type === 'merge_check_approval') { if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver; continue; }
+      const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
+      if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === 'approve' ? c.author : null;
+    }
+    return by;
+  }
+  /**
+   * Held-back files not pushed yet: wait for a person's approval of exactly their id, then push them (with the workflows
+   * token) and let the next pass check, review and merge the new head. Returns whether it pushed.
+   */
+  private async holdBack(f: MergeFacts, held: { id: string; data: HeldBackData | null }, task: Snapshot['issues'][number] | undefined, snapshot: Snapshot): Promise<boolean> {
+    const { id, data } = held;
+    if (!data) {
+      const why = 'Der PR nennt zurückgehaltene Änderungen im GitHub-Ordner, aber kein Kommentar der Factory enthält sie (passend zur Kennung). Die Factory pusht und mergt nichts; bitte selbst prüfen.';
+      this.note(f.number, 'handover', why); await this.needsHuman(f, true, task); await this.explain(f, why); return false;
+    }
+    const approver = await this.approverOf(f.comments, id);
+    if (!approver) {
+      const line = `/harness approve ${id}`;
+      this.note(f.number, 'approval-required', `Änderungen im GitHub-Ordner warten auf Freigabe (critical). Freigeben mit diesem Kommentar am PR: ${line}`, 'critical', { id, overrule: false });
+      const request = { type: 'merge_approval_required' as const, prNumber: f.number, head: f.head, base: f.base, approvalId: id, riskClass: 'critical' as const,
+        autoMergeUpTo: this.config.merge.risk.autoMergeUpTo };
+      await this.event(f, `merge-approval-required:${id}`, request);
+      await this.needsHuman(f, true, task);
+      if (task) await this.approvalOnTask(task, snapshot, request);
+      await this.explain(f, `Änderungen im GitHub-Ordner warten auf Freigabe (critical): ${data.files.map(x => `\`${x.path.replaceAll('`', '')}\``).join(', ')}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
+      return false;
+    }
+    let pushed: string;
+    try {
+      if (!this.api.pushHeldBack) throw new Error('HELD_BACK_NO_WORKFLOWS_TOKEN');
+      pushed = await this.api.pushHeldBack(f, data, approver);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '', status = error && typeof error === 'object' && 'status' in error ? Number(error.status) : null;
+      const why = message === 'HELD_BACK_STALE'
+        ? 'Freigegeben, aber nicht gepusht: Der Branch hat sich seit der Veröffentlichung so verändert, dass die zurückgehaltenen Dateien nicht mehr passen (eine davon wurde inzwischen geändert). Die Factory überschreibt nichts; bitte selbst übernehmen.'
+        : message === 'HELD_BACK_NO_WORKFLOWS_TOKEN' || status === 403 || status === 422 || /permission|workflow/i.test(message)
+          ? 'Freigegeben, aber nicht gepusht: Die GitHub-App der Factory braucht das Repository-Recht „Workflows: Read and write“, und die Installation muss es bestätigen (GitHub → Settings → Applications → Installed GitHub Apps). Danach pusht die Factory im nächsten Durchlauf.'
+          : `Freigegeben, aber der Push der zurückgehaltenen Dateien ist fehlgeschlagen (${status ?? 'unbekannt'}). Der nächste Durchlauf versucht es erneut.`;
+      this.note(f.number, 'handover', why); await this.needsHuman(f, true, task); await this.explain(f, why); return false;
+    }
+    await this.event(f, `held-back-pushed:${id}`, { type: 'held_back_pushed', prNumber: f.number, heldBackId: id, head: pushed, approver },
+      `**Freigegeben von @${approver}.** Die zurückgehaltenen Änderungen im GitHub-Ordner sind als Commit \`${pushed}\` auf dem Branch. Pflichtprüfungen und KI-Review folgen; die Freigabe gilt genau für diesen Head.`);
+    this.note(f.number, 'checks', 'Freigegebene Änderungen im GitHub-Ordner gepusht; Prüfungen folgen.');
+    await this.needsHuman(f, false, task);
+    return true;
+  }
   private async laterCommits(f: MergeFacts, publishedHead: string): Promise<string | null> {
     const refused = 'Der Head entspricht nicht dem veröffentlichten, validierten Commit; die Factory mergt keine fremden Änderungen.';
     if (!this.api.pushedSince) return refused;
@@ -455,6 +519,16 @@ export class MergeManager {
             await this.explain(f, 'Der validierte Entwurf wurde zur Prüfung freigegeben; Review und Merge folgen im nächsten Durchlauf.'); continue;
           }
         }
+        // Held-back GitHub folder files (#320): nothing is reviewed or merged before a person approved and the broker pushed them.
+        const held = ownership && !adopted ? this.heldBack(f) : null;
+        const heldPushed = held ? this.events(f).flatMap(e => e.data.type === 'held_back_pushed' && e.data.heldBackId === held.id ? [e.data] : [])[0] : undefined;
+        if (held && !heldPushed && f.state === 'open' && !f.draft) {
+          phase = 'Zurückgehaltene Änderungen im GitHub-Ordner';
+          if (await this.holdBack(f, held, owner, snapshot)) report.updated++;
+          continue;
+        }
+        // The approval of the held-back files covers exactly the head the broker pushed; any later commit needs a new one.
+        const heldGate = !!held && f.head !== heldPushed?.head;
         // A conflicting branch gets no pull-request checks from GitHub, so it would wait for them forever: resolve it first.
         if (f.state === 'open' && !f.draft && f.sameRepository && !blockedLabel(f) && f.mergeState === 'DIRTY') {
           phase = 'Merge-Konflikt behandeln';
@@ -611,7 +685,10 @@ export class MergeManager {
           : load().then(input => plan().then(parts => parts.map(p => p.changes), () => [input.changes])
             .then(parts => classifyRisk(input.changes, risk, assessor, parts, this.config.merge)),
             () => classifyRisk([], risk, { assess: () => Promise.reject(new Error('No context')) }));
-        const [review, riskRecord] = await Promise.all([reviewing, assessing]);
+        const [review, assessed] = await Promise.all([reviewing, assessing]);
+        // GitHub folder changes a coding run wrote, and a stack bringing them to the default branch, are always critical (#320).
+        const writtenByFactory = !!held || (/^sf\/stack-\d+$/.test(f.headBranch) && (await load().then(i => i.changes, () => [])).some(c => isGitHubFolderPath(c.path)));
+        const riskRecord: RiskRecord | null = assessed && writtenByFactory && assessed.class !== 'critical' ? { ...assessed, class: 'critical' } : assessed;
         await this.event(f, `merge-review:${reviewKey}`, { type: 'merge_review', head: f.head, base: f.base, reviewKey, review, verdictKey },
           `**KI-Entscheidung: ${review.decision}**\n\n${review.reason}\n\n${review.findings.map(x => `- ${x.severity}: ${x.path} – ${x.explanation}`).join('\n')}\n\n${reviewNote ? `${reviewNote}\n\n` : ''}Head: \`${f.head}\`; Basis: \`${f.base}\`.`);
         if (located && this.api.review) {
@@ -707,9 +784,10 @@ export class MergeManager {
           this.note(number, 'handover', `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}; bitte selbst mergen.`);
           await this.explain(live, `Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}; die Factory mergt diesen PR nicht. Bitte selbst prüfen und mergen.`); continue;
         }
-        if (permission(this.config, 'merge_pr') === 'approval' || riskGate) {
+        if (permission(this.config, 'merge_pr') === 'approval' || riskGate || heldGate) {
           const approvalId = approvalFor();
-          const approved = !!await approverIn(live.comments);
+          // The person who approved the held-back files approved this very head (the one the broker pushed).
+          const approved = (!!heldPushed && f.head === heldPushed.head) || !!await approverIn(live.comments);
           if (!approved) {
             this.note(number, 'approval-required', `${riskGate ? `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe nötig.` : 'Menschliche Freigabe nötig.'} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`, null,
               riskRecord?.class !== 'critical' ? { id: approvalId, overrule: false } : undefined);

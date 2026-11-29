@@ -40,6 +40,10 @@ export const eventSchema = z.strictObject({
     // from that person, and records the delivery so the same click is never applied twice.
     z.strictObject({ type: z.literal('merge_check_approval'), prNumber: z.number().int().positive(), head: z.string().length(40),
       approvalId: z.string().regex(/^[a-f0-9]{64}$/), approver: z.string().max(100), deliveryId: z.string().max(100) }),
+    // Written once when the broker pushed held-back GitHub folder files after a person approved them (software-factory#320).
+    // `head` is the pushed commit: the approval covers exactly that head, a later commit needs a new approval.
+    z.strictObject({ type: z.literal('held_back_pushed'), prNumber: z.number().int().positive(), heldBackId: z.string().regex(/^[a-f0-9]{64}$/),
+      head: z.string().length(40), approver: z.string().max(100) }),
     // Written once per head and base when a risk class above the threshold with `aboveThreshold: block` stops a pull request
     // (a person merges it themselves); the Slack notice risk_handover_required reads it.
     z.strictObject({ type: z.literal('merge_risk_handover'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
