@@ -16,6 +16,7 @@ import { bindValidation, type ValidationPlan, type ValidationReport } from './va
 import { retryOf, reworkOf } from './coding-context.js';
 import { dependenciesFailureCode, dependenciesFailureSummary, infrastructureFailureCode, infrastructureFailureSummary } from '../state/reconstruct.js';
 import { blockedOnProtectedPath } from '../state/protected-paths.js';
+import { stackBranch, stackBranchOrigin, stackOf } from '../state/stack.js';
 
 export interface RuntimeRepository {
   repositoryId: number; repository: string; release: RuntimeRelease; retainedReleases?: RuntimeRelease[]; requireHumanGate: boolean;
@@ -27,6 +28,11 @@ export interface RuntimeRepository {
   managedApproval?(issueNumber: number): Promise<ReadyApproval>;
   validationPlan?(): Promise<ValidationPlan>;
   github: GitHubPort; config(): Promise<Config>; baseSha(): Promise<string>;
+  /**
+   * The head of the stack branch `branch` (sf/stack-<origin>), created from the default branch where it is missing.
+   * Without it stack parts run on the default branch as before (an older broker binding).
+   */
+  stackRef?(branch: string): Promise<string>;
   /** The executor workflow file at the current base, or null where it is missing. */
   executorWrapper?(): Promise<string | null>;
   /** Whether the current base still contains `sha`, i.e. the base only moved forward. Without it any move is stale. */
@@ -129,7 +135,7 @@ export class RuntimeController implements WorkerRuntimePort {
     if (snapshot.readyApproval) {
       if (snapshot.requireHumanGate || !ready || hash(await ready(snapshot.admission.input.issueNumber, snapshot.readyApproval, (await this.reworked(snapshot.admission.input))?.snapshot.readyApproval)) !== hash(snapshot.readyApproval)) throw new Error('READY_APPROVAL_CHANGED');
     }
-    if (this.repo.repositoryId !== snapshot.repositoryId || this.repo.repository !== snapshot.repository || this.repo.baseRef !== snapshot.baseRef || this.repo.executorWorkflow !== snapshot.executorWorkflow || hash(this.repo.allowedPaths ?? null) !== hash(snapshot.allowedPaths ?? null) ||
+    if (this.repo.repositoryId !== snapshot.repositoryId || this.repo.repository !== snapshot.repository || (await this.base(snapshot.admission.input.issueNumber)) !== snapshot.baseRef || this.repo.executorWorkflow !== snapshot.executorWorkflow || hash(this.repo.allowedPaths ?? null) !== hash(snapshot.allowedPaths ?? null) ||
       ![this.repo.release, ...(this.repo.retainedReleases ?? [])].some(r => hash(r) === hash(snapshot.release)) || config.execution.engine !== 'temporal' ||
       hash(config) !== snapshot.configHash || policyVersion(config) !== snapshot.admission.policyHash || !await this.baseCurrent(snapshot)) throw new Error('STALE_SNAPSHOT');
     const auth = await authorizeDelegation(this.repo.github, config, snapshot.admission.input.issueNumber, snapshot.admission.input.executionId);
@@ -140,8 +146,19 @@ export class RuntimeController implements WorkerRuntimePort {
   // the frozen base and its checks run against the current branch. A rewritten base, or any move of an explicitly
   // frozen base ref, still does. Config and policy changes are caught separately through their hashes.
   private async baseCurrent(snapshot: RunSnapshot) {
+    // A stack branch moves only when a part of the stack merges, and parts run one at a time: any move invalidates.
+    if (snapshot.baseRef && stackBranchOrigin(snapshot.baseRef) !== null && this.repo.stackRef) return await this.repo.stackRef(snapshot.baseRef) === snapshot.baseSha;
     if (await this.repo.baseSha() === snapshot.baseSha) return true;
     return !snapshot.baseRef && !!this.repo.baseContains && await this.repo.baseContains(snapshot.baseSha);
+  }
+  /**
+   * The branch a task's runs build on: the repository's fixed base ref where one is configured, else the stack branch
+   * of a stack part (state/stack.ts), else the default branch (undefined).
+   */
+  private async base(issueNumber: number): Promise<string | undefined> {
+    if (this.repo.baseRef || !this.repo.stackRef) return this.repo.baseRef;
+    const member = stackOf(await this.repo.github.getIssue(issueNumber));
+    return member ? stackBranch(member.origin) : undefined;
   }
   get readyIsGrant() { return !!this.repo.readyApproval; }
   /** The grant check, where this repository is registered with the ready label as grant: per its configuration the ready label, the managed label or none. */
@@ -198,9 +215,11 @@ export class RuntimeController implements WorkerRuntimePort {
         const intent = comments.map(c => decodeEvent(c, config.manager.trustedActors)).find(e => e?.data.type === 'intent' && e.data.input.executionId === id);
         if (intent?.data.type !== 'intent' || intent.data.actionId !== admission.actionId) throw new Error('NO_MATCHING_INTENT');
         await this.reworked(admission.input);
+        const baseRef = await this.base(admission.input.issueNumber);
+        const stacked = !!baseRef && baseRef !== this.repo.baseRef && !!this.repo.stackRef;
         const snapshot = snapshotSchema.parse({ version: 1, repositoryId: this.repo.repositoryId, repository: this.repo.repository,
-          release: this.repo.release, admission, baseSha: await this.repo.baseSha(), specHash: admission.input.taskVersion,
-          ...(this.repo.baseRef ? { baseRef: this.repo.baseRef } : {}), ...(this.repo.executorWorkflow ? { executorWorkflow: this.repo.executorWorkflow } : {}),
+          release: this.repo.release, admission, baseSha: stacked ? await this.repo.stackRef!(baseRef) : await this.repo.baseSha(), specHash: admission.input.taskVersion,
+          ...(baseRef ? { baseRef } : {}), ...(this.repo.executorWorkflow ? { executorWorkflow: this.repo.executorWorkflow } : {}),
           ...(this.repo.allowedPaths ? { allowedPaths: this.repo.allowedPaths } : {}),
           ...(ready ? { readyApproval: await ready(admission.input.issueNumber, undefined, (await this.reworked(admission.input))?.snapshot.readyApproval) } : {}),
           ...(admission.input.worker === 'codex' && this.repo.validationPlan ? { validationPlan: await this.repo.validationPlan() } : {}),

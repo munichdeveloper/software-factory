@@ -70146,6 +70146,35 @@ function waitsForPart(issue2, issues) {
   return previous && previous.state === "open" ? previous : null;
 }
 
+// src/state/stack.ts
+var stackLine = /^Stack:\s*#(\d+)(?:\s*\((\d+)\s*\/\s*(\d+)\))?[ \t]*$/im;
+var branchPattern = /^sf\/stack-(\d+)$/;
+var stackBranch = (origin) => `sf/stack-${origin}`;
+function stackBranchOrigin(branch) {
+  const m = branch.match(branchPattern);
+  return m ? Number(m[1]) : null;
+}
+function stackOf(issue2) {
+  if (!issue2.labels.includes("harness:managed")) return null;
+  const split = sizeSplitPart(issue2.body);
+  if (split && issue2.authorType === "Bot" && issue2.body.includes("<!-- harness:followup:")) return { origin: split.origin, part: split.part, of: split.of };
+  const m = issue2.body.match(stackLine);
+  if (!m) return null;
+  const origin = Number(m[1]);
+  if (!origin || origin === issue2.number) return null;
+  const part = m[2] ? Number(m[2]) : null, of = m[3] ? Number(m[3]) : null;
+  if (part !== null && of !== null && (part < 1 || of < 2 || part > of || of > 20)) return null;
+  return { origin, part, of };
+}
+var stackMembers = (origin, issues) => issues.filter((i) => stackOf(i)?.origin === origin);
+function stackComplete(origin, issues) {
+  const members2 = stackMembers(origin, issues);
+  if (!members2.length || members2.some((i) => i.state === "open")) return null;
+  const counts = members2.map((i) => stackOf(i).of).filter((n) => n !== null);
+  const expected = counts.length ? Math.max(...counts) : members2.length;
+  return members2.length >= expected ? members2.sort((a, b) => (stackOf(a).part ?? a.number) - (stackOf(b).part ?? b.number) || a.number - b.number) : null;
+}
+
 // src/state/content-trust.ts
 function untrustedEdit(issue2, since = issue2.managedAt ?? issue2.createdAt) {
   const floor = since ? Date.parse(since) : Number.NEGATIVE_INFINITY;
@@ -70198,6 +70227,7 @@ function evaluate(action, ctx) {
     if (task.blocked || task.issue.body.length > 2e4) return deny("Task is blocked or exceeds worker input limit");
     if (task.splitParts || task.splitPending) return deny("Task was split into smaller tasks that replace it");
     if (task.waitsForPart) return deny(`Size split part waits for the part it builds on: #${task.waitsForPart}`);
+    if (task.stackWaits) return deny(`Stack part waits for #${task.stackWaits} of the same stack (one part at a time)`);
     if (task.executions.some((e) => e.active)) return deny("Task already has an active or uncertain execution");
     const rework = action.kind === "retry_worker" && task.reworkable;
     if (task.hasClosingMerge || task.hasOpenPR && !rework) return deny("Task already has implementation PRs");
@@ -70253,7 +70283,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const event = c.body.includes(rescueMarker) ? decodeEvent(c, config2.manager.trustedActors) : null;
     return event?.data.type === "intent" && event.data.input.contextReferences.includes(rescueMarker) && new Date(event.at).getTime() >= dayAgo;
   }).length, 0);
-  return snapshot2.issues.map((issue2) => {
+  const tasks = snapshot2.issues.map((issue2) => {
     const version2 = taskVersion(issue2);
     const events = (snapshot2.comments.get(issue2.number) ?? []).flatMap((c) => {
       const event = decodeEvent(c, config2.manager.trustedActors);
@@ -70374,6 +70404,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const ownParts = issue2.state === "open" ? [...splitPartsOf(issue2.number, snapshot2.issues).values()].map((i) => i.number) : [];
     const split = ownParts.length ? splitComplete(issue2.number, snapshot2.issues) : null;
     const previousPart = issue2.state === "open" ? waitsForPart(issue2, snapshot2.issues) : null;
+    const member = stackOf(issue2);
     return {
       issue: issue2,
       version: version2,
@@ -70398,9 +70429,16 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       criteria,
       reworkable,
       ...reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? "review" } : {},
-      ...reworkFrom ? { reworkFrom } : {}
+      ...reworkFrom ? { reworkFrom } : {},
+      ...member ? { stack: member.origin } : {}
     };
   });
+  for (const task of tasks) {
+    if (task.stack === void 0 || task.issue.state !== "open") continue;
+    const busy = tasks.find((t) => t !== task && t.stack === task.stack && t.issue.state === "open" && (t.hasOpenPR || t.executions.some((e) => e.active)));
+    if (busy && !task.hasOpenPR && !task.executions.some((e) => e.active)) task.stackWaits = busy.issue.number;
+  }
+  return tasks;
 }
 
 // src/workers/execute-delegation.ts
@@ -70526,7 +70564,7 @@ function validateChanges(artifact) {
   if (total > 5e6) throw new Error("Artifact exceeds publication limit");
 }
 var smallPullRequestGuidance = "\n\nFactory working rule, small pull requests: keep this change to the one concern of this task. Change only what the task and its acceptance criteria need: no drive-by refactoring, renaming, reformatting, dependency upgrades or unrelated fixes, even where they look worthwhile; mention them in your summary instead. If the task bundles several independent concerns or is too large for one reviewable change, do not build one large change: make no changes, report `blocked` and start your summary with `Split:` followed by the parts in the order they should be built, one concern each; the Factory then creates these tasks and closes this one.";
-var riskIsolationGuidance = "\n\nFactory working rule, isolate risk: pull requests that change authentication, permissions or roles, anything involving money (payments, billing, prices, invoices, credits) or data migrations need a person to approve the merge; everything else merges automatically. If this task mixes such a risky part with routine work that is useful and correct on its own, do not build one mixed change: make no changes, report `blocked` and start your summary with `Risk split:` followed by the routine part and the risky part; the Factory then creates the two tasks. If the risky part cannot be separated, or the task is only the risky part, implement it and keep the risky change as small as possible.";
+var riskIsolationGuidance = "\n\nFactory working rule, isolate risk: pull requests that change authentication, permissions or roles, anything involving money (payments, billing, prices, invoices, credits) or data migrations need a person to approve the merge; everything else merges automatically. If this task mixes such a risky part with routine work that is useful, correct and releasable to production on its own (never half a feature that only works with the risky part), do not build one mixed change: make no changes, report `blocked` and start your summary with `Risk split:` followed by the routine part and the risky part; the Factory then creates the two tasks. If the risky part cannot be separated, the routine part is not releasable alone, or the task is only the risky part, implement it and keep the risky change as small as possible.";
 var scopeGuidance = (config2) => !config2.workers.coding || !config2.workers.coding.smallPullRequests ? "" : smallPullRequestGuidance + (config2.merge.risk.enabled && config2.merge.risk.mode === "enforce" ? riskIsolationGuidance : "");
 var testSecretGuidance = "\n\nFactory working rule, test secrets: test and example values for tokens, API keys, passwords, private keys, connection strings and similar must be obvious placeholders (for example `test-token`, `dummy-api-key`, `not-a-real-password`) or be assembled at runtime from harmless parts. Never use realistic vendor formats: known key prefixes, high-entropy strings of real key length, PEM blocks or real-looking connection strings with credentials. This applies to tests, fixtures, examples, docs and seed data. If existing code validates a specific secret format, build the test value at runtime (string concatenation or `repeat`) instead of writing a literal that looks real.";
 var workingRules = (config2) => scopeGuidance(config2) + testSecretGuidance;
@@ -72209,7 +72247,7 @@ ${marker2}`;
     for (const t of tasks) {
       const n = t.issue.number;
       if (run.started.has(n) || refused.has(n) || !startable(t, !!snapshot2.readyIsGrant)) continue;
-      if (t.splitParts || t.splitPending || t.waitsForPart) continue;
+      if (t.splitParts || t.splitPending || t.waitsForPart || t.stackWaits) continue;
       const proposed = proposals.filter((a) => a.issueNumber === n);
       const code = run.outcomes.get(n) ?? (proposed.some((a) => a.kind === "transition" && a.status === "blocked") ? "PLANNER_HELD" : proposed.some((a) => ["start_worker", "retry_worker"].includes(a.kind)) ? run.aborted ? "RECONCILIATION_ABORTED" : "START_NOT_EXECUTED" : run.planningFailure ? `PLANNING_${run.planningFailure}`.slice(0, 64) : run.aborted ? "RECONCILIATION_ABORTED" : "PLANNER_NOT_PROPOSED");
       if (code !== "WAITS_FOR_SLOT") holds.set(n, code);
@@ -72262,7 +72300,7 @@ ${marker2}`;
       if (t.issue.state === "open" && t.latest?.result && ["failed", "cancelled"].includes(t.latest.result.status) && t.attemptsUsed >= t.attemptLimit) report.blockers.push(`#${t.issue.number}: retry budget exhausted`);
     }
     const entries = reconciliationPlan(tasks).map((action) => ({ action, source: "reconcile" }));
-    const eligible = tasks.filter((t) => t.issue.state === "open" && !t.blocked && !t.hasClosingMerge && !t.executions.some((e) => e.active) && !t.splitParts && !t.waitsForPart);
+    const eligible = tasks.filter((t) => t.issue.state === "open" && !t.blocked && !t.hasClosingMerge && !t.executions.some((e) => e.active) && !t.splitParts && !t.waitsForPart && !t.stackWaits);
     const outcomes2 = /* @__PURE__ */ new Map(), started = /* @__PURE__ */ new Set();
     let planningFailure, aborted2 = false;
     if (eligible.length && this.config.llm.maxCalls > 0) {
@@ -72941,8 +72979,9 @@ var GitHubMergePort = class {
       this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number4, per_page: 100 })
     ]);
     const branchRules = () => this.api.paginate(this.api.repos.getBranchRules, { ...this.target, branch: repo.default_branch, per_page: 100 });
+    const stacked = stackBranchOrigin(pr.base.ref) !== null;
     const [ref, rules, checks, statuses2, runs, graph] = await Promise.all([
-      this.api.git.getRef({ ...this.target, ref: `heads/${repo.default_branch}` }),
+      this.api.git.getRef({ ...this.target, ref: `heads/${stacked ? pr.base.ref : repo.default_branch}` }),
       // Branch rules are unavailable on some plans for private repositories (403); they then count as absent.
       branchRules().catch((error62) => {
         if (error62 && typeof error62 === "object" && "status" in error62 && error62.status === 403) return [];
@@ -72994,7 +73033,7 @@ var GitHubMergePort = class {
       baseBranch: pr.base.ref,
       state: pr.state,
       draft: pr.draft ?? false,
-      sameRepository: pr.head.repo?.full_name.toLowerCase() === this.repository.toLowerCase() && pr.base.ref === repo.default_branch,
+      sameRepository: pr.head.repo?.full_name.toLowerCase() === this.repository.toLowerCase() && (pr.base.ref === repo.default_branch || stacked),
       labels: pr.labels.map((l) => l.name ?? ""),
       mergeState: native.mergeStateStatus,
       reviewDecision: native.reviewDecision,
@@ -73095,6 +73134,27 @@ var GitHubMergePort = class {
       if (Buffer.byteLength(JSON.stringify({ facts: { ...facts, comments: [] }, instructions, changes })) > maxBytes) throw new Error("Review context exceeds limit; no truncated approval");
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
+  }
+  async stackPullRequest(origin, title, body) {
+    const { data: repo } = await this.api.repos.get(this.target);
+    const branch = stackBranch(origin);
+    try {
+      await this.api.git.getRef({ ...this.target, ref: `heads/${branch}` });
+    } catch (error62) {
+      if (error62 && typeof error62 === "object" && "status" in error62 && error62.status === 404) return null;
+      throw error62;
+    }
+    const { data: listed } = await this.api.pulls.list({ ...this.target, state: "all", head: `${this.target.owner}:${branch}`, base: repo.default_branch, per_page: 10 });
+    if (listed.length) return listed.find((p) => p.state === "open")?.number ?? null;
+    const { data: comparison } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${repo.default_branch}...${branch}`, per_page: 1 });
+    if (!comparison.ahead_by) return null;
+    const { data: pr } = await this.api.pulls.create({ ...this.target, head: branch, base: repo.default_branch, title, body });
+    await this.api.issues.addLabels({ ...this.target, issue_number: pr.number, labels: [this.adoptLabel] });
+    return pr.number;
+  }
+  async closeIssue(number4, body) {
+    await this.api.issues.createComment({ ...this.target, issue_number: number4, body });
+    await this.api.issues.update({ ...this.target, issue_number: number4, state: "closed", state_reason: "completed" });
   }
   async comment(number4, body) {
     await this.api.issues.createComment({ ...this.target, issue_number: number4, body });
@@ -73787,7 +73847,49 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
     await this.event(f, key, { type: "workflow_dispatch", workflow, ref, sha: sha5 });
   }
   async postMerge(f, sha5) {
+    if (stackBranchOrigin(f.baseBranch) !== null) return;
     for (const workflow of new Set(this.config.merge.postMergeWorkflows)) await this.dispatch(f, workflow, f.baseBranch, sha5);
+  }
+  /** Closes the task of a part merged into its stack branch, once, with a note where its change is now. */
+  async closeStackPart(f, snapshot2) {
+    const task = this.owned(f, snapshot2), origin = stackBranchOrigin(f.baseBranch);
+    if (!task || origin === null || !this.api.closeIssue) return;
+    const live2 = this.tasks ? await this.tasks.getIssue(task.number) : task;
+    if (live2.state !== "open" || stackOf(live2)?.origin !== origin) return;
+    await this.api.closeIssue(task.number, `### Software Factory \u2013 Stack
+
+${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\` gemergt, noch nicht nach ${snapshot2.defaultBranch || "main"}. Er geht zusammen mit den \xFCbrigen Teilen des Stacks von #${origin} \xFCber einen gemeinsamen PR nach ${snapshot2.defaultBranch || "main"}, sobald alle Teile erledigt sind.`)}`);
+  }
+  /**
+   * Opens the pull request of every complete stack (all parts done) from its stack branch to the default branch, with the
+   * adopt label: from there it is reviewed, risk-assessed and merged like any adopted pull request, all parts at once.
+   */
+  async stacks(snapshot2, report) {
+    if (!this.api.stackPullRequest) return;
+    const origins = new Set(snapshot2.issues.flatMap((i) => {
+      const m = stackOf(i);
+      return m ? [m.origin] : [];
+    }));
+    for (const origin of origins) {
+      const parts = stackComplete(origin, snapshot2.issues);
+      if (!parts) continue;
+      const originIssue = snapshot2.issues.find((i) => i.number === origin);
+      const base = snapshot2.defaultBranch || "main";
+      const title = `Stack #${origin}: ${(originIssue?.title ?? parts[0].title).slice(0, 180)}`;
+      const body = [
+        `Alle Teile des Stacks von #${origin} sind erledigt und liegen im Stack-Branch \`${stackBranch(origin)}\`. Dieser PR bringt sie gemeinsam nach ${base}; erst sein Merge liefert sie aus.`,
+        "",
+        "Teile:",
+        ...parts.map((p) => `- #${p.number} ${p.title.slice(0, 200)}`),
+        "",
+        "Review, Risikobewertung und gegebenenfalls die menschliche Freigabe gelten f\xFCr die gesamte \xC4nderung."
+      ].join("\n");
+      try {
+        await this.api.stackPullRequest(origin, title, body);
+      } catch (error62) {
+        report.errors.push(`Stack #${origin}: pull request not created (${error62 instanceof Error && "status" in error62 ? String(error62.status) : "unavailable"})`);
+      }
+    }
   }
   /** One merge pass; its model calls are recorded for analytics under the pull request (and issue) they review. */
   run(snapshot2) {
@@ -73797,6 +73899,7 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
     const report = { reviewed: 0, updated: 0, merged: 0, errors: [] };
     if (!this.config.factory.enabled || !this.config.merge.enabled || this.config.execution.dryRun || this.config.autonomy.profile === "advisory") return report;
     if (permission(this.config, "merge_pr") === "deny") return report;
+    await this.stacks(snapshot2, report);
     for (const number4 of await this.api.candidates()) {
       setLlmSubject({ repository: this.api.repository, prNumber: number4, issueNumber: snapshot2.prs.find((p) => p.number === number4)?.closingIssues[0] ?? null });
       if (report.reviewed >= this.config.merge.maxReviewsPerRun || report.updated + report.merged >= this.config.merge.maxActionsPerRun) break;
@@ -73809,6 +73912,10 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
           this.note(number4, f.mergeSha ? "merged" : "stopped", f.mergeSha ? null : "PR wurde ohne Merge geschlossen.");
           phase = "\xDCbergabe-Label entfernen";
           await this.needsHuman(f, false, this.owned(f, snapshot2));
+          if (f.mergeSha && stackBranchOrigin(f.baseBranch) !== null) {
+            phase = "Stack-Teil abschlie\xDFen";
+            await this.closeStackPart(f, snapshot2);
+          }
           if (f.mergeSha && f.mergeActorType === "Bot" && this.events(f).some((e) => e.data.type === "merge_intent" && e.data.head === f.head)) {
             await this.event(f, `merge-completed:${f.head}`, { type: "merge_completed", prNumber: number4, head: f.head, mergeSha: f.mergeSha });
             await this.postMerge(f, f.mergeSha);
@@ -73816,6 +73923,13 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
           continue;
         }
         const ownership = this.ownership(f, snapshot2), owner = ownership?.task;
+        const stackOrigin = stackBranchOrigin(f.baseBranch), member = owner ? stackOf(owner) : null;
+        if (member ? stackOrigin !== member.origin : stackOrigin !== null) {
+          const why = member ? `Die Aufgabe #${owner.number} ist Teil des Stacks von #${member.origin}: sie geht nur \xFCber den Stack-Branch \`${stackBranch(member.origin)}\` und den gemeinsamen Stack-PR nach ${snapshot2.defaultBranch || "main"}, nie einzeln. Die Factory mergt diesen PR nicht.` : `Der PR zielt auf den Stack-Branch \`${f.baseBranch}\`, geh\xF6rt aber zu keinem Teil dieses Stacks. Die Factory mergt ihn nicht.`;
+          this.note(number4, "stopped", why);
+          await this.explain(f, why);
+          continue;
+        }
         phase = "Vorg\xE4nger pr\xFCfen";
         const predecessor = await this.predecessors(f);
         if (predecessor) {
@@ -74099,7 +74213,7 @@ ${riskNote ? `${riskNote}
         }
         const blocked2 = review.decision === "request_changes" || review.findings.some((x) => x.severity === "blocking");
         const deferred = review.decision === "defer" && !blocked2;
-        const riskGate = !!riskKey && !!riskRecord && risk.mode === "enforce" && (review.decision === "merge" || deferred) && permission(this.config, "merge_pr") === "allow" && aboveThreshold(riskRecord.class, risk);
+        const riskGate = stackOrigin === null && !!riskKey && !!riskRecord && risk.mode === "enforce" && (review.decision === "merge" || deferred) && permission(this.config, "merge_pr") === "allow" && aboveThreshold(riskRecord.class, risk);
         const overridable = deferred && !(riskGate && risk.aboveThreshold === "block");
         const approvalFor = () => hash2({
           repository: this.api.repository,
@@ -74263,6 +74377,11 @@ ${riskNote ? `${riskNote}
           { type: "merge_completed", prNumber: number4, head: f.head, mergeSha: sha5 },
           `**Gemergt.** Die KI hat den gepr\xFCften Commit freigegeben; GitHub hat den Merge best\xE4tigt: \`${sha5}\`.`
         );
+        if (stackOrigin !== null) {
+          phase = "Stack-Teil abschlie\xDFen";
+          await this.closeStackPart(live2, snapshot2);
+          continue;
+        }
         phase = "Workflows nach Merge";
         await this.postMerge(live2, sha5);
       } catch (error62) {

@@ -50,8 +50,8 @@ class MemoryStore extends RuntimeStore {
   }
 }
 const release: RuntimeRelease = { factorySha: 'a'.repeat(40), harnessSha: 'b'.repeat(40), workflowHash: 'c'.repeat(64), deploymentName: 'factory-runtime', buildId: 'v1', taskQueue: 'factory-runtime', schemaVersion: 1 };
-async function fixture(requireHumanGate = true, coding = false) {
-  const cfg = config(), github = new MemoryGitHub(); cfg.execution.engine = 'temporal'; github.state.issues.push(issue());
+async function fixture(requireHumanGate = true, coding = false, extraBody = '') {
+  const cfg = config(), github = new MemoryGitHub(); cfg.execution.engine = 'temporal'; const task = issue(); task.body += extraBody; github.state.issues.push(task);
   if (coding) cfg.workers.coding = { enabled: true, agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high', validationWorkflow: null };
   let admission!: Admission;
   await new Manager(github, cfg, new StaticPlanner(), { correlationId: 'prepare', now: () => clock,
@@ -100,6 +100,17 @@ describe('Temporal admission, identity and approval', () => {
     const f = await fixture(); f.repo.baseRef = 'test/temporal-rc'; f.repo.executorWorkflow = 'factory-manager.yml';
     await f.controller.start(f.admission); expect(f.store.row!.snapshot).toMatchObject({baseRef:'test/temporal-rc',executorWorkflow:'factory-manager.yml'});
     f.repo.baseRef = 'main'; await expect(f.controller.gate(f.result.executionId,f.store.row!.binding,'maintainer',true)).rejects.toThrow('STALE_SNAPSHOT');
+  });
+  it('builds a stack part on its stack branch and invalidates the run when that branch moves', async () => {
+    const f = await fixture(true, false, '\nStack: #60 (1/2)\n'); let stack = '9'.repeat(40);
+    const stackRef = vi.fn(async () => stack); f.repo.stackRef = stackRef;
+    await f.controller.start(f.admission);
+    expect(f.store.row!.snapshot).toMatchObject({ baseRef: 'sf/stack-60', baseSha: '9'.repeat(40) });
+    expect(stackRef).toHaveBeenCalledWith('sf/stack-60');
+    stack = '8'.repeat(40);
+    await expect(f.controller.gate(f.result.executionId, f.store.row!.binding, 'maintainer', true)).rejects.toThrow('STALE_SNAPSHOT');
+    const plain = await fixture(); plain.repo.stackRef = vi.fn(async () => stack);
+    await plain.controller.start(plain.admission); expect(plain.store.row!.snapshot.baseRef).toBeUndefined();
   });
   it('cannot cancel, observe or approve unrelated persisted runs through a canary binding', async () => {
     const f = await fixture(); await f.controller.start(f.admission); f.repo.issueNumbers = [2];

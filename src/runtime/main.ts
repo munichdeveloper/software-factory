@@ -206,6 +206,17 @@ export async function main(args = process.argv.slice(2)) {
       },
         baseSha: async () => item.baseRef ? (await api.git.getRef({ ...{ owner, repo }, ref: `heads/${item.baseRef}` })).data.object.sha : (await new CodingRepository(item.repository, token, fetch, api).base()).sha };
       repository.baseContains = async sha => containsCommit(api, { owner, repo }, await repository.baseSha(), sha);
+      // Stack branches (state/stack.ts): created from the default branch for the first part of a stack.
+      repository.stackRef = async branch => {
+        try { return (await api.git.getRef({ owner, repo, ref: `heads/${branch}` })).data.object.sha; }
+        catch (error) {
+          if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error;
+          const sha = (await new CodingRepository(item.repository, token, fetch, api).base()).sha;
+          try { await api.git.createRef({ owner, repo, ref: `refs/heads/${branch}`, sha }); }
+          catch (created) { if (!(created && typeof created === 'object' && 'status' in created && created.status === 422)) throw created; }
+          return (await api.git.getRef({ owner, repo, ref: `heads/${branch}` })).data.object.sha;
+        }
+      };
       repository.executorWrapper = async () => {
         try {
           const data = (await api.repos.getContent({ owner, repo, path: `.github/workflows/${item.executorWorkflow ?? codingWorkflow}`, ref: await repository.baseSha() })).data;

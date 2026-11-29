@@ -4,6 +4,7 @@ import { riskSplitPartMarker, type Action, type Plan } from '../types.js';
 import type { Task } from '../state/reconstruct.js';
 import { maxSplitDepth, maxSplitParts, sizeSplitKey, sizeSplitMarker as splitPartMarker, splitDepth } from '../state/size-split.js';
 import { permission } from '../policies/engine.js';
+import { stackBranch } from '../state/stack.js';
 import { proposal, type Planner } from './provider.js';
 import { claudeEffort, logFallback, type ClaudeCall } from './claude.js';
 import { openaiTokens, recordLlmCall } from './analytics.js';
@@ -133,6 +134,7 @@ export function sizeSplitActions(task: Task, split: SizeSplit, origin: 'planner'
     const after = i > 0 && p.buildsOnPrevious ? i : null;
     const context = [`Teil ${i + 1} von ${of} aus der Aufteilung von #${n} (${task.issue.title.slice(0, 150)}), die zu groß für einen Lauf war.`,
       after ? `Baut auf Teil ${after} auf: die Factory startet diesen Teil erst, wenn Teil ${after} erledigt ist.` : '',
+      `Stack: Alle Teile werden auf dem Branch \`${stackBranch(n)}\` gebaut und dorthin gemergt, nicht einzeln nach main. Erst wenn alle Teile erledigt sind, gehen sie mit einem gemeinsamen PR nach main.`,
       `Begründung der Aufteilung: ${split.reason}`, partMarker(n, i + 1, of, depth, after)].filter(Boolean).join('\n\n');
     return proposal(task, 'create_followup', `Size split: part ${i + 1} of ${of} of #${n}; ${why}`, { followup: {
       key: sizeSplitKey(n, i + 1), title: p.title, context: context.slice(0, 4000), goal: p.goal,

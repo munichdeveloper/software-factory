@@ -57,6 +57,7 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
     // The parts of its size split replace the task; a part that builds on another waits until that one is done (SF #315).
     if (task.splitParts || task.splitPending) return deny('Task was split into smaller tasks that replace it');
     if (task.waitsForPart) return deny(`Size split part waits for the part it builds on: #${task.waitsForPart}`);
+    if (task.stackWaits) return deny(`Stack part waits for #${task.stackWaits} of the same stack (one part at a time)`);
     if (task.executions.some(e => e.active)) return deny('Task already has an active or uncertain execution');
     // A rework continues the task's own published attempt; that pull request is replaced, not a competing implementation.
     const rework = action.kind === 'retry_worker' && task.reworkable;

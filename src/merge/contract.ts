@@ -93,6 +93,13 @@ export interface MergePort {
    */
   needsHuman?(number: number, on: boolean): Promise<void>;
   /**
+   * The open pull request from the stack branch of `origin` to the default branch, created (with the adopt label) where
+   * the branch exists, is ahead of the default branch and has none; null when there is nothing to propose.
+   */
+  stackPullRequest?(origin: number, title: string, body: string): Promise<number | null>;
+  /** Comments on the issue and closes it as completed (a stack part merged into its stack branch). */
+  closeIssue?(number: number, body: string): Promise<void>;
+  /**
    * Publishes a fresh AI review as a GitHub pull request review of `head` with event COMMENT (display only; the journal
    * comment stays the record). `comments` are inline comments on lines the diff shows; when GitHub refuses one of them,
    * the whole review is posted again with `fallbackBody` (every finding in the text). Without a facts() read of the pull
