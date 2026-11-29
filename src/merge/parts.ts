@@ -1,5 +1,5 @@
 import { changedLines } from './risk.js';
-import type { MergeReview, ReviewChange, ReviewInput } from './contract.js';
+import type { LocatedReview, ReviewChange, ReviewInput } from './contract.js';
 
 /**
  * Review of a large pull request in parts (issue #189, Johannes 2026-11-19: "Wenn der Review-Kontext das Limit
@@ -111,8 +111,8 @@ const rank = { merge: 0, update_branch: 1, defer: 2, request_changes: 3 } as con
  * deferral of any part holds for the whole pull request. Findings name their part. `total` counts all planned parts,
  * also those not reviewed because an earlier part already rejected.
  */
-export function combineReviews(reviews: MergeReview[], total: number): MergeReview {
-  const decision = reviews.reduce<MergeReview['decision']>((d, r) => rank[r.decision] > rank[d] ? r.decision : d, 'merge');
+export function combineReviews(reviews: LocatedReview[], total: number): LocatedReview {
+  const decision = reviews.reduce<LocatedReview['decision']>((d, r) => rank[r.decision] > rank[d] ? r.decision : d, 'merge');
   const approved = reviews.length === total && rank[decision] <= rank.update_branch;
   const head = approved ? `KI-Review in ${total} Teilen, alle freigegeben.`
     : `KI-Review in ${total} Teilen; ${reviews.length < total ? `Teil ${reviews.length} hat nicht freigegeben, die übrigen wurden nicht mehr geprüft.` : 'nicht alle Teile haben freigegeben.'}`;
