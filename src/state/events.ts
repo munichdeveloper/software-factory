@@ -56,6 +56,9 @@ export const eventSchema = z.strictObject({
     // Written once per review that hands a Factory pull request over to a person; the Slack notice handover_required reads it.
     z.strictObject({ type: z.literal('merge_handover'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
       reviewKey: z.string().length(64), decision: z.enum(['request_changes', 'defer', 'conflict']) }),
+    // Written once when a person approves, with `/harness approve <id>`, one coding run beyond the Claude subscription's daily cap (SF #330).
+    // executionId is the held execution the approval answers; the next execution of that task version is the one released.
+    z.strictObject({ type: z.literal('subscription_approved'), executionId: z.string().length(32), approvalId: z.string().regex(/^[a-f0-9]{64}$/), approver: z.string().max(100) }),
     z.strictObject({ type: z.literal('merge_status'), head: z.string().length(40), base: z.string().length(40), reason: z.string().max(3000) }),
     z.strictObject({ type: z.literal('decision'), action: z.string().max(30000), outcome: z.enum(['allow', 'deny', 'approval', 'executed', 'refused']), reason: z.string().max(2000) })
   ])

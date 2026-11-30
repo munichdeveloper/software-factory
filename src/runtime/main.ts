@@ -154,7 +154,8 @@ export async function main(args = process.argv.slice(2)) {
   const creditAlerts = process.env.SLACK_BOT_TOKEN && creditChannel ? new CreditAlerts(store, new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN), creditChannel) : undefined;
   // Runs on the Claude subscription (credential subscription) per 24 hours across all repositories; the cap goes to the credit channel.
   const subscriptionCap = new SubscriptionCap(store, subscriptionMaxRunsPerDay(process.env),
-    process.env.SLACK_BOT_TOKEN && creditChannel ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined, creditChannel);
+    process.env.SLACK_BOT_TOKEN && (creditChannel || process.env.FACTORY_SUBSCRIPTION_APPROVAL_CHANNEL) ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined, creditChannel,
+    undefined, process.env.FACTORY_SUBSCRIPTION_APPROVAL_CHANNEL || undefined);
   // The model router (router: in a repository's configuration) asks Jev with the broker's own key: directly at TypeSafe
   // (deploy secret BROKER_TYPESAFE_API_KEY) or through OpenRouter (BROKER_OPENROUTER_API_KEY); FACTORY_ROUTER_API
   // chooses, and without it a TypeSafe key wins. Without the key every routed purpose runs its configured models and,
@@ -245,7 +246,8 @@ export async function main(args = process.argv.slice(2)) {
         routing,
         async entry => { try { await usageAlerts.observe(entry); } catch { /* an alert never fails a run */ }
           void costEvaluator.evaluate(entry, entry.task ?? null); },
-        { allowed: async name => { try { return await subscriptionCap.allowed(name); } catch { return false; } } },
+        { allowed: async name => { try { return await subscriptionCap.allowed(name); } catch { return false; } },
+          usage: () => subscriptionCap.usage(), approvalRequested: async request => { try { await subscriptionCap.approvalRequested(request); } catch { /* a notice never fails a run */ } } },
         // Survey of related work before a first attempt (SF #255): GitHub facts, condensed by Claude Haiku with the
         // broker's key; without the key only the overlap facts. FACTORY_RECONCILE=off turns it off.
         process.env.FACTORY_RECONCILE === 'off' ? undefined : new Reconciler(api, claude)),

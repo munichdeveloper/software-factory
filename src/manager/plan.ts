@@ -20,7 +20,7 @@ export function reconciliationPlan(tasks: Task[]): Action[] {
       : 'Rework after a failed independent validation, within the configured limit'));
     else if (t.issue.state === 'open' && !t.blocked && !t.hasClosingMerge && !t.hasOpenPR && t.latest?.result &&
       ['failed', 'cancelled'].includes(t.latest.result.status) && !t.executions.some(e => e.active) && t.attemptsUsed < t.attemptLimit &&
-      !t.refusal?.waiting) {
+      !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved)) {
       actions.push(proposal(t, 'retry_worker', 'Retry failed execution within configured limit'));
     }
     return actions;
