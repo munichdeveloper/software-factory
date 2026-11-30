@@ -116,7 +116,7 @@ services:
       # calibration (stored only). Remove the shadow model once the calibration is decided.
       FACTORY_COST_EVAL_SHADOW_MODEL: claude-haiku-5-5
       # Private repositories outside the registry whose own CI follows SF_RUNNER (id:owner/name).
-      FACTORY_RUNNER_REPOSITORIES: 1449777386:munichdeveloper/sf-manager,1448658563:munichdeveloper/business-os
+      FACTORY_RUNNER_REPOSITORIES: 1449777386:munichdeveloper/sf-manager,1448658563:munichdeveloper/business-os,1414619402:munichdeveloper/business-os-admin
     volumes:
       - '${SFM_CONFIG_DIR:-/home/deploy/sfm-runtime}/registry.json:/run/factory/registry.json:ro'
       # One directory per runner slot: the broker writes a just-in-time configuration, the slot's runner takes it.
