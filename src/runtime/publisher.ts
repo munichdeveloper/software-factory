@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { Octokit } from '@octokit/rest';
 import { z } from 'zod';
-import { codingArtifactSchema, validateChanges, type CodingArtifact } from '../workers/coding.js';
+import { codingArtifactSchema, factoryWrapperContent, isGitHubFolderPath, protectedPathError, validateChanges, type CodingArtifact } from '../workers/coding.js';
+import { heldBackBodyMarker, heldBackComment, heldBackId, type HeldBackFile } from '../merge/held-back.js';
 import type { RunSnapshot } from './contract.js';
 import type { EffectPort } from './effects.js';
 import { hash } from '../state/identity.js';
@@ -58,8 +59,21 @@ export class RuntimeCodingPublisher {
     const parent = (await this.api.git.getCommit({ ...target, commit_sha: snapshot.baseSha })).data;
     const entries = (await this.api.git.getTree({ ...target, tree_sha: parent.tree.sha, recursive: '1' })).data;
     if (entries.truncated) throw new Error('BASE_TREE_TRUNCATED');
+    // GitHub folder files never reach a branch here: they are held back until a person approves them (#320, merge/held-back.ts).
+    const held: HeldBackFile[] = artifact.changes.filter(c => isGitHubFolderPath(c.path)).map(c => ({ path: c.path, mode: c.mode, content: c.content }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const heldBase = new Map<string, string | null>();
+    for (const file of held) {
+      const previous = entries.tree.find(e => e.path === file.path);
+      if (previous && (previous.type !== 'blob' || !previous.sha)) throw new Error('NON_REGULAR_BASE_FILE');
+      if (!previous && file.content === null) throw new Error('DELETE_MISSING_FILE');
+      const content = previous ? (await this.api.git.getBlob({ ...target, file_sha: previous.sha! })).data.content.replaceAll('\n', '') : null;
+      // Removing or rewriting a Factory wrapper is a rollout of the SF Manager, never a coding run.
+      if (content !== null && factoryWrapperContent.test(Buffer.from(content, 'base64').toString('utf8'))) throw new Error(protectedPathError(file.path));
+      heldBase.set(file.path, content);
+    }
     const tree: { path: string; mode: '100644' | '100755'; type: 'blob'; sha: string | null }[] = [];
-    for (const change of [...artifact.changes].sort((a, b) => a.path.localeCompare(b.path))) {
+    for (const change of artifact.changes.filter(c => !isGitHubFolderPath(c.path)).sort((a, b) => a.path.localeCompare(b.path))) {
       const parts = change.path.split('/');
       for (let i = 1; i < parts.length; i++) {
         const ancestor = entries.tree.find(e => e.path === parts.slice(0, i).join('/'));
@@ -82,10 +96,11 @@ export class RuntimeCodingPublisher {
       }
       tree.push({ path: change.path, mode: change.mode, type: 'blob', sha: blob });
     }
-    const newTree = await this.effects.perform({ key: 'tree', payload: { base: parent.tree.sha, tree }, authorize: objects, contentAddressed: true,
+    // Only held-back files: the commit keeps the base tree, so the pull request exists to carry them (and their approval).
+    const newTree = !tree.length && held.length ? { sha: parent.tree.sha } : await this.effects.perform({ key: 'tree', payload: { base: parent.tree.sha, tree }, authorize: objects, contentAddressed: true,
       validate: objectReceipt.parse, reconcile: async () => null,
       apply: async () => ({ sha: (await this.api.git.createTree({ ...target, base_tree: parent.tree.sha, tree })).data.sha }) });
-    if (newTree.sha === parent.tree.sha) throw new Error('NO_CHANGES');
+    if (newTree.sha === parent.tree.sha && !held.length) throw new Error('NO_CHANGES');
     const agentName = this.agent === 'claude' ? 'Claude' : 'Codex';
     const fingerprint = hash(artifact), message = `Implement #${input.issueNumber} with ${agentName}\n\nSF execution: ${input.executionId}\nBinding: ${hash(snapshot)}\nArtifact: ${fingerprint}`;
     // Explicit immutable author/committer dates make retries content-addressed, even after a lost response.
@@ -101,6 +116,9 @@ export class RuntimeCodingPublisher {
       if (error instanceof Error && error.message === 'EFFECT_PAYLOAD_CONFLICT' && this.identity !== legacyCommitIdentity) return commitWith(legacyCommitIdentity);
       throw error;
     });
+    const heldData = held.length ? { version: 1 as const, id: heldBackId(held), head: commit.sha, files: held } : null;
+    // Rendered before any ref exists: a change too large to show for approval publishes nothing (HELD_BACK_TOO_LARGE).
+    const heldText = heldData ? heldBackComment(heldData, heldBase) : null;
     await this.effects.perform({ key: 'branch', payload: { branch, sha: commit.sha }, authorize, validate: objectReceipt.parse,
       reconcile: async () => { try { const existing = (await this.api.git.getRef({ ...target, ref: `heads/${branch}` })).data;
         if (existing.object.sha !== commit.sha) throw new Error('EXECUTION_BRANCH_CONFLICT'); return { sha: existing.object.sha };
@@ -110,7 +128,8 @@ export class RuntimeCodingPublisher {
     const marker = `<!-- sf-publication:${snapshot.repositoryId}:${input.executionId}:${hash(snapshot)}:${fingerprint} -->`;
     const summary = artifact.result.summary.replaceAll('@', '＠').replaceAll('<', '&lt;').replaceAll('>', '&gt;').split('\n').map(line => `> ${line}`).join('\n');
     const validationText = validation ? `\n\nOriginal model status: **${artifact.result.status}**\nIndependent automated validation: **${validation.status}**\n${validation.checks.map(c => `- ${c.name}: ${c.status}`).join('\n')}\n\nValidation run: https://github.com/${snapshot.repository}/actions/runs/${validation.workflowRunId}\nValidation digest: ${hash(validation)}\nPassing automated checks does not verify manual acceptance criteria.` : '';
-    const body = `Closes #${input.issueNumber}\n\n${summary}${validationText}\n\n${marker}\n\nReview changes and required checks before merging.`;
+    const heldNote = heldData ? `\n\n**Held back:** ${heldData.files.length} file(s) under \`.github/\` are not on this branch yet; they are pushed only after a person approves them (see the comment "Ausstehende Änderungen im GitHub-Ordner").\n${heldBackBodyMarker(heldData.id)}` : '';
+    const body = `Closes #${input.issueNumber}\n\n${summary}${validationText}${heldNote}\n\n${marker}\n\nReview changes and required checks before merging.`;
     const review = validation && (artifact.result.status !== 'success' || validation.status !== 'passed');
     const title = `${review ? 'Review' : 'Implement'} #${input.issueNumber} with ${agentName}`;
     const pr = await this.effects.perform({ key: 'draft-pr', payload: { baseBranch, branch, head: commit.sha, title, body, draft: true }, authorize,
@@ -139,6 +158,15 @@ export class RuntimeCodingPublisher {
         }
         return { closed: open.map(p => p.number) };
       } });
+    if (heldData && heldText) await this.effects.perform({ key: 'held-back-comment', payload: { pr: pr.number, id: heldData.id }, authorize,
+      validate: commentReceipt.parse, reconcile: async () => {
+        const matches = (await this.api.paginate(this.api.issues.listComments, { ...target, issue_number: pr.number, per_page: 100 }))
+          .filter(c => c.body?.startsWith(heldBackBodyMarker(heldData.id)));
+        if (matches.length > 1) throw new Error('MULTIPLE_HELD_BACK_COMMENTS');
+        const value = matches[0]; if (!value) return null;
+        if (value.body !== heldText || !this.trustedActors.includes(value.user?.login ?? '')) throw new Error('HELD_BACK_COMMENT_CONFLICT');
+        return { id: value.id };
+      }, apply: async () => ({ id: (await this.api.issues.createComment({ ...target, issue_number: pr.number, body: heldText })).data.id }) });
     const journal = `Draft PR: ${pr.url}\nHead: ${pr.head}\n${marker}`;
     await this.effects.perform({ key: 'publication-comment', payload: { issue: input.issueNumber, body: journal }, authorize,
       validate: commentReceipt.parse, reconcile: async () => {

@@ -372,6 +372,15 @@ asked when something changed, not on every reconciliation. Each decision is logg
 `planner`) and reported to the router's Slack channel like other routing decisions.
 
 
+## GitHub folder changes by coding runs
+
+There is no configuration key. A coding run may change files under `.github/` except the Factory files the SF Manager
+owns; the broker holds them back until a person approves their exact content, then pushes them and merges the
+pull request as `critical` (see [merging.md](merging.md), "Held-back GitHub folder changes"). Tasks that name such files
+are no longer blocked before the start; tasks naming agent instruction files, `CODEOWNERS`, `.gitmodules` or
+`.github/software-factory*.{yml,json}` still are. The GitHub App needs the repository permission
+**Workflows: Read and write** for the push after the approval.
+
 ## Regenerating generated files (`regenerate`)
 
 A `generated` entry in the validation plan with `"regenerate": true` is rerun by the Factory after the run (see [temporal-validation.md](temporal-validation.md)). Timeouts (exit code 124/137), changes outside the entry's `paths` and results beyond the artifact limits block the result (`GENERATED_FILES_FAILED`). A command that fails with any other non-zero exit code adopts nothing but does not block: the artifact is returned unchanged with the warning `Generated files were not regenerated: <command> failed with exit code <n>; validation decides`, the hosted validation's `generated` check fails (`CHECK_FAILED`) and `execution.rework` applies.

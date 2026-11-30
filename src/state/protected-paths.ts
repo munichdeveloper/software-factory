@@ -1,22 +1,21 @@
 /**
- * Tasks the coding worker cannot do: it never edits `.github/` (CI workflows), agent instruction files or CODEOWNERS
- * (`validateChanges`, and the App token has no `workflows: write`). A task whose text asks for such a change is not
- * started; a maintainer makes that part first or takes it out of the task (controla#123: 16 merge reviews of a pull
- * request whose CI job the worker was not allowed to add).
+ * Tasks the coding worker cannot do: it never edits agent instruction files, CODEOWNERS, `.git*` internals or the files
+ * of the GitHub folder the SF Manager owns (`validateChanges`). A task whose text asks for such a change is not started;
+ * a maintainer makes that part first or takes it out of the task (controla#123: 16 merge reviews of a pull request whose
+ * CI job the worker was not allowed to add).
+ *
+ * Other files of the GitHub folder (CI workflows, templates) are allowed since software-factory#320: the broker holds
+ * them back and pushes them only after a person approved their exact content, so such tasks start normally.
  *
  * The check is deliberately plain text matching, without a model: it runs on every reconciliation and costs nothing.
  */
 const pathPatterns: RegExp[] = [
-  // `.github`, `.github/workflows/test.yml`, `.gitmodules`; `.gitignore`/`.gitattributes` are ordinary files (controla#124).
-  /(?<![\w.-])\.git(?:hub|modules)(?:\/[\w./*-]*)?(?![\w-])/gi,
+  // `.gitmodules`; `.gitignore`/`.gitattributes` are ordinary files (controla#124), `.github/` is held back (#320).
+  /(?<![\w.-])\.gitmodules(?![\w-])/gi,
+  // The Factory files of the GitHub folder: the SF Manager changes them (config changes, rollouts).
+  /(?<![\w.-])\.github\/software-factory(?:\.validation)?\.(?:ya?ml|json)(?![\w-])/gi,
   /(?<![\w.-])\.(?:codex|agents|squad|copilot|claude)\/[\w./*-]*/gi,
   /(?<![\w.-])(?:AGENTS\.md|CODEOWNERS)(?![\w.-])/gi
-];
-/** Asking for a new CI job or workflow means editing `.github/workflows`, even where the task names only `test.yml`. */
-const ciPatterns: RegExp[] = [
-  /\b(?:neue[nrs]?|eigene[nrs]?|zusätzliche[nrs]?|separate[nrs]?|weitere[nrs]?)\s+(?:CI|GitHub[- ]Actions)[- ](?:Job|Workflow)s?\b/gi,
-  /\b(?:new|separate|dedicated|additional|own)\s+(?:CI|GitHub Actions)[- ](?:job|workflow)s?\b/gi,
-  /\b(?:add|create|extend|change|modify|edit)(?:s|ing)?\s+(?:a\s+|an\s+|the\s+)?(?:CI|GitHub Actions)[- ](?:job|workflow)s?\b/gi
 ];
 /** Sections and lines that say what the task does NOT include are no request. */
 const outOfScopeHeading = /^#{1,6}\s*(?:Nicht enthalten|Nicht Teil|Außerhalb des Umfangs|Out of scope|Not in scope|Non-goals|Not included)\b/i;
@@ -38,7 +37,7 @@ function inScope(text: string): string {
 export function protectedPathRequests(text: string): string[] {
   const scoped = inScope(text);
   const found: { at: number; value: string }[] = [];
-  for (const pattern of [...pathPatterns, ...ciPatterns]) for (const m of scoped.matchAll(pattern)) found.push({ at: m.index, value: m[0] });
+  for (const pattern of pathPatterns) for (const m of scoped.matchAll(pattern)) found.push({ at: m.index, value: m[0] });
   const seen = new Set<string>();
   return found.sort((a, b) => a.at - b.at).map(f => f.value).filter(v => !seen.has(v.toLowerCase()) && !!seen.add(v.toLowerCase())).slice(0, 5);
 }
@@ -60,5 +59,6 @@ export function blockedOnProtectedPath(result: { status: string; summary: string
   if (result.status !== 'blocked') return false;
   if (result.error?.includes(protectedPathErrorCode)) return true;
   const text = `${result.summary}\n${result.error ?? ''}`;
-  return refusal.test(text) && pathPatterns.some(p => { p.lastIndex = 0; return p.test(text); });
+  // `.github` counts here too: an agent may still refuse the GitHub folder (an executor release older than #320).
+  return refusal.test(text) && [...pathPatterns, /(?<![\w.-])\.github(?:\/[\w./*-]*)?(?![\w-])/gi].some(p => { p.lastIndex = 0; return p.test(text); });
 }

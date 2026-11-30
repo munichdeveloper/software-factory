@@ -1179,6 +1179,41 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "held_back_pushed"
+            },
+            "prNumber": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "heldBackId": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "head": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40
+            },
+            "approver": {
+              "type": "string",
+              "maxLength": 100
+            }
+          },
+          "required": [
+            "type",
+            "prNumber",
+            "heldBackId",
+            "head",
+            "approver"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "merge_risk_handover"
             },
             "prNumber": {
