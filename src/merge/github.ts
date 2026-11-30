@@ -5,6 +5,7 @@ import { needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, typ
 import { findingMarker } from './review-comments.js';
 import { isWorkflowFile } from './workflow-risk.js';
 import { isLockfile, lockfileSummary } from './lockfile.js';
+import { validationPlanSchema } from '../runtime/validation-contract.js';
 import { stackBranch, stackBranchOrigin } from '../state/stack.js';
 
 type ThreadAuthor = { login: string; __typename: string } | null;
@@ -154,7 +155,15 @@ export class GitHubMergePort implements MergePort {
     };
     const instructions = await read('AGENTS.md', facts.base, true);
     const changes: ReviewInput['changes'] = [];
+    // Generated outputs are named by the validation plan of the base commit; a PR cannot declare its own files generated.
+    const generated = await this.generatedEntries(facts.base, read);
     for (const file of files) {
+      const entry = generated.find(e => e.paths.some(p => file.filename === p || file.filename.startsWith(`${p}/`)));
+      if (entry) {
+        const summary = `Generierte Datei (${file.status}, ${file.changes} geänderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand.`;
+        changes.push({ path: file.filename, status: file.status, patch: summary, content: null, contentScope: 'generated' });
+        continue;
+      }
       // A generated lockfile is reviewed as its package list, not as a raw diff GitHub may not even return.
       if (isLockfile(file.filename) && (file.status === 'added' || file.status === 'modified' || file.status === 'removed')) {
         const before = file.status === 'added' ? '' : await read(file.filename, facts.base);
@@ -174,6 +183,16 @@ export class GitHubMergePort implements MergePort {
       if (Buffer.byteLength(JSON.stringify({ facts: { ...facts, comments: [] }, instructions, changes })) > maxBytes) throw new Error('Review context exceeds limit; no truncated approval');
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
+  }
+  /** The `generated` entries with `regenerate: true` of the base commit's validation plan; none when it is missing or invalid. */
+  private async generatedEntries(base: string, read: (path: string, ref: string, optional?: boolean) => Promise<string>) {
+    let text: string;
+    try { text = await read('.github/software-factory.validation.json', base, true); }
+    catch (error) { if (error && typeof error === 'object' && 'status' in error) throw error; return []; }
+    try {
+      const plan = validationPlanSchema.safeParse(JSON.parse(text));
+      return plan.success ? (plan.data.generated ?? []).filter(e => e.regenerate) : [];
+    } catch { return []; }
   }
   async stackPullRequest(origin: number, title: string, body: string) {
     const { data: repo } = await this.api.repos.get(this.target);

@@ -47,7 +47,7 @@ const consequence = (severity: string) => severity === 'blocking'
  * others are listed in the body. `fallbackBody` adds the inline findings to the body, for when GitHub refuses a comment.
  */
 export function pullRequestReview(review: LocatedReview, changes: ReviewChange[], head: string, note = '') {
-  const byPath = new Map(changes.filter(c => c.contentScope !== 'lockfile' && c.status !== 'removed').map(c => [c.path, rightLines(c.patch)]));
+  const byPath = new Map(changes.filter(c => c.contentScope !== 'lockfile' && c.contentScope !== 'generated' && c.status !== 'removed').map(c => [c.path, rightLines(c.patch)]));
   const comments: ReviewComment[] = [], unplaced: LocatedReview['findings'] = [], placed: LocatedReview['findings'] = [];
   for (const finding of review.findings) {
     const shown = byPath.get(finding.path);
