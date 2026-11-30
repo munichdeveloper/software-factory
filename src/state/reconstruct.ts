@@ -3,10 +3,11 @@ import type { Issue, Snapshot, Status, WorkflowRun } from '../types.js';
 import type { WorkerInput, WorkerResult } from '../workers/contract.js';
 import { decodeEvent, type BlockCause, type HarnessEvent } from './events.js';
 import { currentAutomaticBlock } from './blocks.js';
-import { acceptanceCriteria, dependencies, issueStatus } from './lifecycle.js';
+import { acceptanceCriteria, declaredDependencies, issueStatus } from './lifecycle.js';
 import { taskVersion } from './identity.js';
 import { protectedPathBlockReason } from './protected-paths.js';
 import { splitComplete, splitPartsOf, waitsForPart } from './size-split.js';
+import { issueMeta } from './meta.js';
 import { stackOf } from './stack.js';
 import { policyVersion } from '../policies/engine.js';
 import type { MergeReview } from '../merge/contract.js';
@@ -54,6 +55,10 @@ export interface Task {
   refusal?: AdmissionRefusal;
   blocked: boolean; blockReason?: string;
   hasOpenPR: boolean; hasClosingMerge: boolean; criteria: string[];
+  /** Every dependency: the `Depends on:` line, the `sf:meta` block and GitHub's native "blocked by", merged. */
+  dependsOn: number[];
+  /** Problems of `sf:meta` blocks of the task text and its open pull requests; ignored, named on the status comment. */
+  metaProblems: string[];
   /**
    * The latest attempt failed only its independent validation, or the independent merge review asked for changes to its
    * pull request, and a further attempt is allowed to repair it.
@@ -153,7 +158,9 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       refusal = { code: lastRefused.rejected!, at, refusals: refused.length, until, waiting: !changed && now.toISOString() < until };
     }
     const criteria = acceptanceCriteria(issue.body);
-    const deps = dependencies(issue.body);
+    const nativeDeps = snapshot.nativeDependencies?.get(issue.number) ?? [];
+    const deps = [...new Set([...declaredDependencies(issue), ...nativeDeps])];
+    const metaProblems = issue.state === 'open' ? issueMeta(issue).problems : [];
     const unresolved = deps.filter(n => snapshot.dependencyStates.get(n) !== true);
     const automaticBlock = currentAutomaticBlock(issue, events, config.manager.trustedActors);
     const explicitBlock = issue.labels.includes('harness:blocked') && !automaticBlock;
@@ -168,7 +175,11 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const automaticBlockCause: BlockCause | undefined = executions.some(e => e.ambiguous) ? 'dispatch'
       : unresolved.length ? 'dependencies' : !criteria.length || protectedPaths ? 'specification'
       : semanticBlock ? 'planner' : latest?.result?.status === 'blocked' ? 'worker' : undefined;
-    const linked = snapshot.prs.filter(p => p.closingIssues.includes(issue.number) || p.referencedIssues.includes(issue.number));
+    // Explicit links only (software-factory#324): the Factory's own branch, GitHub's closing references, or a trusted
+    // `sf:meta` block naming the task. A mention in the text of a pull request links nothing.
+    const linked = snapshot.prs.filter(p => p.closingIssues.includes(issue.number) || p.metaTask === issue.number ||
+      !!p.headRefName?.startsWith(`sf/issue-${issue.number}/`));
+    const prProblems = issue.state === 'open' ? linked.filter(p => p.state === 'open').flatMap(p => (p.metaProblems ?? []).map(m => `pull request #${p.number}: ${m}`)) : [];
     const hasOpenPR = linked.some(p => p.state === 'open');
     const hasClosingMerge = linked.some(p => p.merged && p.closingIssues.includes(issue.number) &&
       (!issue.reopenedAt || (!!p.mergedAt && p.mergedAt > issue.reopenedAt)));
@@ -227,7 +238,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       ...(rescueAvailable ? { rescueDue: true } : {}),
       ...(refusal ? { refusal } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
-      blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, reworkable,
+      blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
       ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}),
       ...(member ? { stack: member.origin } : {}) };
   });

@@ -54519,8 +54519,8 @@ function ko_default() {
 var capitalizeFirstCharacter = (text) => {
   return text.charAt(0).toUpperCase() + text.slice(1);
 };
-function getUnitTypeFromNumber(number4) {
-  const abs = Math.abs(number4);
+function getUnitTypeFromNumber(number5) {
+  const abs = Math.abs(number5);
   const last = abs % 10;
   const last2 = abs % 100;
   if (last2 >= 11 && last2 <= 19 || last === 0)
@@ -70029,6 +70029,71 @@ function currentAutomaticBlock(issue2, events, trustedActors) {
   }
 }
 
+// src/state/content-trust.ts
+function untrustedEdit(issue2, since = issue2.managedAt ?? issue2.createdAt) {
+  const floor = since ? Date.parse(since) : Number.NEGATIVE_INFINITY;
+  return issue2.contentEdits?.find((e) => !e.trusted && !(Date.parse(e.at) <= floor));
+}
+var untrustedEditReason = (edit) => `Task text was changed after its approval by ${edit.actor ? `@${edit.actor}` : "an unknown account"}, who has no write access`;
+
+// src/state/meta.ts
+var blockPattern = /<!--[ \t]*sf:meta[ \t]*\r?\n([\s\S]*?)-->/g;
+var anyBlock = /<!--[ \t]*sf:meta\b/g;
+var number4 = /^[1-9]\d{0,8}$/;
+function parseMeta(text) {
+  const meta3 = {}, problems = [];
+  const mentions = text.match(anyBlock)?.length ?? 0;
+  if (!mentions) return { meta: meta3, problems };
+  const blocks = [...text.matchAll(blockPattern)];
+  if (mentions > 1) return { meta: meta3, problems: ["more than one `sf:meta` block; all ignored"] };
+  if (!blocks.length) return { meta: meta3, problems: ["malformed `sf:meta` block (it must start on its own line and end with `-->`); ignored"] };
+  const parsed = {}, seen = /* @__PURE__ */ new Set(), bad = [], unknown2 = [];
+  for (const raw of blocks[0][1].split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = line.match(/^([a-z-]+):[ \t]*(.*)$/);
+    if (!m) {
+      bad.push(`line \`${line.slice(0, 40)}\``);
+      continue;
+    }
+    const [, key, value] = m;
+    if (!["task", "depends-on", "stack"].includes(key)) {
+      unknown2.push(key);
+      continue;
+    }
+    if (seen.has(key)) {
+      bad.push(`\`${key}\` given twice`);
+      continue;
+    }
+    seen.add(key);
+    if (key === "task") {
+      if (number4.test(value)) parsed.task = Number(value);
+      else bad.push("`task`");
+    } else if (key === "depends-on") {
+      const list2 = value.match(/^\[[ \t]*((?:\d+[ \t]*(?:,[ \t]*\d+[ \t]*)*)?)\]$/);
+      const items = list2 ? list2[1].match(/\d+/g) ?? [] : null;
+      if (items && items.every((i) => number4.test(i))) parsed.dependsOn = [...new Set(items.map(Number))];
+      else bad.push("`depends-on`");
+    } else {
+      const s = value.match(/^\{[ \t]*origin:[ \t]*(\d+)(?:[ \t]*,[ \t]*part:[ \t]*(\d+)[ \t]*,[ \t]*of:[ \t]*(\d+))?[ \t]*\}$/);
+      const origin = s ? Number(s[1]) : 0, part = s?.[2] ? Number(s[2]) : null, of = s?.[3] ? Number(s[3]) : null;
+      if (s && origin > 0 && (part === null || of !== null && part >= 1 && of >= 2 && part <= of && of <= 20)) parsed.stack = { origin, part, of };
+      else bad.push("`stack`");
+    }
+  }
+  if (unknown2.length) problems.push(`unknown key${unknown2.length > 1 ? "s" : ""} in the \`sf:meta\` block ignored: ${unknown2.map((k) => `\`${k.slice(0, 30)}\``).join(", ")}`);
+  if (bad.length) {
+    problems.push(`malformed \`sf:meta\` block ignored (${bad.join(", ")})`);
+    return { meta: meta3, problems };
+  }
+  return { meta: parsed, problems };
+}
+function issueMeta(issue2) {
+  const parsed = parseMeta(issue2.body);
+  if (!parsed.problems.length && !Object.keys(parsed.meta).length) return parsed;
+  return untrustedEdit(issue2) ? { meta: {}, problems: [] } : parsed;
+}
+
 // src/state/lifecycle.ts
 var managedLabel = "harness:managed";
 var lifecycleLabels = statuses.map((s) => `harness:${s}`);
@@ -70053,6 +70118,9 @@ function withStatus(issue2, to) {
 function dependencies(body) {
   const lines = body.match(/^Depends on:\s*.+$/gim) ?? [];
   return [...new Set(lines.flatMap((line) => [...line.matchAll(/#(\d+)/g)].map((m) => Number(m[1]))))];
+}
+function declaredDependencies(issue2) {
+  return [.../* @__PURE__ */ new Set([...dependencies(issue2.body), ...issueMeta(issue2).meta.dependsOn ?? []])];
 }
 function acceptanceCriteria(body) {
   const section = body.match(/^#{1,3}\s+(?:Acceptance criteria|Akzeptanzkriterien|Abnahmekriterien)\s*\r?\n([\s\S]*?)(?=^#{1,3}\s|$(?![\s\S]))/im)?.[1] ?? "";
@@ -70159,7 +70227,10 @@ function stackOf(issue2) {
   const split = sizeSplitPart(issue2.body);
   if (split && issue2.authorType === "Bot" && issue2.body.includes("<!-- harness:followup:")) return { origin: split.origin, part: split.part, of: split.of };
   const m = issue2.body.match(stackLine);
-  if (!m) return null;
+  if (!m) {
+    const block = issueMeta(issue2).meta.stack;
+    return block && block.origin !== issue2.number ? block : null;
+  }
   const origin = Number(m[1]);
   if (!origin || origin === issue2.number) return null;
   const part = m[2] ? Number(m[2]) : null, of = m[3] ? Number(m[3]) : null;
@@ -70174,13 +70245,6 @@ function stackComplete(origin, issues) {
   const expected = counts.length ? Math.max(...counts) : members2.length;
   return members2.length >= expected ? members2.sort((a, b) => (stackOf(a).part ?? a.number) - (stackOf(b).part ?? b.number) || a.number - b.number) : null;
 }
-
-// src/state/content-trust.ts
-function untrustedEdit(issue2, since = issue2.managedAt ?? issue2.createdAt) {
-  const floor = since ? Date.parse(since) : Number.NEGATIVE_INFINITY;
-  return issue2.contentEdits?.find((e) => !e.trusted && !(Date.parse(e.at) <= floor));
-}
-var untrustedEditReason = (edit) => `Task text was changed after its approval by ${edit.actor ? `@${edit.actor}` : "an unknown account"}, who has no write access`;
 
 // src/policies/engine.ts
 var defaults2 = {
@@ -70360,7 +70424,9 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       refusal = { code: lastRefused.rejected, at, refusals: refused.length, until, waiting: !changed2 && now.toISOString() < until };
     }
     const criteria = acceptanceCriteria(issue2.body);
-    const deps = dependencies(issue2.body);
+    const nativeDeps = snapshot2.nativeDependencies?.get(issue2.number) ?? [];
+    const deps = [.../* @__PURE__ */ new Set([...declaredDependencies(issue2), ...nativeDeps])];
+    const metaProblems = issue2.state === "open" ? issueMeta(issue2).problems : [];
     const unresolved = deps.filter((n) => snapshot2.dependencyStates.get(n) !== true);
     const automaticBlock = currentAutomaticBlock(issue2, events, config2.manager.trustedActors);
     const explicitBlock = issue2.labels.includes("harness:blocked") && !automaticBlock;
@@ -70368,7 +70434,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const protectedPaths = issue2.state === "open" ? protectedPathBlockReason(issue2.title, issue2.body) : void 0;
     const blockReason = unresolved.length ? `Unresolved dependencies: ${unresolved.map((n) => `#${n}`).join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
     const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolved.length ? "dependencies" : !criteria.length || protectedPaths ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
-    const linked = snapshot2.prs.filter((p) => p.closingIssues.includes(issue2.number) || p.referencedIssues.includes(issue2.number));
+    const linked = snapshot2.prs.filter((p) => p.closingIssues.includes(issue2.number) || p.metaTask === issue2.number || !!p.headRefName?.startsWith(`sf/issue-${issue2.number}/`));
+    const prProblems = issue2.state === "open" ? linked.filter((p) => p.state === "open").flatMap((p) => (p.metaProblems ?? []).map((m) => `pull request #${p.number}: ${m}`)) : [];
     const hasOpenPR = linked.some((p) => p.state === "open");
     const hasClosingMerge = linked.some((p) => p.merged && p.closingIssues.includes(issue2.number) && (!issue2.reopenedAt || !!p.mergedAt && p.mergedAt > issue2.reopenedAt));
     const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => p.headRefName === `sf/issue-${issue2.number}/${e.input.executionId}`));
@@ -70427,6 +70494,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       hasOpenPR,
       hasClosingMerge,
       criteria,
+      dependsOn: deps,
+      metaProblems: [...metaProblems, ...prProblems],
       reworkable,
       ...reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? "review" } : {},
       ...reworkFrom ? { reworkFrom } : {},
@@ -70907,8 +70976,8 @@ function inheritedFrom(issue2) {
   return origin && origin !== issue2.number ? origin : null;
 }
 var maxInheritance = 3;
-async function readyApprovalOf(number4, source, trustedActors, expected, rework) {
-  const issue2 = await source.getIssue(number4);
+async function readyApprovalOf(number5, source, trustedActors, expected, rework) {
+  const issue2 = await source.getIssue(number5);
   const canApprove = (actor) => source.canApprove(actor);
   const originGrant = (n, depth) => async () => {
     const origin2 = await source.getIssue(n), above = inheritedFrom(origin2);
@@ -70923,7 +70992,7 @@ async function readyApprovalOf(number4, source, trustedActors, expected, rework)
   const origin = inheritedFrom(issue2);
   return authorizeReadyLabel(
     issue2,
-    await source.readyEvents(number4),
+    await source.readyEvents(number5),
     canApprove,
     trustedActors,
     expected,
@@ -70980,9 +71049,9 @@ var GitHubClient = class {
     if (!("content" in data) || data.encoding !== "base64") throw new Error(`Cannot read config ${path4}`);
     return Buffer.from(data.content, "base64").toString("utf8");
   }
-  async getIssue(number4) {
-    const { data } = await this.api.issues.get({ ...this.target, issue_number: number4 });
-    if (data.pull_request) throw new Error(`#${number4} is a pull request, not a task`);
+  async getIssue(number5) {
+    const { data } = await this.api.issues.get({ ...this.target, issue_number: number5 });
+    if (data.pull_request) throw new Error(`#${number5} is a pull request, not a task`);
     const issue2 = normalizeIssue(data);
     return issue2.labels.includes(managedLabel) ? this.withTimeline(issue2) : issue2;
   }
@@ -71007,24 +71076,24 @@ var GitHubClient = class {
     return issue2;
   }
   /** Every body revision with its editor. Fails rather than reporting an incomplete history. */
-  async bodyEdits(number4) {
+  async bodyEdits(number5) {
     const result = [];
     let cursor = null;
     do {
       const page = await this.api.graphql(
         `query($owner:String!,$repo:String!,$number:Int!,$cursor:String) { repository(owner:$owner,name:$repo) {
         issue(number:$number) { userContentEdits(first:100, after:$cursor) { nodes { editedAt editor { login } } pageInfo { hasNextPage endCursor } } } } }`,
-        { ...this.target, number: number4, cursor }
+        { ...this.target, number: number5, cursor }
       );
       const connection = page.repository.issue?.userContentEdits;
-      if (!connection) throw new Error(`Content history of #${number4} is unavailable`);
+      if (!connection) throw new Error(`Content history of #${number5} is unavailable`);
       for (const node2 of connection.nodes) if (node2) result.push({ actor: node2.editor?.login ?? "", at: node2.editedAt });
       cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
     } while (cursor);
     return result;
   }
-  async comments(number4) {
-    const rows = await this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number4, per_page: 100 });
+  async comments(number5) {
+    const rows = await this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number5, per_page: 100 });
     return rows.map((c) => ({ id: c.id, body: c.body ?? "", author: c.user?.login ?? "", createdAt: c.created_at }));
   }
   async canApprove(login) {
@@ -71035,26 +71104,26 @@ var GitHubClient = class {
       return false;
     }
   }
-  async readyApproval(number4, trustedActors, expected, rework) {
+  async readyApproval(number5, trustedActors, expected, rework) {
     return readyApprovalOf(
-      number4,
+      number5,
       { getIssue: (n) => this.getIssue(n), readyEvents: (n) => this.readyEvents(n), canApprove: (actor) => this.canApprove(actor) },
       trustedActors,
       expected,
       rework
     );
   }
-  async readyEvents(number4) {
-    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number4, per_page: 100 });
+  async readyEvents(number5) {
+    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number5, per_page: 100 });
     return timeline.flatMap((e) => {
       if (e.event !== "labeled" && e.event !== "unlabeled" || !("label" in e) || e.label?.name !== "harness:ready" || !("id" in e) || typeof e.id !== "number" || !("created_at" in e) || typeof e.created_at !== "string") return [];
       return [{ id: e.id, event: e.event, actor: "actor" in e ? e.actor?.login ?? "" : "", createdAt: e.created_at }];
     });
   }
   /** The `managed-label` grant: who applied `harness:managed`; Factory follow-ups inherit their origin's, at most three levels deep. */
-  async managedApproval(number4, trustedActors, depth = 0) {
-    const issue2 = await this.getIssue(number4);
-    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number4, per_page: 100 });
+  async managedApproval(number5, trustedActors, depth = 0) {
+    const issue2 = await this.getIssue(number5);
+    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number5, per_page: 100 });
     const events = timeline.flatMap((e) => {
       if (e.event !== "labeled" && e.event !== "unlabeled" || !("label" in e) || e.label?.name !== managedLabel || !("id" in e) || typeof e.id !== "number" || !("created_at" in e) || typeof e.created_at !== "string") return [];
       return [{ id: e.id, event: e.event, actor: "actor" in e ? e.actor?.login ?? "" : "", createdAt: e.created_at }];
@@ -71065,7 +71134,7 @@ var GitHubClient = class {
       events,
       (actor) => this.canApprove(actor),
       trustedActors,
-      origin && origin !== number4 && depth < 3 ? () => this.managedApproval(origin, trustedActors, depth + 1) : void 0,
+      origin && origin !== number5 && depth < 3 ? () => this.managedApproval(origin, trustedActors, depth + 1) : void 0,
       depth > 0
     );
   }
@@ -71088,14 +71157,22 @@ var GitHubClient = class {
         query($owner:String!, $repo:String!, $cursor:String) {
           repository(owner:$owner, name:$repo) {
             pullRequests(first:50, after:$cursor, orderBy:{field:UPDATED_AT,direction:DESC}) {
-              nodes { number state merged mergedAt body title headRefName headRefOid mergedBy { login __typename } closingIssuesReferences(first:100) {
+              nodes { number state merged mergedAt body title headRefName headRefOid author { login } editor { login } mergedBy { login __typename } closingIssuesReferences(first:100) {
                 nodes { number repository { nameWithOwner } } pageInfo { hasNextPage }
               }} pageInfo { hasNextPage endCursor }
             }
           }
         }`, { ...this.target, cursor });
       const connection = data.repository.pullRequests;
+      const writers = /* @__PURE__ */ new Map();
+      const writer = (login) => {
+        if (!writers.has(login)) writers.set(login, this.canApprove(login));
+        return writers.get(login);
+      };
       for (const pr of connection.nodes) {
+        const block = parseMeta(pr.body ?? "");
+        const hasBlock = block.problems.length > 0 || block.meta.task !== void 0;
+        const trusted = hasBlock && !!pr.author?.login && (!pr.editor?.login || pr.editor.login === pr.author.login) && await writer(pr.author.login);
         if (pr.closingIssuesReferences.pageInfo.hasNextPage) throw new Error(`PR #${pr.number} has over 100 closing links; refusing incomplete reconciliation`);
         result.push({
           number: pr.number,
@@ -71110,12 +71187,45 @@ var GitHubClient = class {
             type: pr.mergedBy.__typename
           } : void 0,
           closingIssues: pr.closingIssuesReferences.nodes.filter((i) => i.repository.nameWithOwner.toLowerCase() === this.repository.toLowerCase()).map((i) => i.number),
-          referencedIssues: [...pr.body.matchAll(/(?<![\w/])#(\d+)\b/g)].map((m) => Number(m[1]))
+          // Prose mentions are context only; they never link (software-factory#324).
+          referencedIssues: [...pr.body.matchAll(/(?<![\w/])#(\d+)\b/g)].map((m) => Number(m[1])),
+          ...trusted && block.meta.task !== void 0 ? { metaTask: block.meta.task } : {},
+          ...trusted && block.problems.length ? { metaProblems: block.problems } : {}
         });
       }
       cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
     } while (cursor);
     return result;
+  }
+  /**
+   * GitHub's native "blocked by" relations of every open managed task, and the state of each blocker. One GraphQL request
+   * per 100 open managed tasks and pass (no request per issue); the blockers' states come with it, so they need no
+   * further request either.
+   */
+  async nativeDependencies() {
+    const blockers = /* @__PURE__ */ new Map(), closed = /* @__PURE__ */ new Map();
+    let cursor = null;
+    do {
+      const data = await this.api.graphql(`
+        query($owner:String!, $repo:String!, $cursor:String, $labels:[String!]) {
+          repository(owner:$owner, name:$repo) {
+            issues(first:100, after:$cursor, states:OPEN, labels:$labels) {
+              nodes { number blockedBy(first:50) { nodes { number state repository { nameWithOwner } } pageInfo { hasNextPage } } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }`, { ...this.target, cursor, labels: [managedLabel] });
+      const connection = data.repository?.issues;
+      if (!connection) break;
+      for (const issue2 of connection.nodes) {
+        if (issue2.blockedBy?.pageInfo.hasNextPage) throw new Error(`Issue #${issue2.number} has over 50 blockers; refusing incomplete reconciliation`);
+        const own2 = (issue2.blockedBy?.nodes ?? []).filter((b) => b.repository.nameWithOwner.toLowerCase() === this.repository.toLowerCase());
+        if (own2.length) blockers.set(issue2.number, own2.map((b) => b.number));
+        for (const b of own2) closed.set(b.number, b.state !== "OPEN");
+      }
+      cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
+    } while (cursor);
+    return { blockers, closed };
   }
   async snapshot(workflow) {
     const [{ data: repo }, rows, prs, runs] = await Promise.all([
@@ -71131,14 +71241,17 @@ var GitHubClient = class {
     const comments = new Map(issues.map((i) => [i.number, []]));
     for (const issue2 of current) comments.set(issue2.number, await this.comments(issue2.number));
     const dependencyStates = /* @__PURE__ */ new Map();
-    for (const n of new Set(issues.flatMap((i) => dependencies(i.body)))) {
+    const native = await this.nativeDependencies();
+    for (const [n, isClosed] of native.closed) dependencyStates.set(n, isClosed);
+    for (const n of new Set(issues.flatMap((i) => declaredDependencies(i)))) {
+      if (dependencyStates.has(n)) continue;
       try {
         dependencyStates.set(n, (await this.getIssue(n)).state === "closed");
       } catch {
         dependencyStates.set(n, false);
       }
     }
-    return { issues, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates };
+    return { issues, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates, nativeDependencies: native.blockers };
   }
   async writeEvent(issue2, event) {
     await this.api.issues.createComment({ ...this.target, issue_number: issue2, body: encodeEvent(event) });
@@ -71755,7 +71868,7 @@ function statusView(task, config2, context2) {
   const running = task.executions.find((e) => e.active && e.runtime?.status === "running" && e.runtime.phase !== "awaiting-approval") ?? task.executions.find((e) => e.active && e.run);
   const waiting = task.executions.some((e) => e.active && e.runtime?.phase === "awaiting-approval");
   const result = task.latest?.result;
-  const links = (result?.artifacts ?? []).filter((a) => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
+  const prLinks = (result?.artifacts ?? []).filter((a) => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
   const grant = "An authorized person applies the label `harness:ready`. Nothing else is missing; the run starts on the next reconciliation.";
   let state, needs = "Nothing.", awaitsGrant = false, stage = "queued";
   const rejection = context2.rejection ?? (task.refusal?.waiting ? task.refusal.code : void 0);
@@ -71775,7 +71888,7 @@ function statusView(task, config2, context2) {
   } else if (task.blockReason && !(result?.status === "blocked" && task.automaticBlockCause === "worker")) {
     state = [`**Blocked: ${task.blockReason}.**`];
     stage = "blocked";
-    needs = task.blockReason.startsWith("Unresolved dependencies") ? "Close the issues this task depends on, or remove them from its `Depends on:` line." : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change CI workflows (`.github/`), agent instruction files or CODEOWNERS. A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
+    needs = task.blockReason.startsWith("Unresolved dependencies") ? 'Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.' : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change CI workflows (`.github/`), agent instruction files or CODEOWNERS. A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
   } else if (rejection) {
     const ready = rejection.startsWith("READY_");
     const previous = result && ["failed", "cancelled"].includes(result.status) ? `The last run ${result.status === "cancelled" ? "was cancelled" : "failed"} (attempt ${task.attemptsUsed} of ${task.attemptLimit}). ` : "";
@@ -71834,15 +71947,19 @@ function statusView(task, config2, context2) {
   const model2 = routed && task.issue.state === "open" ? ["", routeNoteEn(routed.record, routed.agent)] : [];
   const spent = task.latest?.runtime?.usage;
   if (spent && task.issue.state === "open") model2.push(...model2.length ? [] : [""], usageNoteEn(spent));
+  const extra = [];
+  if (task.issue.state === "open" && task.dependsOn.length) extra.push("", `**Dependencies** (\`Depends on:\` line, \`sf:meta\` block and GitHub "blocked by", combined): ${task.dependsOn.map((n) => `#${n}`).join(", ")}.`);
+  if (task.issue.state === "open" && task.metaProblems.length) extra.push("", ...task.metaProblems.map((p) => `**Ignored metadata:** ${p}.`));
   return { awaitsGrant, stage, body: [
     statusMarker,
     `**Software Factory** \xB7 \`${task.desiredStatus}\``,
     "",
     ...state,
     ...model2,
+    ...extra,
     "",
     `**Needed from you:** ${needs}`,
-    ...links.length ? ["", `**Pull request:** ${links.join(", ")}`] : [],
+    ...prLinks.length ? ["", `**Pull request:** ${prLinks.join(", ")}`] : [],
     "",
     "_Kept up to date by the Factory. Editing or deleting this comment changes nothing._"
   ].join("\n") };
@@ -72972,11 +73089,11 @@ var GitHubMergePort = class {
     const prs = this.settledAfterMs === void 0 ? listed : listed.filter((p) => p.state === "open" || this.now() - Date.parse(p.updated_at) < this.settledAfterMs);
     return prs.filter((p) => p.labels.some((l) => l.name === this.adoptLabel) || p.head.ref.startsWith("sf/issue-")).sort((a, b) => Number(b.labels.some((l) => l.name === this.adoptLabel)) - Number(a.labels.some((l) => l.name === this.adoptLabel)) || a.number - b.number).map((p) => p.number);
   }
-  async facts(number4) {
+  async facts(number5) {
     const [{ data: pr }, { data: repo }, comments] = await Promise.all([
-      this.api.pulls.get({ ...this.target, pull_number: number4 }),
+      this.api.pulls.get({ ...this.target, pull_number: number5 }),
       this.api.repos.get(this.target),
-      this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number4, per_page: 100 })
+      this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number5, per_page: 100 })
     ]);
     const branchRules = () => this.api.paginate(this.api.repos.getBranchRules, { ...this.target, branch: repo.default_branch, per_page: 100 });
     const stacked = stackBranchOrigin(pr.base.ref) !== null;
@@ -73006,7 +73123,7 @@ var GitHubMergePort = class {
       this.api.graphql(`
         query($owner:String!,$repo:String!,$number:Int!) { repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
           mergeStateStatus reviewDecision mergedBy { __typename } reviewThreads(first:100) { ${threadFields} }
-        } } }`, { ...this.target, number: number4 })
+        } } }`, { ...this.target, number: number5 })
     ]);
     const native = graph.repository.pullRequest;
     const threads = [...native.reviewThreads.nodes];
@@ -73014,17 +73131,17 @@ var GitHubMergePort = class {
       if (pages >= maxThreadPages) throw new Error("Too many review threads to verify");
       const next = (await this.api.graphql(`
         query($owner:String!,$repo:String!,$number:Int!,$after:String) { repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
-          reviewThreads(first:100, after:$after) { ${threadFields} } } } }`, { ...this.target, number: number4, after: page.endCursor ?? null })).repository.pullRequest.reviewThreads;
+          reviewThreads(first:100, after:$after) { ${threadFields} } } } }`, { ...this.target, number: number5, after: page.endCursor ?? null })).repository.pullRequest.reviewThreads;
       threads.push(...next.nodes);
       page = next.pageInfo;
     }
     const behindBy = pr.state === "open" ? (await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${ref.data.object.sha}...${pr.head.sha}`, per_page: 1 })).data.behind_by : null;
-    this.threadResolution.set(number4, rules.some((r) => r.type === "pull_request" && !!r.parameters?.required_review_thread_resolution));
+    this.threadResolution.set(number5, rules.some((r) => r.type === "pull_request" && !!r.parameters?.required_review_thread_resolution));
     const required2 = rules.filter((r) => r.type === "required_status_checks");
     const latestStatuses = /* @__PURE__ */ new Map();
     for (const status of statuses2) if (!latestStatuses.has(status.context)) latestStatuses.set(status.context, status.state);
     return {
-      number: number4,
+      number: number5,
       title: pr.title,
       body: pr.body ?? "",
       head: pr.head.sha,
@@ -73042,7 +73159,7 @@ var GitHubMergePort = class {
       mergeActorType: native.mergedBy?.__typename ?? null,
       checks: [
         ...checks,
-        ...runs.filter((r) => r.head_sha === pr.head.sha && r.conclusion === "action_required" && r.pull_requests?.some((p) => p.number === number4)).map((r) => ({ name: `Workflow-Freigabe erforderlich: ${r.name ?? r.path} (${r.html_url})`, state: "action_required" })),
+        ...runs.filter((r) => r.head_sha === pr.head.sha && r.conclusion === "action_required" && r.pull_requests?.some((p) => p.number === number5)).map((r) => ({ name: `Workflow-Freigabe erforderlich: ${r.name ?? r.path} (${r.html_url})`, state: "action_required" })),
         ...[...latestStatuses].map(([name, state]) => ({ name, state }))
       ],
       strictChecks: required2.some((r) => r.parameters?.strict_required_status_checks_policy) && rules.some((r) => r.type === "pull_request"),
@@ -73060,14 +73177,14 @@ var GitHubMergePort = class {
     const login = (a) => a ? a.__typename === "Bot" && !a.login.endsWith("[bot]") ? `${a.login}[bot]` : a.login : "";
     return comments.length > 0 && comments.every((c) => c.body.startsWith(findingMarker) && this.ownAuthors.includes(login(c.author)));
   }
-  async review(number4, head, body, comments, fallbackBody) {
-    if (comments.length && this.threadResolution.get(number4) !== false) {
+  async review(number5, head, body, comments, fallbackBody) {
+    if (comments.length && this.threadResolution.get(number5) !== false) {
       comments = [];
       body = fallbackBody;
     }
     const post = (text, inline) => this.api.pulls.createReview({
       ...this.target,
-      pull_number: number4,
+      pull_number: number5,
       commit_id: head,
       event: "COMMENT",
       body: text,
@@ -73152,29 +73269,29 @@ var GitHubMergePort = class {
     await this.api.issues.addLabels({ ...this.target, issue_number: pr.number, labels: [this.adoptLabel] });
     return pr.number;
   }
-  async closeIssue(number4, body) {
-    await this.api.issues.createComment({ ...this.target, issue_number: number4, body });
-    await this.api.issues.update({ ...this.target, issue_number: number4, state: "closed", state_reason: "completed" });
+  async closeIssue(number5, body) {
+    await this.api.issues.createComment({ ...this.target, issue_number: number5, body });
+    await this.api.issues.update({ ...this.target, issue_number: number5, state: "closed", state_reason: "completed" });
   }
-  async comment(number4, body) {
-    await this.api.issues.createComment({ ...this.target, issue_number: number4, body });
+  async comment(number5, body) {
+    await this.api.issues.createComment({ ...this.target, issue_number: number5, body });
   }
-  async update(number4, head) {
+  async update(number5, head) {
     try {
-      await this.api.pulls.updateBranch({ ...this.target, pull_number: number4, expected_head_sha: head });
+      await this.api.pulls.updateBranch({ ...this.target, pull_number: number5, expected_head_sha: head });
     } catch (error62) {
       if (error62 instanceof Error && "status" in error62 && error62.status === 422 && /conflict/i.test(error62.message)) throw new Error("MERGE_CONFLICT", { cause: error62 });
       throw error62;
     }
     for (let i = 0; i < 15; i++) {
-      const { data } = await this.api.pulls.get({ ...this.target, pull_number: number4 });
+      const { data } = await this.api.pulls.get({ ...this.target, pull_number: number5 });
       if (data.head.sha !== head) return data.head.sha;
       await new Promise((resolve5) => setTimeout(resolve5, 1e3));
     }
     throw new Error("Branch update pending; next run will recover");
   }
-  async merge(number4, head, method) {
-    const { data } = await this.api.pulls.merge({ ...this.target, pull_number: number4, sha: head, merge_method: method });
+  async merge(number5, head, method) {
+    const { data } = await this.api.pulls.merge({ ...this.target, pull_number: number5, sha: head, merge_method: method });
     if (!data.merged || !data.sha) throw new Error("GitHub did not confirm merge");
     return data.sha;
   }
@@ -73192,16 +73309,16 @@ var GitHubMergePort = class {
     if (!file2 || Array.isArray(file2.data) || file2.data.type !== "file" || !("content" in file2.data)) return false;
     return dispatchTrigger(Buffer.from(file2.data.content, "base64").toString("utf8"));
   }
-  async ready(number4, head) {
-    const { data: pr } = await this.api.pulls.get({ ...this.target, pull_number: number4 });
+  async ready(number5, head) {
+    const { data: pr } = await this.api.pulls.get({ ...this.target, pull_number: number5 });
     if (pr.head.sha !== head || pr.state !== "open") throw new Error("Pull request changed; next run will recheck");
     if (!pr.draft) return;
     await this.api.graphql("mutation($id:ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { isDraft } } }", { id: pr.node_id });
   }
-  async rerunFailed(number4, head, checks) {
+  async rerunFailed(number5, head, checks) {
     const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, event: "pull_request", per_page: 100 });
     let count2 = 0;
-    for (const run of runs.filter((r) => r.head_sha === head && r.run_attempt === 1 && r.status === "completed" && ["failure", "timed_out", "cancelled", "startup_failure"].includes(r.conclusion ?? "") && r.pull_requests?.some((p) => p.number === number4))) {
+    for (const run of runs.filter((r) => r.head_sha === head && r.run_attempt === 1 && r.status === "completed" && ["failure", "timed_out", "cancelled", "startup_failure"].includes(r.conclusion ?? "") && r.pull_requests?.some((p) => p.number === number5))) {
       const jobs = await this.api.paginate(this.api.actions.listJobsForWorkflowRun, { ...this.target, run_id: run.id, filter: "latest", per_page: 100 });
       if (!jobs.some((j) => checks.includes(j.name) && j.conclusion !== "success")) continue;
       await this.api.actions.reRunWorkflowFailedJobs({ ...this.target, run_id: run.id });
@@ -73209,18 +73326,18 @@ var GitHubMergePort = class {
     }
     return count2;
   }
-  async riskLabel(number4, label2) {
-    const { data: labels2 } = await this.api.issues.listLabelsOnIssue({ ...this.target, issue_number: number4, per_page: 100 });
+  async riskLabel(number5, label2) {
+    const { data: labels2 } = await this.api.issues.listLabelsOnIssue({ ...this.target, issue_number: number5, per_page: 100 });
     for (const stale of labels2.map((l) => l.name).filter((name) => name.startsWith("sf:risk-") && name !== label2)) {
-      await this.api.issues.removeLabel({ ...this.target, issue_number: number4, name: stale }).catch((error62) => {
+      await this.api.issues.removeLabel({ ...this.target, issue_number: number5, name: stale }).catch((error62) => {
         if (!(error62 && typeof error62 === "object" && "status" in error62 && error62.status === 404)) throw error62;
       });
     }
-    if (!labels2.some((l) => l.name === label2)) await this.api.issues.addLabels({ ...this.target, issue_number: number4, labels: [label2] });
+    if (!labels2.some((l) => l.name === label2)) await this.api.issues.addLabels({ ...this.target, issue_number: number5, labels: [label2] });
   }
-  async predecessor(number4) {
+  async predecessor(number5) {
     try {
-      const { data } = await this.api.issues.get({ ...this.target, issue_number: number4 });
+      const { data } = await this.api.issues.get({ ...this.target, issue_number: number5 });
       const pr = !!data.pull_request;
       return { kind: pr ? "pr" : "issue", state: data.state === "closed" ? "closed" : "open", merged: pr && !!data.pull_request?.merged_at, body: data.body ?? "" };
     } catch (error62) {
@@ -73240,12 +73357,12 @@ var GitHubMergePort = class {
     if (status !== "ahead") return null;
     return commits.map((c) => c.author?.login ?? c.committer?.login ?? "");
   }
-  async needsHuman(number4, on) {
+  async needsHuman(number5, on) {
     if (on) {
-      await this.api.issues.addLabels({ ...this.target, issue_number: number4, labels: [needsHumanLabel] });
+      await this.api.issues.addLabels({ ...this.target, issue_number: number5, labels: [needsHumanLabel] });
       return;
     }
-    await this.api.issues.removeLabel({ ...this.target, issue_number: number4, name: needsHumanLabel }).catch((error62) => {
+    await this.api.issues.removeLabel({ ...this.target, issue_number: number5, name: needsHumanLabel }).catch((error62) => {
       if (!(error62 && typeof error62 === "object" && "status" in error62 && error62.status === 404)) throw error62;
     });
   }
@@ -73819,12 +73936,12 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
   heads = /* @__PURE__ */ new Map();
   risks = /* @__PURE__ */ new Map();
   /** Reads a pull request without the Factory's own check run: it shows the merge pass and must never gate it (issue #208). */
-  async read(number4) {
-    const f = await this.api.facts(number4);
+  async read(number5) {
+    const f = await this.api.facts(number5);
     const own2 = f.checks.some((c) => c.name === checkRunName) || this.config.merge.checkRun !== false && !!this.options.checkRuns?.has?.(f.head);
     f.checks = f.checks.filter((c) => c.name !== checkRunName);
     if (own2 && f.mergeState === "UNSTABLE" && f.checks.every((c) => passingStates.has(c.state))) f.mergeState = "CLEAN";
-    this.heads.set(number4, f.head);
+    this.heads.set(number5, f.head);
     return f;
   }
   owned(f, snapshot2) {
@@ -73900,16 +74017,16 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
     if (!this.config.factory.enabled || !this.config.merge.enabled || this.config.execution.dryRun || this.config.autonomy.profile === "advisory") return report;
     if (permission(this.config, "merge_pr") === "deny") return report;
     await this.stacks(snapshot2, report);
-    for (const number4 of await this.api.candidates()) {
-      setLlmSubject({ repository: this.api.repository, prNumber: number4, issueNumber: snapshot2.prs.find((p) => p.number === number4)?.closingIssues[0] ?? null });
+    for (const number5 of await this.api.candidates()) {
+      setLlmSubject({ repository: this.api.repository, prNumber: number5, issueNumber: snapshot2.prs.find((p) => p.number === number5)?.closingIssues[0] ?? null });
       if (report.reviewed >= this.config.merge.maxReviewsPerRun || report.updated + report.merged >= this.config.merge.maxActionsPerRun) break;
       let f;
       let phase = "GitHub-Zustand lesen";
       try {
-        f = await this.read(number4);
+        f = await this.read(number5);
         if (!this.eligible(f, snapshot2)) continue;
         if (f.state === "closed") {
-          this.note(number4, f.mergeSha ? "merged" : "stopped", f.mergeSha ? null : "PR wurde ohne Merge geschlossen.");
+          this.note(number5, f.mergeSha ? "merged" : "stopped", f.mergeSha ? null : "PR wurde ohne Merge geschlossen.");
           phase = "\xDCbergabe-Label entfernen";
           await this.needsHuman(f, false, this.owned(f, snapshot2));
           if (f.mergeSha && stackBranchOrigin(f.baseBranch) !== null) {
@@ -73917,7 +74034,7 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
             await this.closeStackPart(f, snapshot2);
           }
           if (f.mergeSha && f.mergeActorType === "Bot" && this.events(f).some((e) => e.data.type === "merge_intent" && e.data.head === f.head)) {
-            await this.event(f, `merge-completed:${f.head}`, { type: "merge_completed", prNumber: number4, head: f.head, mergeSha: f.mergeSha });
+            await this.event(f, `merge-completed:${f.head}`, { type: "merge_completed", prNumber: number5, head: f.head, mergeSha: f.mergeSha });
             await this.postMerge(f, f.mergeSha);
           }
           continue;
@@ -73926,16 +74043,16 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         const stackOrigin = stackBranchOrigin(f.baseBranch), member = owner ? stackOf(owner) : null;
         if (member ? stackOrigin !== member.origin : stackOrigin !== null) {
           const why = member ? `Die Aufgabe #${owner.number} ist Teil des Stacks von #${member.origin}: sie geht nur \xFCber den Stack-Branch \`${stackBranch(member.origin)}\` und den gemeinsamen Stack-PR nach ${snapshot2.defaultBranch || "main"}, nie einzeln. Die Factory mergt diesen PR nicht.` : `Der PR zielt auf den Stack-Branch \`${f.baseBranch}\`, geh\xF6rt aber zu keinem Teil dieses Stacks. Die Factory mergt ihn nicht.`;
-          this.note(number4, "stopped", why);
+          this.note(number5, "stopped", why);
           await this.explain(f, why);
           continue;
         }
         phase = "Vorg\xE4nger pr\xFCfen";
         const predecessor = await this.predecessors(f);
         if (predecessor) {
-          this.note(number4, predecessor.step, predecessor.detail);
+          this.note(number5, predecessor.step, predecessor.detail);
           if (predecessor.step === "handover") {
-            await this.event(f, `merge-handover:${hash2({ protocol: "sf-merge-depends-v1", head: f.head, reason: predecessor.detail })}`, { type: "merge_handover", prNumber: number4, head: f.head, base: f.base, reviewKey: hash2(predecessor.detail), decision: "defer" });
+            await this.event(f, `merge-handover:${hash2({ protocol: "sf-merge-depends-v1", head: f.head, reason: predecessor.detail })}`, { type: "merge_handover", prNumber: number5, head: f.head, base: f.base, reviewKey: hash2(predecessor.detail), decision: "defer" });
             await this.needsHuman(f, true);
           } else await this.needsHuman(f, false);
           await this.explain(f, predecessor.detail);
@@ -73944,7 +74061,7 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         phase = "GitHub-Zustand lesen";
         let revalidated = null;
         if (owner && (owner.state === "closed" || owner.labels.includes("harness:blocked"))) {
-          this.note(number4, "stopped", "Die zugeh\xF6rige Aufgabe wurde geschlossen oder blockiert.");
+          this.note(number5, "stopped", "Die zugeh\xF6rige Aufgabe wurde geschlossen oder blockiert.");
           await this.explain(f, "Die zugeh\xF6rige Aufgabe wurde geschlossen oder blockiert.");
           continue;
         }
@@ -73952,7 +74069,7 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         if (ownership && !adopted) {
           const repaired = ownership.status === "blocked" && !!ownership.publishedHead && f.head !== ownership.publishedHead;
           if (ownership.status !== "success" && !repaired) {
-            this.note(number4, "stopped", `Lauf mit Status ${ownership.status} ver\xF6ffentlicht, nicht als erfolgreich validiert.`);
+            this.note(number5, "stopped", `Lauf mit Status ${ownership.status} ver\xF6ffentlicht, nicht als erfolgreich validiert.`);
             await this.explain(f, `Der Lauf wurde mit Status ${ownership.status} ver\xF6ffentlicht, nicht als erfolgreich validiert; die Factory mergt ihn nicht. Ein neuer Commit auf dem Branch (von jemandem mit Schreibrecht) wird erneut validiert und gepr\xFCft.`);
             continue;
           }
@@ -73961,22 +74078,22 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
             phase = "Nachtr\xE4gliche Commits pr\xFCfen";
             const refusal = await this.laterCommits(f, ownership.publishedHead);
             if (refusal) {
-              this.note(number4, "stopped", refusal);
+              this.note(number5, "stopped", refusal);
               await this.explain(f, refusal);
               continue;
             }
           }
           if (f.draft && f.state === "open" && this.api.ready && !f.labels.some((l) => ["sf:blocked", "harness:blocked"].includes(l))) {
             phase = "Entwurf freigeben";
-            await this.api.ready(number4, f.head);
-            this.note(number4, "checks", "Entwurf zur Pr\xFCfung freigegeben.");
+            await this.api.ready(number5, f.head);
+            this.note(number5, "checks", "Entwurf zur Pr\xFCfung freigegeben.");
             await this.explain(f, "Der validierte Entwurf wurde zur Pr\xFCfung freigegeben; Review und Merge folgen im n\xE4chsten Durchlauf.");
             continue;
           }
         }
         if (f.state === "open" && !f.draft && f.sameRepository && !blockedLabel(f) && f.mergeState === "DIRTY") {
           phase = "Merge-Konflikt behandeln";
-          this.note(number4, "conflict");
+          this.note(number5, "conflict");
           await this.conflict(f, snapshot2, ownership, adopted);
           continue;
         }
@@ -73985,8 +74102,8 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
           const failed = f.checks.filter((c) => required2.includes(c.name) && failedCheck(c.state));
           if (failed.length) {
             phase = "Fehlgeschlagene Pflichtpr\xFCfung wiederholen";
-            if (this.api.rerunFailed && await this.api.rerunFailed(number4, f.head, required2)) {
-              this.note(number4, "checks", `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} wird einmal wiederholt.`);
+            if (this.api.rerunFailed && await this.api.rerunFailed(number5, f.head, required2)) {
+              this.note(number5, "checks", `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} wird einmal wiederholt.`);
               await this.explain(f, "Eine Pflichtpr\xFCfung ist fehlgeschlagen und wird einmal wiederholt, falls die Ursache die Ausf\xFChrungsumgebung war (z. B. Netzwerk bei der Installation).");
               continue;
             }
@@ -74008,7 +74125,7 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
             continue;
           }
           if (failed.length) {
-            this.note(number4, "checks-failed", `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} ist fehlgeschlagen.`);
+            this.note(number5, "checks-failed", `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} ist fehlgeschlagen.`);
             await this.explain(f, `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} ist fehlgeschlagen; kein Review und kein Merge f\xFCr diesen Stand.`);
             continue;
           }
@@ -74034,21 +74151,21 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
               phase = "\xDCbergabe wegen wartender Pr\xFCfungen";
               const why = `Die Pr\xFCfung ${pending.join(", ")} l\xE4uft seit mehr als ${Math.round(pendingChecksLimitMs / 36e5)} Stunden oder fehlt weiterhin.`;
               if (owner && !adopted) {
-                await this.event(f, `merge-handover:${waitKey}`, { type: "merge_handover", prNumber: number4, head: f.head, base: f.base, reviewKey: hash2({ waitKey }), decision: "defer" });
+                await this.event(f, `merge-handover:${waitKey}`, { type: "merge_handover", prNumber: number5, head: f.head, base: f.base, reviewKey: hash2({ waitKey }), decision: "defer" });
                 await this.needsHuman(f, true);
-                this.note(number4, "handover", why);
-              } else this.note(number4, "checks", why);
+                this.note(number5, "handover", why);
+              } else this.note(number5, "checks", why);
               await this.explain(f, `${why} Die Factory wartet nicht l\xE4nger; bitte die Pr\xFCfung pr\xFCfen oder neu starten.`);
               continue;
             }
             if (!since) await this.event(f, waitKey, { type: "merge_status", head: f.head, base: f.base, reason: `Wartet auf Pr\xFCfung ${pending.join(", ")}.` });
-            this.note(number4, "checks", `Pr\xFCfung ${pending.join(", ")} fehlt oder l\xE4uft noch.`);
+            this.note(number5, "checks", `Pr\xFCfung ${pending.join(", ")} fehlt oder l\xE4uft noch.`);
             await this.explain(f, `Pr\xFCfung ${pending.join(", ")} fehlt oder l\xE4uft noch; Review und Merge folgen danach.`);
             continue;
           }
         }
         if (f.state !== "open" || f.draft || !f.sameRepository || f.labels.some((l) => ["sf:blocked", "harness:blocked"].includes(l))) {
-          this.note(number4, "stopped", "PR ist nicht offen/freigegeben oder wurde ausdr\xFCcklich blockiert.");
+          this.note(number5, "stopped", "PR ist nicht offen/freigegeben oder wurde ausdr\xFCcklich blockiert.");
           await this.explain(f, "PR ist nicht offen/freigegeben, stammt aus einem Fork/falschen Zielbranch oder wurde ausdr\xFCcklich blockiert.");
           continue;
         }
@@ -74086,7 +74203,7 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
           const earlier = rejected.data;
           const wasBlocked = earlier.review.decision === "request_changes" || earlier.review.findings.some((x) => x.severity === "blocking");
           const wasHandedOver = !!owner && !adopted && (wasBlocked && !this.config.execution.rework || earlier.review.decision === "defer");
-          this.note(number4, wasHandedOver ? "handover" : "review-rejected", `KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}). Ein neues Review folgt erst nach einem neuen Commit, einer ge\xE4nderten Aufgabe oder Konfiguration.`);
+          this.note(number5, wasHandedOver ? "handover" : "review-rejected", `KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}). Ein neues Review folgt erst nach einem neuen Commit, einer ge\xE4nderten Aufgabe oder Konfiguration.`);
           await this.event(
             f,
             `merge-status:${hash2({ head: f.head, verdictKey })}`,
@@ -74104,7 +74221,7 @@ Gepr\xFCfter Head: \`${f.head}\`.`
         }
         if (this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length && !["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(f.reviewDecision ?? "")) {
           phase = "Branch-Aktualisierung";
-          this.note(number4, "branch-update", `Branch lag ${f.behindBy ?? "einige"} Commit(s) hinter der Basis.`);
+          this.note(number5, "branch-update", `Branch lag ${f.behindBy ?? "einige"} Commit(s) hinter der Basis.`);
           if (await this.updateBranch(f, snapshot2, ownership, adopted, `Der Branch enthielt ${f.behindBy ?? "einige"} neuere Commit(s) der Basis nicht und wurde von der Factory aktualisiert. Pflichtpr\xFCfungen, Validierung und KI-Review folgen f\xFCr den neuen Stand.`)) report.updated++;
           continue;
         }
@@ -74133,7 +74250,7 @@ Gepr\xFCfter Head: \`${f.head}\`.`
         let reviewNote = "", riskNote = "";
         const configuredAssessor = this.options.assessor;
         const assessor = configuredAssessor && { assess: async (i) => {
-          const assessed = await configuredAssessor.assess({ ...i, pullRequest: number4 });
+          const assessed = await configuredAssessor.assess({ ...i, pullRequest: number5 });
           riskNote = routeNoteDe(routeOutcome(assessed));
           return assessed;
         } };
@@ -74143,7 +74260,7 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           phase = "Vollst\xE4ndigen \xC4nderungskontext laden";
           const parts = await plan();
           phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : "KI-Review";
-          this.note(number4, "review", parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
+          this.note(number5, "review", parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
           const reviews = [];
           for (const part of parts) {
             const reviewed = await this.reviewer.review(part);
@@ -74179,15 +74296,15 @@ ${reviewNote ? `${reviewNote}
         if (located && this.api.review) {
           phase = "GitHub-Review ver\xF6ffentlichen";
           const { body, comments, fallbackBody } = pullRequestReview(located, (await load2()).changes, f.head, reviewNote);
-          await this.api.review(number4, f.head, body, comments, fallbackBody).catch((error62) => console.warn(JSON.stringify({
+          await this.api.review(number5, f.head, body, comments, fallbackBody).catch((error62) => console.warn(JSON.stringify({
             event: "merge-review-publish-failed",
             repository: this.api.repository,
-            pullRequest: number4,
+            pullRequest: number5,
             status: error62 && typeof error62 === "object" && "status" in error62 ? error62.status : null,
             message: error62 instanceof Error ? error62.message.slice(0, 300) : "unknown"
           })));
         }
-        this.note(number4, "review", null, riskRecord && riskRecord.source !== "error" ? riskRecord.class : null);
+        this.note(number5, "review", null, riskRecord && riskRecord.source !== "error" ? riskRecord.class : null);
         if (riskKey && riskRecord) {
           if (riskRecord.source === "error") await this.explain(f, describeRisk(riskRecord, risk));
           else await this.event(
@@ -74203,11 +74320,11 @@ ${riskNote ? `${riskNote}
           const label2 = `sf:risk-${riskRecord.class}`;
           if (this.api.riskLabel && (!f.labels.includes(label2) || f.labels.some((l) => l.startsWith("sf:risk-") && l !== label2))) {
             phase = "Risiko-Label setzen";
-            await this.api.riskLabel(number4, label2);
+            await this.api.riskLabel(number5, label2);
           }
         }
         if (f.checks.some((c) => c.state === "action_required")) {
-          this.note(number4, "gate", "GitHub verlangt eine Workflow-Freigabe am PR.");
+          this.note(number5, "gate", "GitHub verlangt eine Workflow-Freigabe am PR.");
           await this.explain(f, mergeGate(f, this.config));
           continue;
         }
@@ -74217,7 +74334,7 @@ ${riskNote ? `${riskNote}
         const overridable = deferred && !(riskGate && risk.aboveThreshold === "block");
         const approvalFor = () => hash2({
           repository: this.api.repository,
-          number: number4,
+          number: number5,
           head: f.head,
           base: f.base,
           reviewKey,
@@ -74247,7 +74364,7 @@ ${riskNote ? `${riskNote}
         const handOver = !!owner && !adopted && (blocked2 && !this.config.execution.rework || review.decision === "defer" && !overruledBy);
         if (handOver) await this.event(f, `merge-handover:${reviewKey}`, {
           type: "merge_handover",
-          prNumber: number4,
+          prNumber: number5,
           head: f.head,
           base: f.base,
           reviewKey,
@@ -74267,22 +74384,22 @@ ${riskNote ? `${riskNote}
             await this.explain(f, `Die Freigabe wurde ignoriert: nicht \xFCberstimmbar. Das KI-Review hat ${blocked2 ? "\xC4nderungen verlangt oder einen blockierenden Befund gemeldet" : "zur\xFCckgestellt, die Factory mergt diesen PR aber nicht selbst"}; daf\xFCr gibt es keine Freigabe.`);
           }
           const button = overridable && riskRecord?.class !== "critical" ? { id: approvalFor(), overrule: true } : void 0;
-          this.note(number4, handOver ? "handover" : "review-rejected", detail, null, button);
+          this.note(number5, handOver ? "handover" : "review-rejected", detail, null, button);
           continue;
         }
         if (overruledBy) {
           await this.event(f, `merge-defer-overridden:${approvalFor()}`, {
             type: "merge_defer_overridden",
-            prNumber: number4,
+            prNumber: number5,
             head: f.head,
             base: f.base,
             approvalId: approvalFor(),
             approver: overruledBy
           }, `**Zur\xFCckstellung \xFCberstimmt von @${overruledBy}.** Das KI-Review hatte zur\xFCckgestellt (defer), ohne blockierenden Befund; die Freigabe gilt nur f\xFCr diesen Head, diese Basis und dieses Review.`);
         }
-        const live2 = await this.read(number4);
+        const live2 = await this.read(number5);
         if (hash2(factsKey(live2)) !== hash2(factsKey(f)) || !this.eligible(live2, snapshot2) || live2.state !== "open" || live2.draft || !live2.sameRepository || live2.labels.some((l) => ["sf:blocked", "harness:blocked"].includes(l))) {
-          this.note(number4, "review", "Stand hat sich w\xE4hrend der KI-Pr\xFCfung ge\xE4ndert; erneute Pr\xFCfung folgt.");
+          this.note(number5, "review", "Stand hat sich w\xE4hrend der KI-Pr\xFCfung ge\xE4ndert; erneute Pr\xFCfung folgt.");
           await this.explain(live2, "PR, Head, Basis oder Freigabe hat sich w\xE4hrend der KI-Pr\xFCfung ge\xE4ndert; erneute Pr\xFCfung erforderlich.");
           continue;
         }
@@ -74290,7 +74407,7 @@ ${riskNote ? `${riskNote}
         if (owner) {
           liveOwner = this.tasks ? await this.tasks.getIssue(owner.number) : owner;
           if (liveOwner.state !== "open" || liveOwner.labels.includes("harness:blocked") || !liveOwner.labels.includes("harness:managed") || taskVersion(liveOwner) !== taskVersion(owner) || untrustedEdit(liveOwner)) {
-            this.note(number4, "stopped", "Die zugeh\xF6rige Aufgabe wurde w\xE4hrend des Reviews ver\xE4ndert.");
+            this.note(number5, "stopped", "Die zugeh\xF6rige Aufgabe wurde w\xE4hrend des Reviews ver\xE4ndert.");
             await this.explain(live2, "Die zugeh\xF6rige Aufgabe wurde w\xE4hrend des Reviews geschlossen, blockiert, abgemeldet oder fachlich ver\xE4ndert.");
             continue;
           }
@@ -74298,14 +74415,14 @@ ${riskNote ? `${riskNote}
         if (riskGate && risk.aboveThreshold === "block") {
           await this.event(live2, `merge-risk-handover:${hash2({ head: f.head, base: f.base, riskKey })}`, {
             type: "merge_risk_handover",
-            prNumber: number4,
+            prNumber: number5,
             head: f.head,
             base: f.base,
             riskKey,
             riskClass: riskRecord.class,
             autoMergeUpTo: risk.autoMergeUpTo
           });
-          this.note(number4, "handover", `Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo}; bitte selbst mergen.`);
+          this.note(number5, "handover", `Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo}; bitte selbst mergen.`);
           await this.explain(live2, `Risiko ${riskRecord.class} liegt \xFCber der Schwelle ${risk.autoMergeUpTo}; die Factory mergt diesen PR nicht. Bitte selbst pr\xFCfen und mergen.`);
           continue;
         }
@@ -74314,7 +74431,7 @@ ${riskNote ? `${riskNote}
           const approved = !!await approverIn(live2.comments);
           if (!approved) {
             this.note(
-              number4,
+              number5,
               "approval-required",
               `${riskGate ? `Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe n\xF6tig.` : "Menschliche Freigabe n\xF6tig."} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`,
               null,
@@ -74322,7 +74439,7 @@ ${riskNote ? `${riskNote}
             );
             if (riskGate) await this.event(live2, `merge-approval-required:${approvalId}`, {
               type: "merge_approval_required",
-              prNumber: number4,
+              prNumber: number5,
               head: f.head,
               base: f.base,
               approvalId,
@@ -74333,7 +74450,7 @@ ${riskNote ? `${riskNote}
             await this.needsHuman(live2, true, liveOwner);
             if (liveOwner && riskGate) await this.approvalOnTask(liveOwner, snapshot2, {
               type: "merge_approval_required",
-              prNumber: number4,
+              prNumber: number5,
               head: f.head,
               base: f.base,
               approvalId,
@@ -74348,33 +74465,33 @@ ${riskNote ? `${riskNote}
         await this.needsHuman(live2, false, liveOwner);
         if (review.decision === "update_branch") {
           if (!this.config.merge.updateBranch || !behind(live2, this.config) || live2.unresolvedThreads.length || ["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(live2.reviewDecision ?? "")) {
-            this.note(number4, "gate", "Branch-Aktualisierung ist nicht erlaubt oder durch offene Reviews blockiert.");
+            this.note(number5, "gate", "Branch-Aktualisierung ist nicht erlaubt oder durch offene Reviews blockiert.");
             await this.explain(live2, "Branch-Aktualisierung ist nicht erlaubt oder durch offene Reviews blockiert.");
             continue;
           }
           phase = "Branch-Aktualisierung";
-          this.note(number4, "branch-update", "KI hat eine Branch-Aktualisierung veranlasst.");
+          this.note(number5, "branch-update", "KI hat eine Branch-Aktualisierung veranlasst.");
           if (await this.updateBranch(live2, snapshot2, ownership, adopted, "KI hat eine Branch-Aktualisierung veranlasst. Neue Tests und eine neue KI-Entscheidung sind vor dem Merge erforderlich.")) report.updated++;
           continue;
         }
         const gate = mergeGate(live2, this.config);
         if (gate) {
-          this.note(number4, "gate", gate);
+          this.note(number5, "gate", gate);
           await this.explain(live2, gate);
           continue;
         }
-        await this.event(live2, `merge-intent:${reviewKey}`, { type: "merge_intent", prNumber: number4, head: f.head, base: f.base, reviewKey });
+        await this.event(live2, `merge-intent:${reviewKey}`, { type: "merge_intent", prNumber: number5, head: f.head, base: f.base, reviewKey });
         phase = "GitHub-Merge";
-        this.note(number4, "merging");
-        const sha5 = await this.api.merge(number4, f.head, this.config.merge.method);
+        this.note(number5, "merging");
+        const sha5 = await this.api.merge(number5, f.head, this.config.merge.method);
         report.merged++;
-        this.note(number4, "merged");
+        this.note(number5, "merged");
         f.state = "closed";
         f.mergeSha = sha5;
         await this.event(
           live2,
           `merge-completed:${f.head}`,
-          { type: "merge_completed", prNumber: number4, head: f.head, mergeSha: sha5 },
+          { type: "merge_completed", prNumber: number5, head: f.head, mergeSha: sha5 },
           `**Gemergt.** Die KI hat den gepr\xFCften Commit freigegeben; GitHub hat den Merge best\xE4tigt: \`${sha5}\`.`
         );
         if (stackOrigin !== null) {
@@ -74386,8 +74503,8 @@ ${riskNote ? `${riskNote}
         await this.postMerge(live2, sha5);
       } catch (error62) {
         const status = error62 instanceof Error && "status" in error62 ? String(error62.status) : "unavailable";
-        report.errors.push(`PR #${number4}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
-        this.note(number4, "error", `${phase} konnte nicht best\xE4tigt werden (${status}).`);
+        report.errors.push(`PR #${number5}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
+        this.note(number5, "error", `${phase} konnte nicht best\xE4tigt werden (${status}).`);
         const reasons = {
           "Change set exceeds review file limit": "Die \xC4nderung \xFCberschreitet das konfigurierte Dateilimit f\xFCr einen vollst\xE4ndigen KI-Review.",
           [contextLimitError]: "Der vollst\xE4ndige Review-Kontext \xFCberschreitet das konfigurierte Gr\xF6\xDFenlimit, auch bei Pr\xFCfung in Teilen (merge.review.maxParts); eine gek\xFCrzte Pr\xFCfung gen\xFCgt nicht. Bitte den PR in kleinere PRs aufteilen.",
@@ -74405,7 +74522,7 @@ ${riskNote ? `${riskNote}
         const detail = `${reasons[message] ?? ""}${path4 ? ` Betroffene Datei: \`${path4}\`.` : ""}`;
         if (f && permanentContextErrors.has(message)) {
           const why = `${phase} ist f\xFCr diesen Stand nicht m\xF6glich. ${detail}`.trim();
-          this.note(number4, "stopped", `${why} Ein neuer Commit startet die Pr\xFCfung neu.`);
+          this.note(number5, "stopped", `${why} Ein neuer Commit startet die Pr\xFCfung neu.`);
           await this.explain(f, `${why} Die Factory pr\xFCft diesen Head nicht erneut und gibt keinen ungepr\xFCften Stand frei. Ein neuer Commit auf dem Branch (etwa ohne die Datei, oder nachdem die Basis sie enth\xE4lt) startet die Pr\xFCfung neu; sonst entscheidet ein Mensch \xFCber den PR.`).catch(() => {
           });
           await this.needsHuman(f, true).catch(() => {

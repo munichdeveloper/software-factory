@@ -37,9 +37,15 @@ export interface Issue { number: number; title: string; body: string; state: 'op
   contentEdits?: ContentEdit[] }
 export interface Comment { id: number; body: string; author: string; createdAt: string }
 export interface PullRequest { number: number; state: 'open' | 'closed'; merged: boolean; mergedAt?: string; closingIssues: number[]; referencedIssues: number[];
+  /** The task a trusted `sf:meta` block in the body names (`task: <n>`); mentions in prose never link. */
+  metaTask?: number;
+  /** Problems of the body's `sf:meta` block (malformed, unknown key), for the status comment of the task it names. */
+  metaProblems?: string[];
   title?: string; headRefName?: string; headSha?: string; mergedBy?: { login: string; type: string } }
 export interface WorkflowRun { id: number; title: string; status: string; conclusion: string | null; createdAt: string; url: string }
 export interface Snapshot { issues: Issue[]; comments: Map<number, Comment[]>; prs: PullRequest[]; runs: WorkflowRun[]; defaultBranch: string; dependencyStates: Map<number, boolean>;
+  /** GitHub's native "blocked by" relations: task number to the issue numbers blocking it. */
+  nativeDependencies?: Map<number, number[]>;
   runtimeExecutions?: import('./runtime/contract.js').RuntimeObservation[];
   /** harness:ready is a person's grant in this repository; the Manager must never apply it itself. */
   readyIsGrant?: boolean;

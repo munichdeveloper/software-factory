@@ -93,7 +93,7 @@ async function blockedThenRevised(f: ReturnType<typeof fixture>) {
   await f.finishBlocked(); f.advance(10);
   await f.manager(); expect(labels(f)).toEqual(['harness:blocked']);
   f.advance(600);
-  f.github.state.prs.push({ number: 14, state: 'open', merged: false, closingIssues: [], referencedIssues: [1] });
+  f.github.state.prs.push({ number: 14, state: 'open', merged: false, closingIssues: [], referencedIssues: [1], headRefName: 'sf/issue-1/earlier' });
   f.github.state.issues[0]!.body += '\n## Resume\nPrepare a deployable test version.\n';
   f.github.labelBlock(1, false);
   await f.manager(); expect(labels(f)).toEqual(['harness:awaiting-pr']);
