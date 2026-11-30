@@ -46,10 +46,18 @@ workers:
       - agent: claude
         model: claude-sonnet-5-5
         reasoningEffort: medium
+      - agent: claude
+        model: claude-sonnet-5-5
+        reasoningEffort: medium
+        credential: subscription
     retryAgents:
       - agent: claude
         model: claude-opus-5-5
         reasoningEffort: high
+      - agent: claude
+        model: claude-opus-5-5
+        reasoningEffort: high
+        credential: subscription
     validationWorkflow: null
   review: false
 reporting:
