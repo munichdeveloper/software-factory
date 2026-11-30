@@ -17,7 +17,7 @@ Generated JSON schemas share the executable Zod source.
 | `manager.trustedActors` | `[github-actions[bot]]` | Nonempty exact author-login allowlist for machine events |
 | `autonomy.profile` | `supervised` | `advisory`, `supervised`, `autonomous` |
 | `autonomy.overrides` | `{}` | Per-action `allow`, `deny`, `approval`; unknown actions fail |
-| `autonomy.startGrant` | `ready-label` | Repositories the SF Manager registered: `ready-label` starts a run only on `harness:ready` applied by a person with write access; `managed-label` takes `harness:managed` applied by a person with write access as the grant, and follow-ups the Factory creates inherit their origin's grant (at most three levels); `none` needs no grant, every managed runnable task starts within the policy and execution limits. Labels can only be set by people with write access either way. Switching back to `ready-label` does not turn a `harness:ready` the Factory applied meanwhile into a grant |
+| `autonomy.startGrant` | `ready-label` | Repositories the SF Manager registered: `ready-label` starts a run only on `harness:ready` applied by a person with write access; `managed-label` takes `harness:managed` applied by a person with write access as the grant, and follow-ups the Factory creates inherit their origin's grant (at most three levels); `none` needs no grant, every managed runnable task starts within the policy and execution limits. Labels can only be set by people with write access either way. Switching back to `ready-label` does not turn a `harness:ready` the Factory applied meanwhile into a grant. Under `ready-label` a task that only waits for open `Depends on:` issues keeps its `harness:ready` and starts on that grant once they are closed; without the label the Factory proposes no start |
 | `autonomy.splitTasks` | (on) | Size split (SF #315): a task that the Jev planner judges `too-large`, or whose run ended `blocked` with a summary starting `Split:`, is cut by the Factory into 2–4 smaller tasks that replace it; see [Size split](#size-split). `false` switches it off. It also needs `create_followup` to be permitted, so repositories that deny follow-ups never split. No default is written, so the configuration hash of running tasks stays the same |
 | `execution.dryRun` | `false` | Evaluate without writes/dispatch; manual dry-run also enables this |
 | `execution.maxParallelWorkers` | `1` | Active/uncertain executions, including old task versions, 1–20 |
@@ -384,6 +384,15 @@ needed). Without the broker's Jev key, when Jev is unreachable, gives no usable 
 asked when something changed, not on every reconciliation. Each decision is logged (`factory-router`, purpose
 `planner`) and reported to the router's Slack channel like other routing decisions.
 
+
+## GitHub folder changes by coding runs
+
+There is no configuration key. A coding run may change files under `.github/` except the Factory files the SF Manager
+owns; the broker holds them back until a person approves their exact content, then pushes them and merges the
+pull request as `critical` (see [merging.md](merging.md), "Held-back GitHub folder changes"). Tasks that name such files
+are no longer blocked before the start; tasks naming agent instruction files, `CODEOWNERS`, `.gitmodules` or
+`.github/software-factory*.{yml,json}` still are. The GitHub App needs the repository permission
+**Workflows: Read and write** for the push after the approval.
 
 ## Regenerating generated files (`regenerate`)
 

@@ -1,3 +1,4 @@
+import { heldBackTrailer, type HeldBackData } from './held-back.js';
 import { Octokit } from '@octokit/rest';
 import { parse } from 'yaml';
 import { needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, type ReviewComment, type ReviewInput } from './contract.js';
@@ -26,7 +27,9 @@ export class GitHubMergePort implements MergePort {
   constructor(readonly repository: string, token: string | Octokit, private scope: string, private adoptLabel = 'sf:automerge', fetcher: typeof fetch = fetch,
     private settledAfterMs?: number, private now: () => number = Date.now,
     /** Logins whose inline comments with the finding marker are the Factory's own (manager.trustedActors); those threads are no review discussion. */
-    private ownAuthors: string[] = []) {
+    private ownAuthors: string[] = [],
+    /** A client whose token may also write workflow files; only pushHeldBack uses it (software-factory#320). */
+    private workflowsApi?: Octokit) {
     const [owner, repo] = repository.split('/') as [string, string]; this.target = { owner, repo };
     this.api = typeof token === 'string' ? new Octokit({ auth: token, request: { timeout: 30000, fetch: fetcher }, log: { debug() {}, info() {}, warn() {}, error() {} } }) : token;
   }
@@ -272,6 +275,33 @@ export class GitHubMergePort implements MergePort {
     // 'ahead': head is from plus commits; anything else (diverged, rewritten history) is no continuation of the published commit.
     if (status !== 'ahead') return null;
     return commits.map(c => c.author?.login ?? c.committer?.login ?? '');
+  }
+  async pushHeldBack(facts: MergeFacts, data: HeldBackData, approver: string) {
+    const api = this.workflowsApi;
+    if (!api) throw new Error('HELD_BACK_NO_WORKFLOWS_TOKEN');
+    const head = (await this.api.git.getCommit({ ...this.target, commit_sha: facts.head })).data;
+    if (head.message.includes(heldBackTrailer(data.id))) return facts.head;
+    if (facts.head !== data.head) {
+      const { data: compare } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${data.head}...${facts.head}`, per_page: 1 });
+      if (compare.status !== 'ahead') throw new Error('HELD_BACK_STALE');
+      // Nothing that touched a held path since the published commit: otherwise the approved content would overwrite it.
+      const entries = async (sha: string) => {
+        const { data: tree } = await this.api.git.getTree({ ...this.target, tree_sha: (await this.api.git.getCommit({ ...this.target, commit_sha: sha })).data.tree.sha, recursive: '1' });
+        if (tree.truncated) throw new Error('HELD_BACK_STALE');
+        return new Map(tree.tree.filter(e => data.files.some(f => f.path === e.path)).map(e => [e.path!, `${e.mode} ${e.sha}`]));
+      };
+      const [then, now] = await Promise.all([entries(data.head), entries(facts.head)]);
+      if (data.files.some(f => then.get(f.path) !== now.get(f.path))) throw new Error('HELD_BACK_STALE');
+    }
+    const tree: { path: string; mode: '100644' | '100755'; type: 'blob'; sha: string | null }[] = [];
+    for (const file of data.files) tree.push({ path: file.path, mode: file.mode, type: 'blob',
+      sha: file.content === null ? null : (await api.git.createBlob({ ...this.target, content: file.content, encoding: 'base64' })).data.sha });
+    const newTree = (await api.git.createTree({ ...this.target, base_tree: head.tree.sha, tree })).data.sha;
+    const message = `Add the approved GitHub folder changes of #${facts.number}\n\nApproved by @${approver.replaceAll('@', '')}.\n\n${heldBackTrailer(data.id)}`;
+    const commit = (await api.git.createCommit({ ...this.target, message, tree: newTree, parents: [facts.head] })).data.sha;
+    // Not forced: a head that moved meanwhile makes GitHub refuse the update, and the next pass decides again.
+    await api.git.updateRef({ ...this.target, ref: `heads/${facts.headBranch}`, sha: commit, force: false });
+    return commit;
   }
   async needsHuman(number: number, on: boolean) {
     if (on) { await this.api.issues.addLabels({ ...this.target, issue_number: number, labels: [needsHumanLabel] }); return; }

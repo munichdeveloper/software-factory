@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { hash } from '../state/identity.js';
-import { isProtectedArtifactPath, type CodingArtifact } from '../workers/coding.js';
+import { isProtectedRegeneratedPath, type CodingArtifact } from '../workers/coding.js';
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/), sha = z.string().regex(/^[a-f0-9]{40}$/);
 const reserved = /^(?:PATH|HOME|USER|SHELL|CI|NODE_OPTIONS|NODE_PATH|DATABASE_URL|COMPOSE_PROJECT_NAME|COMPOSE_FILE|DOCKER_HOST|DOCKER_CONTEXT|LD_.+|GITHUB_.+|GH_.+|ACTIONS_.+|RUNNER_.+|OPENAI_.+|ANTHROPIC_.+|AI_API_KEY|FACTORY_.+|AWS_.+|NPM_CONFIG_.+)$/i;
@@ -12,7 +12,7 @@ const generatedEntry = z.strictObject({
    * the changes inside `paths` into the same change (SF #281). No default: plans without it keep their hash.
    */
   regenerate: z.literal(true).optional(),
-}).refine(e => !e.regenerate || !e.paths.some(isProtectedArtifactPath), 'Regenerated paths may not name protected files (.github, agent instructions, CODEOWNERS)');
+}).refine(e => !e.regenerate || !e.paths.some(isProtectedRegeneratedPath), 'Regenerated paths may not name protected files (.github, agent instructions, CODEOWNERS)');
 const environmentKey = z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/).refine(k => !reserved.test(k), 'Reserved validation environment key');
 /** A disposable, empty Postgres for the tests. Absent by default, so plans without it keep their hash. */
 const postgresService = z.strictObject({ version: z.number().int().min(12).max(18), env: environmentKey });

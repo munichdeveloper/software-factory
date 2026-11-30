@@ -358,7 +358,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       const gate = await effects.perform({ key: 'coding-subscription', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
         validate: z.strictObject({ allowed: z.boolean(), runs: z.number().int().nonnegative().optional(), max: z.number().int().nonnegative().optional() }).parse,
         reconcile: async () => null,
-        apply: async () => {
+        apply: async (): Promise<{ allowed: boolean; runs?: number; max?: number }> => {
           if (released || !this.subscription) return { allowed: true };
           const allowed = await this.subscription.allowed(snapshot.repository);
           return allowed ? { allowed } : { allowed, ...(await this.subscription.usage?.().catch(() => undefined) ?? {}) };

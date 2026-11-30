@@ -106,7 +106,7 @@ it('rejects altered wrappers, wrong heads, duplicate runs, unrelated artifacts a
 it('rejects archive paths, extra entries, unsafe file changes and declared decompression bombs', () => {
   expect(() => decodeCodingArchive(zipSync({ 'nested/artifact.json': strToU8('{}') }))).toThrow('UNEXPECTED_ARTIFACT_ENTRY');
   expect(() => decodeCodingArchive(zipSync({ 'artifact.json': strToU8(JSON.stringify(artifact())), 'extra.txt': strToU8('x') }))).toThrow('UNEXPECTED_ARTIFACT_ENTRY');
-  const unsafe = artifact(); unsafe.changes[0]!.path = '.github/workflows/unapproved.yml'; expect(() => decodeCodingArchive(zipSync({ 'artifact.json': strToU8(JSON.stringify(unsafe)) }))).toThrow('Protected');
+  const unsafe = artifact(); unsafe.changes[0]!.path = '.github/software-factory.yml'; expect(() => decodeCodingArchive(zipSync({ 'artifact.json': strToU8(JSON.stringify(unsafe)) }))).toThrow('Protected');
   const bomb = zipSync({ 'artifact.json': strToU8('{}') }); const view = new DataView(bomb.buffer, bomb.byteOffset, bomb.byteLength);
   for (let i = 0; i < bomb.length - 28; i++) if (view.getUint32(i, true) === 0x02014b50) { view.setUint32(i + 24, 8000001, true); break; }
   expect(() => decodeCodingArchive(bomb)).toThrow('UNEXPECTED_ARTIFACT_ENTRY');
@@ -282,7 +282,7 @@ describe('a run beyond the Claude subscription cap', () => {
     const f = fixture(requestSnapshot, path => path.endsWith('/runs') ? runs
       : path === '/actions/runs/12/artifacts' ? { total_count: 1, artifacts: [{ id: 17, name: `coding-agent-${id}`, size_in_bytes: 300, expired: false }] }
       : path === '/actions/artifacts/17/zip' ? new Response(zipSync({ 'coding-agent.json': strToU8(JSON.stringify(selection)) }) as BodyInit) : undefined,
-      undefined, undefined, undefined, undefined, { allowed: async repository => { return gate.allowed; },
+      undefined, undefined, undefined, undefined, { allowed: async () => gate.allowed,
         usage: async () => ({ runs: 12, max: 12 }), approvalRequested: async request => { gate.requested?.push(request); } });
     f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
     return f;

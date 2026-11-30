@@ -44,7 +44,7 @@ it('never reports a passing artifact after a command changes source, even if eve
 });
 it('rejects foreign artifacts, dirty bases and protected changes before running target commands', async () => {
   const f = await fixture(); await expect(materializeCodingArtifact(f.root, { ...f.artifact, baseSha: 'f'.repeat(40) }, f.request)).rejects.toThrow('UNRELATED');
-  await expect(materializeCodingArtifact(f.root, { ...f.artifact, changes: [{ path: '.github/workflows/escape.yml', mode: '100644', content: 'eA==' }] }, f.request)).rejects.toThrow('Protected');
+  await expect(materializeCodingArtifact(f.root, { ...f.artifact, changes: [{ path: '.github/software-factory.validation.json', mode: '100644', content: 'eA==' }] }, f.request)).rejects.toThrow('Protected');
   await writeFile(join(f.root, 'source.txt'), 'uncommitted'); await expect(materializeCodingArtifact(f.root, f.artifact, f.request)).rejects.toThrow('VALIDATION_BASE_MISMATCH');
 });
 it.skipIf(process.platform === 'win32')('rejects symlink destinations without writing through them', async () => {
