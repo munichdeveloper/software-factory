@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { refusedForBilling, RunnerDispenser, RunnerFallback, runnerLabel, type RunnerJob, type RunnerRepositoryPort, type RunnerRun } from '../src/runtime/runners.js';
@@ -17,7 +17,12 @@ class FakeRepo implements RunnerRepositoryPort {
   async variable() { this.variableCalls++; return this.variableValue; }
   async setVariable(value: string | null) { this.sets.push(value); this.variableValue = value === null ? null : { value, updatedAt: this.now().toISOString() }; }
   variableCalls = 0; runsCalls = 0;
-  async runs(_since: Date, status?: string) { this.runsCalls++; return status === 'completed' ? this.runList : status === undefined ? [...this.queued, ...this.runList] : []; }
+  inProgress: RunnerRun[] = []; failRuns = false; statuses: (string | undefined)[] = [];
+  async runs(_since: Date | null, status?: string) {
+    this.runsCalls++; this.statuses.push(status);
+    if (this.failRuns) throw Object.assign(new Error('x'), { status: 502 });
+    return status === 'completed' ? this.runList : status === undefined ? [...this.queued, ...this.runList] : status === 'queued' ? this.queued : status === 'in_progress' ? this.inProgress : [];
+  }
   async jobs(runId: number) { return this.jobList.get(runId) ?? []; }
   async rerunFailedJobs(runId: number) { this.reruns.push(runId); }
   async jitConfig(name: string) { this.configs++; return `jit:${this.repository}:${name}`; }
@@ -80,6 +85,8 @@ describe('RunnerDispenser', () => {
     expect(await dispenser.pass()).toBe(0);
     a.queued = [{ id: 5, status: 'queued', conclusion: null, createdAt: new Date().toISOString() }];
     a.jobList.set(5, [{ ...refusedJob(5), status: 'queued', conclusion: null, labels: [runnerLabel] }]);
+    // Queued runs are listed every other pass; this one lists runs in progress.
+    expect(await dispenser.pass()).toBe(0);
     expect(await dispenser.pass()).toBe(1);
     expect(await readFile(join(dir, '1', 'jitconfig'), 'utf8')).toMatch(/^jit:o\/a:sf-1-/);
     // Slot 1 still holds a configuration for the one waiting job: nothing more is handed out.
@@ -104,5 +111,130 @@ describe('RunnerDispenser', () => {
     expect(await dispenser.pass()).toBe(0);
     expect(a.variableCalls).toBe(before.variable);
     expect(a.runsCalls - before.runs).toBe(2);
+  });
+  const queuedJob = (id: number): RunnerJob => ({ ...refusedJob(id), status: 'queued', conclusion: null, labels: [runnerLabel] });
+  it('serves a re-run whose creation time is older than 24 hours with one run list', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1'));
+    const a = new FakeRepo(1, 'o/a'); a.variableValue = { value: runnerLabel, updatedAt: new Date().toISOString() };
+    a.queued = [{ id: 46183348181, status: 'queued', conclusion: null, createdAt: new Date(Date.now() - 48 * 3600000).toISOString() }];
+    a.jobList.set(46183348181, [queuedJob(1)]);
+    const dispenser = new RunnerDispenser(new RunnerFallback([a], quiet), dir, () => {});
+    expect(await dispenser.pass()).toBe(1);
+    expect(a.runsCalls).toBe(1);
+  });
+  it('logs why nothing is served once per repository and reason per 10 minutes, and alerts once after 30 minutes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1')); await writeFile(join(dir, '1', 'busy'), '');
+    const a = new FakeRepo(1, 'o/a'); a.variableValue = { value: runnerLabel, updatedAt: new Date().toISOString() };
+    a.queued = [{ id: 5, status: 'queued', conclusion: null, createdAt: new Date().toISOString() }];
+    a.jobList.set(5, [queuedJob(5)]);
+    let at = Date.parse('2026-11-30T10:00:00Z'); const now = () => new Date(at);
+    const posts: string[] = [], lines: Record<string, unknown>[] = [];
+    const fallback = new RunnerFallback([a], { ...quiet, now, alerts: { post: async t => { posts.push(t); } } });
+    const dispenser = new RunnerDispenser(fallback, dir, l => lines.push(l), 600000, now);
+    const notServed = () => lines.filter(l => l.event === 'runner-not-served');
+    await dispenser.pass(); await dispenser.pass();
+    expect(notServed()).toHaveLength(1);
+    expect(notServed()[0]).toMatchObject({ repository: 'o/a', reason: 'no-idle-slot', runIds: [5] });
+    at += 11 * 60000; await dispenser.pass();
+    expect(notServed()).toHaveLength(2);
+    expect(posts).toHaveLength(0);
+    at += 20 * 60000; await dispenser.pass(); await dispenser.pass();
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toContain('o/a'); expect(posts[0]).toContain('5'); expect(posts[0]).toContain('no-idle-slot');
+  });
+  it('logs a refused JIT configuration as the reason', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1'));
+    const a = new FakeRepo(1, 'o/a'); a.variableValue = { value: runnerLabel, updatedAt: new Date().toISOString() };
+    a.queued = [{ id: 5, status: 'queued', conclusion: null, createdAt: new Date().toISOString() }];
+    a.jobList.set(5, [queuedJob(5)]);
+    a.jitConfig = async () => { throw Object.assign(new Error('x'), { status: 403 }); };
+    const lines: Record<string, unknown>[] = [];
+    expect(await new RunnerDispenser(new RunnerFallback([a], quiet), dir, l => lines.push(l)).pass()).toBe(0);
+    expect(lines.find(l => l.event === 'runner-not-served')).toMatchObject({ reason: 'jit-configuration-refused (HTTP_403)' });
+  });
+  const switchedRepo = () => { const a = new FakeRepo(1, 'o/a'); a.variableValue = { value: runnerLabel, updatedAt: new Date().toISOString() }; return a; };
+  const run = (id: number, status = 'queued'): RunnerRun => ({ id, status, conclusion: null, createdAt: new Date().toISOString() });
+  it('serves a pool job waiting in a run that is already in progress, one run list per pass', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1'));
+    const a = switchedRepo();
+    a.inProgress = [run(7, 'in_progress')];
+    a.jobList.set(7, [{ ...queuedJob(7), id: 71, status: 'in_progress' }, { ...queuedJob(7), id: 72 }]);
+    const dispenser = new RunnerDispenser(new RunnerFallback([a], quiet), dir, () => {});
+    expect(await dispenser.pass()).toBe(0);
+    expect(await dispenser.pass()).toBe(1);
+    expect(a.statuses).toEqual(['queued', 'in_progress']);
+    expect(await readFile(join(dir, '1', 'jitconfig'), 'utf8')).toMatch(/^jit:o\/a:sf-1-/);
+  });
+  it('keeps reading a run with pool jobs until it ends, whatever status the pass lists', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1')); await mkdir(join(dir, '2'));
+    const a = switchedRepo();
+    a.queued = [run(8)];
+    a.jobList.set(8, [{ ...queuedJob(8), id: 81 }]);
+    const dispenser = new RunnerDispenser(new RunnerFallback([a], quiet), dir, () => {});
+    expect(await dispenser.pass()).toBe(1);
+    // The run is in progress now and a follow-up pool job queues; this pass lists in_progress runs, which GitHub
+    // may not return yet: the watched run is read anyway.
+    a.queued = [];
+    await rm(join(dir, '1', 'jitconfig')); await writeFile(join(dir, '1', 'busy'), '');
+    a.jobList.set(8, [{ ...queuedJob(8), id: 81, status: 'in_progress' }, { ...queuedJob(8), id: 82 }]);
+    expect(await dispenser.pass()).toBe(1);
+    expect(a.runsCalls).toBe(2);
+  });
+  it('retries an alert whose delivery failed and alerts only once after delivery', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1')); await writeFile(join(dir, '1', 'busy'), '');
+    const a = switchedRepo(); a.queued = [run(5)]; a.jobList.set(5, [queuedJob(5)]);
+    let at = Date.parse('2026-11-30T10:00:00Z'), failing = true; const now = () => new Date(at);
+    const posts: string[] = [], lines: Record<string, unknown>[] = [];
+    const fallback = new RunnerFallback([a], { log: l => lines.push(l), now, alerts: { post: async t => { if (failing) throw new Error('SLACK_DOWN'); posts.push(t); } } });
+    const dispenser = new RunnerDispenser(fallback, dir, l => lines.push(l), 600000, now);
+    await dispenser.pass();
+    at += 31 * 60000; await dispenser.pass();
+    expect(posts).toHaveLength(0);
+    expect(lines.filter(l => l.event === 'runner-alert-failed')).toHaveLength(1);
+    // Within the backoff no new attempt.
+    at += 30000; await dispenser.pass();
+    expect(lines.filter(l => l.event === 'runner-alert-failed')).toHaveLength(1);
+    failing = false;
+    at += 60000; await dispenser.pass();
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toContain('o/a'); expect(posts[0]).toContain('Run 5'); expect(posts[0]).toContain('no-idle-slot');
+    at += 60000; await dispenser.pass();
+    expect(posts).toHaveLength(1);
+  });
+  it('keeps the wait and the alert state while the runs of a repository cannot be read', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1')); await writeFile(join(dir, '1', 'busy'), '');
+    const a = switchedRepo(); a.queued = [run(5)]; a.jobList.set(5, [queuedJob(5)]);
+    let at = Date.parse('2026-11-30T10:00:00Z'); const now = () => new Date(at);
+    const posts: string[] = [];
+    const fallback = new RunnerFallback([a], { ...quiet, now, alerts: { post: async t => { posts.push(t); } } });
+    const dispenser = new RunnerDispenser(fallback, dir, () => {}, 600000, now);
+    await dispenser.pass();
+    // A GitHub error shortly before 30 minutes does not restart the wait: the next successful read alerts.
+    at += 29 * 60000; a.failRuns = true; await dispenser.pass();
+    at += 2 * 60000; await dispenser.pass();
+    expect(posts).toHaveLength(0);
+    a.failRuns = false; await dispenser.pass();
+    expect(posts).toHaveLength(1);
+    // A GitHub error after the alert does not alert the same job again.
+    at += 60000; a.failRuns = true; await dispenser.pass();
+    a.failRuns = false; at += 60000; await dispenser.pass();
+    expect(posts).toHaveLength(1);
+  });
+  it('logs a repository that is no longer switched as the reason its jobs are not served', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1')); await writeFile(join(dir, '1', 'busy'), '');
+    const a = switchedRepo(); a.queued = [run(5)]; a.jobList.set(5, [queuedJob(5)]);
+    const lines: Record<string, unknown>[] = [];
+    const dispenser = new RunnerDispenser(new RunnerFallback([a], quiet), dir, l => lines.push(l), 0);
+    await dispenser.pass();
+    a.variableValue = null; await dispenser.pass();
+    expect(lines.filter(l => l.event === 'runner-not-served').map(l => l.reason)).toEqual(['no-idle-slot', 'repository-not-switched']);
   });
 });

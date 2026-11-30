@@ -77,6 +77,32 @@ With `execution.engine: temporal` the steps above are automatic: the Manager re-
 runtime record using the original execution ID, and the runtime either starts that one run or returns a definite
 rejection that closes the intent. Manual resolution is only needed while the runtime itself is unavailable.
 
+## A pool job is not served
+
+Jobs of switched repositories (`SF_RUNNER=sf-self-hosted`) wait for the runner pool. Every dispense pass (60 s) lists
+one run status per switched repository, whatever the creation time, so a re-run of a days-old run counts: `queued`
+every other pass, `in_progress` and `waiting` in between. A run found with pool jobs is read on every pass until it
+ends, so a matrix or follow-up job queued in a run that is already in progress is seen too. A newly queued run is
+seen within two passes.
+
+When a pass finds waiting jobs but hands out nothing, the broker logs `runner-not-served` with `repository`, `runIds`
+and `reason`, at most once per repository and reason per 10 minutes:
+
+- `no-idle-slot`: every slot runs a job or holds a configuration; the job is served when a slot ends its job.
+- `no-runner-slots`: `FACTORY_RUNNER_SLOTS_DIR` holds no slot directory; check the runner containers.
+- `configuration-pending-pickup`: a handed-out configuration is not yet picked up by its runner.
+- `jit-configuration-refused (HTTP_nnn)`: GitHub refused the just-in-time configuration; see also
+  `runner-fallback-failed` with `stage: jit`.
+- `repository-not-switched`: the repository left the pool (for example at the month start) while jobs still waited;
+  those jobs keep the pool label and need a re-run.
+
+A repository whose switch or runs cannot be read logs `runner-fallback-failed` (`stage: visibility`, `variable` or
+`demand`); its waiting jobs keep their wait time until the next successful read. A pool job waiting longer than
+30 minutes posts one Slack message per run to `FACTORY_RUNNER_ALERT_CHANNEL` with repository, run and the last logged
+reason, and logs `runner-wait-alert`. A failed delivery logs `runner-alert-failed` and is retried after 1, 2, 4, …
+minutes, at most every 30 minutes. To find out why a job is not served, search the broker log for the run id in
+`runner-not-served` and `runner-wait-alert`.
+
 ## Practical limits
 
 - Install one canonical wrapper. It serializes manager/bootstrap runs. Local

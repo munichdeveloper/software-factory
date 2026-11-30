@@ -15,6 +15,15 @@ export interface RunnerJob {
   runnerId: number | null; steps: number; startedAt: string | null; completedAt: string | null;
 }
 export interface RunnerRun { id: number; status: string; conclusion: string | null; createdAt: string }
+export type RunnerRunStatus = 'completed' | 'queued' | 'in_progress' | 'waiting';
+/** What one dispense pass found for one repository; ok is false when it could not be read, so nothing is known. */
+export interface RunnerDemand { repo: RunnerRepositoryPort; ok: boolean; jobs: number; queued: { runId: number; jobId: number }[] }
+/**
+ * The run status each dispense pass lists, in turn: one run list per repository and pass. Queued runs every other
+ * pass; in_progress runs (a matrix or follow-up job waiting while others run) and waiting runs (environment approval)
+ * in between. Runs found with pool jobs are watched until they end, independent of this order.
+ */
+const demandOrder: RunnerRunStatus[] = ['queued', 'in_progress', 'queued', 'waiting'];
 /** What the fallback needs of one repository. Every call uses a token limited to that repository. */
 export interface RunnerRepositoryPort {
   repositoryId: number; repository: string;
@@ -22,8 +31,8 @@ export interface RunnerRepositoryPort {
   /** The variable's value and when it last changed, or null when it is not set. */
   variable(): Promise<{ value: string; updatedAt: string } | null>;
   setVariable(value: string | null): Promise<void>;
-  /** Runs created at or after the time, newest first, at most one page. */
-  runs(since: Date, status?: 'completed' | 'queued' | 'in_progress'): Promise<RunnerRun[]>;
+  /** Runs created at or after the time (any creation time when null), newest first, at most one page. */
+  runs(since: Date | null, status?: RunnerRunStatus): Promise<RunnerRun[]>;
   jobs(runId: number): Promise<RunnerJob[]>;
   rerunFailedJobs(runId: number): Promise<void>;
   /** A just-in-time configuration of one ephemeral runner with the pool's label, registered to this repository. */
@@ -56,20 +65,22 @@ export class RunnerFallback {
   private checkedRuns = new Set<number>(); private rerun = new Set<number>();
   private privateRepos = new Map<number, boolean>(); private lastScan = new Map<number, Date>();
   /** The switched repositories as the last pass saw them: the dispenser reads them without asking GitHub again. */
-  private onPool: { at: number; repos: RunnerRepositoryPort[] } | undefined;
+  private onPool: { at: number; repos: RunnerRepositoryPort[]; unread: RunnerRepositoryPort[] } | undefined;
+  /** Per repository, the runs with pool jobs that have not ended: read every dispense pass, whatever the run list shows. */
+  private watched = new Map<number, Set<number>>(); private demandPass = 0;
   private now: () => Date; private log: (line: Record<string, unknown>) => void;
   constructor(private repositories: RunnerRepositoryPort[], private options: RunnerFallbackOptions = {}) {
     this.now = options.now ?? (() => new Date());
     this.log = options.log ?? (line => console.log(JSON.stringify(line)));
   }
-  private async privateOnly(): Promise<RunnerRepositoryPort[]> {
+  private async privateOnly(unread: RunnerRepositoryPort[] = []): Promise<RunnerRepositoryPort[]> {
     const result: RunnerRepositoryPort[] = [];
     for (const repo of this.repositories) {
       try {
         // Public repositories have free standard runners and must never run their (fork) jobs on the host.
         if (!this.privateRepos.has(repo.repositoryId)) this.privateRepos.set(repo.repositoryId, await repo.isPrivate());
         if (this.privateRepos.get(repo.repositoryId)) result.push(repo);
-      } catch (error) { this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'visibility', reason: reason(error) }); }
+      } catch (error) { unread.push(repo); this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'visibility', reason: reason(error) }); }
     }
     return result;
   }
@@ -79,12 +90,12 @@ export class RunnerFallback {
    */
   async switched(maxAgeMs = 0): Promise<RunnerRepositoryPort[]> {
     if (maxAgeMs && this.onPool && this.now().getTime() - this.onPool.at <= maxAgeMs) return this.onPool.repos;
-    const result: RunnerRepositoryPort[] = [];
-    for (const repo of await this.privateOnly()) {
+    const result: RunnerRepositoryPort[] = [], unread: RunnerRepositoryPort[] = [];
+    for (const repo of await this.privateOnly(unread)) {
       try { if ((await repo.variable())?.value === runnerLabel) result.push(repo); }
-      catch (error) { this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'variable', reason: reason(error) }); }
+      catch (error) { unread.push(repo); this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'variable', reason: reason(error) }); }
     }
-    this.onPool = { at: this.now().getTime(), repos: result };
+    this.onPool = { at: this.now().getTime(), repos: result, unread };
     return result;
   }
   /** Refused runs of one repository since its last scan; each run is inspected once. */
@@ -104,14 +115,14 @@ export class RunnerFallback {
    * account's, so a refusal in one private repository switches all of them.
    */
   async pass(): Promise<'switched' | 'restored' | 'unchanged'> {
-    const now = this.now(), repos = await this.privateOnly();
+    const unread: RunnerRepositoryPort[] = [], now = this.now(), repos = await this.privateOnly(unread);
     const state = new Map<number, { value: string; updatedAt: string } | null>();
     for (const repo of repos) {
       try { state.set(repo.repositoryId, await repo.variable()); }
-      catch (error) { this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'variable', reason: reason(error) }); }
+      catch (error) { unread.push(repo); this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'variable', reason: reason(error) }); }
     }
     const onPool = repos.filter(r => state.get(r.repositoryId)?.value === runnerLabel);
-    this.onPool = { at: now.getTime(), repos: onPool };
+    this.onPool = { at: now.getTime(), repos: onPool, unread };
     // A new month brings new included minutes and a new budget period: back to GitHub-hosted runners.
     const stale = onPool.filter(r => month(new Date(state.get(r.repositoryId)!.updatedAt)) !== month(now));
     if (stale.length) {
@@ -157,21 +168,45 @@ export class RunnerFallback {
       + `Zurück auf GitHub-hosted zum Monatsanfang.`);
     return moved.length ? 'switched' : 'unchanged';
   }
-  /** Queued jobs waiting for the pool, per switched repository. */
-  async demand(switchedMaxAgeMs = 0): Promise<{ repo: RunnerRepositoryPort; jobs: number }[]> {
-    const now = this.now(), result: { repo: RunnerRepositoryPort; jobs: number }[] = [];
-    for (const repo of await this.switched(switchedMaxAgeMs)) {
-      let jobs = 0;
+  /**
+   * Queued jobs waiting for the pool, per switched repository, plus an entry with ok false for every repository whose
+   * switch or runs could not be read. One run list per repository and pass, by status and not by creation time: a
+   * re-run keeps the creation time of the original run, which may be days old. Jobs are read for the listed runs that
+   * have not ended and for the watched runs.
+   */
+  async demand(switchedMaxAgeMs = 0): Promise<RunnerDemand[]> {
+    const switched = await this.switched(switchedMaxAgeMs), unread = this.onPool?.unread ?? [];
+    const status = demandOrder[this.demandPass++ % demandOrder.length]!, result: RunnerDemand[] = [];
+    for (const id of [...this.watched.keys()]) if (!switched.concat(unread).some(r => r.repositoryId === id)) this.watched.delete(id);
+    for (const repo of switched) {
+      const queued: { runId: number; jobId: number }[] = [], watched = new Set<number>();
       try {
-        // One request per repository while nothing runs; jobs are read only for runs that have not ended.
-        for (const run of await repo.runs(new Date(now.getTime() - 24 * 3600000))) {
-          if (run.status === 'completed') continue;
-          jobs += (await repo.jobs(run.id)).filter(j => j.status === 'queued' && j.labels.includes(runnerLabel)).length;
+        const runs = new Set(this.watched.get(repo.repositoryId));
+        for (const run of await repo.runs(null, status)) if (run.status !== 'completed') runs.add(run.id);
+        for (const runId of runs) {
+          let jobs: RunnerJob[];
+          try { jobs = await repo.jobs(runId); }
+          catch (error) { if (reason(error) === 'HTTP_404') continue; throw error; } // a deleted run waits for nothing
+          const pool = jobs.filter(j => j.labels.includes(runnerLabel));
+          for (const job of pool) if (job.status === 'queued') queued.push({ runId, jobId: job.id });
+          if (pool.length && jobs.some(j => j.status !== 'completed')) watched.add(runId);
         }
-      } catch (error) { this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'demand', reason: reason(error) }); }
-      if (jobs) result.push({ repo, jobs });
+      } catch (error) {
+        this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'demand', reason: reason(error) });
+        result.push({ repo, ok: false, jobs: 0, queued: [] });
+        continue;
+      }
+      this.watched.set(repo.repositoryId, watched);
+      result.push({ repo, ok: true, jobs: queued.length, queued });
     }
+    for (const repo of unread) result.push({ repo, ok: false, jobs: 0, queued: [] });
     return result;
+  }
+  /** Posts an alert; true once it is delivered (or no alert channel is configured), false when the delivery failed. */
+  async notify(text: string): Promise<boolean> {
+    if (!this.options.alerts) return true;
+    try { await this.options.alerts.post(text); return true; }
+    catch (error) { this.log({ event: 'runner-alert-failed', reason: reason(error) }); return false; }
   }
   private async alert(text: string) {
     try { await this.options.alerts?.post(text); } catch { /* an alert never stops the switch */ }
@@ -183,11 +218,24 @@ export class RunnerFallback {
  * exactly one runner container). The runner reads and deletes the file and runs one job. The runners hold no broker
  * token and have no network path to the broker, so a job cannot ask for registrations itself.
  */
+const reasonEveryMs = 600000, waitAlertMs = 1800000, alertRetryMaxMs = 1800000;
+/** A pool job seen waiting: since when, and whether its alert is delivered or when the next delivery attempt is due. */
+interface WaitingJob { repositoryId: number; repository: string; runId: number; since: number; alerted: boolean; attempts: number; retryAt: number }
 export class RunnerDispenser {
   private assigned = new Map<string, number>();
   constructor(private fallback: RunnerFallback, private slotsDir: string, private log: (line: Record<string, unknown>) => void = line => console.log(JSON.stringify(line)),
     /** How long the switched repositories of the fallback's last pass are trusted. */
-    private switchedMaxAgeMs = 600000) {}
+    private switchedMaxAgeMs = 600000, private now: () => Date = () => new Date()) {}
+  /** Waiting pool jobs by job id, the last reason per repository and when each repository and reason was last logged. */
+  private waiting = new Map<number, WaitingJob>();
+  private lastReason = new Map<number, string>(); private reasonLogged = new Map<string, number>();
+  private noteReason(repositoryId: number, repository: string, why: string, runIds: number[]) {
+    this.lastReason.set(repositoryId, why);
+    const key = `${repositoryId}:${why}`, at = this.now().getTime(), last = this.reasonLogged.get(key);
+    if (last !== undefined && at - last < reasonEveryMs) return;
+    this.reasonLogged.set(key, at);
+    this.log({ event: 'runner-not-served', repositoryId, repository, runIds, reason: why });
+  }
   async slots(): Promise<string[]> {
     try { return (await readdir(this.slotsDir, { withFileTypes: true })).filter(d => d.isDirectory() && /^[a-z0-9-]{1,40}$/.test(d.name)).map(d => d.name).sort(); }
     catch { return []; }
@@ -207,11 +255,15 @@ export class RunnerDispenser {
       const repositoryId = this.assigned.get(slot);
       try { await stat(join(this.slotsDir, slot, 'jitconfig')); if (repositoryId) pending.set(repositoryId, (pending.get(repositoryId) ?? 0) + 1); } catch { /* running */ }
     }
-    if (!idle.length) return 0;
-    const demand = await this.fallback.demand(this.switchedMaxAgeMs);
+    // Looked at even without an idle slot (one run list per switched repository), so a waiting job never goes unnoticed.
+    const demand = await this.fallback.demand(this.switchedMaxAgeMs), nowMs = this.now().getTime();
     let handed = 0;
-    for (const { repo, jobs } of demand) {
-      let left = jobs - (pending.get(repo.repositoryId) ?? 0);
+    for (const { repo, ok, jobs, queued } of demand) {
+      // Not read this pass: what is known about its waiting jobs stays, the wait keeps counting.
+      if (!ok) continue;
+      let left = jobs - (pending.get(repo.repositoryId) ?? 0), given = 0, why = '';
+      if (left <= 0) why = 'configuration-pending-pickup';
+      else if (!slots.length) why = 'no-runner-slots';
       while (left > 0 && idle.length) {
         const slot = idle.shift()!, name = `sf-${slot}-${Date.now().toString(36)}`;
         try {
@@ -222,20 +274,56 @@ export class RunnerDispenser {
           await rename(tmp, join(dir, 'jitconfig'));
           this.assigned.set(slot, repo.repositoryId);
           this.log({ event: 'runner-dispensed', slot, repositoryId: repo.repositoryId });
-          handed++; left--;
+          handed++; given++; left--;
         } catch (error) {
+          why = `jit-configuration-refused (${reason(error)})`;
           this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'jit', reason: reason(error) });
           break;
         }
       }
+      if (left > 0 && !why) why = 'no-idle-slot';
+      if (queued.length && !given && why) this.noteReason(repo.repositoryId, repo.repository, why, [...new Set(queued.map(q => q.runId))]);
+      else if (left > 0 && why) this.lastReason.set(repo.repositoryId, why);
+      else this.lastReason.delete(repo.repositoryId);
+      const seen = new Set(queued.map(q => q.jobId));
+      for (const [id, job] of this.waiting) if (job.repositoryId === repo.repositoryId && !seen.has(id)) this.waiting.delete(id);
+      for (const q of queued) if (!this.waiting.has(q.jobId)) {
+        this.waiting.set(q.jobId, { repositoryId: repo.repositoryId, repository: repo.repository, runId: q.runId, since: nowMs, alerted: false, attempts: 0, retryAt: 0 });
+      }
     }
+    // A repository no longer switched (and not merely unreadable) gets no runner from the pool any more.
+    const listed = new Set(demand.map(d => d.repo.repositoryId)), gone = new Map<number, WaitingJob[]>();
+    for (const [id, job] of this.waiting) if (!listed.has(job.repositoryId)) { gone.set(job.repositoryId, [...gone.get(job.repositoryId) ?? [], job]); this.waiting.delete(id); }
+    for (const [repositoryId, jobs] of gone) this.noteReason(repositoryId, jobs[0]!.repository, 'repository-not-switched', [...new Set(jobs.map(j => j.runId))]);
+    await this.alertLongWaits(new Set(demand.filter(d => d.ok).map(d => d.repo.repositoryId)), nowMs);
     return handed;
+  }
+  /** One Slack alert per run whose pool jobs wait longer than 30 minutes; a failed delivery is retried with a capped backoff. */
+  private async alertLongWaits(read: Set<number>, nowMs: number) {
+    const due = new Map<number, WaitingJob[]>();
+    for (const job of this.waiting.values()) {
+      if (job.alerted || !read.has(job.repositoryId) || nowMs - job.since <= waitAlertMs || nowMs < job.retryAt) continue;
+      due.set(job.runId, [...due.get(job.runId) ?? [], job]);
+    }
+    for (const [runId, jobs] of due) {
+      const first = jobs[0]!, minutes = Math.floor((nowMs - Math.min(...jobs.map(j => j.since))) / 60000);
+      const why = this.lastReason.get(first.repositoryId) ?? 'unbekannt (kein Grund protokolliert)';
+      this.log({ event: 'runner-wait-alert', repositoryId: first.repositoryId, repository: first.repository, runId, jobs: jobs.length, reason: why });
+      const delivered = await this.fallback.notify(`SF Runner: ${jobs.length === 1 ? 'Ein Job wartet' : `${jobs.length} Jobs warten`} seit ${minutes} Minuten `
+        + `auf den Runner-Pool und ${jobs.length === 1 ? 'wird' : 'werden'} nicht bedient. Repository ${first.repository}, Run ${runId}, letzter Grund: ${why}.`);
+      for (const job of jobs) {
+        if (delivered) { job.alerted = true; continue; }
+        job.attempts++;
+        job.retryAt = nowMs + Math.min(60000 * 2 ** (job.attempts - 1), alertRetryMaxMs);
+      }
+    }
   }
 }
 
 /** Runs the fallback check every interval and the dispenser more often while any repository is switched. */
-// Each dispense pass with idle slots costs one request per switched repository: every 60 s keeps the pool's share of
-// the App installation's 5000 requests per hour small next to the broker's reconcile passes.
+// Each dispense pass costs one run list per switched repository (plus one job list per run that has not ended and
+// waits for or uses the pool): every 60 s keeps the pool's share of the App installation's 5000 requests per hour
+// small next to the broker's reconcile passes.
 export function startRunnerFallback(fallback: RunnerFallback, dispenser: RunnerDispenser | null, intervalMs: number, dispenseMs = 60000) {
   let stopped = false, checkTimer: NodeJS.Timeout | undefined, dispenseTimer: NodeJS.Timeout | undefined, active = false;
   const check = async () => {
