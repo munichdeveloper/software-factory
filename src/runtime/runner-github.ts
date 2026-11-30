@@ -1,5 +1,5 @@
 import type { Octokit } from '@octokit/rest';
-import { runnerLabel, runnerVariable, type RunnerJob, type RunnerRepositoryPort } from './runners.js';
+import { runnerLabel, runnerVariable, runPageSize, type RunnerJob, type RunnerRepositoryPort } from './runners.js';
 
 const status = (error: unknown) => error && typeof error === 'object' && 'status' in error ? error.status : undefined;
 
@@ -30,8 +30,8 @@ export function runnerRepository(repositoryId: number, repository: string, actio
         await admin.request('POST /repos/{owner}/{repo}/actions/variables', { owner, repo, name: runnerVariable, value });
       }
     },
-    runs: async (since, runStatus) => (await actions.actions.listWorkflowRunsForRepo({ owner, repo, per_page: 50,
-      created: `>=${since.toISOString().replace(/\.\d{3}Z$/, 'Z')}`, ...(runStatus ? { status: runStatus } : {}) })).data.workflow_runs
+    runs: async (since, runStatus, page = 1) => (await actions.actions.listWorkflowRunsForRepo({ owner, repo, per_page: runPageSize, page,
+      ...(since ? { created: `>=${since.toISOString().replace(/\.\d{3}Z$/, 'Z')}` } : {}), ...(runStatus ? { status: runStatus } : {}) })).data.workflow_runs
       .map(r => ({ id: r.id, status: r.status ?? '', conclusion: r.conclusion ?? null, createdAt: r.created_at })),
     jobs: async runId => (await actions.actions.listJobsForWorkflowRun({ owner, repo, run_id: runId, filter: 'latest', per_page: 100 })).data.jobs
       .map((j): RunnerJob => ({ id: j.id, runId, status: j.status, conclusion: j.conclusion ?? null, labels: j.labels,
