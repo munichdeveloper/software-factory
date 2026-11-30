@@ -3,6 +3,7 @@ import type { Task } from '../state/reconstruct.js';
 import { routeNoteEn } from '../llm/router.js';
 import { usageNoteEn } from '../runtime/usage.js';
 import { protectedPathBlockPrefix } from '../state/protected-paths.js';
+import { subscriptionApprovalId, subscriptionApprovalLine } from '../state/subscription-approval.js';
 
 export const statusMarker = '<!-- software-factory:status -->';
 
@@ -53,7 +54,7 @@ function blocked(task: Task, repository: string, readyIsGrant: boolean, config: 
  * Where a managed task stands in the Factory's queue, the same fact the status comment states in words
  * (the queue view of the broker, software-factory-monitor).
  */
-export const queueStages = ['starting', 'running', 'awaiting-approval', 'queued', 'awaiting-grant', 'retry', 'refused', 'blocked', 'awaiting-pr', 'failed', 'closed'] as const;
+export const queueStages = ['starting', 'running', 'awaiting-approval', 'awaiting-subscription-approval', 'queued', 'awaiting-grant', 'retry', 'refused', 'blocked', 'awaiting-pr', 'failed', 'closed'] as const;
 export type QueueStage = typeof queueStages[number];
 export type StatusContext = { repository: string; readyIsGrant: boolean; rejection?: string; queued?: boolean;
   /** Why the last reconciliation did not start this startable task (software-factory#313), a fixed code. */
@@ -103,6 +104,12 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
       : task.blockReason.startsWith(protectedPathBlockPrefix) ? 'The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally.'
       : task.automaticBlockCause === 'planner' ? 'The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is.'
       : 'Remove the label `harness:blocked` when the task may continue.';
+  } else if (task.subscriptionApproval && !task.subscriptionApproval.approved && !rejection) {
+    // The last run ended on the Claude subscription's daily cap (SF #330); no attempt was spent.
+    const { runs, max } = task.subscriptionApproval;
+    stage = 'awaiting-subscription-approval';
+    state = [`**Wartet auf Freigabe für einen Lauf über das Claude-Abo-Tageslimit**${runs === null ? '' : ` (${runs} von ${max} Läufen in 24 Stunden)`}. Es wurde kein Versuch verbraucht.`];
+    needs = `Eine Person mit Schreibrecht gibt genau diesen einen Lauf frei: Button im SF Monitor oder dieser Kommentar am Issue: \`${subscriptionApprovalLine(subscriptionApprovalId(context.repository, task.issue.number, task.version, task.subscriptionApproval.executionId))}\``;
   } else if (rejection) {
     const ready = rejection.startsWith('READY_');
     // A retry after a failed attempt says so; "ready to run" alone hid that the previous run had failed.

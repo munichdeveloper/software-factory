@@ -1,6 +1,7 @@
 import type { Config } from '../config/index.js';
 import type { RunReport } from '../manager/report.js';
 import { statusView, type QueueStage } from '../manager/status.js';
+import { subscriptionApprovalCode, subscriptionApprovalId, subscriptionApprovalLine } from '../state/subscription-approval.js';
 import { reconstruct, type Task } from '../state/reconstruct.js';
 import { dependencies, priorityLabels } from '../state/lifecycle.js';
 import type { Snapshot, Status } from '../types.js';
@@ -43,6 +44,11 @@ export interface QueueEntry {
   merge: MergeProgress | null;
   /** When the task's pull request was merged, from the reconciliation's own pull request list. */
   mergedAt: string | null;
+  /**
+   * Only at stage awaiting-subscription-approval (SF #330): the run waits for a person's approval beyond the Claude subscription's
+   * daily cap. What the monitor needs for its approve button: the line to post as a comment on the issue equals `line`.
+   */
+  subscriptionApproval?: { repository: string; issueNumber: number; taskVersion: string; approvalId: string; line: string; runs: number | null; max: number | null };
 }
 /**
  * One coding attempt. kind: first, retry (after a failed run), rework (after a failed validation), review (after the
@@ -97,7 +103,7 @@ export interface QueueView extends QueueSchedule { generatedAt: string; reconcil
 interface Target { repositoryId: number; repository: string }
 
 /** The order of the queue: what runs first, then what the Factory will most likely start next. */
-const stageOrder: Record<QueueStage, number> = { starting: 0, running: 1, 'awaiting-approval': 2, retry: 3, queued: 4, 'awaiting-grant': 5,
+const stageOrder: Record<QueueStage, number> = { starting: 0, running: 1, 'awaiting-approval': 2, 'awaiting-subscription-approval': 3, retry: 3, queued: 4, 'awaiting-grant': 5,
   refused: 6, blocked: 7, 'awaiting-pr': 8, failed: 9, closed: 10 };
 const priorityOrder = { high: 0, normal: 1, low: 2 } as const;
 const fixedCode = (value: string | null | undefined) => value && /^[A-Z][A-Z0-9_]{1,63}$/.test(value) ? value : null;
@@ -143,6 +149,7 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     : stage === 'refused' || stage === 'awaiting-grant' ? fixedCode(rejection ?? (task.refusal?.waiting ? task.refusal.code : null))
     : ['retry', 'failed', 'blocked'].includes(stage) ? fixedCode(task.latest?.runtime?.validation?.reason) ?? fixedCode(result?.error) ?? (result ? result.status.toUpperCase() : null)
     // A startable task the last reconciliation did not start, and why (software-factory#313).
+    : stage === 'awaiting-subscription-approval' ? subscriptionApprovalCode
     : stage === 'queued' && !waitsForSlot ? fixedCode(hold)
     : null;
   return {
@@ -154,6 +161,11 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     reason, retryAt: stage === 'refused' && task.refusal?.waiting ? task.refusal.until : null, waitsForSlot: stage === 'queued' && waitsForSlot,
     dependsOn: dependencies(task.issue.body),
     pullRequests, runs: runs(task), merge: tracked, mergedAt: merged?.mergedAt ?? null,
+    ...(stage === 'awaiting-subscription-approval' && task.subscriptionApproval ? { subscriptionApproval: (() => {
+      const id = subscriptionApprovalId(repository, task.issue.number, task.version, task.subscriptionApproval.executionId);
+      return { repository, issueNumber: task.issue.number, taskVersion: task.version, approvalId: id, line: subscriptionApprovalLine(id),
+        runs: task.subscriptionApproval.runs, max: task.subscriptionApproval.max };
+    })() } : {}),
   };
 }
 
