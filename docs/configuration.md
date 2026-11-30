@@ -174,6 +174,19 @@ The subscription shares its limits with the owner's own Claude use, so the broke
 `billing = subscription`: `cost_usd` is Claude Code's list-price estimate, left out of the daily spend threshold and
 listed separately in the daily report. Check the subscription's terms before using it for unattended runs.
 
+**Runs beyond the cap need a person's approval (SF #330).** When the cap is reached and the agents before the subscription
+report used-up credit, the task is not retried on the refusal backoff: the run ends with the fixed code
+`SUBSCRIPTION_APPROVAL_REQUIRED`, costs no attempt, and the task is held. The hold has a 64-hex approval id bound to
+repository, issue, task version and the held run. A person with write access releases exactly one run with the comment
+`/harness approve <id>` on the issue (a bot's comment never counts); the approval is recorded as an event with the approver.
+The next execution of exactly that task version then takes the subscription although the cap is reached, and counts toward
+the 24-hour window; the approval is used up by it, a later task version or another task needs its own. Below the cap nothing
+changes. `FACTORY_SUBSCRIPTION_APPROVAL_CHANNEL` (a Slack channel id; production: #factory-todo, `C0CJZDHJMSB`) receives one
+German message per approval request with the issue link, the count ("12 von 12 Läufen in 24 Stunden") and the approve line; without it
+no message is sent. The status comment shows the wait ("Wartet auf Freigabe für einen Lauf über das Claude-Abo-Tageslimit") with
+the exact line, and `GET /v1/queue` lists the task at stage `awaiting-subscription-approval` with `subscriptionApproval`
+(repository, issueNumber, taskVersion, approvalId, line, runs, max) for the monitor's approve button.
+
 ## Escalation on retry
 
 ```yaml

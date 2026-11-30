@@ -1384,6 +1384,35 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "subscription_approved"
+            },
+            "executionId": {
+              "type": "string",
+              "minLength": 32,
+              "maxLength": 32
+            },
+            "approvalId": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "approver": {
+              "type": "string",
+              "maxLength": 100
+            }
+          },
+          "required": [
+            "type",
+            "executionId",
+            "approvalId",
+            "approver"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "merge_status"
             },
             "head": {

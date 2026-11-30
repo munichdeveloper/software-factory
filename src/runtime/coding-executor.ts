@@ -9,6 +9,7 @@ import type { Routing } from '../llm/router.js';
 import { codingRouteSchema, type RunSnapshot } from './contract.js';
 import type { EffectPort } from './effects.js';
 import { hash } from '../state/identity.js';
+import { subscriptionApprovalId, subscriptionApprovalOf } from '../state/subscription-approval.js';
 import { bindValidation, validationReportSchema, type ValidationReport } from './validation-contract.js';
 import { defaultCodingBudgetUsd, usageEntry, type UsageEntry } from './usage.js';
 import type { Reconciler } from './reconcile.js';
@@ -66,8 +67,10 @@ export interface CodingExecutionPort {
   /**
    * `beforeAgent`: the run failed before any coding agent started (runner or setup), so no attempt was spent.
    * `dependencies`: it failed installing the workspace's locked npm dependencies (see failedDependencies).
+   * `subscriptionApproval`: no agent could run, the API agents reported used-up credit and the subscription was left out
+   * only because its daily cap is reached: the task is held for a person's approval of one run beyond the cap (SF #330).
    */
-  poll(snapshot: RunSnapshot, binding: string, config: Config): Promise<{ artifact: CodingArtifact; validation?: ValidationReport } | { failed: true; beforeAgent?: boolean; dependencies?: boolean } | null>;
+  poll(snapshot: RunSnapshot, binding: string, config: Config): Promise<{ artifact: CodingArtifact; validation?: ValidationReport } | { failed: true; beforeAgent?: boolean; dependencies?: boolean; subscriptionApproval?: { runs: number; max: number; approvalId: string } } | null>;
   cancel(snapshot: RunSnapshot, binding: string): Promise<void>;
 }
 /** Actions supplies disposable compute only. Temporal/broker retain dispatch, gate and publication authority. */
@@ -128,7 +131,11 @@ export function routedAgents(routed: CodingAgent | null, listed: CodingAgent[]):
   return [routed, ...listed.filter(a => !same(a))].slice(0, 3);
 }
 /** The broker-wide daily cap of runs on the Claude subscription; allowed() may report, it must not throw. */
-export interface SubscriptionGate { allowed(repository: string): Promise<boolean> }
+export interface SubscriptionGate { allowed(repository: string): Promise<boolean>;
+  /** Runs in the last 24 hours and the cap, for the approval request; where the gate cannot tell, none. */
+  usage?(): Promise<{ runs: number; max: number }>;
+  /** A run beyond the cap needs a person's approval: told once per approval request (the gate dedupes by id). Must not throw. */
+  approvalRequested?(request: { repository: string; issueNumber: number; approvalId: string; runs: number; max: number }): Promise<void> }
 /** Agents with credential subscription leave the list when the daily cap is reached; the subscription is never first. */
 export const withoutSubscription = (agents: CodingAgent[]) => agents.filter(a => !a.credential);
 export class ActionsCodingExecutor implements CodingExecutionPort {
@@ -344,11 +351,19 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     let agents = routedAgents(routed.agent, attemptAgents(coding, escalated(input)));
     // The Claude subscription's daily cap, decided once per execution and stored like the budget below, so later polls
     // rebuild the identical request; only asked when the list names the subscription at all.
+    // An execution an approval released (its context names it) takes the subscription although the cap is reached.
+    let capped: { runs: number; max: number } | null = null;
     if (agents.some(a => a.credential)) {
+      const released = !!subscriptionApprovalOf(input);
       const gate = await effects.perform({ key: 'coding-subscription', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
-        validate: z.strictObject({ allowed: z.boolean() }).parse, reconcile: async () => null,
-        apply: async () => ({ allowed: this.subscription ? await this.subscription.allowed(snapshot.repository) : true }) });
-      if (!gate.allowed) agents = withoutSubscription(agents);
+        validate: z.strictObject({ allowed: z.boolean(), runs: z.number().int().nonnegative().optional(), max: z.number().int().nonnegative().optional() }).parse,
+        reconcile: async () => null,
+        apply: async () => {
+          if (released || !this.subscription) return { allowed: true };
+          const allowed = await this.subscription.allowed(snapshot.repository);
+          return allowed ? { allowed } : { allowed, ...(await this.subscription.usage?.().catch(() => undefined) ?? {}) };
+        } });
+      if (!gate.allowed) { agents = withoutSubscription(agents); capped = { runs: gate.runs ?? 0, max: gate.max ?? 0 }; }
     }
     const [first, ...others] = agents;
     // The spend cap, resolved once and stored like the scope above: an execution dispatched before caps existed keeps
@@ -398,6 +413,12 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     if (run.conclusion !== 'success') {
       // No agent could run because every provider reported used-up credit: nothing started, so no attempt is spent.
       const noAgent = !!selection && !selection.selected;
+      // Every agent before the subscription reported used-up credit, and only the cap left the subscription out: hold for approval.
+      if (noAgent && capped && selection!.skipped.length > 0 && selection!.skipped.every(s => s.reason === 'exhausted')) {
+        const approvalId = subscriptionApprovalId(snapshot.repository, input.issueNumber, input.taskVersion, input.executionId);
+        try { await this.subscription?.approvalRequested?.({ repository: snapshot.repository, issueNumber: input.issueNumber, approvalId, ...capped }); } catch { /* a notice never fails a run */ }
+        return { failed: true as const, subscriptionApproval: { ...capped, approvalId } };
+      }
       const cause = noAgent || await this.beforeAgent(target, run.id);
       return { failed: true as const, ...(cause === 'dependencies' ? { dependencies: true } : cause ? { beforeAgent: true } : {}) };
     }

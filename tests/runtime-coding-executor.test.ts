@@ -1,13 +1,14 @@
 import { Octokit } from '@octokit/rest';
 import { zipSync, strToU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
-import { ActionsCodingExecutor, decodeCodingArchive, executorWrapper, legacyValidationGuidance, storedSelection, validationGuidance } from '../src/runtime/coding-executor.js';
+import { ActionsCodingExecutor, type SubscriptionGate, decodeCodingArchive, executorWrapper, legacyValidationGuidance, storedSelection, validationGuidance } from '../src/runtime/coding-executor.js';
 import type { AgentSelection } from '../src/runtime/agent-selection.js';
 import { smallPullRequestGuidance, testSecretGuidance } from '../src/workers/coding.js';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
 import type { EffectPort, EffectRequest } from '../src/runtime/effects.js';
 import { snapshotSchema, type RunSnapshot } from '../src/runtime/contract.js';
 import { hash } from '../src/state/identity.js';
+import { subscriptionApprovalId, subscriptionApprovalMarker } from '../src/state/subscription-approval.js';
 import { config } from './helpers.js';
 import type { CodingArtifact } from '../src/workers/coding.js';
 import { defaultValidationPlan, type ValidationReport } from '../src/runtime/validation-contract.js';
@@ -37,7 +38,7 @@ class Effects implements EffectPort {
     const receipt = evidence ?? await r.apply(); claim.receipt = receipt; return r.validate(receipt);
   }
 }
-function fixture(requestSnapshot = snapshot, extra?: (path: string) => unknown, previousValidation?: (id: string) => Promise<ValidationReport | null>, onSelection?: (s: RunSnapshot, selection: AgentSelection) => Promise<void>, routing?: Routing, onUsage?: (entry: UsageEntry) => Promise<void>, subscription?: { allowed(repository: string): Promise<boolean> }, reconciler?: Reconciler) {
+function fixture(requestSnapshot = snapshot, extra?: (path: string) => unknown, previousValidation?: (id: string) => Promise<ValidationReport | null>, onSelection?: (s: RunSnapshot, selection: AgentSelection) => Promise<void>, routing?: Routing, onUsage?: (entry: UsageEntry) => Promise<void>, subscription?: SubscriptionGate, reconciler?: Reconciler) {
   const requests: { task: { description: string; contextReferences: string[] } }[] = [], calls: string[] = [];
   const cfg = config(); cfg.workers.coding = { enabled: true, agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high', validationWorkflow: null, loopback: false, smallPullRequests: true };
   let ref = false, dispatches = 0, lost = false, before = false, complete = false, wrongHead = false, duplicate = false, badWrapper = false;
@@ -265,6 +266,52 @@ describe('the executor\'s agent choice', () => {
     const { f, seen } = setup(choice(false), 'failure');
     expect(await f.poll()).toEqual({ failed: true, beforeAgent: true });
     expect(seen).toEqual([choice(false)]);
+  });
+});
+
+describe('a run beyond the Claude subscription cap', () => {
+  const id = snapshot.admission.input.executionId, approvalId = subscriptionApprovalId('owner/target', 2, snapshot.admission.input.taskVersion, id);
+  const agents = [{ agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' }, { agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high' },
+    { agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium', credential: 'subscription' }];
+  const exhausted = (reason: 'exhausted' | 'rejected' = 'exhausted'): AgentSelection => ({ version: 1, executionId: id, selected: null,
+    skipped: [{ worker: 'claude', model: 'claude-opus-5-5', effort: 'high', reason }, { worker: 'codex', model: 'gpt-6.1-sol', effort: 'high', reason }] });
+  const setup = (gate: { allowed: boolean; requested?: unknown[] }, selection: AgentSelection) => {
+    const requestSnapshot = snapshot;
+    const runs = { total_count: 1, workflow_runs: [{ id: 12, display_title: `SF Temporal ${id} ${hash(requestSnapshot)}`, head_sha: snapshot.baseSha, actor: { login: 'factory[bot]' },
+      run_attempt: 1, event: 'workflow_dispatch', status: 'completed', conclusion: 'failure' }] };
+    const f = fixture(requestSnapshot, path => path.endsWith('/runs') ? runs
+      : path === '/actions/runs/12/artifacts' ? { total_count: 1, artifacts: [{ id: 17, name: `coding-agent-${id}`, size_in_bytes: 300, expired: false }] }
+      : path === '/actions/artifacts/17/zip' ? new Response(zipSync({ 'coding-agent.json': strToU8(JSON.stringify(selection)) }) as BodyInit) : undefined,
+      undefined, undefined, undefined, undefined, { allowed: async repository => { return gate.allowed; },
+        usage: async () => ({ runs: 12, max: 12 }), approvalRequested: async request => { gate.requested?.push(request); } });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
+    return f;
+  };
+  it('holds the task for approval when the used-up API agents and the cap leave no agent', async () => {
+    const requested: unknown[] = [], f = setup({ allowed: false, requested }, exhausted());
+    expect(await f.poll()).toEqual({ failed: true, subscriptionApproval: { runs: 12, max: 12, approvalId } });
+    expect(requested).toEqual([{ repository: 'owner/target', issueNumber: 2, approvalId, runs: 12, max: 12 }]);
+    expect(approvalId).toMatch(/^[a-f0-9]{64}$/);
+  });
+  it('holds nothing below the cap, and not when an agent failed for another reason than used-up credit', async () => {
+    const requested: unknown[] = [], below = setup({ allowed: true, requested }, exhausted());
+    expect(await below.poll()).toEqual({ failed: true, beforeAgent: true });
+    const other = setup({ allowed: false, requested }, exhausted('rejected'));
+    expect(await other.poll()).toEqual({ failed: true, beforeAgent: true });
+    expect(requested).toEqual([]);
+  });
+  it('keeps the subscription for the one run an approval released, without asking the cap', async () => {
+    const asked: string[] = [], released = { ...snapshot, admission: { ...snapshot.admission, input: { ...snapshot.admission.input, contextReferences: [subscriptionApprovalMarker(approvalId)] } } };
+    const f = fixture(released, undefined, undefined, undefined, undefined, undefined, { allowed: async repository => { asked.push(repository); return false; } });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
+    await f.poll();
+    expect(asked).toEqual([]);
+    expect(f.requests[0]).toMatchObject({ fallbacks: [{ worker: 'codex' }, { worker: 'claude', credential: 'subscription' }] });
+    const held = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, { allowed: async repository => { asked.push(repository); return false; } });
+    held.cfg.workers.coding = { ...(held.cfg.workers.coding as object), agent: undefined, agents } as typeof held.cfg.workers.coding;
+    await held.poll();
+    expect(asked).toEqual(['owner/target']);
+    expect((held.requests[0] as { fallbacks: unknown[] }).fallbacks).toEqual([{ worker: 'codex', model: 'gpt-6.1-sol', effort: 'high' }]);
   });
 });
 

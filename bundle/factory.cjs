@@ -69983,6 +69983,9 @@ var eventSchema = external_exports.strictObject({
       reviewKey: external_exports.string().length(64),
       decision: external_exports.enum(["request_changes", "defer", "conflict"])
     }),
+    // Written once when a person approves, with `/harness approve <id>`, one coding run beyond the Claude subscription's daily cap (SF #330).
+    // executionId is the held execution the approval answers; the next execution of that task version is the one released.
+    external_exports.strictObject({ type: external_exports.literal("subscription_approved"), executionId: external_exports.string().length(32), approvalId: external_exports.string().regex(/^[a-f0-9]{64}$/), approver: external_exports.string().max(100) }),
     external_exports.strictObject({ type: external_exports.literal("merge_status"), head: external_exports.string().length(40), base: external_exports.string().length(40), reason: external_exports.string().max(3e3) }),
     external_exports.strictObject({ type: external_exports.literal("decision"), action: external_exports.string().max(3e4), outcome: external_exports.enum(["allow", "deny", "approval", "executed", "refused"]), reason: external_exports.string().max(2e3) })
   ])
@@ -70175,6 +70178,16 @@ function stackComplete(origin, issues) {
   return members2.length >= expected ? members2.sort((a, b) => (stackOf(a).part ?? a.number) - (stackOf(b).part ?? b.number) || a.number - b.number) : null;
 }
 
+// src/state/subscription-approval.ts
+var subscriptionApprovalCode = "SUBSCRIPTION_APPROVAL_REQUIRED";
+function subscriptionApprovalUsage(summary2) {
+  const match = summary2.match(/\((\d+) of (\d+) runs in 24 hours\)/);
+  return match ? { runs: Number(match[1]), max: Number(match[2]) } : null;
+}
+var subscriptionApprovalId = (repository, issueNumber, taskVersion2, heldExecutionId) => hash2({ kind: "subscription-approval", repository: repository.toLowerCase(), issueNumber, taskVersion: taskVersion2, heldExecutionId });
+var subscriptionApprovalLine = (approvalId) => `/harness approve ${approvalId}`;
+var subscriptionApprovalMarker = (approvalId) => `urn:sf-subscription-approval:${approvalId}`;
+
 // src/state/content-trust.ts
 function untrustedEdit(issue2, since = issue2.managedAt ?? issue2.createdAt) {
   const floor = since ? Date.parse(since) : Number.NEGATIVE_INFINITY;
@@ -70233,6 +70246,7 @@ function evaluate(action, ctx) {
     if (task.hasClosingMerge || task.hasOpenPR && !rework) return deny("Task already has implementation PRs");
     if (budget.activeWorkers >= config2.execution.maxParallelWorkers) return deny("Maximum parallel workers reached");
     if (task.refusal?.waiting) return deny(`Runtime refused the last start (${task.refusal.code}); waiting for a new grant, a policy or configuration change, or until ${task.refusal.until}`);
+    if (task.subscriptionApproval && !task.subscriptionApproval.approved) return deny("Subscription approval required: the daily cap of the Claude subscription is reached; waiting for /harness approve");
     if (action.kind === "retry_worker") {
       const source = task.latest ?? (rework ? task.reworkFrom : void 0);
       if (!source?.result || !rework && !["failed", "cancelled"].includes(source.result.status)) return deny("No failed execution to retry");
@@ -70334,6 +70348,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
         runtime,
         result,
         active,
+        ...!rejected && result?.status === "failed" && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {},
         ...rejected ? { rejected, ...rejection?.data.type === "admission_rejected" ? { rejectedPolicy: rejection.data.policyHash } : {} } : {},
         orphaned: active && !!runtime && (issue2.state === "closed" || input2.taskVersion !== version2),
         ambiguous: !runtime && !run && !result && elapsed > config2.execution.dispatchGraceMinutes * 6e4,
@@ -70345,7 +70360,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     currentExecutions.filter((e) => !e.rejected && e.result?.status === "failed" && e.result.error === infrastructureFailureCode).slice(0, freeInfrastructureFailures).forEach((e) => {
       e.infrastructure = true;
     });
-    const real = currentExecutions.filter((e) => !e.rejected);
+    const real = currentExecutions.filter((e) => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
     const attemptsUsed = real.filter((e) => !e.infrastructure).length;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
@@ -70359,6 +70374,16 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       const changed2 = cleared || !!lastRefused.rejectedPolicy && lastRefused.rejectedPolicy !== policyVersion(config2) || !!issue2.readyAt && issue2.readyAt > at || !!issue2.managedAt && issue2.managedAt > at;
       refusal = { code: lastRefused.rejected, at, refusals: refused.length, until, waiting: !changed2 && now.toISOString() < until };
     }
+    const heldLast = currentExecutions.at(-1)?.subscriptionHeld && issue2.state === "open" ? currentExecutions.at(-1) : void 0;
+    const approvedEvent = heldLast ? events.find((e) => e.data.type === "subscription_approved" && e.data.executionId === heldLast.input.executionId) : void 0;
+    const usage = heldLast?.result ? subscriptionApprovalUsage(heldLast.result.summary) : null;
+    const subscriptionApproval = heldLast ? {
+      executionId: heldLast.input.executionId,
+      runs: usage?.runs ?? null,
+      max: usage?.max ?? null,
+      approved: !!approvedEvent,
+      ...approvedEvent?.data.type === "subscription_approved" ? { approver: approvedEvent.data.approver } : {}
+    } : void 0;
     const criteria = acceptanceCriteria(issue2.body);
     const deps = dependencies(issue2.body);
     const unresolved = deps.filter((n) => snapshot2.dependencyStates.get(n) !== true);
@@ -70418,6 +70443,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       attemptLimit,
       ...rescueAvailable ? { rescueDue: true } : {},
       ...refusal ? { refusal } : {},
+      ...subscriptionApproval ? { subscriptionApproval } : {},
       openFollowups,
       ...split ? { splitParts: split.parts.map((i) => i.number) } : ownParts.length ? { splitPending: ownParts } : {},
       ...previousPart ? { waitsForPart: previousPart.number } : {},
@@ -71197,7 +71223,7 @@ var proposal = (task, kind, reason, values = {}) => ({
 });
 var StaticPlanner = class {
   async plan(tasks, config2) {
-    return { version: 1, actions: tasks.filter((t) => !t.blocked && !t.latest && !t.refusal?.waiting && !t.hasOpenPR && !t.hasClosingMerge && t.issue.state === "open" && !t.executions.some((e) => e.active)).sort((a, b) => priority(a) - priority(b) || a.issue.number - b.issue.number).slice(0, config2.manager.maxContextTasks).map((t) => proposal(t, "start_worker", "Runnable task selected by deterministic static planner")) };
+    return { version: 1, actions: tasks.filter((t) => !t.blocked && !t.latest && !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && !t.hasOpenPR && !t.hasClosingMerge && t.issue.state === "open" && !t.executions.some((e) => e.active)).sort((a, b) => priority(a) - priority(b) || a.issue.number - b.issue.number).slice(0, config2.manager.maxContextTasks).map((t) => proposal(t, "start_worker", "Runnable task selected by deterministic static planner")) };
   }
 };
 function priority(t) {
@@ -71334,7 +71360,7 @@ function reconciliationPlan(tasks) {
       actions.push(proposal(t, "transition", "Reconcile lifecycle with GitHub facts", { status: t.desiredStatus }));
     }
     if (t.reworkable) actions.push(proposal(t, "retry_worker", t.reworkReview ? "Rework after the independent merge review asked for changes, within the configured limit" : "Rework after a failed independent validation, within the configured limit"));
-    else if (t.issue.state === "open" && !t.blocked && !t.hasClosingMerge && !t.hasOpenPR && t.latest?.result && ["failed", "cancelled"].includes(t.latest.result.status) && !t.executions.some((e) => e.active) && t.attemptsUsed < t.attemptLimit && !t.refusal?.waiting) {
+    else if (t.issue.state === "open" && !t.blocked && !t.hasClosingMerge && !t.hasOpenPR && t.latest?.result && ["failed", "cancelled"].includes(t.latest.result.status) && !t.executions.some((e) => e.active) && t.attemptsUsed < t.attemptLimit && !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved)) {
       actions.push(proposal(t, "retry_worker", "Retry failed execution within configured limit"));
     }
     return actions;
@@ -71776,6 +71802,11 @@ function statusView(task, config2, context2) {
     state = [`**Blocked: ${task.blockReason}.**`];
     stage = "blocked";
     needs = task.blockReason.startsWith("Unresolved dependencies") ? "Close the issues this task depends on, or remove them from its `Depends on:` line." : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change CI workflows (`.github/`), agent instruction files or CODEOWNERS. A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
+  } else if (task.subscriptionApproval && !task.subscriptionApproval.approved && !rejection) {
+    const { runs, max } = task.subscriptionApproval;
+    stage = "awaiting-subscription-approval";
+    state = [`**Wartet auf Freigabe f\xFCr einen Lauf \xFCber das Claude-Abo-Tageslimit**${runs === null ? "" : ` (${runs} von ${max} L\xE4ufen in 24 Stunden)`}. Es wurde kein Versuch verbraucht.`];
+    needs = `Eine Person mit Schreibrecht gibt genau diesen einen Lauf frei: Button im SF Monitor oder dieser Kommentar am Issue: \`${subscriptionApprovalLine(subscriptionApprovalId(context2.repository, task.issue.number, task.version, task.subscriptionApproval.executionId))}\``;
   } else if (rejection) {
     const ready = rejection.startsWith("READY_");
     const previous = result && ["failed", "cancelled"].includes(result.status) ? `The last run ${result.status === "cancelled" ? "was cancelled" : "failed"} (attempt ${task.attemptsUsed} of ${task.attemptLimit}). ` : "";
@@ -71937,6 +71968,31 @@ var Manager = class {
       if (match?.[2] === id && await this.github.canApprove(comment.author)) approved = match[1] === "approve";
     }
     return approved;
+  }
+  /**
+   * The person who approved one run beyond the Claude subscription's daily cap with `/harness approve <id>` (SF #330): a
+   * comment of an account that may approve, never a bot's. The id binds repository, issue, task version and the held run.
+   */
+  async subscriptionApprover(issue2, id) {
+    for (const comment of await this.github.comments(issue2)) {
+      if (comment.body.trim() !== subscriptionApprovalLine(id) || /\[bot\]$/i.test(comment.author) || !comment.author) continue;
+      if (await this.github.canApprove(comment.author)) return comment.author;
+    }
+    return null;
+  }
+  /** Records the approvals of held tasks as events; true when one was written. */
+  async recordSubscriptionApprovals(tasks) {
+    let written = false;
+    for (const t of tasks) {
+      const hold = t.subscriptionApproval;
+      if (!hold || hold.approved || t.issue.state !== "open") continue;
+      const id = subscriptionApprovalId(this.github.repository, t.issue.number, t.version, hold.executionId);
+      const approver = await this.subscriptionApprover(t.issue.number, id);
+      if (!approver) continue;
+      await this.event(t.issue.number, `subscription-approved:${id}`, { type: "subscription_approved", executionId: hold.executionId, approvalId: id, approver });
+      written = true;
+    }
+    return written;
   }
   async event(issue2, key, data) {
     const comments = await this.github.comments(issue2);
@@ -72164,9 +72220,10 @@ ${marker2}`;
         const id = executionId(this.github.repository, live2, attempt);
         const rework = action.kind === "retry_worker" && task.reworkable && this.config.execution.engine === "temporal";
         const retry = action.kind === "retry_worker" && !rework && task.latest?.result?.status === "failed" && this.config.execution.engine === "temporal";
-        const previous = rework ? (task.reworkFrom ?? task.latest).input.executionId : retry ? task.latest.input.executionId : void 0;
+        const release = !rework && task.subscriptionApproval?.approved && this.config.execution.engine === "temporal" ? task.subscriptionApproval : void 0;
+        const previous = rework ? (task.reworkFrom ?? task.latest).input.executionId : release ? release.executionId : retry ? task.latest.input.executionId : void 0;
         const rescue = !!previous && !!task.rescueDue;
-        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode));
+        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode));
         if (this.config.execution.engine === "temporal" && this.options.workerRuntime?.preflight) {
           try {
             await this.options.workerRuntime.preflight(live2.number, previous);
@@ -72188,6 +72245,7 @@ ${marker2}`;
             ...previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : [],
             ...escalate ? [escalationMarker] : [],
             ...rescue ? [rescueMarker] : [],
+            ...release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live2.number, task.version, release.executionId))] : [],
             // A rework after a merge review hands the worker what the review asked to change.
             ...rework && task.reworkReview ? reviewEntries(task.reworkReview) : []
           ],
@@ -72282,6 +72340,10 @@ ${marker2}`;
       tasks = reconstruct(snapshot2, this.config, this.now());
     }
     if (await this.withdrawEdited(tasks, report)) {
+      snapshot2 = await this.snapshot();
+      tasks = reconstruct(snapshot2, this.config, this.now());
+    }
+    if (await this.recordSubscriptionApprovals(tasks)) {
       snapshot2 = await this.snapshot();
       tasks = reconstruct(snapshot2, this.config, this.now());
     }
@@ -72429,7 +72491,7 @@ ${marker2}`;
   }
 };
 function startable(t, readyIsGrant) {
-  return t.issue.state === "open" && !t.blocked && !t.latest && !t.hasOpenPR && !t.hasClosingMerge && !t.executions.some((e) => e.active) && !t.refusal?.waiting && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes("harness:ready"));
+  return t.issue.state === "open" && !t.blocked && !t.latest && !t.hasOpenPR && !t.hasClosingMerge && !t.executions.some((e) => e.active) && !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes("harness:ready"));
 }
 function deniedCode(reason) {
   if (reason === "Maximum parallel workers reached") return "WAITS_FOR_SLOT";

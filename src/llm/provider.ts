@@ -14,7 +14,7 @@ export const proposal = (task: Task, kind: Action['kind'], reason: string, value
 /** The deterministic planner of llm.provider static: no model call, every startable task by priority label, then number. */
 export class StaticPlanner implements Planner {
   async plan(tasks: Task[], config: Config): Promise<Plan> {
-    return { version: 1, actions: tasks.filter(t => !t.blocked && !t.latest && !t.refusal?.waiting && !t.hasOpenPR && !t.hasClosingMerge && t.issue.state === 'open' && !t.executions.some(e => e.active))
+    return { version: 1, actions: tasks.filter(t => !t.blocked && !t.latest && !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && !t.hasOpenPR && !t.hasClosingMerge && t.issue.state === 'open' && !t.executions.some(e => e.active))
       .sort((a, b) => priority(a) - priority(b) || a.issue.number - b.issue.number)
       .slice(0, config.manager.maxContextTasks)
       .map(t => proposal(t, 'start_worker', 'Runnable task selected by deterministic static planner')) };
