@@ -70240,6 +70240,7 @@ function evaluate(action, ctx) {
       if (action.attempt !== task.nextAttempt) return deny("Retry proposal is not bound to the next concrete attempt");
     } else {
       if (task.latest) return deny("Current task version already executed; use retry for failures or revise the task");
+      if (ctx.readyIsGrant && !task.issue.labels.includes("harness:ready")) return deny("Awaiting a person's grant: harness:ready is missing");
       if (action.attempt !== task.nextAttempt) return deny("Initial execution must use the next free attempt number");
     }
   }
@@ -70392,6 +70393,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     else if (issueStatus(issue2) === "done") desiredStatus = "backlog";
     else if (executions.some((e) => e.active)) desiredStatus = executions.some((e) => e.ambiguous) ? "blocked" : executions.some((e) => e.runtime?.phase === "awaiting-approval") ? "awaiting-approval" : "running";
     else if (hasClosingMerge) desiredStatus = "done";
+    else if (blockReason && unresolved.length && snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && !latest) desiredStatus = "ready";
     else if (blockReason) desiredStatus = "blocked";
     else if (reworkable) desiredStatus = reworkFrom && snapshot2.readyIsGrant ? "ready" : "failed";
     else if (snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && latest?.result && ["failed", "cancelled"].includes(latest.result.status) && attemptsUsed < attemptLimit) desiredStatus = "ready";
