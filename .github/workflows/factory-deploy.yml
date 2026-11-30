@@ -31,7 +31,7 @@ jobs:
       deployments: write
       actions: read
     steps:
-      - uses: munichdeveloper/software-factory@0cbe8b272f2c76b8f4c978b867fe867522a89df1
+      - uses: munichdeveloper/software-factory@4762da1e0a4598196ac764d002d91e745a93bece
         with:
           mode: deploy
           dry-run: ${{ inputs.dry_run || false }}
