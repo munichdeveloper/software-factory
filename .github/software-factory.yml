@@ -16,7 +16,7 @@ autonomy:
   profile: autonomous
   overrides:
     {
-      merge_pr: deny,
+      merge_pr: allow,
       close_issue: deny,
       create_followup: deny,
       expand_scope: deny
@@ -81,16 +81,20 @@ notifications:
 
 # Optional independent AI merge reviewer; green CI alone never authorizes merging.
 merge:
-  enabled: false
+  enabled: true
   includeFactoryPRs: true
   adoptLabel: sf:automerge
   method: squash
   updateBranch: true
-  requiredChecks: [ test-backend, test-frontend, test-docker ]
-  validationWorkflow: test.yml
+  # No branch rules on this repository: the Factory itself requires these checks on the exact head
+  # and a head that contains the current base.
+  protection: factory
+  requiredChecks: [ changes, checks, temporal-package, temporal-runtime, runner-pool ]
+  validationWorkflow: null # a branch update triggers CI on the pull request itself
   maxReviewsPerRun: 2
   maxActionsPerRun: 1
   review:
+    provider: openai # reviews with OpenAI independent of the planning llm provider
     model: gpt-6.1-sol
     reasoningEffort: high
     timeoutSeconds: 120
@@ -98,6 +102,13 @@ merge:
     maxFiles: 60
     maxContextBytes: 250000
   postMergeWorkflows: []
+  # Risk-based auto-merge (Johannes, 2026-11-30): Factory merges up to high risk on its own; only critical needs a person.
+  risk:
+    enabled: true
+    mode: enforce
+    autoMergeUpTo: high
+    assessor:
+      provider: openai
 
 # Optional deployment of the default branch (docker-ssh: Docker Compose on a host via SSH).
 # Secrets: DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS and, unless set below, DEPLOY_HOST/DEPLOY_USER.

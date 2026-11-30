@@ -1,3 +1,4 @@
+import type { HeldBackData } from './held-back.js';
 import { z } from 'zod';
 import type { Comment } from '../types.js';
 
@@ -97,6 +98,13 @@ export interface MergePort {
    * the branch exists, is ahead of the default branch and has none; null when there is nothing to propose.
    */
   stackPullRequest?(origin: number, title: string, body: string): Promise<number | null>;
+  /**
+   * Pushes held-back GitHub folder files (merge/held-back.ts) as one commit on top of the pull request head `facts.head`,
+   * with a token that may write workflow files. `facts.head` must contain `data.head`, and each held path must still have
+   * its content of `data.head` there (else HELD_BACK_STALE). A head whose commit already carries the trailer of `data.id`
+   * is returned as it is. Returns the new head.
+   */
+  pushHeldBack?(facts: MergeFacts, data: HeldBackData, approver: string): Promise<string>;
   /** Comments on the issue and closes it as completed (a stack part merged into its stack branch). */
   closeIssue?(number: number, body: string): Promise<void>;
   /**

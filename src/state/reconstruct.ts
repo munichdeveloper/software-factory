@@ -204,6 +204,10 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     else if (issueStatus(issue) === 'done') desiredStatus = 'backlog';
     else if (executions.some(e => e.active)) desiredStatus = executions.some(e => e.ambiguous) ? 'blocked' : executions.some(e => e.runtime?.phase === 'awaiting-approval') ? 'awaiting-approval' : 'running';
     else if (hasClosingMerge) desiredStatus = 'done';
+    // A task that only waits for its dependencies keeps a person's ready grant (SF #319): the label stays, the start is
+    // denied while the dependencies are open, and the task starts on that grant once they are closed. Moving it to
+    // blocked would take the label off and revoke the grant (READY_APPROVAL_REVOKED), although nobody withdrew it.
+    else if (blockReason && unresolved.length && snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && !latest) desiredStatus = 'ready';
     else if (blockReason) desiredStatus = 'blocked';
     // A rework of revised text runs on a grant for that text (issue #188 step 5): the label stays until the rework started.
     else if (reworkable) desiredStatus = reworkFrom && snapshot.readyIsGrant ? 'ready' : 'failed';

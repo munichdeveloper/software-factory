@@ -15,8 +15,8 @@ it('allows the Claude subscription below the daily cap and reports reaching it o
   expect(await cap.allowed('o/s')).toBe(false);
   expect(posts).toHaveLength(1);
   expect(posts[0]).toContain('Tageslimit erreicht (3 von 3');
-  expect(subscriptionMaxRunsPerDay({})).toBe(6);
-  expect(subscriptionMaxRunsPerDay({ FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY: '' })).toBe(6);
+  expect(subscriptionMaxRunsPerDay({})).toBe(12);
+  expect(subscriptionMaxRunsPerDay({ FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY: '' })).toBe(12);
   expect(subscriptionMaxRunsPerDay({ FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY: '0' })).toBe(0);
   expect(() => subscriptionMaxRunsPerDay({ FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY: 'x' })).toThrow();
 });

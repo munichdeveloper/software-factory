@@ -290,8 +290,13 @@ export async function main(args = process.argv.slice(2)) {
         permissions: { checks: 'write' } })) : undefined;
       // Only pull requests the Factory published for its tasks in an issue-scoped registry entry; closed ones while a merge's follow-up may be open.
       const approvals = new CheckApprovals();
+      // Its own token that may also write workflow files, created only when held-back GitHub folder files are pushed after
+      // a person's approval (software-factory#320); every other call keeps the narrower runtime permissions.
+      const workflowsApi = item.githubInstallationId ? scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
+        privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '', installationId: item.githubInstallationId, repositoryId: item.repositoryId,
+        permissions: { contents: 'write', workflows: 'write' } }) : undefined;
       const mergeManager = (config: Config, observe?: MergeObserver) => new MergeManager(
-        new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors),
+        new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi),
         config, reviewer(config), `temporal-merge:${item.repositoryId}`, github,
         { ownedOnly: !!item.issueNumbers, assessor: assessor(config), ...(observe ? { observe } : {}), ...(checkRuns ? { checkRuns, approvals } : {}) });
       const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe) => mergeManager(config, observe).run(snapshot));

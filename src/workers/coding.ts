@@ -21,20 +21,39 @@ export interface CodingRepositoryPort {
   publish(base: CodingBase, artifact: CodingArtifact, issue: number, validationWorkflow?: string | null): Promise<string>;
 }
 const protectedPathSegment = /^(\.git.*|\.codex|\.agents|\.squad|\.copilot|\.claude|agents\.md|codeowners)$/i;
-/** Plain ignore and attribute files are ordinary project files; `.git/`, `.github/`, `.gitmodules` and the rest stay protected (controla#124). */
+/** Plain ignore and attribute files are ordinary project files; `.git/`, `.gitmodules` and the rest stay protected (controla#124). */
 const allowedGitFile = /^\.git(ignore|attributes)$/i;
-/** Whether a repository path names a file no artifact may change (`.github/`, agent instructions, CODEOWNERS, ...). */
+const protectedSegment = (p: string) => protectedPathSegment.test(p) && !allowedGitFile.test(p);
+/**
+ * The repository's GitHub folder (exactly `.github/` at the root). A coding run may change files there, but the broker
+ * never writes them to a branch on its own: a workflow file runs with the repository secrets as soon as any branch holds
+ * it, so they are held back until a person approves exactly their content (software-factory#320, merge/held-back.ts).
+ */
+export const isGitHubFolderPath = (path: string) => path.startsWith('.github/');
+/** Files in the GitHub folder the SF Manager owns; no coding run changes them (rollouts and config changes do). */
+const managerOwnedPaths = new Set(['.github/software-factory.yml', '.github/software-factory.validation.json']);
+/** A Factory wrapper workflow: it calls the Factory's reusable workflows. The SF Manager owns it like the config. */
+export const factoryWrapperContent = /^\s*-?\s*uses:\s*['"]?munichdeveloper\/software-factory[/@'"\s]/im;
+/** Error code of a coding run that needs a file it may not change (see state/protected-paths.ts). */
+export const protectedPathError = (path: string) => `PROTECTED_PATH_REQUIRED: the coding worker may not change ${JSON.stringify(path)}`;
+/**
+ * Whether a repository path names a file no artifact may change: agent instructions, CODEOWNERS, `.git*` paths and the
+ * Manager-owned files of the GitHub folder. Other GitHub folder files are allowed (held back, see isGitHubFolderPath).
+ */
 export function isProtectedArtifactPath(path: string): boolean {
-  return path.split('/').some(p => protectedPathSegment.test(p) && !allowedGitFile.test(p));
+  if (isGitHubFolderPath(path)) return managerOwnedPaths.has(path) || path.split('/').slice(1).some(protectedSegment);
+  return path.split('/').some(protectedSegment);
 }
+/** Regenerated files are adopted without a person looking at them, so the whole GitHub folder stays off limits there. */
+export const isProtectedRegeneratedPath = (path: string) => isProtectedArtifactPath(path) || path.split('/').some(protectedSegment);
 export function validateChanges(artifact: CodingArtifact): void {
   const seen = new Set<string>();
   let total = 0;
   for (const change of artifact.changes) {
     const parts = change.path.split('/');
     if (change.path.includes('\\') || change.path.includes(':') || [...change.path].some(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127) ||
-      parts.some(p => !p || p === '.' || p === '..' || p.endsWith('.') || p.endsWith(' ') ||
-        (protectedPathSegment.test(p) && !allowedGitFile.test(p)))) throw new Error(`Protected or invalid artifact path: ${JSON.stringify(change.path)}`);
+      parts.some(p => !p || p === '.' || p === '..' || p.endsWith('.') || p.endsWith(' '))) throw new Error(`Protected or invalid artifact path: ${JSON.stringify(change.path)}`);
+    if (isProtectedArtifactPath(change.path)) throw new Error(`Protected or invalid artifact path: ${JSON.stringify(change.path)} (${protectedPathError(change.path)})`);
     const key = change.path.toLowerCase();
     if (seen.has(key)) throw new Error('Duplicate artifact path');
     seen.add(key);
@@ -42,6 +61,8 @@ export function validateChanges(artifact: CodingArtifact): void {
       const bytes = Buffer.from(change.content, 'base64');
       if (bytes.toString('base64') !== change.content) throw new Error('Invalid artifact encoding');
       total += bytes.length;
+      if (isGitHubFolderPath(change.path) && factoryWrapperContent.test(bytes.toString('utf8')))
+        throw new Error(`Protected or invalid artifact path: ${JSON.stringify(change.path)} (${protectedPathError(change.path)}: Factory wrapper)`);
     }
   }
   if (total > 5000000) throw new Error('Artifact exceeds publication limit');
@@ -100,6 +121,8 @@ export async function publishCoding(github: GitHubPort, config: Config, reposito
       if (artifact.baseSha !== base.sha || artifact.result.executionId !== id || artifact.result.taskVersion !== auth.input.taskVersion ||
         artifact.result.taskId !== taskId(github.repository, issue)) throw new Error('Unrelated coding artifact');
       validateChanges(artifact);
+      // This direct publication has no hold-back: GitHub folder files only go through the Temporal broker (#320).
+      if (artifact.changes.some(c => isGitHubFolderPath(c.path))) throw new Error('GitHub folder changes need the Temporal broker');
       const status = artifact.result.status === 'timed_out' ? 'failed' : artifact.result.status;
       const artifacts: string[] = [];
       if (status === 'success' && artifact.changes.length) artifacts.push(await repository.publish(base, artifact, issue,

@@ -1,11 +1,17 @@
 import { expect, it } from 'vitest';
 import { blockedOnProtectedPath, protectedPathBlockReason, protectedPathRequests } from '../src/state/protected-paths.js';
 
-it('finds the protected paths and CI jobs a task asks for', () => {
-  expect(protectedPathRequests('Add a step to `.github/workflows/test.yml`.')).toEqual(['.github/workflows/test.yml']);
-  expect(protectedPathRequests('- Eigenes Maven-Profil und eigener CI-Job, damit der Testlauf schnell bleibt.')).toEqual(['eigener CI-Job']);
+it('finds the protected paths a task asks for', () => {
   expect(protectedPathRequests('Update AGENTS.md and CODEOWNERS, and .claude/settings.json')).toEqual(['AGENTS.md', 'CODEOWNERS', '.claude/settings.json']);
-  expect(protectedPathRequests('Add a new GitHub Actions workflow for releases')).toEqual(['new GitHub Actions workflow']);
+  expect(protectedPathRequests('Add the submodule to `.gitmodules`.')).toEqual(['.gitmodules']);
+  expect(protectedPathRequests('Set rework in `.github/software-factory.yml` and `.github/software-factory.validation.json`.'))
+    .toEqual(['.github/software-factory.yml', '.github/software-factory.validation.json']);
+});
+it('lets CI workflows and other GitHub folder files pass: the broker holds them back for approval (#320)', () => {
+  expect(protectedPathRequests('Add a step to `.github/workflows/test.yml`.')).toEqual([]);
+  expect(protectedPathRequests('- Eigenes Maven-Profil und eigener CI-Job, damit der Testlauf schnell bleibt.')).toEqual([]);
+  expect(protectedPathRequests('Add a new GitHub Actions workflow for releases and edit .github/dependabot.yml')).toEqual([]);
+  expect(protectedPathRequests('Document the options of software-factory.yml in docs/configuration.md.')).toEqual([]);
 });
 it('lets ordinary files and mentions pass', () => {
   expect(protectedPathRequests('Ignore build output in `.gitignore` and `.gitattributes`.')).toEqual([]);
@@ -21,10 +27,11 @@ it('ignores what a task explicitly leaves out', () => {
   expect(protectedPathRequests('- **Nicht ändern:** `AGENTS.md`, `.github/` (Workflows), `.claude/`. Einen CI-Job ergänzen wir danach von Hand.')).toEqual([]);
   expect(protectedPathRequests('Do not touch .github/workflows.')).toEqual([]);
   expect(protectedPathRequests('Den Job in `.github/workflows/test.yml` ändern wir selbst.')).toEqual([]);
-  expect(protectedPathRequests('## Out of scope\n- .github\n## Scope\n- edit .github/dependabot.yml')).toEqual(['.github/dependabot.yml']);
+  expect(protectedPathRequests('## Out of scope\n- AGENTS.md\n## Scope\n- edit CODEOWNERS')).toEqual(['CODEOWNERS']);
 });
 it('names the requests in the block reason', () => {
-  expect(protectedPathBlockReason('CI', 'Add `.github/workflows/ci.yml`')).toBe('Task requires changes to protected paths the coding worker may not edit (`.github/workflows/ci.yml`)');
+  expect(protectedPathBlockReason('Owners', 'Add `CODEOWNERS`')).toBe('Task requires changes to protected paths the coding worker may not edit (`CODEOWNERS`)');
+  expect(protectedPathBlockReason('CI', 'Add `.github/workflows/ci.yml`')).toBeUndefined();
   expect(protectedPathBlockReason('Fix login', 'Fix the bug.')).toBeUndefined();
 });
 it('recognises a worker that stopped at a protected path, but not an offline-only block', () => {

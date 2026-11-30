@@ -105,7 +105,7 @@ it('rejects altered wrappers, wrong heads, duplicate runs, unrelated artifacts a
 it('rejects archive paths, extra entries, unsafe file changes and declared decompression bombs', () => {
   expect(() => decodeCodingArchive(zipSync({ 'nested/artifact.json': strToU8('{}') }))).toThrow('UNEXPECTED_ARTIFACT_ENTRY');
   expect(() => decodeCodingArchive(zipSync({ 'artifact.json': strToU8(JSON.stringify(artifact())), 'extra.txt': strToU8('x') }))).toThrow('UNEXPECTED_ARTIFACT_ENTRY');
-  const unsafe = artifact(); unsafe.changes[0]!.path = '.github/workflows/unapproved.yml'; expect(() => decodeCodingArchive(zipSync({ 'artifact.json': strToU8(JSON.stringify(unsafe)) }))).toThrow('Protected');
+  const unsafe = artifact(); unsafe.changes[0]!.path = '.github/software-factory.yml'; expect(() => decodeCodingArchive(zipSync({ 'artifact.json': strToU8(JSON.stringify(unsafe)) }))).toThrow('Protected');
   const bomb = zipSync({ 'artifact.json': strToU8('{}') }); const view = new DataView(bomb.buffer, bomb.byteOffset, bomb.byteLength);
   for (let i = 0; i < bomb.length - 28; i++) if (view.getUint32(i, true) === 0x02014b50) { view.setUint32(i + 24, 8000001, true); break; }
   expect(() => decodeCodingArchive(bomb)).toThrow('UNEXPECTED_ARTIFACT_ENTRY');

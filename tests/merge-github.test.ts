@@ -1,4 +1,6 @@
+import { Octokit } from '@octokit/rest';
 import { expect, it } from 'vitest';
+import { heldBackId, heldBackTrailer } from '../src/merge/held-back.js';
 import { dispatchTrigger, GitHubMergePort } from '../src/merge/github.js';
 
 const head = 'a'.repeat(40), base = 'b'.repeat(40);
@@ -252,4 +254,46 @@ it.each([
   expect(x.calls).toHaveLength(1);
   expect(x.calls[0]!.body).toEqual(bodyOnly ? { commit_id: head, event: 'COMMENT', body: 'fallback' }
     : expect.objectContaining({ body: 'body', comments: [expect.objectContaining({ line: 3 })] }));
+});
+it('pushes held-back files with the workflows client only, on top of the head, and refuses a stale branch (#320)', async () => {
+  const published = 'a'.repeat(40), later = 'c'.repeat(40);
+  const file = { path: '.github/workflows/test.yml', mode: '100644' as const, content: Buffer.from('on: push\n').toString('base64') };
+  const data = { version: 1 as const, id: heldBackId([file]), head: published, files: [file] };
+  const make = (heldSha: { [commit: string]: string }, message = 'Implement #7') => {
+    const reads: string[] = [], writes: { path: string; body: Record<string, unknown> }[] = [];
+    const respond = (value: unknown) => Response.json(value);
+    const reader = (async (input, init) => {
+      const path = decodeURIComponent(new URL(String(input)).pathname); reads.push(`${init?.method ?? 'GET'} ${path}`);
+      const commit = path.match(/\/git\/commits\/([a-f0-9]{40})$/)?.[1];
+      if (commit) return respond({ sha: commit, message, tree: { sha: `t${commit.slice(1)}` } });
+      const tree = path.match(/\/git\/trees\/t([a-f0-9]{39})$/)?.[1];
+      if (tree) return respond({ truncated: false, tree: [{ path: file.path, mode: '100644', type: 'blob', sha: heldSha[`a${tree}`] ?? heldSha[`c${tree}`] }] });
+      if (path.includes('/compare/')) return respond({ status: 'ahead', commits: [] });
+      throw new Error(`unexpected read ${path}`);
+    }) as typeof fetch;
+    const writer = (async (input, init) => {
+      const path = decodeURIComponent(new URL(String(input)).pathname), body = init?.body ? JSON.parse(String(init.body)) : {};
+      writes.push({ path, body });
+      if (path.endsWith('/git/blobs')) return respond({ sha: '1'.repeat(40) });
+      if (path.endsWith('/git/trees')) return respond({ sha: '2'.repeat(40) });
+      if (path.endsWith('/git/commits')) return respond({ sha: '3'.repeat(40) });
+      if (path.includes('/git/refs/heads/')) return respond({ object: { sha: '3'.repeat(40) } });
+      throw new Error(`unexpected write ${path}`);
+    }) as typeof fetch;
+    const silent = { debug() {}, info() {}, warn() {}, error() {} };
+    const port = new GitHubMergePort('owner/target', new Octokit({ request: { fetch: reader }, log: silent }), 'scope', 'sf:automerge', reader, undefined, Date.now, [],
+      new Octokit({ request: { fetch: writer }, log: silent }));
+    return { port, reads, writes };
+  };
+  const facts = (headSha: string) => ({ number: 52, head: headSha, headBranch: 'sf/issue-7/x' }) as Parameters<GitHubMergePort['pushHeldBack']>[0];
+  const ok = make({ [published]: 'old', [later]: 'old' });
+  expect(await ok.port.pushHeldBack(facts(later), data, 'maintainer')).toBe('3'.repeat(40));
+  expect(ok.writes.map(w => w.path.split('/git/')[1])).toEqual(['blobs', 'trees', 'commits', 'refs/heads/sf/issue-7/x']);
+  expect(ok.writes[2]!.body).toMatchObject({ parents: [later] });
+  expect(String(ok.writes[2]!.body.message)).toContain(heldBackTrailer(data.id));
+  expect(ok.writes[3]!.body).toMatchObject({ sha: '3'.repeat(40), force: false });
+  const stale = make({ [published]: 'old', [later]: 'changed' });
+  await expect(stale.port.pushHeldBack(facts(later), data, 'maintainer')).rejects.toThrow('HELD_BACK_STALE'); expect(stale.writes).toEqual([]);
+  const done = make({}, `Add\n\n${heldBackTrailer(data.id)}`);
+  expect(await done.port.pushHeldBack(facts(later), data, 'maintainer')).toBe(later); expect(done.writes).toEqual([]);
 });

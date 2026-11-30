@@ -10,6 +10,7 @@ import { hash } from '../src/state/identity.js';
 import type { CodingArtifact } from '../src/workers/coding.js';
 import { defaultValidationPlan, type ValidationReport } from '../src/runtime/validation-contract.js';
 import { reportFor } from './validation-fixtures.js';
+import { heldBackBodyMarker, parseHeldBack } from '../src/merge/held-back.js';
 
 class Store extends RuntimeStore {
   effects = new Map<string, { payload_hash: string; phase: string; receipt: unknown }>();
@@ -44,7 +45,8 @@ const previousAttempt = '7'.repeat(32);
 function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex') {
   const store = new Store(), writes: { kind: string; body: Record<string, unknown> }[] = [];
   const blobs = new Map<string, string>();
-  let branch: string | null = null, pr: Record<string, unknown> | null = null, comment: Record<string, unknown> | null = null;
+  let branch: string | null = null, pr: Record<string, unknown> | null = null, comment: Record<string, unknown> | null = null, heldComment: Record<string, unknown> | null = null;
+  const baseTree: { path: string; type: string; mode: string; sha: string }[] = [];
   let lost: string | null = null, before: string | null = null, collision = false, duplicate = false, moved: false | 'forward' | 'rewritten' = false;
   const closed: number[] = [];
   const object = (body: unknown) => createHash('sha1').update(JSON.stringify(body)).digest('hex');
@@ -53,7 +55,7 @@ function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex
     const body = init?.body ? JSON.parse(String(init.body)) : {}; let data: unknown, status = 200;
     let kind = '';
     if (method === 'POST') {
-      kind = path === '/git/blobs' ? 'blob' : path === '/git/trees' ? 'tree' : path === '/git/commits' ? 'commit' : path === '/git/refs' ? 'branch' : path === '/pulls' ? 'draft-pr' : path === '/issues/2/comments' ? 'publication-comment' : 'superseded-comment';
+      kind = path === '/git/blobs' ? 'blob' : path === '/git/trees' ? 'tree' : path === '/git/commits' ? 'commit' : path === '/git/refs' ? 'branch' : path === '/pulls' ? 'draft-pr' : path === '/issues/2/comments' ? 'publication-comment' : path === '/issues/9/comments' ? 'held-back-comment' : 'superseded-comment';
       if (before === kind) { before = null; throw new Error('Request outcome unknown'); }
       writes.push({ kind, body });
     }
@@ -61,7 +63,7 @@ function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex
     else if (path === `/git/ref/heads/${selectedSnapshot.baseRef ?? 'main'}`) data = { object: { sha: moved ? '9'.repeat(40) : snapshot.baseSha } };
     else if (path.startsWith(`/compare/${snapshot.baseSha}...`)) data = moved === 'forward' ? { status: 'ahead', merge_base_commit: { sha: snapshot.baseSha } } : { status: 'diverged', merge_base_commit: { sha: '1'.repeat(40) } };
     else if (path === `/git/commits/${snapshot.baseSha}`) data = { tree: { sha: '4'.repeat(40) } };
-    else if (path === `/git/trees/${'4'.repeat(40)}`) data = { truncated: false, tree: [] };
+    else if (path === `/git/trees/${'4'.repeat(40)}`) data = { truncated: false, tree: baseTree };
     else if (path.startsWith('/git/blobs/') && method === 'GET') { const sha = path.split('/').at(-1)!; data = blobs.has(sha) ? { sha, content: blobs.get(sha) } : {}; if (!blobs.has(sha)) status = 404; }
     else if (path === '/git/blobs') { const bytes = Buffer.from(body.content, 'base64'); const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'); blobs.set(sha, body.content); data = { sha }; }
     else if (path === '/git/trees' || path === '/git/commits') data = { sha: object(body) };
@@ -73,6 +75,8 @@ function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex
     else if (path === '/pulls') data = pr ? duplicate ? [pr, pr] : [pr] : [];
     else if (/^\/issues\/[56]\/comments$/.test(path) && method === 'POST') data = { id: 2 };
     else if (/^\/pulls\/[56]$/.test(path) && method === 'PATCH') { closed.push(Number(path.split('/').at(-1))); writes.push({ kind: 'close-pr', body: { ...body, number: Number(path.split('/').at(-1)) } }); data = {}; }
+    else if (path === '/issues/9/comments' && method === 'POST') { heldComment = { id: 3, body: body.body, user: { login: 'factory[bot]' } }; data = heldComment; }
+    else if (path === '/issues/9/comments') data = heldComment ? [heldComment] : [];
     else if (path === '/issues/2/comments' && method === 'POST') { comment = { id: 1, body: body.body, user: { login: 'factory[bot]' } }; data = comment; }
     else if (path === '/issues/2/comments') data = comment ? [comment] : [];
     else throw new Error(`Unexpected simulated API ${method} ${path}`);
@@ -84,7 +88,7 @@ function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex
   const publisher = (identity?: { name: string; email: string }) => new RuntimeCodingPublisher(api, new RuntimeEffects(store, 42, snapshot.admission.input.executionId, hash(selectedSnapshot)), authorize, ['factory[bot]'], agent, identity);
   const publish = (source = artifact(), validation?: ValidationReport) => publisher().publish(selectedSnapshot, source, '2026-11-09T13:00:00.000Z', validation);
   const publishAs = (identity: { name: string; email: string }) => publisher(identity).publish(selectedSnapshot, artifact(), '2026-11-09T13:00:00.000Z');
-  return { store, writes, publish, publishAs, authorize, lose: (key: string) => { lost = key; }, failBefore: (key: string) => { before = key; }, collide: () => { collision = true; }, duplicate: () => { duplicate = true; }, move: (how: 'forward' | 'rewritten' = 'rewritten') => { moved = how; } };
+  return { store, writes, publish, publishAs, authorize, base: (path: string, text: string) => { const content = Buffer.from(text).toString('base64'); const bytes = Buffer.from(text); const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'); blobs.set(sha, content); baseTree.push({ path, type: 'blob', mode: '100644', sha }); }, lose: (key: string) => { lost = key; }, failBefore: (key: string) => { before = key; }, collide: () => { collision = true; }, duplicate: () => { duplicate = true; }, move: (how: 'forward' | 'rewritten' = 'rewritten') => { moved = how; } };
 }
 it('serializes concurrent publishers, creates exactly one draft and reuses durable receipts', async () => {
   const f = fixture(); const [a, b] = await Promise.all([f.publish(), f.publish()]); expect(a).toEqual(b);
@@ -147,7 +151,7 @@ it('publishes after the default branch moved forward, but not after it was rewri
 });
 it('rejects changed artifacts, protected paths, base changes, branch collisions and duplicate PR evidence', async () => {
   const f = fixture(); await f.publish(); const changed = artifact(); changed.changes[0]!.content = 'eA=='; await expect(f.publish(changed)).rejects.toThrow('EFFECT_PAYLOAD_CONFLICT');
-  const protectedArtifact = artifact(); protectedArtifact.changes[0]!.path = '.github/workflows/unsafe.yml'; const p = fixture(); await expect(p.publish(protectedArtifact)).rejects.toThrow('Protected'); expect(p.writes).toEqual([]);
+  const protectedArtifact = artifact(); protectedArtifact.changes[0]!.path = '.github/software-factory.yml'; const p = fixture(); await expect(p.publish(protectedArtifact)).rejects.toThrow('Protected'); expect(p.writes).toEqual([]);
   const moved = fixture(); moved.move(); await expect(moved.publish()).rejects.toThrow('BASE_MOVED'); expect(moved.writes).toEqual([]);
   const collision = fixture(); collision.collide(); await expect(collision.publish()).rejects.toThrow('EXECUTION_BRANCH_CONFLICT');
   const duplicate = fixture(); duplicate.lose('draft-pr'); await expect(duplicate.publish()).rejects.toThrow(); duplicate.duplicate(); await expect(duplicate.publish()).rejects.toThrow('MULTIPLE_EXECUTION_PRS');
@@ -183,4 +187,36 @@ it('commits as the App bot user, and finishes a publication begun under the earl
   const commits = begun.writes.filter(w => w.kind === 'commit');
   expect(commits.map(w => (w.body.author as { email: string }).email)).toEqual([legacyCommitIdentity.email, legacyCommitIdentity.email]);
   expect(begun.writes.filter(w => w.kind === 'draft-pr')).toHaveLength(1);
+});
+it('holds GitHub folder files back: not on the branch, shown and carried in one comment, named in the PR text (#320)', async () => {
+  const f = fixture(); f.base('.github/workflows/test.yml', 'jobs:\n  test:\n    runs-on: ubuntu-22.04\n');
+  const source = artifact(); source.changes.push({ path: '.github/workflows/test.yml', content: Buffer.from('jobs:\n  test:\n    runs-on: ubuntu-latest\n').toString('base64'), mode: '100644' });
+  const pr = await f.publish(source);
+  const tree = f.writes.find(w => w.kind === 'tree')!.body.tree as { path: string }[];
+  expect(tree.map(t => t.path)).toEqual(['result.txt']);
+  expect(f.writes.filter(w => w.kind === 'blob')).toHaveLength(1);
+  const comment = f.writes.find(w => w.kind === 'held-back-comment')!.body.body as string;
+  const data = parseHeldBack(comment)!;
+  expect(data.head).toBe(pr.head); expect(data.files.map(x => x.path)).toEqual(['.github/workflows/test.yml']);
+  expect(comment).toContain('-    runs-on: ubuntu-22.04\n+    runs-on: ubuntu-latest');
+  expect(f.writes.find(w => w.kind === 'draft-pr')!.body.body).toContain(heldBackBodyMarker(data.id));
+  // A retry reuses the comment instead of posting it again.
+  await f.publish(source); expect(f.writes.filter(w => w.kind === 'held-back-comment')).toHaveLength(1);
+});
+it('opens a pull request for held-back files alone, keeping the base tree', async () => {
+  const f = fixture(); const source = artifact();
+  source.changes = [{ path: '.github/dependabot.yml', content: Buffer.from('version: 2\n').toString('base64'), mode: '100644' }];
+  await f.publish(source);
+  expect(f.writes.some(w => w.kind === 'tree')).toBe(false);
+  expect(f.writes.find(w => w.kind === 'commit')!.body.tree).toBe('4'.repeat(40));
+  expect(f.writes.some(w => w.kind === 'held-back-comment')).toBe(true);
+});
+it('refuses to hold back a change to a Factory wrapper of the base, or one too large to show', async () => {
+  const f = fixture(); f.base('.github/workflows/factory-manager.yml', 'jobs:\n  run:\n    uses: munichdeveloper/software-factory/.github/workflows/x.yml@abc\n');
+  const source = artifact(); source.changes.push({ path: '.github/workflows/factory-manager.yml', content: null, mode: '100644' });
+  await expect(f.publish(source)).rejects.toThrow('PROTECTED_PATH_REQUIRED'); expect(f.writes).toEqual([]);
+  const big = fixture(); const large = artifact();
+  large.changes.push({ path: '.github/workflows/big.yml', content: Buffer.from('x'.repeat(70000)).toString('base64'), mode: '100644' });
+  await expect(big.publish(large)).rejects.toThrow('HELD_BACK_TOO_LARGE');
+  expect(big.writes.some(w => ['branch', 'draft-pr'].includes(w.kind))).toBe(false);
 });
