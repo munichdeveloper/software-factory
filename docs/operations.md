@@ -77,6 +77,18 @@ With `execution.engine: temporal` the steps above are automatic: the Manager re-
 runtime record using the original execution ID, and the runtime either starts that one run or returns a definite
 rejection that closes the intent. Manual resolution is only needed while the runtime itself is unavailable.
 
+## A pool job is not served
+
+Jobs of switched repositories (`SF_RUNNER=sf-self-hosted`) wait for the runner pool. Every dispense pass lists the
+repository's `queued` runs (any creation time, so re-runs of old runs count) and logs `runner-not-served` with
+`repository`, `runIds` and `reason` when it finds waiting jobs but hands out nothing, at most once per repository and
+reason per 10 minutes. Reasons: `no-idle-slot` (all slots busy), `no-runner-slots` (no slot directory),
+`configuration-pending-pickup` (a handed-out configuration is not yet picked up),
+`jit-configuration-refused (HTTP_nnn)` (GitHub refused the JIT configuration, see also `runner-fallback-failed`
+with `stage: jit`). A repository that is not switched is not looked at: check its `SF_RUNNER` variable.
+A job waiting more than 30 minutes posts one Slack message to `FACTORY_RUNNER_ALERT_CHANNEL` with repository, run and
+the last logged reason. Search the broker log for `runner-not-served` and the run id.
+
 ## Practical limits
 
 - Install one canonical wrapper. It serializes manager/bootstrap runs. Local

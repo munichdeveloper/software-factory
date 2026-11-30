@@ -17,7 +17,7 @@ class FakeRepo implements RunnerRepositoryPort {
   async variable() { this.variableCalls++; return this.variableValue; }
   async setVariable(value: string | null) { this.sets.push(value); this.variableValue = value === null ? null : { value, updatedAt: this.now().toISOString() }; }
   variableCalls = 0; runsCalls = 0;
-  async runs(_since: Date, status?: string) { this.runsCalls++; return status === 'completed' ? this.runList : status === undefined ? [...this.queued, ...this.runList] : []; }
+  async runs(_since: Date | null, status?: string) { this.runsCalls++; return status === 'completed' ? this.runList : status === undefined ? [...this.queued, ...this.runList] : status === 'queued' ? this.queued : []; }
   async jobs(runId: number) { return this.jobList.get(runId) ?? []; }
   async rerunFailedJobs(runId: number) { this.reruns.push(runId); }
   async jitConfig(name: string) { this.configs++; return `jit:${this.repository}:${name}`; }
@@ -104,5 +104,48 @@ describe('RunnerDispenser', () => {
     expect(await dispenser.pass()).toBe(0);
     expect(a.variableCalls).toBe(before.variable);
     expect(a.runsCalls - before.runs).toBe(2);
+  });
+  const queuedJob = (id: number): RunnerJob => ({ ...refusedJob(id), status: 'queued', conclusion: null, labels: [runnerLabel] });
+  it('serves a re-run whose creation time is older than 24 hours with one run list', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1'));
+    const a = new FakeRepo(1, 'o/a'); a.variableValue = { value: runnerLabel, updatedAt: new Date().toISOString() };
+    a.queued = [{ id: 46183348181, status: 'queued', conclusion: null, createdAt: new Date(Date.now() - 48 * 3600000).toISOString() }];
+    a.jobList.set(46183348181, [queuedJob(1)]);
+    const dispenser = new RunnerDispenser(new RunnerFallback([a], quiet), dir, () => {});
+    expect(await dispenser.pass()).toBe(1);
+    expect(a.runsCalls).toBe(1);
+  });
+  it('logs why nothing is served once per repository and reason per 10 minutes, and alerts once after 30 minutes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1')); await writeFile(join(dir, '1', 'busy'), '');
+    const a = new FakeRepo(1, 'o/a'); a.variableValue = { value: runnerLabel, updatedAt: new Date().toISOString() };
+    a.queued = [{ id: 5, status: 'queued', conclusion: null, createdAt: new Date().toISOString() }];
+    a.jobList.set(5, [queuedJob(5)]);
+    let at = Date.parse('2026-11-30T10:00:00Z'); const now = () => new Date(at);
+    const posts: string[] = [], lines: Record<string, unknown>[] = [];
+    const fallback = new RunnerFallback([a], { ...quiet, now, alerts: { post: async t => { posts.push(t); } } });
+    const dispenser = new RunnerDispenser(fallback, dir, l => lines.push(l), 600000, now);
+    const notServed = () => lines.filter(l => l.event === 'runner-not-served');
+    await dispenser.pass(); await dispenser.pass();
+    expect(notServed()).toHaveLength(1);
+    expect(notServed()[0]).toMatchObject({ repository: 'o/a', reason: 'no-idle-slot', runIds: [5] });
+    at += 11 * 60000; await dispenser.pass();
+    expect(notServed()).toHaveLength(2);
+    expect(posts).toHaveLength(0);
+    at += 20 * 60000; await dispenser.pass(); await dispenser.pass();
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toContain('o/a'); expect(posts[0]).toContain('5'); expect(posts[0]).toContain('no-idle-slot');
+  });
+  it('logs a refused JIT configuration as the reason', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1'));
+    const a = new FakeRepo(1, 'o/a'); a.variableValue = { value: runnerLabel, updatedAt: new Date().toISOString() };
+    a.queued = [{ id: 5, status: 'queued', conclusion: null, createdAt: new Date().toISOString() }];
+    a.jobList.set(5, [queuedJob(5)]);
+    a.jitConfig = async () => { throw Object.assign(new Error('x'), { status: 403 }); };
+    const lines: Record<string, unknown>[] = [];
+    expect(await new RunnerDispenser(new RunnerFallback([a], quiet), dir, l => lines.push(l)).pass()).toBe(0);
+    expect(lines.find(l => l.event === 'runner-not-served')).toMatchObject({ reason: 'jit-configuration-refused (HTTP_403)' });
   });
 });

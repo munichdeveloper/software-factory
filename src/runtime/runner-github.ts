@@ -31,7 +31,7 @@ export function runnerRepository(repositoryId: number, repository: string, actio
       }
     },
     runs: async (since, runStatus) => (await actions.actions.listWorkflowRunsForRepo({ owner, repo, per_page: 50,
-      created: `>=${since.toISOString().replace(/\.\d{3}Z$/, 'Z')}`, ...(runStatus ? { status: runStatus } : {}) })).data.workflow_runs
+      ...(since ? { created: `>=${since.toISOString().replace(/\.\d{3}Z$/, 'Z')}` } : {}), ...(runStatus ? { status: runStatus } : {}) })).data.workflow_runs
       .map(r => ({ id: r.id, status: r.status ?? '', conclusion: r.conclusion ?? null, createdAt: r.created_at })),
     jobs: async runId => (await actions.actions.listJobsForWorkflowRun({ owner, repo, run_id: runId, filter: 'latest', per_page: 100 })).data.jobs
       .map((j): RunnerJob => ({ id: j.id, runId, status: j.status, conclusion: j.conclusion ?? null, labels: j.labels,

@@ -22,8 +22,8 @@ export interface RunnerRepositoryPort {
   /** The variable's value and when it last changed, or null when it is not set. */
   variable(): Promise<{ value: string; updatedAt: string } | null>;
   setVariable(value: string | null): Promise<void>;
-  /** Runs created at or after the time, newest first, at most one page. */
-  runs(since: Date, status?: 'completed' | 'queued' | 'in_progress'): Promise<RunnerRun[]>;
+  /** Runs created at or after the time (any creation time when null), newest first, at most one page. */
+  runs(since: Date | null, status?: 'completed' | 'queued' | 'in_progress'): Promise<RunnerRun[]>;
   jobs(runId: number): Promise<RunnerJob[]>;
   rerunFailedJobs(runId: number): Promise<void>;
   /** A just-in-time configuration of one ephemeral runner with the pool's label, registered to this repository. */
@@ -157,23 +157,26 @@ export class RunnerFallback {
       + `Zurück auf GitHub-hosted zum Monatsanfang.`);
     return moved.length ? 'switched' : 'unchanged';
   }
-  /** Queued jobs waiting for the pool, per switched repository. */
-  async demand(switchedMaxAgeMs = 0): Promise<{ repo: RunnerRepositoryPort; jobs: number }[]> {
-    const now = this.now(), result: { repo: RunnerRepositoryPort; jobs: number }[] = [];
+  /**
+   * Queued jobs waiting for the pool, per switched repository. One run list per repository, filtered by status and not
+   * by creation time: a re-run keeps the creation time of the original run, which may be days old.
+   */
+  async demand(switchedMaxAgeMs = 0): Promise<{ repo: RunnerRepositoryPort; jobs: number; queued: { runId: number; jobId: number }[] }[]> {
+    const result: { repo: RunnerRepositoryPort; jobs: number; queued: { runId: number; jobId: number }[] }[] = [];
     for (const repo of await this.switched(switchedMaxAgeMs)) {
-      let jobs = 0;
+      const queued: { runId: number; jobId: number }[] = [];
       try {
-        // One request per repository while nothing runs; jobs are read only for runs that have not ended.
-        for (const run of await repo.runs(new Date(now.getTime() - 24 * 3600000))) {
+        // One request per repository while nothing waits; jobs are read only for runs that wait for a runner.
+        for (const run of await repo.runs(null, 'queued')) {
           if (run.status === 'completed') continue;
-          jobs += (await repo.jobs(run.id)).filter(j => j.status === 'queued' && j.labels.includes(runnerLabel)).length;
+          for (const job of await repo.jobs(run.id)) if (job.status === 'queued' && job.labels.includes(runnerLabel)) queued.push({ runId: run.id, jobId: job.id });
         }
       } catch (error) { this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'demand', reason: reason(error) }); }
-      if (jobs) result.push({ repo, jobs });
+      if (queued.length) result.push({ repo, jobs: queued.length, queued });
     }
     return result;
   }
-  private async alert(text: string) {
+  async alert(text: string) {
     try { await this.options.alerts?.post(text); } catch { /* an alert never stops the switch */ }
   }
 }
@@ -183,11 +186,22 @@ export class RunnerFallback {
  * exactly one runner container). The runner reads and deletes the file and runs one job. The runners hold no broker
  * token and have no network path to the broker, so a job cannot ask for registrations itself.
  */
+const reasonEveryMs = 600000, waitAlertMs = 1800000;
 export class RunnerDispenser {
   private assigned = new Map<string, number>();
   constructor(private fallback: RunnerFallback, private slotsDir: string, private log: (line: Record<string, unknown>) => void = line => console.log(JSON.stringify(line)),
     /** How long the switched repositories of the fallback's last pass are trusted. */
-    private switchedMaxAgeMs = 600000) {}
+    private switchedMaxAgeMs = 600000, private now: () => Date = () => new Date()) {}
+  /** When each waiting job was first seen, the jobs already alerted, the last reason per repository and when a reason was last logged. */
+  private firstSeen = new Map<number, number>(); private alerted = new Set<number>();
+  private lastReason = new Map<number, string>(); private reasonLogged = new Map<string, number>();
+  private noteReason(repo: RunnerRepositoryPort, why: string, runIds: number[]) {
+    this.lastReason.set(repo.repositoryId, why);
+    const key = `${repo.repositoryId}:${why}`, at = this.now().getTime(), last = this.reasonLogged.get(key);
+    if (last !== undefined && at - last < reasonEveryMs) return;
+    this.reasonLogged.set(key, at);
+    this.log({ event: 'runner-not-served', repositoryId: repo.repositoryId, repository: repo.repository, runIds, reason: why });
+  }
   async slots(): Promise<string[]> {
     try { return (await readdir(this.slotsDir, { withFileTypes: true })).filter(d => d.isDirectory() && /^[a-z0-9-]{1,40}$/.test(d.name)).map(d => d.name).sort(); }
     catch { return []; }
@@ -207,11 +221,15 @@ export class RunnerDispenser {
       const repositoryId = this.assigned.get(slot);
       try { await stat(join(this.slotsDir, slot, 'jitconfig')); if (repositoryId) pending.set(repositoryId, (pending.get(repositoryId) ?? 0) + 1); } catch { /* running */ }
     }
-    if (!idle.length) return 0;
-    const demand = await this.fallback.demand(this.switchedMaxAgeMs);
+    // Looked at even without an idle slot (one run list per switched repository), so a waiting job never goes unnoticed.
+    const demand = await this.fallback.demand(this.switchedMaxAgeMs), nowMs = this.now().getTime();
     let handed = 0;
-    for (const { repo, jobs } of demand) {
-      let left = jobs - (pending.get(repo.repositoryId) ?? 0);
+    const seen = new Set<number>();
+    for (const { repo, jobs, queued } of demand) {
+      let left = jobs - (pending.get(repo.repositoryId) ?? 0), given = 0, why = '';
+      if (left <= 0) why = 'configuration-pending-pickup';
+      else if (!slots.length) why = 'no-runner-slots';
+      else if (!idle.length) why = 'no-idle-slot';
       while (left > 0 && idle.length) {
         const slot = idle.shift()!, name = `sf-${slot}-${Date.now().toString(36)}`;
         try {
@@ -222,13 +240,28 @@ export class RunnerDispenser {
           await rename(tmp, join(dir, 'jitconfig'));
           this.assigned.set(slot, repo.repositoryId);
           this.log({ event: 'runner-dispensed', slot, repositoryId: repo.repositoryId });
-          handed++; left--;
+          handed++; given++; left--;
         } catch (error) {
+          why = `jit-configuration-refused (${reason(error)})`;
           this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'jit', reason: reason(error) });
           break;
         }
       }
+      const runIds = [...new Set(queued.map(q => q.runId))];
+      if (!given && why) this.noteReason(repo, why, runIds);
+      else if (given) this.lastReason.delete(repo.repositoryId);
+      for (const q of queued) {
+        seen.add(q.jobId);
+        const since = this.firstSeen.get(q.jobId) ?? nowMs;
+        this.firstSeen.set(q.jobId, since);
+        if (nowMs - since > waitAlertMs && !this.alerted.has(q.jobId)) {
+          this.alerted.add(q.jobId);
+          await this.fallback.alert(`SF Runner: Ein Job wartet seit über 30 Minuten auf den Runner-Pool und wird nicht bedient. Repository ${repo.repository}, Run ${q.runId}, `
+            + `letzter Grund: ${this.lastReason.get(repo.repositoryId) ?? 'unbekannt (kein Grund protokolliert)'}.`);
+        }
+      }
     }
+    for (const id of [...this.firstSeen.keys()]) if (!seen.has(id)) { this.firstSeen.delete(id); this.alerted.delete(id); }
     return handed;
   }
 }
