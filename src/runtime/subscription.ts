@@ -4,12 +4,12 @@ import type { SubscriptionGate } from './coding-executor.js';
 
 /**
  * Daily cap of coding runs on the Claude subscription (workers.coding.agents entries with credential subscription;
- * Johannes, 2026-11-19). The subscription shares its 5-hour and weekly limits with Johannes' own Claude use, so the
+ * Johannes, 2026-11-19; default raised from 6 to 12 on 2026-11-30). The subscription shares its 5-hour and weekly limits with Johannes' own Claude use, so the
  * Factory takes at most this many runs in any 24 hours across all repositories. Counted are finished runs (stored
  * usage); a run still going when the cap is checked is not, so parallel runs can exceed it by their number.
  */
 export const subscriptionMaxRunsPerDay = (env: Record<string, string | undefined>) =>
-  z.coerce.number().int().min(0).max(1000).parse(env.FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY || '6');
+  z.coerce.number().int().min(0).max(1000).parse(env.FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY || '12');
 export interface SubscriptionStore {
   subscriptionRunsSince(from: Date): Promise<number>;
   claimUsageAlert(key: string, kind: string): Promise<boolean>;
