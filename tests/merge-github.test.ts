@@ -4,7 +4,8 @@ import { heldBackId, heldBackTrailer } from '../src/merge/held-back.js';
 import { dispatchTrigger, GitHubMergePort } from '../src/merge/github.js';
 
 const head = 'a'.repeat(40), base = 'b'.repeat(40);
-function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatch?: boolean; largeFile?: boolean; failMerge?: boolean; forbidden?: boolean } = {}) {
+function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatch?: boolean; largeFile?: boolean; failMerge?: boolean; forbidden?: boolean;
+  files?: { filename: string; status: string; changes: number; patch?: string }[]; basePlan?: string; headPlan?: string } = {}) {
   let currentHead = head;
   const calls: { path: string; method: string; body: Record<string, unknown> }[] = [];
   const fetcher = (async (input, init) => {
@@ -36,7 +37,7 @@ function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatc
     ] : [] };
     else if (path.includes('/compare/')) {
       expect(path).toContain(`${base}...${head}`);
-      value = { files: [{ filename: 'file.txt', status: 'modified', patch: options.noPatch ? undefined : '-old\n+new' }] };
+      value = { files: options.files ?? [{ filename: 'file.txt', status: 'modified', patch: options.noPatch ? undefined : '-old\n+new' }] };
     } else if (path.includes('/actions/workflows/')) {
       const name = path.split('/').at(-1)!;
       if (name === 'missing.yml') return new Response('{"message":"Not Found"}', { status: 404, headers: { 'content-type': 'application/json' } });
@@ -44,7 +45,12 @@ function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatc
     } else if (path.includes('/contents/.github/workflows/')) {
       const triggers = path.endsWith('/test.yml') ? 'on:\n  pull_request:\n  push:\n' : 'on:\n  workflow_dispatch:\n  push:\n';
       value = { type: 'file', encoding: 'base64', size: triggers.length, content: Buffer.from(`name: CI\n${triggers}jobs: {}\n`).toString('base64') };
-    } else if (path.includes('/contents/')) value = { encoding: 'base64', size: options.largeFile ? 999999 : 3, content: Buffer.from('new').toString('base64') };
+    } else if (path.endsWith('/contents/.github/software-factory.validation.json')) {
+      const plan = url.searchParams.get('ref') === base ? options.basePlan : options.headPlan;
+      if (plan === undefined) return new Response('{"message":"Not Found"}', { status: 404, headers: { 'content-type': 'application/json' } });
+      value = { encoding: 'base64', size: plan.length, content: Buffer.from(plan).toString('base64') };
+    } else if (path.endsWith('/contents/bundle/factory.cjs')) value = { encoding: 'base64', size: 3200000, content: '' };
+    else if (path.includes('/contents/')) value = { encoding: 'base64', size: options.largeFile ? 999999 : 3, content: Buffer.from('new').toString('base64') };
     else if (path.includes('/collaborators/')) value = { permission: 'write' };
     else if (path.endsWith('/dispatches')) return new Response(null, { status: 204 });
     else value = { default_branch: 'main' };
@@ -296,4 +302,29 @@ it('pushes held-back files with the workflows client only, on top of the head, a
   await expect(stale.port.pushHeldBack(facts(later), data, 'maintainer')).rejects.toThrow('HELD_BACK_STALE'); expect(stale.writes).toEqual([]);
   const done = make({}, `Add\n\n${heldBackTrailer(data.id)}`);
   expect(await done.port.pushHeldBack(facts(later), data, 'maintainer')).toBe(later); expect(done.writes).toEqual([]);
+});
+
+const plan = JSON.stringify({ version: 1, generated: [{ command: 'npm run bundle', paths: ['bundle'], regenerate: true }, { command: 'npm run lint', paths: ['src'] }] });
+const bundleFiles = [{ filename: 'src/a.ts', status: 'modified', changes: 2, patch: '-old\n+new' },
+  { filename: 'bundle/factory.cjs', status: 'modified', changes: 900, patch: undefined }];
+it('summarizes a regenerated file without loading it, even when it exceeds maxContextBytes', async () => {
+  const x = fixture({ files: bundleFiles, basePlan: plan }); const facts = await x.api.facts(52);
+  const context = await x.api.context(facts, 60, 250000);
+  expect(context.changes[0]!.content).toBe('new');
+  expect(context.changes[1]).toMatchObject({ path: 'bundle/factory.cjs', status: 'modified', content: null, contentScope: 'generated' });
+  expect(context.changes[1]!.patch).toContain('900'); expect(context.changes[1]!.patch).toContain('npm run bundle');
+  expect(x.calls.some(c => c.path.endsWith('/contents/bundle/factory.cjs'))).toBe(false);
+});
+it('loads files outside the regenerated paths in full', async () => {
+  const x = fixture({ files: [{ filename: 'src/a.ts', status: 'modified', changes: 2, patch: '-old\n+new' }], basePlan: plan });
+  const context = await x.api.context(await x.api.facts(52), 60, 250000);
+  expect(context.changes[0]).toMatchObject({ content: 'new', patch: '-old\n+new' }); expect(context.changes[0]!.contentScope).toBeUndefined();
+});
+it('reads the plan from the base commit, not the head', async () => {
+  const x = fixture({ files: bundleFiles, headPlan: plan });
+  await expect(x.api.context(await x.api.facts(52), 60, 250000)).rejects.toThrow(/cannot be reviewed completely|incomplete/);
+});
+it.each([undefined, 'not json', '{"version":2}'])('keeps full loading without a usable plan (%s)', async basePlan => {
+  const x = fixture({ files: bundleFiles, basePlan });
+  await expect(x.api.context(await x.api.facts(52), 60, 250000)).rejects.toThrow(/cannot be reviewed completely|incomplete/);
 });
