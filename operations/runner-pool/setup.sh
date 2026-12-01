@@ -35,6 +35,10 @@ if [[ ! -s $pool/.env ]]; then
 fi
 if [[ ! -s $pool/pool-token ]]; then
   read -r -s -p "Pool token (FACTORY_RUNNER_POOL_TOKEN, input hidden): " token; echo
+  # Terminals wrap pasted text in bracketed-paste markers (ESC[200~ … ESC[201~), which read keeps; drop them and
+  # surrounding blanks, then accept only characters a bearer token may hold.
+  token=${token//$'\e[200~'/}; token=${token//$'\e[201~'/}; token=${token//[[:space:]]/}
+  [[ $token =~ ^[A-Za-z0-9._~+/=-]+$ ]] || { echo "the pool token holds characters a token cannot have (paste it again)" >&2; exit 1; }
   (( ${#token} >= 32 )) || { echo "the pool token needs at least 32 characters" >&2; exit 1; }
   umask 077; printf '%s\n' "$token" > "$pool/pool-token"; unset token
 fi

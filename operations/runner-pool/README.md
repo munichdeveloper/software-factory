@@ -38,4 +38,7 @@ the machine 2 CPUs and 5 GB more.
 
 - `docker compose -f /opt/sf-runner-pool/operations/runner-pool/compose.yaml logs agent`: `pool-agent-started`, then
   `pool-agent-dispensed` / `pool-agent-released` while jobs run. `pool-agent-claim-failed` with 401 means a wrong token.
+  While no job waits the agent logs nothing. `pool-agent-failed` names the network cause (`cause`, e.g. `ENOTFOUND`,
+  `DEPTH_ZERO_SELF_SIGNED_CERT` while the gateway has no certificate yet); `pool-agent-recovered` follows once the
+  broker answers again. Use `logs --since 10m agent` to see the current state rather than older failures.
 - The broker logs `runner-pool-mode`: `draining` while local slots on the runtime host finish their jobs, then `remote`.
