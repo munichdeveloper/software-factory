@@ -70060,12 +70060,12 @@ function parseMeta(text) {
   if (mentions > 1) return { meta: meta3, problems: ["more than one `sf:meta` block; all ignored"] };
   if (!blocks.length) return { meta: meta3, problems: ["malformed `sf:meta` block (it must start on its own line and end with `-->`); ignored"] };
   const parsed = {}, seen = /* @__PURE__ */ new Set(), bad = [], unknown2 = [];
-  for (const raw of blocks[0][1].split(/\r?\n/)) {
+  for (const [index, raw] of blocks[0][1].split(/\r?\n/).entries()) {
     const line = raw.trim();
     if (!line) continue;
     const m = line.match(/^([a-z-]+):[ \t]*(.*)$/);
     if (!m) {
-      bad.push(`line \`${line.slice(0, 40)}\``);
+      bad.push(`line ${index + 1} of the block`);
       continue;
     }
     const [, key, value] = m;
@@ -70460,12 +70460,13 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const deps = [.../* @__PURE__ */ new Set([...declaredDependencies(issue2), ...nativeDeps])];
     const metaProblems = issue2.state === "open" ? issueMeta(issue2).problems : [];
     const unresolved = deps.filter((n) => snapshot2.dependencyStates.get(n) !== true);
+    const unresolvedNames = [...unresolved.map((n) => `#${n}`), ...snapshot2.externalBlockers?.get(issue2.number) ?? []];
     const automaticBlock = currentAutomaticBlock(issue2, events, config2.manager.trustedActors);
     const explicitBlock = issue2.labels.includes("harness:blocked") && !automaticBlock;
     const semanticBlock = automaticBlock?.cause === "planner" && automaticBlock.taskVersion === version2;
     const protectedPaths = issue2.state === "open" ? protectedPathBlockReason(issue2.title, issue2.body) : void 0;
-    const blockReason = unresolved.length ? `Unresolved dependencies: ${unresolved.map((n) => `#${n}`).join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
-    const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolved.length ? "dependencies" : !criteria.length || protectedPaths ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
+    const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
+    const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolvedNames.length ? "dependencies" : !criteria.length || protectedPaths ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
     const linked = snapshot2.prs.filter((p) => p.closingIssues.includes(issue2.number) || p.metaTask === issue2.number || !!p.headRefName?.startsWith(`sf/issue-${issue2.number}/`));
     const prProblems = issue2.state === "open" ? linked.filter((p) => p.state === "open").flatMap((p) => (p.metaProblems ?? []).map((m) => `pull request #${p.number}: ${m}`)) : [];
     const hasOpenPR = linked.some((p) => p.state === "open");
@@ -71217,7 +71218,8 @@ var GitHubClient = class {
       for (const pr of connection.nodes) {
         const block = parseMeta(pr.body ?? "");
         const hasBlock = block.problems.length > 0 || block.meta.task !== void 0;
-        const trusted = hasBlock && !!pr.author?.login && (!pr.editor?.login || pr.editor.login === pr.author.login) && await writer(pr.author.login);
+        const editor = pr.editor?.login;
+        const trusted = hasBlock && !!pr.author?.login && await writer(pr.author.login) && (!editor || editor === pr.author.login || await writer(editor));
         if (pr.closingIssuesReferences.pageInfo.hasNextPage) throw new Error(`PR #${pr.number} has over 100 closing links; refusing incomplete reconciliation`);
         result.push({
           number: pr.number,
@@ -71248,7 +71250,7 @@ var GitHubClient = class {
    * further request either.
    */
   async nativeDependencies() {
-    const blockers = /* @__PURE__ */ new Map(), closed = /* @__PURE__ */ new Map();
+    const blockers = /* @__PURE__ */ new Map(), closed = /* @__PURE__ */ new Map(), external = /* @__PURE__ */ new Map();
     let cursor = null;
     do {
       const data = await this.api.graphql(`
@@ -71267,10 +71269,12 @@ var GitHubClient = class {
         const own2 = (issue2.blockedBy?.nodes ?? []).filter((b) => b.repository.nameWithOwner.toLowerCase() === this.repository.toLowerCase());
         if (own2.length) blockers.set(issue2.number, own2.map((b) => b.number));
         for (const b of own2) closed.set(b.number, b.state !== "OPEN");
+        const foreign = (issue2.blockedBy?.nodes ?? []).filter((b) => b.repository.nameWithOwner.toLowerCase() !== this.repository.toLowerCase() && b.state === "OPEN");
+        if (foreign.length) external.set(issue2.number, foreign.map((b) => `${b.repository.nameWithOwner}#${b.number}`));
       }
       cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
     } while (cursor);
-    return { blockers, closed };
+    return { blockers, closed, external };
   }
   async snapshot(workflow) {
     const [{ data: repo }, rows, prs, runs] = await Promise.all([
@@ -71296,7 +71300,16 @@ var GitHubClient = class {
         dependencyStates.set(n, false);
       }
     }
-    return { issues, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates, nativeDependencies: native.blockers };
+    return {
+      issues,
+      comments,
+      prs,
+      runs,
+      defaultBranch: repo.default_branch,
+      dependencyStates,
+      nativeDependencies: native.blockers,
+      ...native.external.size ? { externalBlockers: native.external } : {}
+    };
   }
   async writeEvent(issue2, event) {
     await this.api.issues.createComment({ ...this.target, issue_number: issue2, body: encodeEvent(event) });

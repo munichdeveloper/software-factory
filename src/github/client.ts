@@ -139,10 +139,12 @@ export class GitHubClient implements GitHubPort {
       const writers = new Map<string, Promise<boolean>>();
       const writer = (login: string) => { if (!writers.has(login)) writers.set(login, this.canApprove(login)); return writers.get(login)!; };
       for (const pr of connection.nodes) {
-        // The block names a task only in text written, and last edited, by an account with write access.
+        // The block names a task only in text written by an account with write access and, if edited since, last edited
+        // by an account with write access too (the author or another maintainer).
         const block = parseMeta(pr.body ?? '');
         const hasBlock = block.problems.length > 0 || block.meta.task !== undefined;
-        const trusted = hasBlock && !!pr.author?.login && (!pr.editor?.login || pr.editor.login === pr.author.login) && await writer(pr.author.login);
+        const editor = pr.editor?.login;
+        const trusted = hasBlock && !!pr.author?.login && await writer(pr.author.login) && (!editor || editor === pr.author.login || await writer(editor));
         if (pr.closingIssuesReferences.pageInfo.hasNextPage) throw new Error(`PR #${pr.number} has over 100 closing links; refusing incomplete reconciliation`);
         result.push({ number: pr.number, state: pr.state === 'OPEN' ? 'open' : 'closed', merged: pr.merged, mergedAt: pr.mergedAt ?? undefined,
           title: pr.title, headRefName: pr.headRefName, headSha: pr.headRefOid, mergedBy: pr.mergedBy ? {
@@ -163,8 +165,8 @@ export class GitHubClient implements GitHubPort {
    * per 100 open managed tasks and pass (no request per issue); the blockers' states come with it, so they need no
    * further request either.
    */
-  private async nativeDependencies(): Promise<{ blockers: Map<number, number[]>; closed: Map<number, boolean> }> {
-    const blockers = new Map<number, number[]>(), closed = new Map<number, boolean>();
+  private async nativeDependencies(): Promise<{ blockers: Map<number, number[]>; closed: Map<number, boolean>; external: Map<number, string[]> }> {
+    const blockers = new Map<number, number[]>(), closed = new Map<number, boolean>(), external = new Map<number, string[]>();
     let cursor: string | null = null;
     do {
       const data: { repository?: { issues?: { nodes: { number: number; blockedBy?: { nodes: { number: number; state: string; repository: { nameWithOwner: string } }[]; pageInfo: { hasNextPage: boolean } } }[];
@@ -184,10 +186,13 @@ export class GitHubClient implements GitHubPort {
         const own = (issue.blockedBy?.nodes ?? []).filter(b => b.repository.nameWithOwner.toLowerCase() === this.repository.toLowerCase());
         if (own.length) blockers.set(issue.number, own.map(b => b.number));
         for (const b of own) closed.set(b.number, b.state !== 'OPEN');
+        // A blocker in another repository holds the task as long as it is open (fail closed, named with its repository).
+        const foreign = (issue.blockedBy?.nodes ?? []).filter(b => b.repository.nameWithOwner.toLowerCase() !== this.repository.toLowerCase() && b.state === 'OPEN');
+        if (foreign.length) external.set(issue.number, foreign.map(b => `${b.repository.nameWithOwner}#${b.number}`));
       }
       cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
     } while (cursor);
-    return { blockers, closed };
+    return { blockers, closed, external };
   }
   async snapshot(workflow: string | null): Promise<Snapshot> {
     const [{ data: repo }, rows, prs, runs] = await Promise.all([
@@ -217,7 +222,8 @@ export class GitHubClient implements GitHubPort {
       try { dependencyStates.set(n, (await this.getIssue(n)).state === 'closed'); }
       catch { dependencyStates.set(n, false); }
     }
-    return { issues, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates, nativeDependencies: native.blockers };
+    return { issues, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates, nativeDependencies: native.blockers,
+      ...(native.external.size ? { externalBlockers: native.external } : {}) };
   }
   async writeEvent(issue: number, event: HarnessEvent): Promise<void> {
     await this.api.issues.createComment({ ...this.target, issue_number: issue, body: encodeEvent(event) });

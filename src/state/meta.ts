@@ -33,11 +33,12 @@ export function parseMeta(text: string): ParsedMeta {
   if (mentions > 1) return { meta, problems: ['more than one `sf:meta` block; all ignored'] };
   if (!blocks.length) return { meta, problems: ['malformed `sf:meta` block (it must start on its own line and end with `-->`); ignored'] };
   const parsed: SfMeta = {}, seen = new Set<string>(), bad: string[] = [], unknown: string[] = [];
-  for (const raw of blocks[0]![1]!.split(/\r?\n/)) {
+  for (const [index, raw] of blocks[0]![1]!.split(/\r?\n/).entries()) {
     const line = raw.trim();
     if (!line) continue;
     const m = line.match(/^([a-z-]+):[ \t]*(.*)$/);
-    if (!m) { bad.push(`line \`${line.slice(0, 40)}\``); continue; }
+    // Only the line number: the problem is published in a Factory comment, the raw text could carry Markdown or mentions.
+    if (!m) { bad.push(`line ${index + 1} of the block`); continue; }
     const [, key, value] = m as unknown as [string, string, string];
     if (!['task', 'depends-on', 'stack'].includes(key)) { unknown.push(key); continue; }
     if (seen.has(key)) { bad.push(`\`${key}\` given twice`); continue; }

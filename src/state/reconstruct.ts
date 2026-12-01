@@ -178,18 +178,19 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const deps = [...new Set([...declaredDependencies(issue), ...nativeDeps])];
     const metaProblems = issue.state === 'open' ? issueMeta(issue).problems : [];
     const unresolved = deps.filter(n => snapshot.dependencyStates.get(n) !== true);
+    const unresolvedNames = [...unresolved.map(n => `#${n}`), ...snapshot.externalBlockers?.get(issue.number) ?? []];
     const automaticBlock = currentAutomaticBlock(issue, events, config.manager.trustedActors);
     const explicitBlock = issue.labels.includes('harness:blocked') && !automaticBlock;
     const semanticBlock = automaticBlock?.cause === 'planner' && automaticBlock.taskVersion === version;
     // A task asking for changes the coding worker may not make (CI workflows, agent files) is never started.
     const protectedPaths = issue.state === 'open' ? protectedPathBlockReason(issue.title, issue.body) : undefined;
-    const blockReason = unresolved.length ? `Unresolved dependencies: ${unresolved.map(n => `#${n}`).join(', ')}`
+    const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(', ')}`
       : !criteria.length ? 'Missing Acceptance criteria section'
       : protectedPaths ? protectedPaths
       : explicitBlock ? 'Issue explicitly marked blocked; clear the blocked label to resume'
       : semanticBlock ? 'Planner marked task blocked; revise the task or clear the blocked label' : undefined;
     const automaticBlockCause: BlockCause | undefined = executions.some(e => e.ambiguous) ? 'dispatch'
-      : unresolved.length ? 'dependencies' : !criteria.length || protectedPaths ? 'specification'
+      : unresolvedNames.length ? 'dependencies' : !criteria.length || protectedPaths ? 'specification'
       : semanticBlock ? 'planner' : latest?.result?.status === 'blocked' ? 'worker' : undefined;
     // Explicit links only (software-factory#324): the Factory's own branch, GitHub's closing references, or a trusted
     // `sf:meta` block naming the task. A mention in the text of a pull request links nothing.

@@ -58,3 +58,16 @@ it('ignores a block in task text changed by an account without write access', ()
   edited.contentEdits = [{ actor: 'stranger', at: '2026-11-06T09:30:00Z', trusted: false }];
   expect(issueMeta(edited).meta).toEqual({}); expect(stackOf(edited)).toBeNull();
 });
+it('an open blocker in another repository holds the task (fail closed)', () => {
+  const g = new MemoryGitHub(); g.state.issues.push(issue(5));
+  g.state.externalBlockers = new Map([[5, ['other/repo#7']]]);
+  const t = task(5, g.state);
+  expect(t.blocked).toBe(true); expect(t.blockReason).toBe('Unresolved dependencies: other/repo#7');
+  g.state.externalBlockers = new Map();
+  expect(task(5, g.state).blocked).toBe(false);
+});
+it('names a malformed block line by its number only, never by its text', () => {
+  const parsed = parseMeta('<!-- sf:meta\ntask: 1\n`x` @someone\n-->');
+  expect(parsed.meta).toEqual({}); expect(parsed.problems[0]).toContain('line 2 of the block');
+  expect(parsed.problems[0]).not.toContain('@'); expect(parsed.problems[0]).not.toContain('`x`');
+});

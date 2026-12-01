@@ -399,7 +399,8 @@ removes its ready grant. GitHub's own relation fields are authoritative; a small
   context only.
 - **Dependencies.** GitHub's native "blocked by" relations of a task are read as its dependencies. The
   `Depends on: #12, #13` line and the block's `depends-on` keep working; all sources are merged, block the task until
-  every named issue is closed, and are listed together on the task's status comment.
+  every named issue is closed, and are listed together on the task's status comment. A native blocker in another
+  repository holds the task as well while it is open (named `owner/repo#n` in the block reason); a closed one is ignored.
 - **Stack membership.** The position i/n has no GitHub field: it stays in the `Stack: #<origin> (<part>/<parts>)`
   line or in the block's `stack` key.
 - **The metadata block.** One block per text:
@@ -415,16 +416,18 @@ removes its ready grant. GitHub's own relation fields are authoritative; a small
   `task` is read in pull request descriptions, `depends-on` and `stack` in task text (`stack` is `origin` alone, or
   `origin`, `part` and `of` together). Parsing is strict: the opening line `<!-- sf:meta` stands alone, each key sits on
   its own line, numbers are plain digits. A second block, a malformed value or a malformed line makes the whole block
-  ignored; an unknown key is ignored. What was ignored is named on the status comment of the task (for pull requests, of
+  ignored; an unknown key is ignored. A malformed line is named by its line number within the block, never by its
+  text. What was ignored is named on the status comment of the task (for pull requests, of
   the task they are linked to by other means); nothing is guessed.
 - **Trust.** The block is honoured only in text written by an account with write access: for a pull request its
-  author (and last editor) must have write access; for a task the same rule as for the rest of the task text applies
+  author must have write access, and so must its last editor if the description was edited (the author or another
+  maintainer); for a task the same rule as for the rest of the task text applies
   (a change after the approval by an account without write access is not approved text). Native relations need
   write (triage) access on GitHub itself.
 - **Request budget.** The native relations of all open managed tasks, with the state of each blocker, come from one
   GraphQL request per 100 open managed tasks and reconciliation, not one request per issue. Blockers named only by a
   `Depends on:` line or the block still cost one request per distinct issue, as before. The pull request's author is
-  checked for write access only for a pull request that carries a block, once per author and pass.
+  and last editor are checked for write access only for a pull request that carries a block, once per account and pass.
 
 ## GitHub folder changes by coding runs
 

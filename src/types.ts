@@ -46,6 +46,8 @@ export interface WorkflowRun { id: number; title: string; status: string; conclu
 export interface Snapshot { issues: Issue[]; comments: Map<number, Comment[]>; prs: PullRequest[]; runs: WorkflowRun[]; defaultBranch: string; dependencyStates: Map<number, boolean>;
   /** GitHub's native "blocked by" relations: task number to the issue numbers blocking it. */
   nativeDependencies?: Map<number, number[]>;
+  /** Open native "blocked by" relations to issues of other repositories, per task, as `owner/repo#n`. */
+  externalBlockers?: Map<number, string[]>;
   runtimeExecutions?: import('./runtime/contract.js').RuntimeObservation[];
   /** harness:ready is a person's grant in this repository; the Manager must never apply it itself. */
   readyIsGrant?: boolean;
