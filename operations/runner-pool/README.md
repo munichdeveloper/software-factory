@@ -29,7 +29,9 @@ sudo bash setup.sh --ref <release commit>
 
 The first run installs Docker from Docker's apt repository, clones software-factory to `/opt/sf-runner-pool`, asks
 for the broker URL and the pool token (`FACTORY_RUNNER_POOL_TOKEN` of the broker) and starts the stack. Later runs move
-the checkout to the given ref and restart the stack.
+the checkout to the given ref (default `main`) and restart the stack; they do not ask again while `.env` and
+`pool-token` exist. The checkout is detached on purpose, so update with `sudo bash
+/opt/sf-runner-pool/operations/runner-pool/setup.sh`, not with `git pull`.
 
 A third slot: copy `runner-docker-2`/`runner-2` with the next number, add its `slot-3` volume to the agent and give
 the machine 2 CPUs and 5 GB more.

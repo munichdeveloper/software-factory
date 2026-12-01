@@ -46,5 +46,7 @@ fi
 chown 1000:1000 "$pool/pool-token"; chmod 0400 "$pool/pool-token"
 
 docker compose -f "$pool/compose.yaml" --project-directory "$pool" up -d --build --remove-orphans
+# The agent mounts its script as a single file; a checkout replaces that file, so recreate the agent to read the new one.
+docker compose -f "$pool/compose.yaml" --project-directory "$pool" up -d --no-deps --force-recreate agent
 docker compose -f "$pool/compose.yaml" --project-directory "$pool" ps
 echo "pool started; agent log: docker compose -f $pool/compose.yaml logs -f agent"
