@@ -74,6 +74,29 @@ The broker checks every registered **private** repository on its reconcile inter
   Slack. If the budget is still used up, the next refusal switches again.
 - A value a person set to anything other than `sf-self-hosted` is never touched.
 
+### Remote pool (software-factory#359)
+
+The pool can run on a separate machine, so jobs that take over their slot do not reach the runtime host. Such a pool
+cannot share a volume with the broker: each of its slots asks the broker over HTTPS for work.
+
+| Route                          | Body             | Answer                                                     |
+| ------------------------------ | ---------------- | ---------------------------------------------------------- |
+| `POST /v1/runner-pool/claim`   | `{"slot":"r1"}`  | `200 {"jitconfig":"…"}` for one waiting job, or `204`      |
+| `POST /v1/runner-pool/release` | `{"slot":"r1"}`  | `200` after the slot ran its job and wiped itself          |
+
+The routes exist only while `FACTORY_RUNNER_POOL_TOKEN` is set (at least 32 characters, different from every other
+broker token); that token opens them and nothing else. Ten failed authentications within a minute close them with 429
+for the rest of that minute (`runner-pool-auth-failed` in the log). The answer carries only the just-in-time
+configuration: no App or installation token, no repository list. A configuration counts against waiting jobs for two
+minutes (GitHub assigns the job within seconds), so a job never gets two runners. All slots' claims within 30 seconds
+share one look at GitHub.
+
+**Rolling transition.** While a remote pool is live (it claimed or released within the last five minutes) every new
+job goes to it. Local slots finish what they hold and then idle (drain); the broker logs `runner-pool-mode` with
+`local`, `draining` or `remote` and the number of busy local slots. When the remote pool stops asking for five
+minutes, the local slots serve again, so jobs never wait for a pool that is not there. The local slots can be removed
+once the mode is `remote`.
+
 ### Configuration
 
 | Broker environment             | Meaning                                                        |
@@ -82,6 +105,7 @@ The broker checks every registered **private** repository on its reconcile inter
 | `FACTORY_RUNNER_SLOTS_DIR`     | directory with one subdirectory per slot                       |
 | `FACTORY_RUNNER_ALERT_CHANNEL` | Slack channel for switch notices (needs `SLACK_BOT_TOKEN`)     |
 | `FACTORY_RUNNER_REPOSITORIES`  | extra private repositories outside the registry, `id:owner/name` |
+| `FACTORY_RUNNER_POOL_TOKEN`    | enables the remote pool routes; the pool's bearer token        |
 
 The GitHub App needs, in addition to its usual permissions, **Administration: write** (just-in-time runners) and
 **Variables: write** (`SF_RUNNER`). The broker requests these only in a separate token used for these two calls.
