@@ -195,15 +195,21 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       } catch (error) { if (!missing(error)) throw error; entries.push(unavailableEntry('branch', branch)); }
       const failed = report?.checks.filter(c => c.status === 'failed') ?? [];
       if (report && failed.length) entries.push(failedChecksEntry(report));
-      if (report && failed.length) try {
-        const logs = (await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: report.workflowRunId, per_page: 100 }))
-          .filter(a => a.name === `coding-validation-logs-${previousId}` && !a.expired && a.size_in_bytes <= 2000000);
-        if (logs.length === 1) {
-          const wanted = failed.slice(0, 3).map(c => `${c.name}.log`);
-          const files = unzipSync(await this.download(target, logs[0]!.id, 2000000, 'VALIDATION_LOG_LIMIT'), { filter: entry => wanted.includes(entry.name) && entry.originalSize <= 70000 });
-          for (const name of wanted) if (files[name]) entries.push(...outputEntries(name.slice(0, -4), new TextDecoder().decode(files[name])));
-        }
-      } catch { /* The check names above stand on their own; their output is an aid, not a precondition. */ }
+      if (report && failed.length) {
+        // The report's excerpt is the end of a check's output, where the error is; the log artifact holds only the first
+        // 64000 bytes of it. So the log is read only for a check whose report carries no excerpt (an older report).
+        const shown = failed.slice(0, 3), unexcerpted = shown.filter(c => !c.output), logged = new Map<string, string[]>();
+        if (unexcerpted.length) try {
+          const logs = (await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: report.workflowRunId, per_page: 100 }))
+            .filter(a => a.name === `coding-validation-logs-${previousId}` && !a.expired && a.size_in_bytes <= 2000000);
+          if (logs.length === 1) {
+            const wanted = unexcerpted.map(c => `${c.name}.log`);
+            const files = unzipSync(await this.download(target, logs[0]!.id, 2000000, 'VALIDATION_LOG_LIMIT'), { filter: entry => wanted.includes(entry.name) && entry.originalSize <= 70000 });
+            for (const c of unexcerpted) { const file = files[`${c.name}.log`]; if (file) logged.set(c.name, outputEntries(c.name, new TextDecoder().decode(file))); }
+          }
+        } catch { /* The check names above stand on their own; the log is an aid, not a precondition. */ }
+        for (const c of shown) entries.push(...(c.output ? outputEntries(c.name, c.output) : logged.get(c.name) ?? []));
+      }
     }
     const named = namedRefs([input.description, ...input.acceptanceCriteria].join('\n')), refs: string[] = [], unavailable: string[] = [];
     const add = (commit: string, kind: 'branch' | 'commit' | 'pull', name: string) => { if (!seen.has(commit) && refs.length < maxContextRefs) { seen.add(commit); refs.push(refEntry(commit, kind, name)); } };

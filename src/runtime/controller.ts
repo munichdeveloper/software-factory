@@ -279,9 +279,14 @@ export class RuntimeController implements WorkerRuntimePort {
       const route = await this.route(id), usage = await this.usage(id);
       result.push({ issueNumber: row.snapshot.admission.input.issueNumber, executionId: id, workflowId: row.workflowId, runId: row.runId, status, phase: state.phase, binding: row.binding, createdAt: row.createdAt, result: row.result ?? stopped,
         ...(report ? { validation: { status: report.status, reason: report.reason, runId: report.workflowRunId,
-          failed: report.checks.filter(c => c.status === 'failed').map(c => ({ name: c.name, exitCode: c.exitCode })) } } : {}),
+          failed: report.checks.filter(c => c.status === 'failed').map((c, i) => ({ name: c.name, exitCode: c.exitCode, ...(c.output && i < 3 ? { output: c.output } : {}) })) } } : {}),
         ...(route ? { route } : {}), ...(usage ? { usage } : {}) });
     }
+    // The status comment shows the check output of an issue's latest execution only. Older executions leave it out, so
+    // the observations of every managed issue (closed ones too) stay well within the client's response limit.
+    const latest = new Map<number, RuntimeObservation>();
+    for (const o of result) { const seen = latest.get(o.issueNumber); if (!seen || Date.parse(o.createdAt) >= Date.parse(seen.createdAt)) latest.set(o.issueNumber, o); }
+    for (const o of result) if (o.validation && latest.get(o.issueNumber) !== o) o.validation.failed = o.validation.failed.map(c => ({ name: c.name, exitCode: c.exitCode }));
     return result;
   }
   /** The model router's stored decision for a coding execution; informational, so an unreadable one is left out. */

@@ -47,7 +47,7 @@ export const observationSchema = z.strictObject({
   binding: digest, createdAt: z.iso.datetime(), result: workerResultSchema.nullable(),
   /** For a blocked result: what the independent validation found, from the broker's own bound report. */
   validation: z.strictObject({ status: z.enum(['passed', 'failed', 'unsupported', 'invalid']), reason: z.string().regex(/^[A-Z_]{1,40}$/),
-    failed: z.strictObject({ name: z.string().regex(/^[a-z-]{1,30}$/), exitCode: z.number().int().nullable() }).array().max(10),
+    failed: z.strictObject({ name: z.string().regex(/^[a-z-]{1,30}$/), exitCode: z.number().int().nullable(), output: z.string().max(6000).optional() }).array().max(10),
     runId: z.number().int().positive().safe() }).optional(),
   /**
    * The model router's decision for this coding execution (router.coding), for the status comment. Broker-internal: the
