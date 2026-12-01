@@ -25,6 +25,11 @@ class FakeRepo implements RunnerRepositoryPort {
     return all.slice((page - 1) * runPageSize, page * runPageSize);
   }
   async jobs(runId: number) { return this.jobList.get(runId) ?? []; }
+  /** A run's own status: as listed queued or in progress, otherwise ended. */
+  async run(runId: number) {
+    return this.queued.find(r => r.id === runId) ?? this.inProgress.find(r => r.id === runId)
+      ?? { id: runId, status: 'completed', conclusion: 'success', createdAt: new Date().toISOString() };
+  }
   async rerunFailedJobs(runId: number) { this.reruns.push(runId); }
   async jitConfig(name: string) { this.configs++; return `jit:${this.repository}:${name}`; }
 }
@@ -228,6 +233,16 @@ describe('RunnerDispenser', () => {
     a.jobList.set(9, [{ ...queuedJob(9), id: 91, status: 'completed' }, { ...queuedJob(9), id: 92, status: 'in_progress' }, { ...queuedJob(9), id: 93 }]);
     for (let i = 0; i < 4; i++) { at += 10 * 60000; await dispenser.pass(); }
     expect(posts).toHaveLength(1);
+    // For a while every job of the run has ended, yet the run goes on (its next matrix is not created yet).
+    a.inProgress = [{ id: 9, status: 'in_progress', conclusion: null, createdAt: new Date(at).toISOString() }];
+    a.jobList.set(9, [91, 92, 93].map(id => ({ ...queuedJob(9), id, status: 'completed' })));
+    for (let i = 0; i < 2; i++) { at += 60000; await dispenser.pass(); }
+    a.jobList.set(9, [...[91, 92, 93].map(id => ({ ...queuedJob(9), id, status: 'completed' })), { ...queuedJob(9), id: 94 }]);
+    for (let i = 0; i < 8; i++) { at += 10 * 60000; await dispenser.pass(); }
+    expect(posts).toHaveLength(1);
+    // Once the run itself has ended its alert state goes.
+    a.inProgress = []; a.jobList.set(9, [91, 92, 93, 94].map(id => ({ ...queuedJob(9), id, status: 'completed' })));
+    at += 60000; await dispenser.pass();
     // Another run that waits gets its own alert.
     a.queued = [run(10)]; a.jobList.set(10, [{ ...queuedJob(10), id: 101 }]);
     for (let i = 0; i < 6; i++) { at += 10 * 60000; await dispenser.pass(); }
@@ -366,6 +381,24 @@ describe('RemoteRunnerPool (#359)', () => {
     now += 301_000;
     expect(await dispenser.pass()).toBe(1);
     expect(log.at(-2)).toEqual({ event: 'runner-pool-mode', mode: 'local', localBusySlots: 1 });
+  });
+  it('follows waiting jobs and alerts after 30 minutes while the remote pool is live', async () => {
+    let now = Date.parse('2026-12-01T10:00:00Z'); const log: Record<string, unknown>[] = [], posts: string[] = [];
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1'));
+    const a = switched();
+    a.jitConfig = async () => { throw Object.assign(new Error('x'), { status: 422 }); };
+    const fallback = new RunnerFallback([a], { ...quiet, alerts: { post: async t => { posts.push(t); } } });
+    const dispenser = new RunnerDispenser(fallback, dir, line => log.push(line), 600000, () => new Date(now));
+    const pool = new RemoteRunnerPool(fallback, dispenser, { ...quiet, now: () => now, demandMaxAgeMs: 0 });
+    dispenser.attach(pool);
+    waiting(a, 5);
+    // The remote pool claims, but GitHub refuses the configuration for this repository every time.
+    for (let i = 0; i < 5; i++) { expect(await pool.claim('r1')).toBeNull(); expect(await dispenser.pass()).toBe(0); now += 10 * 60000; }
+    expect(log.filter(l => l.event === 'runner-dispensed')).toHaveLength(0);
+    expect(log).toContainEqual(expect.objectContaining({ event: 'runner-not-served', repositoryId: 1, reason: 'jit-configuration-refused (HTTP_422)' }));
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toContain('Run 5'); expect(posts[0]).toContain('jit-configuration-refused (HTTP_422)');
   });
   it('counts configurations the local slots have not picked up yet', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));

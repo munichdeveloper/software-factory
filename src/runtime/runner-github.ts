@@ -36,6 +36,12 @@ export function runnerRepository(repositoryId: number, repository: string, actio
     jobs: async runId => (await actions.actions.listJobsForWorkflowRun({ owner, repo, run_id: runId, filter: 'latest', per_page: 100 })).data.jobs
       .map((j): RunnerJob => ({ id: j.id, runId, status: j.status, conclusion: j.conclusion ?? null, labels: j.labels,
         runnerId: j.runner_id ?? null, steps: j.steps?.length ?? 0, startedAt: j.started_at ?? null, completedAt: j.completed_at ?? null })),
+    run: async runId => {
+      try {
+        const r = (await actions.actions.getWorkflowRun({ owner, repo, run_id: runId })).data;
+        return { id: r.id, status: r.status ?? '', conclusion: r.conclusion ?? null, createdAt: r.created_at };
+      } catch (error) { if (status(error) === 404) return null; throw error; }
+    },
     rerunFailedJobs: async runId => { await actions.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: runId }); },
     jitConfig: async name => (await admin.request('POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig', { owner, repo, name,
       runner_group_id: 1, labels: [runnerLabel], work_folder: 'work' })).data.encoded_jit_config,

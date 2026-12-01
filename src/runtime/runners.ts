@@ -42,6 +42,8 @@ export interface RunnerRepositoryPort {
   /** Runs created at or after the time (any creation time when null), newest first, one page of runPageSize (page 1 by default). */
   runs(since: Date | null, status?: RunnerRunStatus, page?: number): Promise<RunnerRun[]>;
   jobs(runId: number): Promise<RunnerJob[]>;
+  /** One run, or null when it no longer exists. */
+  run(runId: number): Promise<RunnerRun | null>;
   rerunFailedJobs(runId: number): Promise<void>;
   /** A just-in-time configuration of one ephemeral runner with the pool's label, registered to this repository. */
   jitConfig(name: string): Promise<string>;
@@ -182,7 +184,8 @@ export class RunnerFallback {
    * Queued jobs waiting for the pool, per switched repository, plus an entry with ok false for every repository whose
    * switch or runs could not be read. One run list per repository and pass, by status and not by creation time: a
    * re-run keeps the creation time of the original run, which may be days old. Jobs are read for the listed runs that
-   * have not ended and for the watched runs. A full page moves the next list of the same status to the next page, so
+   * have not ended and for the watched runs; a watched run whose jobs all ended stays watched until the run itself has
+   * ended. A full page moves the next list of the same status to the next page, so
    * every waiting run is seen within a few passes however many newer runs wait in front of it.
    */
   async demand(switchedMaxAgeMs = 0): Promise<RunnerDemand[]> {
@@ -204,7 +207,12 @@ export class RunnerFallback {
           catch (error) { if (reason(error) === 'HTTP_404') continue; throw error; } // a deleted run waits for nothing
           const pool = jobs.filter(j => j.labels.includes(runnerLabel));
           for (const job of pool) if (job.status === 'queued') queued.push({ runId, jobId: job.id });
-          if (pool.length && jobs.some(j => j.status !== 'completed')) watched.add(runId);
+          if (!pool.length) continue;
+          if (jobs.some(j => j.status !== 'completed')) { watched.add(runId); continue; }
+          // All jobs seen have ended, but a run can still go on (a dynamic matrix or follow-up job not created yet):
+          // only the run's own status ends watching it, and with it the run's alert state.
+          const own = await repo.run(runId);
+          if (own && own.status !== 'completed') watched.add(runId);
         }
       } catch (error) {
         this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'demand', reason: reason(error) });
@@ -292,32 +300,37 @@ export class RunnerDispenser {
     // The runner leaves 'busy' while a job runs and removes it when the job ended.
     try { await stat(join(this.slotsDir, slot, 'busy')); return false; } catch { return true; }
   }
-  /** Fills idle slots with configurations for queued jobs. Returns the number of configurations handed out. */
+  /**
+   * Fills idle slots with configurations for queued jobs and returns the number handed out. While the remote pool is
+   * live it hands out nothing locally (the local slots drain), but still follows every waiting job: reasons, the wait
+   * and the 30-minute alert do not depend on which pool serves.
+   */
   async pass(): Promise<number> {
-    if (this.remote?.live()) {
-      // Rolling transition: the remote pool takes every new job, the local slots finish what they already hold.
-      const busy = await this.busySlots();
-      this.report(busy ? 'draining' : 'remote', busy);
-      return 0;
-    }
+    const remote = this.remote?.live() ? this.remote : undefined;
     const slots = await this.slots(), idle: string[] = [], pending = new Map<number, number>();
     for (const slot of slots) {
-      if (await this.idle(slot)) { idle.push(slot); continue; }
+      if (await this.idle(slot)) { if (!remote) idle.push(slot); continue; }
       // A configuration not yet picked up already covers one waiting job of its repository.
       const repositoryId = this.assigned.get(slot);
       try { await stat(join(this.slotsDir, slot, 'jitconfig')); if (repositoryId) pending.set(repositoryId, (pending.get(repositoryId) ?? 0) + 1); } catch { /* running */ }
     }
-    this.report('local', slots.length - idle.length);
+    if (remote) {
+      // Rolling transition: the remote pool takes every new job, the local slots finish what they already hold.
+      const busy = await this.busySlots();
+      this.report(busy ? 'draining' : 'remote', busy);
+    } else this.report('local', slots.length - idle.length);
     // Configurations the remote pool received moments ago cover waiting jobs too (pool went quiet mid-hand-out).
     for (const [repositoryId, count] of this.remote?.pending() ?? []) pending.set(repositoryId, (pending.get(repositoryId) ?? 0) + count);
     // Looked at even without an idle slot (one run list per switched repository), so a waiting job never goes unnoticed.
-    const demand = await this.fallback.demand(this.switchedMaxAgeMs), nowMs = this.now().getTime();
+    // With a live remote pool its demand answer is reused, so GitHub is not asked twice.
+    const demand = remote ? await remote.currentDemand() : await this.fallback.demand(this.switchedMaxAgeMs), nowMs = this.now().getTime();
     let handed = 0;
     for (const { repo, ok, jobs, queued, runs } of demand) {
       // Not read this pass: what is known about its waiting jobs stays, the wait keeps counting.
       if (!ok) continue;
       let left = jobs - (pending.get(repo.repositoryId) ?? 0), given = 0, why = '';
       if (left <= 0) why = 'configuration-pending-pickup';
+      else if (remote) why = remote.failure(repo.repositoryId) ?? 'no-remote-claim';
       else if (!slots.length) why = 'no-runner-slots';
       while (left > 0 && idle.length) {
         const slot = idle.shift()!, name = `sf-${slot}-${Date.now().toString(36)}`;
@@ -404,7 +417,9 @@ export interface RemoteRunnerPoolOptions {
 export class RemoteRunnerPool {
   private lastSeen = 0;
   private issued = new Map<string, { repositoryId: number; at: number }>();
-  private demandCache: { at: number; value: { repo: RunnerRepositoryPort; jobs: number }[] } | undefined;
+  private demandCache: { at: number; value: RunnerDemand[] } | undefined;
+  /** The last refused configuration per repository, until a configuration for it is handed out again. */
+  private failures = new Map<number, string>();
   private now: () => number; private log: (line: Record<string, unknown>) => void;
   constructor(private fallback: RunnerFallback, private local: RunnerDispenser | null, private options: RemoteRunnerPoolOptions = {}) {
     this.now = options.now ?? Date.now;
@@ -420,7 +435,10 @@ export class RemoteRunnerPool {
     }
     return result;
   }
-  private async demand() {
+  /** Why the last configuration for the repository was refused, while no later one was handed out. */
+  failure(repositoryId: number): string | undefined { return this.failures.get(repositoryId); }
+  /** The demand answer of the last claim, or a new one when it is older than the demand window. */
+  async currentDemand(): Promise<RunnerDemand[]> {
     const maxAge = this.options.demandMaxAgeMs ?? 30000;
     if (this.demandCache && this.now() - this.demandCache.at < maxAge) return this.demandCache.value;
     const value = await this.fallback.demand(this.options.switchedMaxAgeMs ?? 600000);
@@ -433,7 +451,7 @@ export class RemoteRunnerPool {
     this.lastSeen = this.now();
     // A slot that asks again is idle: whatever it received before was used or discarded.
     this.issued.delete(slot);
-    const demand = await this.demand();
+    const demand = await this.currentDemand();
     if (!demand.length) return null;
     const pending = this.pending();
     for (const [repositoryId, count] of await this.local?.pendingByRepository() ?? []) pending.set(repositoryId, (pending.get(repositoryId) ?? 0) + count);
@@ -443,10 +461,12 @@ export class RemoteRunnerPool {
       try {
         const config = await repo.jitConfig(name);
         this.issued.set(slot, { repositoryId: repo.repositoryId, at: this.now() });
+        this.failures.delete(repo.repositoryId);
         this.log({ event: 'runner-dispensed', slot, remote: true, repositoryId: repo.repositoryId });
         return config;
       } catch (error) {
         this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'jit', remote: true, reason: reason(error) });
+        this.failures.set(repo.repositoryId, `jit-configuration-refused (${reason(error)})`);
         return null;
       }
     }
