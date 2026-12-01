@@ -33,6 +33,14 @@ describe('status comment of a blocked task', () => {
     expect(text).toContain('**Pull request:** https://github.com/owner/target/pull/22');
     expect(text).not.toContain('Review the result');
   });
+  it('names the browser setup as the cause of a test-infrastructure failure and shows the last output of the failed check', async () => {
+    const { task, cfg } = await blockedTask(`Done.${brokerLine('success', 'failed')}`, [`urn:sf-validation:${'b'.repeat(64)}`],
+      { status: 'failed', reason: 'TEST_INFRASTRUCTURE_FAILED', runId: 4711, failed: [{ name: 'browser-install', exitCode: 1, output: 'Downloading Chromium\nError: download failed ```' }] });
+    const text = statusComment(task, cfg, context);
+    expect(text).toContain('**Blocked because the independent validation failed**: the browser setup failed (Chromium could not be installed by `browser-install` or not be launched by `browser`)');
+    expect(text).not.toContain('services.postgres');
+    expect(text).toContain("Last output of `browser-install` (unverified program output):\n```text\nDownloading Chromium\nError: download failed '''\n```");
+  });
   it('asks for nobody while a rework is still allowed, and says so when the attempts are used up', async () => {
     const { task, cfg } = await blockedTask(`Done.${brokerLine('success', 'failed')}`, [`urn:sf-validation:${'b'.repeat(64)}`],
       { status: 'failed', reason: 'CHECK_FAILED', runId: 4711, failed: [{ name: 'browser', exitCode: 1 }] });

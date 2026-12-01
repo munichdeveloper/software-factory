@@ -221,6 +221,22 @@ describe('durable result outbox', () => {
     row.result = { ...f.result, status: 'success' };
     expect((await f.controller.observations([id]))[0]).not.toHaveProperty('validation');
   });
+  it('carries the output of at most three failed checks, and only for the latest execution of an issue', async () => {
+    const f = await fixture(false, true), plan = defaultValidationPlan(); f.repo.validationPlan = async () => plan;
+    await f.controller.start(f.admission); const row = f.store.row!, id = f.admission.input.executionId, older = 'c'.repeat(32);
+    const artifact: CodingArtifact = { contractVersion: '3.0', baseSha: row.snapshot.baseSha, result: { contractVersion: '2.0', executionId: id, taskId: `github:${f.github.repository}#1`,
+      taskVersion: f.admission.input.taskVersion, status: 'success', summary: 'Code', artifacts: [], error: null }, changes: [{ path: 'result.txt', content: 'eA==', mode: '100644' }] };
+    const report = reportFor(artifact, plan, 'failed', 4711);
+    for (const c of report.checks) if (c.name !== 'source-integrity') Object.assign(c, { status: 'failed', exitCode: 1, output: `${c.name} output` });
+    report.checks.push({ name: 'browser', status: 'failed', exitCode: 1, output: 'browser output' }); f.store.validationState = report;
+    row.result = { ...f.result, status: 'blocked' }; row.terminal = true; f.status('COMPLETED');
+    const get = f.store.get.bind(f.store);
+    f.store.get = (async (_repositoryId: number, executionId: string) => { const r = await get(); return r && executionId === older ? { ...r, createdAt: '2000-01-01T00:00:00.000Z' } : r; }) as unknown as typeof f.store.get;
+    const [previous, latest] = await f.controller.observations([older, id]);
+    expect(latest!.validation!.failed).toEqual([{ name: 'install', exitCode: 1, output: 'install output' }, { name: 'test', exitCode: 1, output: 'test output' },
+      { name: 'build', exitCode: 1, output: 'build output' }, { name: 'browser', exitCode: 1 }]);
+    expect(previous!.validation!.failed.map(c => Object.keys(c))).toEqual(Array(4).fill(['name', 'exitCode']));
+  });
   it('reports the model router\'s stored decision of a coding run, and nothing when it was not routed', async () => {
     const f = await fixture(false, true); await f.controller.start(f.admission); const id = f.admission.input.executionId;
     expect((await f.controller.observations([id]))[0]).not.toHaveProperty('route');

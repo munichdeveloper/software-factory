@@ -148,6 +148,25 @@ it('adds nothing for a task that names no refs, and survives a missing previous 
   expect(f.requests[0]!.task.contextReferences).toEqual([`urn:sf-rework:${previous}`, `sf-context unavailable branch sf/issue-2/${previous}`, 'sf-context validation-failed test:1']);
 });
 
+it('falls back on the report\'s output excerpt when the log artifact cannot be listed, downloaded or lacks the check', async () => {
+  const previous = '7'.repeat(32), plan = defaultValidationPlan();
+  const selected = snapshotSchema.parse({ ...snapshot, validationPlan: plan, admission: { ...snapshot.admission, input: { ...snapshot.admission.input, contextReferences: [`urn:sf-rework:${previous}`] } } });
+  const report = reportFor({ ...artifact(), result: { ...artifact().result, executionId: previous } }, plan, 'failed', 77);
+  report.checks.find(c => c.name === 'test')!.output = 'Error: expected 1 to be 2\nat tests/a.test.ts:3';
+  const listed = { total_count: 1, artifacts: [{ id: 30, name: `coding-validation-logs-${previous}`, size_in_bytes: 900, expired: false }] };
+  const failures: Record<string, (path: string) => unknown> = {
+    listing: path => path === '/actions/runs/77/artifacts' ? new Response('unavailable', { status: 500 }) : undefined,
+    download: path => path === '/actions/runs/77/artifacts' ? listed : path === '/actions/artifacts/30/zip' ? new Response('unavailable', { status: 500 }) : undefined,
+    entry: path => path === '/actions/runs/77/artifacts' ? listed : path === '/actions/artifacts/30/zip' ? new Response(zipSync({ 'build.log': strToU8('unrelated') }) as BodyInit) : undefined,
+  };
+  for (const [failure, extra] of Object.entries(failures)) {
+    const f = fixture(selected, path => path === `/git/ref/heads/sf/issue-2/${previous}` ? null : extra(path), async () => report);
+    await f.poll();
+    expect(f.requests[0]!.task.contextReferences, failure).toEqual([`urn:sf-rework:${previous}`, `sf-context unavailable branch sf/issue-2/${previous}`, 'sf-context validation-failed test:1',
+      'sf-context validation-output test 1/1: Error: expected 1 to be 2\nat tests/a.test.ts:3']);
+  }
+});
+
 it('leaves the request of an execution dispatched before context existed exactly as it was sent', async () => {
   const selected = snapshotSchema.parse({ ...snapshot, admission: { ...snapshot.admission, input: { ...snapshot.admission.input, description: 'Reuse `feature/camera` and PR #14.' } } });
   // Its executor ref is already there, as an earlier broker release created it before dispatching.

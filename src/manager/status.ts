@@ -17,6 +17,12 @@ const validationReasons: Record<string, string> = {
   VALIDATION_SETUP_FAILED: 'the validation environment could not be set up', SOURCE_CHANGED: 'the checks modified the source files', CHECKS_COMPLETED: 'all checks completed',
   TEST_INFRASTRUCTURE_FAILED: 'the test infrastructure the validation plan requests (services.postgres) did not start; no rework is started, fix the validation plan or runner and retry',
 };
+/** The reason in words; a test-infrastructure failure of the browser names the browser setup, not the database. */
+function validationReason(validation: { reason: string; failed: { name: string }[] }): string {
+  if (validation.reason === 'TEST_INFRASTRUCTURE_FAILED' && validation.failed.some(c => c.name === 'browser-install' || c.name === 'browser'))
+    return 'the browser setup failed (Chromium could not be installed by `browser-install` or not be launched by `browser`), which is not a defect of the change; no rework is started, fix the validation plan or runner and retry';
+  return validationReasons[validation.reason] ?? validation.reason;
+}
 
 /**
  * Why the last run ended blocked, and what exactly a person has to do about it.
@@ -35,8 +41,10 @@ function blocked(task: Task, repository: string, readyIsGrant: boolean, config: 
   let needs: string;
   if (verdict && verdict !== 'passed') {
     const failed = validation?.failed.map(c => `\`${c.name}\`${c.exitCode === null ? '' : ` (exit code ${c.exitCode})`}`) ?? [];
-    state.push(`**Blocked because the independent validation ${verdict === 'failed' ? 'failed' : `ended as \`${verdict}\``}**${validation ? `: ${validationReasons[validation.reason] ?? validation.reason}` : ''}.`);
+    state.push(`**Blocked because the independent validation ${verdict === 'failed' ? 'failed' : `ended as \`${verdict}\``}**${validation ? `: ${validationReason(validation)}` : ''}.`);
     if (failed.length) state.push(`Failed checks: ${failed.join(', ')}.`);
+    // The last lines of the first failed checks, so the cause is readable without the artifact (bounded for the comment).
+    for (const c of (validation?.failed ?? []).filter(f => f.output).slice(0, 3)) if (c.output) state.push('', `Last output of \`${c.name}\` (unverified program output):`, '```text', c.output.replace(/```/g, "'''"), '```');
     if (validation) state.push(`Validation run: https://github.com/${repository}/actions/runs/${validation.runId}`,
       // The job log only carries the verdict; the output of each check is uploaded as a separate artifact of that run.
       `Output of the checks: download the artifact \`coding-validation-logs-${task.latest!.input.executionId}\` in the "Artifacts" section at the bottom of that run page (one log file per check, kept for 7 days).`);
