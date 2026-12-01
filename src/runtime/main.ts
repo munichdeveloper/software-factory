@@ -43,7 +43,7 @@ import { listenAddresses } from './listen.js';
 import { runtimeServer, type RuntimeBinding } from './server.js';
 import { startRuntimeWorker, type WorkerPackage } from './worker.js';
 import { appCommitIdentity, appInstallationId, scopedRuntimeGitHub } from './github-app.js';
-import { RunnerDispenser, RunnerFallback, startRunnerFallback, type RunnerRepositoryPort } from './runners.js';
+import { RemoteRunnerPool, RunnerDispenser, RunnerFallback, startRunnerFallback, type RunnerRepositoryPort } from './runners.js';
 import { runnerRepository } from './runner-github.js';
 import { ActionsCodingExecutor, codingWorkflow, storedSelection } from './coding-executor.js';
 import { RuntimeEffects } from './effects.js';
@@ -353,8 +353,19 @@ export async function main(args = process.argv.slice(2)) {
     // The schedule starts after the servers listen; a nudge that arrives before is refused and the next webhook or pass catches up.
     const scheduled: { current?: ReconcileSchedule } = {};
     const nudge = (repositoryId: number) => scheduled.current?.nudge(repositoryId) ?? false;
+    // Self-hosted runner fallback (software-factory#110): off unless the deployment turns it on, because the App needs
+    // Administration and Variables write for it. Local slots share a volume with the broker; a remote pool claims its
+    // configurations over HTTPS with FACTORY_RUNNER_POOL_TOKEN (software-factory#359) and drains the local slots.
+    const runnerFallback = process.env.FACTORY_RUNNER_FALLBACK === 'on' ? (() => {
+      const channel = process.env.FACTORY_RUNNER_ALERT_CHANNEL, slack = process.env.SLACK_BOT_TOKEN && channel ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined;
+      const fallback = new RunnerFallback(runnerPorts, slack ? { alerts: { post: text => slack.post(channel!, text) } } : {});
+      const slots = process.env.FACTORY_RUNNER_SLOTS_DIR, dispenser = slots ? new RunnerDispenser(fallback, slots) : null;
+      const token = process.env.FACTORY_RUNNER_POOL_TOKEN || undefined, remote = token ? new RemoteRunnerPool(fallback, dispenser) : undefined;
+      if (remote) dispenser?.attach(remote);
+      return { fallback, dispenser, runnerPool: token && remote ? { token, pool: remote } : undefined };
+    })() : undefined;
     const serverOptions = { monitor, queue, analytics, events, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
-      monitorToken: process.env.FACTORY_MONITOR_TOKEN ?? '', ...(notifications ? { notifications } : {}) };
+      monitorToken: process.env.FACTORY_MONITOR_TOKEN ?? '', ...(notifications ? { notifications } : {}), ...(runnerFallback?.runnerPool ? { runnerPool: runnerFallback.runnerPool } : {}) };
     const port = z.coerce.number().int().min(1024).max(65535).parse(process.env.FACTORY_RUNTIME_PORT ?? '8095');
     const addresses = await listenAddresses(process.env.FACTORY_RUNTIME_LISTEN_ALIAS);
     // One server per address; they share the options, so a registration through either is served by both.
@@ -362,15 +373,9 @@ export async function main(args = process.argv.slice(2)) {
     await Promise.all(servers.map((server, i) => new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(port, addresses[i], resolve); })));
     const schedule = scheduled.current = startReconcileSchedule(bindings, { store, monitor, queue, analytics, events, ...(notifications ? { notifications } : {}) }, interval * 1000);
     const stopSchedule = () => schedule.stop();
-    // Off unless the deployment turns it on: the App needs Administration and Variables write for it. Own interval
-    // (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.
+    // Own interval (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.
     const runnerInterval = z.coerce.number().int().min(60).max(3600).parse(process.env.FACTORY_RUNNER_INTERVAL_SECONDS ?? '180');
-    const stopRunners = process.env.FACTORY_RUNNER_FALLBACK === 'on' ? (() => {
-      const channel = process.env.FACTORY_RUNNER_ALERT_CHANNEL, slack = process.env.SLACK_BOT_TOKEN && channel ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined;
-      const fallback = new RunnerFallback(runnerPorts, slack ? { alerts: { post: text => slack.post(channel!, text) } } : {});
-      const slots = process.env.FACTORY_RUNNER_SLOTS_DIR;
-      return startRunnerFallback(fallback, slots ? new RunnerDispenser(fallback, slots) : null, runnerInterval * 1000);
-    })() : () => {};
+    const stopRunners = runnerFallback ? startRunnerFallback(runnerFallback.fallback, runnerFallback.dispenser, runnerInterval * 1000) : () => {};
     // Crashes of the broker and task queues no worker polls go to Slack (software-factory#194).
     const runtimeChannel = process.env.FACTORY_RUNTIME_ALERT_CHANNEL, runtimeSink = process.env.SLACK_BOT_TOKEN && runtimeChannel ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined;
     const life = new BrokerLife(store, randomUUID(), runtimeSink, runtimeChannel);

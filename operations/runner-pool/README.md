@@ -1,0 +1,41 @@
+# Remote runner pool
+
+The Factory's self-hosted runner pool (docs/self-hosted-runners.md) on a machine of its own, away from the runtime
+host (software-factory#360). Jobs of private repositories run here only while the Actions budget is used up.
+
+## What runs
+
+| Service              | Role                                                                                   |
+| -------------------- | -------------------------------------------------------------------------------------- |
+| `agent`              | holds the pool token, claims one-job configurations from the broker, writes them into the slot volumes, reports idle slots |
+| `runner-N`           | ephemeral GitHub Actions runner (operations/runner), one job per configuration, wiped after each job |
+| `runner-docker-N`    | the slot's own privileged Docker daemon (2 CPUs, 5 GB per slot)                        |
+
+The runners never see the token. A job can take over its slot, so the machine must not hold anything else of value.
+
+## Machine and network
+
+- 4 vCPU, 10–12 GB RAM, 60 GB disk for two slots; Debian 12/13 or Ubuntu 24.04.
+- Outbound HTTPS to the internet only. Block every private range (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+  169.254.0.0/16, fc00::/7, fe80::/10) except DNS to the resolver, and drop all inbound traffic except SSH from the
+  admin network. On Proxmox: VM firewall with input policy DROP and these rules in front of a final outbound ACCEPT.
+- No shared folders, no keys or tokens of other systems on the machine.
+
+## Setup and update
+
+```bash
+sudo bash setup.sh --ref <release commit>
+```
+
+The first run installs Docker from Docker's apt repository, clones software-factory to `/opt/sf-runner-pool`, asks
+for the broker URL and the pool token (`FACTORY_RUNNER_POOL_TOKEN` of the broker) and starts the stack. Later runs move
+the checkout to the given ref and restart the stack.
+
+A third slot: copy `runner-docker-2`/`runner-2` with the next number, add its `slot-3` volume to the agent and give
+the machine 2 CPUs and 5 GB more.
+
+## Checks
+
+- `docker compose -f /opt/sf-runner-pool/operations/runner-pool/compose.yaml logs agent`: `pool-agent-started`, then
+  `pool-agent-dispensed` / `pool-agent-released` while jobs run. `pool-agent-claim-failed` with 401 means a wrong token.
+- The broker logs `runner-pool-mode`: `draining` while local slots on the runtime host finish their jobs, then `remote`.
