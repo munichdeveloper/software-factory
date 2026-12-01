@@ -44,10 +44,22 @@ describe('runner pool gateway (#361)', () => {
 
 describe('runtime stack exposure (#361)', () => {
   const compose = parse(readFileSync(new URL('../operations/temporal-runtime/compose.production.yaml', import.meta.url), 'utf8'), { merge: true }) as {
-    services: Record<string, { networks?: string[] | Record<string, unknown>; labels?: Record<string, string>; network_mode?: string }> };
+    services: Record<string, { networks?: string[] | Record<string, unknown>; labels?: Record<string, string>; network_mode?: string;
+      privileged?: boolean; cap_add?: string[]; environment?: Record<string, string>; volumes?: string[] }> };
   it('puts only the gateway into the proxy network, routed to the pool paths', () => {
     const inFront = Object.entries(compose.services).filter(([, s]) => Array.isArray(s.networks) ? s.networks.includes('front') : !!s.networks && 'front' in s.networks).map(([n]) => n);
     expect(inFront).toEqual(['runner-pool-gateway']);
     expect(compose.services['runner-pool-gateway'].labels?.['traefik.http.routers.sf-runner-pool.rule']).toContain('PathPrefix(`/v1/runner-pool/`)');
+  });
+  it('runs no runners on the runtime host: no privileged service, no runner capabilities, no local slots', () => {
+    for (const [name, service] of Object.entries(compose.services)) {
+      expect(name).not.toMatch(/^runner-(docker-)?\d+$/);
+      expect(service.privileged ?? false).toBe(false);
+      expect(service.cap_add ?? []).not.toContain('SYS_ADMIN');
+      expect(service.cap_add ?? []).not.toContain('NET_ADMIN');
+    }
+    const broker = compose.services['runtime-broker'];
+    expect(broker.environment?.FACTORY_RUNNER_SLOTS_DIR).toBeUndefined();
+    expect((broker.volumes ?? []).filter(v => v.includes('runner'))).toEqual([]);
   });
 });
