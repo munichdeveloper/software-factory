@@ -33,12 +33,22 @@ the checkout to the given ref (default `main`) and restart the stack; they do no
 `pool-token` exist. The checkout is detached on purpose, so update with `sudo bash
 /opt/sf-runner-pool/operations/runner-pool/setup.sh`, not with `git pull`.
 
-A third slot: copy `runner-docker-2`/`runner-2` with the next number, add its `slot-3` volume to the agent and give
-the machine 2 CPUs and 5 GB more.
+### Slots and machines
+
+`.env` sets the size of the pool on this machine; setup.sh (through `slots.sh`) writes `compose.slots.yaml` from it:
+
+| `.env`          | Meaning                                                                                       |
+| --------------- | --------------------------------------------------------------------------------------------- |
+| `SF_POOL_SLOTS` | number of slots, default 2. Each needs 2 CPUs and 5 GB on top of about 1 GB for the machine.  |
+| `SF_POOL_NAME`  | prefix of the slot names (`<name>-1`, …); unset gives `1`, `2`, …                             |
+
+Change the value and run setup.sh again; fewer slots stop the surplus ones. The broker keeps track of handed-out
+configurations by slot name, so every machine that joins the pool with the same token needs its own `SF_POOL_NAME`
+(for example `nuc` and `vm2`); two machines with the same slot names can get two runners for one job.
 
 ## Checks
 
-- `docker compose -f /opt/sf-runner-pool/operations/runner-pool/compose.yaml logs agent`: `pool-agent-started`, then
+- `cd /opt/sf-runner-pool/operations/runner-pool && docker compose logs agent`: `pool-agent-started`, then
   `pool-agent-dispensed` / `pool-agent-released` while jobs run. `pool-agent-claim-failed` with 401 means a wrong token.
   While no job waits the agent logs nothing. `pool-agent-failed` names the network cause (`cause`, e.g. `ENOTFOUND`,
   `DEPTH_ZERO_SELF_SIGNED_CERT` while the gateway has no certificate yet); `pool-agent-recovered` follows once the

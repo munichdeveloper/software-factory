@@ -3,6 +3,8 @@
 # Each slot is an ephemeral GitHub Actions runner and its own Docker daemon sharing one network namespace, exactly as
 # the local pool on the runtime host. The pool agent is the only service that holds the pool token; it fetches one-job
 # just-in-time configurations from the broker and writes them into the slot volumes. Started by setup.sh.
+# The slots themselves are in compose.slots.yaml, which setup.sh writes from SF_POOL_SLOTS and SF_POOL_NAME in .env
+# (slots.sh); this file holds the agent and the two templates every slot extends.
 name: sf-runner-pool
 services:
   agent:
@@ -20,21 +22,21 @@ services:
     secrets:
       - source: pool_token
         target: pool_token
+    # compose.slots.yaml adds one volume per slot at /slots/<slot name>.
     volumes:
       - ./agent.mjs:/agent/agent.mjs:ro
-      - slot-1:/slots/1
-      - slot-2:/slots/2
     mem_limit: 128m
     logging: { driver: json-file, options: { max-size: 10m, max-file: '3' } }
-  # Same limits as the local pool: per slot 2 CPUs and 5 GB for the job and its containers together.
+  # Templates, started only through the slots that extend them (profile "template" is never enabled).
+  # Same limits as the local pool had: per slot 2 CPUs and 5 GB for the job and its containers together.
   # The daemons are privileged and a job can take over its slot; the VM's firewall keeps that away from private networks.
-  runner-docker-1: &runner-docker
+  runner-docker:
+    profiles: [template]
     image: docker:29.9.3-dind@sha256:7bf70dcb85c822e3fa6f2d332143e474b99147b9d7b39102b0cfe8b04a7dd61b
     restart: unless-stopped
     privileged: true
     environment: { DOCKER_TLS_CERTDIR: '' }
     command: [dockerd, --host=tcp://127.0.0.1:2375, --host=unix:///var/run/docker.sock, --tls=false]
-    volumes: [runner-docker-1:/var/lib/docker, runner-work-1:/home/runner/work]
     networks: [runners]
     cpus: 2
     mem_limit: 5g
@@ -46,43 +48,24 @@ services:
       timeout: 5s
       retries: 30
       start_period: 20s
-  runner-1: &runner
+  runner:
+    profiles: [template]
     build:
       context: ../..
       dockerfile: operations/runner/Dockerfile
     image: sf-runner:pool
     restart: unless-stopped
     user: root
-    # As on the runtime host (see operations/temporal-runtime/compose.production.yaml): the Factory's coding job mounts
-    # and filters its coding account with sudo, which needs SYS_ADMIN, NET_ADMIN and no AppArmor profile.
+    # As on the runtime host before #361: the Factory's coding job mounts and filters its coding account with sudo,
+    # which needs SYS_ADMIN, NET_ADMIN and no AppArmor profile.
     cap_add: [SYS_ADMIN, NET_ADMIN]
     security_opt: [apparmor:unconfined]
-    network_mode: service:runner-docker-1
     environment: { DOCKER_HOST: 'tcp://127.0.0.1:2375' }
-    volumes: [slot-1:/jit, runner-work-1:/home/runner/work]
     tmpfs: ['/tmp:size=2g']
     logging: { driver: json-file, options: { max-size: 10m, max-file: '3' } }
-    depends_on:
-      runner-docker-1: { condition: service_healthy }
-  runner-docker-2:
-    <<: *runner-docker
-    volumes: [runner-docker-2:/var/lib/docker, runner-work-2:/home/runner/work]
-  runner-2:
-    <<: *runner
-    network_mode: service:runner-docker-2
-    volumes: [slot-2:/jit, runner-work-2:/home/runner/work]
-    depends_on:
-      runner-docker-2: { condition: service_healthy }
 secrets:
   # Written by setup.sh, readable only by the agent's user (uid 1000).
   pool_token:
     file: ./pool-token
 networks:
   runners: {}
-volumes:
-  slot-1: {}
-  slot-2: {}
-  runner-docker-1: {}
-  runner-docker-2: {}
-  runner-work-1: {}
-  runner-work-2: {}
