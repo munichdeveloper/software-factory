@@ -16,6 +16,7 @@ import { reconciliationPlan } from './plan.js';
 import type { RunReport } from './report.js';
 import { deliverNotifications, type GrantWait, type NotificationSink } from '../notifications/slack.js';
 import { statusMarker, statusView } from './status.js';
+import { subscriptionApprovalCode, subscriptionApprovalId, subscriptionApprovalLine, subscriptionApprovalMarker } from '../state/subscription-approval.js';
 import { admissionCode, RuntimeAdmissionRejected, type WorkerRuntimePort } from '../runtime/contract.js';
 
 export interface ManagerOptions { correlationId: string; now?: () => Date; notifications?: NotificationSink; workerRuntime?: WorkerRuntimePort;
@@ -92,6 +93,31 @@ export class Manager {
       if (match?.[2] === id && await this.github.canApprove(comment.author)) approved = match[1] === 'approve';
     }
     return approved;
+  }
+  /**
+   * The person who approved one run beyond the Claude subscription's daily cap with `/harness approve <id>` (SF #330): a
+   * comment of an account that may approve, never a bot's. The id binds repository, issue, task version and the held run.
+   */
+  private async subscriptionApprover(issue: number, id: string): Promise<string | null> {
+    for (const comment of await this.github.comments(issue)) {
+      if (comment.body.trim() !== subscriptionApprovalLine(id) || /\[bot\]$/i.test(comment.author) || !comment.author) continue;
+      if (await this.github.canApprove(comment.author)) return comment.author;
+    }
+    return null;
+  }
+  /** Records the approvals of held tasks as events; true when one was written. */
+  private async recordSubscriptionApprovals(tasks: Task[]): Promise<boolean> {
+    let written = false;
+    for (const t of tasks) {
+      const hold = t.subscriptionApproval;
+      if (!hold || hold.approved || t.issue.state !== 'open') continue;
+      const id = subscriptionApprovalId(this.github.repository, t.issue.number, t.version, hold.executionId);
+      const approver = await this.subscriptionApprover(t.issue.number, id);
+      if (!approver) continue;
+      await this.event(t.issue.number, `subscription-approved:${id}`, { type: 'subscription_approved', executionId: hold.executionId, approvalId: id, approver });
+      written = true;
+    }
+    return written;
   }
   private async event(issue: number, key: string, data: HarnessEvent['data']): Promise<void> {
     const comments = await this.github.comments(issue);
@@ -276,7 +302,10 @@ export class Manager {
         const rework = action.kind === 'retry_worker' && task.reworkable && this.config.execution.engine === 'temporal';
         // A retry after a failed run names it too, so the grant that admitted it carries over (software-factory#93).
         const retry = action.kind === 'retry_worker' && !rework && task.latest?.result?.status === 'failed' && this.config.execution.engine === 'temporal';
-        const previous = rework ? (task.reworkFrom ?? task.latest)!.input.executionId : retry ? task.latest!.input.executionId : undefined;
+        // An approved run beyond the Claude subscription's daily cap (SF #330) continues the held execution, which carries its
+        // grant over, and names the approval: the executor then takes the subscription although the cap is reached.
+        const release = !rework && task.subscriptionApproval?.approved && this.config.execution.engine === 'temporal' ? task.subscriptionApproval : undefined;
+        const previous = rework ? (task.reworkFrom ?? task.latest)!.input.executionId : release ? release.executionId : retry ? task.latest!.input.executionId : undefined;
         // Escalate to workers.coding.retryAgents only when an earlier attempt failed for a reason the agent owns: a
         // rework, or a failed, blocked or cancelled result other than a runner failure before the agent started.
         // A conflict with the base is mechanical work and stays on the first-attempt agents (Johannes, 2026-11-19).
@@ -284,7 +313,7 @@ export class Manager {
         const rescue = !!previous && !!task.rescueDue;
         const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== 'conflict' ||
           task.executions.some(e => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== 'success' &&
-            e.result.error !== infrastructureFailureCode));
+            e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode));
         // A missing grant is known before anything durable exists: do not leave an intent that can never start.
         if (this.config.execution.engine === 'temporal' && this.options.workerRuntime?.preflight) {
           try { await this.options.workerRuntime.preflight(live.number, previous); }
@@ -297,6 +326,7 @@ export class Manager {
         const input = workerInputSchema.parse({ contractVersion: '1.0', repository: this.github.repository,
           issueNumber: live.number, taskVersion: action.taskVersion, description: live.body, acceptanceCriteria: task.criteria,
           contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
+            ...(release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live.number, task.version, release.executionId))] : []),
             // A rework after a merge review hands the worker what the review asked to change.
             ...(rework && task.reworkReview ? reviewEntries(task.reworkReview) : [])], executionId: id,
           allowedActions: ['publish_result'], limits: { timeoutMinutes: this.config.execution.workerTimeoutMinutes, maxOutputBytes: 16000 },
@@ -374,6 +404,7 @@ export class Manager {
     let tasks = reconstruct(snapshot, this.config, this.now());
     if (await this.recover(tasks, report)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
     if (await this.withdrawEdited(tasks, report)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
+    if (await this.recordSubscriptionApprovals(tasks)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
     this.observed = snapshot;
     report.tasks = tasks.length;
     for (const t of tasks) {
@@ -490,7 +521,7 @@ export class Manager {
 /** A first start the Factory would make now: open, unblocked, not run in this version, nothing pending, grant present. */
 function startable(t: Task, readyIsGrant: boolean): boolean {
   return t.issue.state === 'open' && !t.blocked && !t.latest && !t.hasOpenPR && !t.hasClosingMerge && !t.executions.some(e => e.active) &&
-    !t.refusal?.waiting && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes('harness:ready'));
+    !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes('harness:ready'));
 }
 /** The fixed code of a start the policy did not allow; a full slot is a normal wait, not a hold. */
 function deniedCode(reason: string): string {

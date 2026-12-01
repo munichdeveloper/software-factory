@@ -97,9 +97,19 @@ it.each(['.gitignore', 'frontend/.gitignore', '.gitattributes'])('accepts ignore
   const f = await fixture(); f.artifact.changes[0]!.path = path;
   expect(() => validateChanges(f.artifact)).not.toThrow();
 });
-it.each(['.gitmodules', '.github/workflows/a.yml', '.git/info/exclude'])('keeps rejecting git path %j', async path => {
+it.each(['.gitmodules', '.git/info/exclude', '.github/software-factory.yml', '.github/software-factory.validation.json',
+  '.github/.git/config', '.github/CODEOWNERS', 'src/.github/workflows/a.yml'])('keeps rejecting git and Manager-owned path %j', async path => {
   const f = await fixture(); f.artifact.changes[0]!.path = path;
   expect(() => validateChanges(f.artifact)).toThrow(`Protected or invalid artifact path: ${JSON.stringify(path)}`);
+});
+it.each(['.github/workflows/test.yml', '.github/dependabot.yml', '.github/ISSUE_TEMPLATE/bug.md'])('accepts GitHub folder file %j (held back, #320)', async path => {
+  const f = await fixture(); f.artifact.changes[0]!.path = path;
+  expect(() => validateChanges(f.artifact)).not.toThrow();
+});
+it('rejects a Factory wrapper workflow even under another name', async () => {
+  const f = await fixture(); f.artifact.changes[0]!.path = '.github/workflows/other.yml';
+  f.artifact.changes[0]!.content = Buffer.from('jobs:\n  run:\n    uses: munichdeveloper/software-factory/.github/workflows/x.yml@abc\n').toString('base64');
+  expect(() => validateChanges(f.artifact)).toThrow('PROTECTED_PATH_REQUIRED');
 });
 it('rejects duplicate/case-colliding paths, invalid base64 and excessive byte count', async () => {
   const f = await fixture();

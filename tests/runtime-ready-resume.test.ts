@@ -111,8 +111,9 @@ describe('resuming a ready-label task after a blocked run (Backofficer#13)', () 
     expect(labels(f)).toEqual(['harness:backlog']);
     expect(intents(f)).toBe(1); expect(f.store.rows.size).toBe(1);
     expect(resumed.errors).toEqual([]);
-    expect(resumed.blockers.some(b => b.startsWith('#1: runtime admission rejected (READY_') && b.endsWith('no execution was created'))).toBe(true);
-    expect(resumed.nextSteps.some(step => step.includes('authorized human must apply harness:ready'))).toBe(true);
+    // Without the person's label the policy no longer proposes a start the runtime would refuse every pass (SF #319).
+    expect(resumed.blockers.some(b => b.includes('runtime admission rejected'))).toBe(false);
+    expect(resumed.decisions.some(d => d.action.kind === 'start_worker' && d.decision.outcome === 'deny' && d.decision.reason.includes('harness:ready is missing'))).toBe(true);
     f.advance(30); const later = await f.manager();
     expect(labels(f)).toEqual(['harness:backlog']);
     expect(later.blockers.some(b => b.includes('uncertain'))).toBe(false);
@@ -281,5 +282,37 @@ describe('a start the runtime refused (software-factory#53)', () => {
     f.github.state.issues[0]!.readyAt = f.github.now.toISOString();
     f.advance(1); const report = await f.manager();
     expect(report.errors).toEqual([]); expect(attempts(f)).toEqual([0, 1]); expect(f.store.rows.size).toBe(1);
+  });
+});
+
+describe('a person\'s ready grant survives a wait for dependencies (SF #319)', () => {
+  it('keeps the label while a dependency is open and starts on the same grant once it is closed', async () => {
+    const f = fixture();
+    f.github.state.issues[0]!.body += '\nDepends on: #7\n';
+    f.github.state.dependencyStates.set(7, false);
+    f.github.human(1, ['harness:managed', 'harness:ready']);
+    const waiting = await f.manager();
+    expect(labels(f)).toEqual(['harness:ready']);
+    expect(f.store.rows.size).toBe(0);
+    expect(f.github.ready.filter(e => e.actor === bot)).toEqual([]);
+    expect(waiting.blockers.some(b => b.includes('runtime admission rejected'))).toBe(false);
+    f.advance(30); f.github.state.dependencyStates.set(7, true);
+    const started = await f.manager();
+    expect(started.errors).toEqual([]);
+    expect(started.blockers.some(b => b.includes('READY_'))).toBe(false);
+    expect(labels(f)).toEqual(['harness:running']);
+    expect(f.store.rows.size).toBe(1);
+  });
+  it('still needs a new grant when a person took the label off during the wait', async () => {
+    const f = fixture();
+    f.github.state.issues[0]!.body += '\nDepends on: #7\n';
+    f.github.state.dependencyStates.set(7, false);
+    f.github.human(1, ['harness:managed', 'harness:ready']);
+    await f.manager(); expect(labels(f)).toEqual(['harness:ready']);
+    f.github.human(1, ['harness:managed']);
+    f.advance(30); f.github.state.dependencyStates.set(7, true);
+    await f.manager();
+    expect(labels(f)).toEqual(['harness:backlog']);
+    expect(f.store.rows.size).toBe(0);
   });
 });

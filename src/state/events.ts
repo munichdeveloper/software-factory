@@ -40,6 +40,10 @@ export const eventSchema = z.strictObject({
     // from that person, and records the delivery so the same click is never applied twice.
     z.strictObject({ type: z.literal('merge_check_approval'), prNumber: z.number().int().positive(), head: z.string().length(40),
       approvalId: z.string().regex(/^[a-f0-9]{64}$/), approver: z.string().max(100), deliveryId: z.string().max(100) }),
+    // Written once when the broker pushed held-back GitHub folder files after a person approved them (software-factory#320).
+    // `head` is the pushed commit: the approval covers exactly that head, a later commit needs a new approval.
+    z.strictObject({ type: z.literal('held_back_pushed'), prNumber: z.number().int().positive(), heldBackId: z.string().regex(/^[a-f0-9]{64}$/),
+      head: z.string().length(40), approver: z.string().max(100) }),
     // Written once per head and base when a risk class above the threshold with `aboveThreshold: block` stops a pull request
     // (a person merges it themselves); the Slack notice risk_handover_required reads it.
     z.strictObject({ type: z.literal('merge_risk_handover'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
@@ -52,6 +56,9 @@ export const eventSchema = z.strictObject({
     // Written once per review that hands a Factory pull request over to a person; the Slack notice handover_required reads it.
     z.strictObject({ type: z.literal('merge_handover'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
       reviewKey: z.string().length(64), decision: z.enum(['request_changes', 'defer', 'conflict']) }),
+    // Written once when a person approves, with `/harness approve <id>`, one coding run beyond the Claude subscription's daily cap (SF #330).
+    // executionId is the held execution the approval answers; the next execution of that task version is the one released.
+    z.strictObject({ type: z.literal('subscription_approved'), executionId: z.string().length(32), approvalId: z.string().regex(/^[a-f0-9]{64}$/), approver: z.string().max(100) }),
     z.strictObject({ type: z.literal('merge_status'), head: z.string().length(40), base: z.string().length(40), reason: z.string().max(3000) }),
     z.strictObject({ type: z.literal('decision'), action: z.string().max(30000), outcome: z.enum(['allow', 'deny', 'approval', 'executed', 'refused']), reason: z.string().max(2000) })
   ])

@@ -154,7 +154,8 @@ export async function main(args = process.argv.slice(2)) {
   const creditAlerts = process.env.SLACK_BOT_TOKEN && creditChannel ? new CreditAlerts(store, new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN), creditChannel) : undefined;
   // Runs on the Claude subscription (credential subscription) per 24 hours across all repositories; the cap goes to the credit channel.
   const subscriptionCap = new SubscriptionCap(store, subscriptionMaxRunsPerDay(process.env),
-    process.env.SLACK_BOT_TOKEN && creditChannel ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined, creditChannel);
+    process.env.SLACK_BOT_TOKEN && (creditChannel || process.env.FACTORY_SUBSCRIPTION_APPROVAL_CHANNEL) ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined, creditChannel,
+    undefined, process.env.FACTORY_SUBSCRIPTION_APPROVAL_CHANNEL || undefined);
   // The model router (router: in a repository's configuration) asks Jev with the broker's own key: directly at TypeSafe
   // (deploy secret BROKER_TYPESAFE_API_KEY) or through OpenRouter (BROKER_OPENROUTER_API_KEY); FACTORY_ROUTER_API
   // chooses, and without it a TypeSafe key wins. Without the key every routed purpose runs its configured models and,
@@ -245,7 +246,8 @@ export async function main(args = process.argv.slice(2)) {
         routing,
         async entry => { try { await usageAlerts.observe(entry); } catch { /* an alert never fails a run */ }
           void costEvaluator.evaluate(entry, entry.task ?? null); },
-        { allowed: async name => { try { return await subscriptionCap.allowed(name); } catch { return false; } } },
+        { allowed: async name => { try { return await subscriptionCap.allowed(name); } catch { return false; } },
+          usage: () => subscriptionCap.usage(), approvalRequested: async request => { try { await subscriptionCap.approvalRequested(request); } catch { /* a notice never fails a run */ } } },
         // Survey of related work before a first attempt (SF #255): GitHub facts, condensed by Claude Haiku with the
         // broker's key; without the key only the overlap facts. FACTORY_RECONCILE=off turns it off.
         process.env.FACTORY_RECONCILE === 'off' ? undefined : new Reconciler(api, claude)),
@@ -290,8 +292,13 @@ export async function main(args = process.argv.slice(2)) {
         permissions: { checks: 'write' } })) : undefined;
       // Only pull requests the Factory published for its tasks in an issue-scoped registry entry; closed ones while a merge's follow-up may be open.
       const approvals = new CheckApprovals();
+      // Its own token that may also write workflow files, created only when held-back GitHub folder files are pushed after
+      // a person's approval (software-factory#320); every other call keeps the narrower runtime permissions.
+      const workflowsApi = item.githubInstallationId ? scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
+        privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '', installationId: item.githubInstallationId, repositoryId: item.repositoryId,
+        permissions: { contents: 'write', workflows: 'write' } }) : undefined;
       const mergeManager = (config: Config, observe?: MergeObserver) => new MergeManager(
-        new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors),
+        new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi),
         config, reviewer(config), `temporal-merge:${item.repositoryId}`, github,
         { ownedOnly: !!item.issueNumbers, assessor: assessor(config), ...(observe ? { observe } : {}), ...(checkRuns ? { checkRuns, approvals } : {}) });
       const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe) => mergeManager(config, observe).run(snapshot));

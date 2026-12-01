@@ -22,8 +22,8 @@ name: sfm
 # runs and never unbinds a repository; the broker ends such a run after FACTORY_RETAINED_RUN_HOURS (default 2) and the
 # planner retries it on the current release (software-factory#102). It may equal WORKER_FACTORY_SHA.
 x-worker-release: &worker-release
-  WORKER_FACTORY_SHA: 0cbe8b272f2c76b8f4c978b867fe867522a89df1
-  PREVIOUS_WORKER_FACTORY_SHA: dab05575081382f4104078595d49decf8d9129ac
+  WORKER_FACTORY_SHA: 0c4558e9641369ed4ea9ac89abd1ced2d4ecc021
+  PREVIOUS_WORKER_FACTORY_SHA: 4762da1e0a4598196ac764d002d91e745a93bece
   WORKER_DEPLOYMENT: sf-backofficer
   WORKER_QUEUE: sf-backofficer-v1
 x-service: &service
@@ -103,6 +103,7 @@ services:
       FACTORY_RUNNER_SLOTS_DIR: /run/factory/runners
       FACTORY_RUNNER_ALERT_CHANNEL: C0CGJKK3EKS # ki-notification
       FACTORY_CREDIT_ALERT_CHANNEL: C0CGJKK3EKS # ki-notification: agent credit used up (workers.coding.agents)
+      FACTORY_SUBSCRIPTION_APPROVAL_CHANNEL: C0CJZDHJMSB # factory-todo: a run beyond the Claude subscription's daily cap waits for approval (SF #330)
       FACTORY_RUNTIME_ALERT_CHANNEL: C0CGJKK3EKS # ki-notification: broker crashed, no worker polls Temporal (software-factory#194)
       FACTORY_ROUTER_ALERT_CHANNEL: C0CGJKK3EKS # ki-notification: model router not used, configured models ran (router:)
       FACTORY_ROUTER_API: typesafe # Jev directly at TypeSafe (TYPESAFE_API_KEY); openrouter asks through OpenRouter
@@ -116,7 +117,7 @@ services:
       # calibration (stored only). Remove the shadow model once the calibration is decided.
       FACTORY_COST_EVAL_SHADOW_MODEL: claude-haiku-5-5
       # Private repositories outside the registry whose own CI follows SF_RUNNER (id:owner/name).
-      FACTORY_RUNNER_REPOSITORIES: 1449777386:munichdeveloper/sf-manager,1448658563:munichdeveloper/business-os
+      FACTORY_RUNNER_REPOSITORIES: 1449777386:munichdeveloper/sf-manager,1448658563:munichdeveloper/business-os,1414619402:munichdeveloper/business-os-admin
     volumes:
       - '${SFM_CONFIG_DIR:-/home/deploy/sfm-runtime}/registry.json:/run/factory/registry.json:ro'
       # One directory per runner slot: the broker writes a just-in-time configuration, the slot's runner takes it.

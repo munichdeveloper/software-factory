@@ -1,8 +1,11 @@
+import { Octokit } from '@octokit/rest';
 import { expect, it } from 'vitest';
+import { heldBackId, heldBackTrailer } from '../src/merge/held-back.js';
 import { dispatchTrigger, GitHubMergePort } from '../src/merge/github.js';
 
 const head = 'a'.repeat(40), base = 'b'.repeat(40);
-function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatch?: boolean; largeFile?: boolean; failMerge?: boolean; forbidden?: boolean } = {}) {
+function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatch?: boolean; largeFile?: boolean; failMerge?: boolean; forbidden?: boolean;
+  files?: { filename: string; status: string; changes: number; patch?: string }[]; basePlan?: string; headPlan?: string } = {}) {
   let currentHead = head;
   const calls: { path: string; method: string; body: Record<string, unknown> }[] = [];
   const fetcher = (async (input, init) => {
@@ -34,7 +37,7 @@ function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatc
     ] : [] };
     else if (path.includes('/compare/')) {
       expect(path).toContain(`${base}...${head}`);
-      value = { files: [{ filename: 'file.txt', status: 'modified', patch: options.noPatch ? undefined : '-old\n+new' }] };
+      value = { files: options.files ?? [{ filename: 'file.txt', status: 'modified', patch: options.noPatch ? undefined : '-old\n+new' }] };
     } else if (path.includes('/actions/workflows/')) {
       const name = path.split('/').at(-1)!;
       if (name === 'missing.yml') return new Response('{"message":"Not Found"}', { status: 404, headers: { 'content-type': 'application/json' } });
@@ -42,7 +45,12 @@ function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatc
     } else if (path.includes('/contents/.github/workflows/')) {
       const triggers = path.endsWith('/test.yml') ? 'on:\n  pull_request:\n  push:\n' : 'on:\n  workflow_dispatch:\n  push:\n';
       value = { type: 'file', encoding: 'base64', size: triggers.length, content: Buffer.from(`name: CI\n${triggers}jobs: {}\n`).toString('base64') };
-    } else if (path.includes('/contents/')) value = { encoding: 'base64', size: options.largeFile ? 999999 : 3, content: Buffer.from('new').toString('base64') };
+    } else if (path.endsWith('/contents/.github/software-factory.validation.json')) {
+      const plan = url.searchParams.get('ref') === base ? options.basePlan : options.headPlan;
+      if (plan === undefined) return new Response('{"message":"Not Found"}', { status: 404, headers: { 'content-type': 'application/json' } });
+      value = { encoding: 'base64', size: plan.length, content: Buffer.from(plan).toString('base64') };
+    } else if (path.endsWith('/contents/bundle/factory.cjs')) value = { encoding: 'base64', size: 3200000, content: '' };
+    else if (path.includes('/contents/')) value = { encoding: 'base64', size: options.largeFile ? 999999 : 3, content: Buffer.from('new').toString('base64') };
     else if (path.includes('/collaborators/')) value = { permission: 'write' };
     else if (path.endsWith('/dispatches')) return new Response(null, { status: 204 });
     else value = { default_branch: 'main' };
@@ -252,4 +260,71 @@ it.each([
   expect(x.calls).toHaveLength(1);
   expect(x.calls[0]!.body).toEqual(bodyOnly ? { commit_id: head, event: 'COMMENT', body: 'fallback' }
     : expect.objectContaining({ body: 'body', comments: [expect.objectContaining({ line: 3 })] }));
+});
+it('pushes held-back files with the workflows client only, on top of the head, and refuses a stale branch (#320)', async () => {
+  const published = 'a'.repeat(40), later = 'c'.repeat(40);
+  const file = { path: '.github/workflows/test.yml', mode: '100644' as const, content: Buffer.from('on: push\n').toString('base64') };
+  const data = { version: 1 as const, id: heldBackId([file]), head: published, files: [file] };
+  const make = (heldSha: { [commit: string]: string }, message = 'Implement #7') => {
+    const reads: string[] = [], writes: { path: string; body: Record<string, unknown> }[] = [];
+    const respond = (value: unknown) => Response.json(value);
+    const reader = (async (input, init) => {
+      const path = decodeURIComponent(new URL(String(input)).pathname); reads.push(`${init?.method ?? 'GET'} ${path}`);
+      const commit = path.match(/\/git\/commits\/([a-f0-9]{40})$/)?.[1];
+      if (commit) return respond({ sha: commit, message, tree: { sha: `t${commit.slice(1)}` } });
+      const tree = path.match(/\/git\/trees\/t([a-f0-9]{39})$/)?.[1];
+      if (tree) return respond({ truncated: false, tree: [{ path: file.path, mode: '100644', type: 'blob', sha: heldSha[`a${tree}`] ?? heldSha[`c${tree}`] }] });
+      if (path.includes('/compare/')) return respond({ status: 'ahead', commits: [] });
+      throw new Error(`unexpected read ${path}`);
+    }) as typeof fetch;
+    const writer = (async (input, init) => {
+      const path = decodeURIComponent(new URL(String(input)).pathname), body = init?.body ? JSON.parse(String(init.body)) : {};
+      writes.push({ path, body });
+      if (path.endsWith('/git/blobs')) return respond({ sha: '1'.repeat(40) });
+      if (path.endsWith('/git/trees')) return respond({ sha: '2'.repeat(40) });
+      if (path.endsWith('/git/commits')) return respond({ sha: '3'.repeat(40) });
+      if (path.includes('/git/refs/heads/')) return respond({ object: { sha: '3'.repeat(40) } });
+      throw new Error(`unexpected write ${path}`);
+    }) as typeof fetch;
+    const silent = { debug() {}, info() {}, warn() {}, error() {} };
+    const port = new GitHubMergePort('owner/target', new Octokit({ request: { fetch: reader }, log: silent }), 'scope', 'sf:automerge', reader, undefined, Date.now, [],
+      new Octokit({ request: { fetch: writer }, log: silent }));
+    return { port, reads, writes };
+  };
+  const facts = (headSha: string) => ({ number: 52, head: headSha, headBranch: 'sf/issue-7/x' }) as Parameters<GitHubMergePort['pushHeldBack']>[0];
+  const ok = make({ [published]: 'old', [later]: 'old' });
+  expect(await ok.port.pushHeldBack(facts(later), data, 'maintainer')).toBe('3'.repeat(40));
+  expect(ok.writes.map(w => w.path.split('/git/')[1])).toEqual(['blobs', 'trees', 'commits', 'refs/heads/sf/issue-7/x']);
+  expect(ok.writes[2]!.body).toMatchObject({ parents: [later] });
+  expect(String(ok.writes[2]!.body.message)).toContain(heldBackTrailer(data.id));
+  expect(ok.writes[3]!.body).toMatchObject({ sha: '3'.repeat(40), force: false });
+  const stale = make({ [published]: 'old', [later]: 'changed' });
+  await expect(stale.port.pushHeldBack(facts(later), data, 'maintainer')).rejects.toThrow('HELD_BACK_STALE'); expect(stale.writes).toEqual([]);
+  const done = make({}, `Add\n\n${heldBackTrailer(data.id)}`);
+  expect(await done.port.pushHeldBack(facts(later), data, 'maintainer')).toBe(later); expect(done.writes).toEqual([]);
+});
+
+const plan = JSON.stringify({ version: 1, generated: [{ command: 'npm run bundle', paths: ['bundle'], regenerate: true }, { command: 'npm run lint', paths: ['src'] }] });
+const bundleFiles = [{ filename: 'src/a.ts', status: 'modified', changes: 2, patch: '-old\n+new' },
+  { filename: 'bundle/factory.cjs', status: 'modified', changes: 900, patch: undefined }];
+it('summarizes a regenerated file without loading it, even when it exceeds maxContextBytes', async () => {
+  const x = fixture({ files: bundleFiles, basePlan: plan }); const facts = await x.api.facts(52);
+  const context = await x.api.context(facts, 60, 250000);
+  expect(context.changes[0]!.content).toBe('new');
+  expect(context.changes[1]).toMatchObject({ path: 'bundle/factory.cjs', status: 'modified', content: null, contentScope: 'generated' });
+  expect(context.changes[1]!.patch).toContain('900'); expect(context.changes[1]!.patch).toContain('npm run bundle');
+  expect(x.calls.some(c => c.path.endsWith('/contents/bundle/factory.cjs'))).toBe(false);
+});
+it('loads files outside the regenerated paths in full', async () => {
+  const x = fixture({ files: [{ filename: 'src/a.ts', status: 'modified', changes: 2, patch: '-old\n+new' }], basePlan: plan });
+  const context = await x.api.context(await x.api.facts(52), 60, 250000);
+  expect(context.changes[0]).toMatchObject({ content: 'new', patch: '-old\n+new' }); expect(context.changes[0]!.contentScope).toBeUndefined();
+});
+it('reads the plan from the base commit, not the head', async () => {
+  const x = fixture({ files: bundleFiles, headPlan: plan });
+  await expect(x.api.context(await x.api.facts(52), 60, 250000)).rejects.toThrow(/cannot be reviewed completely|incomplete/);
+});
+it.each([undefined, 'not json', '{"version":2}'])('keeps full loading without a usable plan (%s)', async basePlan => {
+  const x = fixture({ files: bundleFiles, basePlan });
+  await expect(x.api.context(await x.api.facts(52), 60, 250000)).rejects.toThrow(/cannot be reviewed completely|incomplete/);
 });

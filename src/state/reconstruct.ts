@@ -9,6 +9,7 @@ import { protectedPathBlockReason } from './protected-paths.js';
 import { splitComplete, splitPartsOf, waitsForPart } from './size-split.js';
 import { issueMeta } from './meta.js';
 import { stackOf } from './stack.js';
+import { subscriptionApprovalCode, subscriptionApprovalUsage } from './subscription-approval.js';
 import { policyVersion } from '../policies/engine.js';
 import type { MergeReview } from '../merge/contract.js';
 
@@ -38,7 +39,13 @@ export interface Execution { input: WorkerInput; attempt: number; actionId: stri
   /** The policy version the refusal happened under, where the journal records it. */
   rejectedPolicy?: string;
   /** The run failed before any agent started and is within the free allowance: it is no attempt. */
-  infrastructure?: boolean }
+  infrastructure?: boolean;
+  /** The run ended held for a person's approval of a run beyond the Claude subscription's daily cap (SF #330): no attempt. */
+  subscriptionHeld?: boolean }
+/** A task whose latest execution is held for the approval of one run beyond the subscription cap (SF #330). */
+export interface SubscriptionHold { executionId: string; runs: number | null; max: number | null;
+  /** A person approved; the next start of this task version carries the approval and is the one run it releases. */
+  approved: boolean; approver?: string }
 /** The last start of the current task version was refused by the runtime, and no real attempt followed. */
 export interface AdmissionRefusal { code: string; at: string; refusals: number;
   /** The refusal still holds: neither grant, policy nor configuration changed and the backoff has not run out. */
@@ -53,6 +60,8 @@ export interface Task {
   /** The attempt number of the next intent; refused starts keep their numbers, so execution IDs stay unique. */
   nextAttempt: number;
   refusal?: AdmissionRefusal;
+  /** Set while the last execution of the current task version waits for, or has just received, the approval of a run beyond the subscription cap. */
+  subscriptionApproval?: SubscriptionHold;
   blocked: boolean; blockReason?: string;
   hasOpenPR: boolean; hasClosingMerge: boolean; criteria: string[];
   /** Every dependency: the `Depends on:` line, the `sf:meta` block and GitHub's native "blocked by", merged. */
@@ -132,6 +141,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       const rejection = events.find(e => e.data.type === 'admission_rejected' && e.data.executionId === input.executionId);
       const rejected = result?.status === 'cancelled' && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? 'UNKNOWN' : undefined;
       executions.push({ input, attempt, actionId, at: event.at, run, runtime, result, active,
+        ...(!rejected && result?.status === 'failed' && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {}),
         ...(rejected ? { rejected, ...(rejection?.data.type === 'admission_rejected' ? { rejectedPolicy: rejection.data.policyHash } : {}) } : {}),
         orphaned: active && !!runtime && (issue.state === 'closed' || input.taskVersion !== version),
         ambiguous: !runtime && !run && !result && elapsed > config.execution.dispatchGraceMinutes * 60000,
@@ -141,7 +151,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     currentExecutions.sort((a, b) => a.attempt - b.attempt);
     currentExecutions.filter(e => !e.rejected && e.result?.status === 'failed' && e.result.error === infrastructureFailureCode)
       .slice(0, freeInfrastructureFailures).forEach(e => { e.infrastructure = true; });
-    const real = currentExecutions.filter(e => !e.rejected);
+    const real = currentExecutions.filter(e => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
     const attemptsUsed = real.filter(e => !e.infrastructure).length;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
@@ -157,6 +167,12 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       const changed = cleared || (!!lastRefused.rejectedPolicy && lastRefused.rejectedPolicy !== policyVersion(config)) || (!!issue.readyAt && issue.readyAt > at) || (!!issue.managedAt && issue.managedAt > at);
       refusal = { code: lastRefused.rejected!, at, refusals: refused.length, until, waiting: !changed && now.toISOString() < until };
     }
+    // Held for approval: the last execution of this version ended on the subscription cap, and nothing started after it.
+    const heldLast = currentExecutions.at(-1)?.subscriptionHeld && issue.state === 'open' ? currentExecutions.at(-1) : undefined;
+    const approvedEvent = heldLast ? events.find(e => e.data.type === 'subscription_approved' && e.data.executionId === heldLast.input.executionId) : undefined;
+    const usage = heldLast?.result ? subscriptionApprovalUsage(heldLast.result.summary) : null;
+    const subscriptionApproval: SubscriptionHold | undefined = heldLast ? { executionId: heldLast.input.executionId, runs: usage?.runs ?? null, max: usage?.max ?? null,
+      approved: !!approvedEvent, ...(approvedEvent?.data.type === 'subscription_approved' ? { approver: approvedEvent.data.approver } : {}) } : undefined;
     const criteria = acceptanceCriteria(issue.body);
     const nativeDeps = snapshot.nativeDependencies?.get(issue.number) ?? [];
     const deps = [...new Set([...declaredDependencies(issue), ...nativeDeps])];
@@ -215,6 +231,10 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     else if (issueStatus(issue) === 'done') desiredStatus = 'backlog';
     else if (executions.some(e => e.active)) desiredStatus = executions.some(e => e.ambiguous) ? 'blocked' : executions.some(e => e.runtime?.phase === 'awaiting-approval') ? 'awaiting-approval' : 'running';
     else if (hasClosingMerge) desiredStatus = 'done';
+    // A task that only waits for its dependencies keeps a person's ready grant (SF #319): the label stays, the start is
+    // denied while the dependencies are open, and the task starts on that grant once they are closed. Moving it to
+    // blocked would take the label off and revoke the grant (READY_APPROVAL_REVOKED), although nobody withdrew it.
+    else if (blockReason && unresolved.length && snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && !latest) desiredStatus = 'ready';
     else if (blockReason) desiredStatus = 'blocked';
     // A rework of revised text runs on a grant for that text (issue #188 step 5): the label stays until the rework started.
     else if (reworkable) desiredStatus = reworkFrom && snapshot.readyIsGrant ? 'ready' : 'failed';
@@ -236,7 +256,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const member = stackOf(issue);
     return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
-      ...(refusal ? { refusal } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
+      ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
       blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
       ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}),

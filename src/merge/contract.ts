@@ -1,3 +1,4 @@
+import type { HeldBackData } from './held-back.js';
 import { z } from 'zod';
 import type { Comment } from '../types.js';
 
@@ -41,10 +42,11 @@ export interface MergeFacts {
  * One changed file. `contentScope` 'excerpt': the file alone exceeds a review part, so `content` holds the lines around
  * every hunk (see merge/parts.ts) instead of the whole file; every changed line is still included. 'lockfile': a generated
  * npm lockfile; `patch` lists the packages it adds, changes and removes (merge/lockfile.ts) and `content` is null.
+ * 'generated': a file the validation plan regenerates; `patch` is a short summary (command, changed lines), `content` is null.
  */
 export interface ReviewChange { path: string; status: string; patch: string; content: string | null;
   /** Base version of a modified workflow file, for the content rules of the risk classification (merge/workflow-risk.ts). */
-  baseContent?: string | null; contentScope?: 'excerpt' | 'lockfile' }
+  baseContent?: string | null; contentScope?: 'excerpt' | 'lockfile' | 'generated' }
 export interface ReviewInput { facts: MergeFacts; trustedScope: string; trustedInstructions: string;
   sourceTask?: { number: number; title: string; body: string };
   changes: ReviewChange[];
@@ -97,6 +99,13 @@ export interface MergePort {
    * the branch exists, is ahead of the default branch and has none; null when there is nothing to propose.
    */
   stackPullRequest?(origin: number, title: string, body: string): Promise<number | null>;
+  /**
+   * Pushes held-back GitHub folder files (merge/held-back.ts) as one commit on top of the pull request head `facts.head`,
+   * with a token that may write workflow files. `facts.head` must contain `data.head`, and each held path must still have
+   * its content of `data.head` there (else HELD_BACK_STALE). A head whose commit already carries the trailer of `data.id`
+   * is returned as it is. Returns the new head.
+   */
+  pushHeldBack?(facts: MergeFacts, data: HeldBackData, approver: string): Promise<string>;
   /** Comments on the issue and closes it as completed (a stack part merged into its stack branch). */
   closeIssue?(number: number, body: string): Promise<void>;
   /**

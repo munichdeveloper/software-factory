@@ -7,8 +7,9 @@ USER root
 # Fonts: tests that draw text onto images (canvas, browsers) render nothing without a system font.
 # openssh-client: Factory deploy jobs reach the deploy host over SSH.
 # iptables: the Factory's coding job (Harness) limits the egress of its coding account with owner rules.
+# postgresql-client: psql, as on hosted runners (business-os-admin's on-page crawler writes its claim with it).
 RUN apt-get update && apt-get install -y --no-install-recommends jq zip unzip xz-utils ca-certificates curl \
-  fontconfig fonts-dejavu-core fonts-liberation openssh-client iptables \
+  fontconfig fonts-dejavu-core fonts-liberation openssh-client iptables postgresql-client \
   && rm -rf /var/lib/apt/lists/*
 # Google Chrome, as on hosted Ubuntu runners: browser tests select it there (Playwright `channel: chrome`), and its
 # dependencies are the system libraries Playwright's own Chromium needs. Independent validation cannot install either,

@@ -1,9 +1,11 @@
+import { heldBackTrailer, type HeldBackData } from './held-back.js';
 import { Octokit } from '@octokit/rest';
 import { parse } from 'yaml';
 import { needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, type ReviewComment, type ReviewInput } from './contract.js';
 import { findingMarker } from './review-comments.js';
 import { isWorkflowFile } from './workflow-risk.js';
 import { isLockfile, lockfileSummary } from './lockfile.js';
+import { validationPlanSchema } from '../runtime/validation-contract.js';
 import { stackBranch, stackBranchOrigin } from '../state/stack.js';
 
 type ThreadAuthor = { login: string; __typename: string } | null;
@@ -26,7 +28,9 @@ export class GitHubMergePort implements MergePort {
   constructor(readonly repository: string, token: string | Octokit, private scope: string, private adoptLabel = 'sf:automerge', fetcher: typeof fetch = fetch,
     private settledAfterMs?: number, private now: () => number = Date.now,
     /** Logins whose inline comments with the finding marker are the Factory's own (manager.trustedActors); those threads are no review discussion. */
-    private ownAuthors: string[] = []) {
+    private ownAuthors: string[] = [],
+    /** A client whose token may also write workflow files; only pushHeldBack uses it (software-factory#320). */
+    private workflowsApi?: Octokit) {
     const [owner, repo] = repository.split('/') as [string, string]; this.target = { owner, repo };
     this.api = typeof token === 'string' ? new Octokit({ auth: token, request: { timeout: 30000, fetch: fetcher }, log: { debug() {}, info() {}, warn() {}, error() {} } }) : token;
   }
@@ -151,7 +155,15 @@ export class GitHubMergePort implements MergePort {
     };
     const instructions = await read('AGENTS.md', facts.base, true);
     const changes: ReviewInput['changes'] = [];
+    // Generated outputs are named by the validation plan of the base commit; a PR cannot declare its own files generated.
+    const generated = await this.generatedEntries(facts.base, read);
     for (const file of files) {
+      const entry = generated.find(e => e.paths.some(p => file.filename === p || file.filename.startsWith(`${p}/`)));
+      if (entry) {
+        const summary = `Generierte Datei (${file.status}, ${file.changes} geänderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand.`;
+        changes.push({ path: file.filename, status: file.status, patch: summary, content: null, contentScope: 'generated' });
+        continue;
+      }
       // A generated lockfile is reviewed as its package list, not as a raw diff GitHub may not even return.
       if (isLockfile(file.filename) && (file.status === 'added' || file.status === 'modified' || file.status === 'removed')) {
         const before = file.status === 'added' ? '' : await read(file.filename, facts.base);
@@ -171,6 +183,16 @@ export class GitHubMergePort implements MergePort {
       if (Buffer.byteLength(JSON.stringify({ facts: { ...facts, comments: [] }, instructions, changes })) > maxBytes) throw new Error('Review context exceeds limit; no truncated approval');
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
+  }
+  /** The `generated` entries with `regenerate: true` of the base commit's validation plan; none when it is missing or invalid. */
+  private async generatedEntries(base: string, read: (path: string, ref: string, optional?: boolean) => Promise<string>) {
+    let text: string;
+    try { text = await read('.github/software-factory.validation.json', base, true); }
+    catch (error) { if (error && typeof error === 'object' && 'status' in error) throw error; return []; }
+    try {
+      const plan = validationPlanSchema.safeParse(JSON.parse(text));
+      return plan.success ? (plan.data.generated ?? []).filter(e => e.regenerate) : [];
+    } catch { return []; }
   }
   async stackPullRequest(origin: number, title: string, body: string) {
     const { data: repo } = await this.api.repos.get(this.target);
@@ -272,6 +294,33 @@ export class GitHubMergePort implements MergePort {
     // 'ahead': head is from plus commits; anything else (diverged, rewritten history) is no continuation of the published commit.
     if (status !== 'ahead') return null;
     return commits.map(c => c.author?.login ?? c.committer?.login ?? '');
+  }
+  async pushHeldBack(facts: MergeFacts, data: HeldBackData, approver: string) {
+    const api = this.workflowsApi;
+    if (!api) throw new Error('HELD_BACK_NO_WORKFLOWS_TOKEN');
+    const head = (await this.api.git.getCommit({ ...this.target, commit_sha: facts.head })).data;
+    if (head.message.includes(heldBackTrailer(data.id))) return facts.head;
+    if (facts.head !== data.head) {
+      const { data: compare } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${data.head}...${facts.head}`, per_page: 1 });
+      if (compare.status !== 'ahead') throw new Error('HELD_BACK_STALE');
+      // Nothing that touched a held path since the published commit: otherwise the approved content would overwrite it.
+      const entries = async (sha: string) => {
+        const { data: tree } = await this.api.git.getTree({ ...this.target, tree_sha: (await this.api.git.getCommit({ ...this.target, commit_sha: sha })).data.tree.sha, recursive: '1' });
+        if (tree.truncated) throw new Error('HELD_BACK_STALE');
+        return new Map(tree.tree.filter(e => data.files.some(f => f.path === e.path)).map(e => [e.path!, `${e.mode} ${e.sha}`]));
+      };
+      const [then, now] = await Promise.all([entries(data.head), entries(facts.head)]);
+      if (data.files.some(f => then.get(f.path) !== now.get(f.path))) throw new Error('HELD_BACK_STALE');
+    }
+    const tree: { path: string; mode: '100644' | '100755'; type: 'blob'; sha: string | null }[] = [];
+    for (const file of data.files) tree.push({ path: file.path, mode: file.mode, type: 'blob',
+      sha: file.content === null ? null : (await api.git.createBlob({ ...this.target, content: file.content, encoding: 'base64' })).data.sha });
+    const newTree = (await api.git.createTree({ ...this.target, base_tree: head.tree.sha, tree })).data.sha;
+    const message = `Add the approved GitHub folder changes of #${facts.number}\n\nApproved by @${approver.replaceAll('@', '')}.\n\n${heldBackTrailer(data.id)}`;
+    const commit = (await api.git.createCommit({ ...this.target, message, tree: newTree, parents: [facts.head] })).data.sha;
+    // Not forced: a head that moved meanwhile makes GitHub refuse the update, and the next pass decides again.
+    await api.git.updateRef({ ...this.target, ref: `heads/${facts.headBranch}`, sha: commit, force: false });
+    return commit;
   }
   async needsHuman(number: number, on: boolean) {
     if (on) { await this.api.issues.addLabels({ ...this.target, issue_number: number, labels: [needsHumanLabel] }); return; }

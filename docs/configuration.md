@@ -17,7 +17,7 @@ Generated JSON schemas share the executable Zod source.
 | `manager.trustedActors` | `[github-actions[bot]]` | Nonempty exact author-login allowlist for machine events |
 | `autonomy.profile` | `supervised` | `advisory`, `supervised`, `autonomous` |
 | `autonomy.overrides` | `{}` | Per-action `allow`, `deny`, `approval`; unknown actions fail |
-| `autonomy.startGrant` | `ready-label` | Repositories the SF Manager registered: `ready-label` starts a run only on `harness:ready` applied by a person with write access; `managed-label` takes `harness:managed` applied by a person with write access as the grant, and follow-ups the Factory creates inherit their origin's grant (at most three levels); `none` needs no grant, every managed runnable task starts within the policy and execution limits. Labels can only be set by people with write access either way. Switching back to `ready-label` does not turn a `harness:ready` the Factory applied meanwhile into a grant |
+| `autonomy.startGrant` | `ready-label` | Repositories the SF Manager registered: `ready-label` starts a run only on `harness:ready` applied by a person with write access; `managed-label` takes `harness:managed` applied by a person with write access as the grant, and follow-ups the Factory creates inherit their origin's grant (at most three levels); `none` needs no grant, every managed runnable task starts within the policy and execution limits. Labels can only be set by people with write access either way. Switching back to `ready-label` does not turn a `harness:ready` the Factory applied meanwhile into a grant. Under `ready-label` a task that only waits for open `Depends on:` issues keeps its `harness:ready` and starts on that grant once they are closed; without the label the Factory proposes no start |
 | `autonomy.splitTasks` | (on) | Size split (SF #315): a task that the Jev planner judges `too-large`, or whose run ended `blocked` with a summary starting `Split:`, is cut by the Factory into 2–4 smaller tasks that replace it; see [Size split](#size-split). `false` switches it off. It also needs `create_followup` to be permitted, so repositories that deny follow-ups never split. No default is written, so the configuration hash of running tasks stays the same |
 | `execution.dryRun` | `false` | Evaluate without writes/dispatch; manual dry-run also enables this |
 | `execution.maxParallelWorkers` | `1` | Active/uncertain executions, including old task versions, 1–20 |
@@ -169,10 +169,23 @@ proxy (dev-agent-harness#16); the worker sees a placeholder, and GitHub masks th
 
 The subscription shares its limits with the owner's own Claude use, so the broker takes at most
 `FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY` runs on it in any 24 hours across all repositories (deploy variable, default
-6; finished runs count). At the cap the entry is left out of new requests and Slack hears it once a day. With
+12 since 2026-11-30; finished runs count). At the cap the entry is left out of new requests and Slack hears it once a day. With
 `FACTORY_CREDIT_ALERT_CHANNEL` every run the subscription takes over is announced. Its usage is stored with
 `billing = subscription`: `cost_usd` is Claude Code's list-price estimate, left out of the daily spend threshold and
 listed separately in the daily report. Check the subscription's terms before using it for unattended runs.
+
+**Runs beyond the cap need a person's approval (SF #330).** When the cap is reached and the agents before the subscription
+report used-up credit, the task is not retried on the refusal backoff: the run ends with the fixed code
+`SUBSCRIPTION_APPROVAL_REQUIRED`, costs no attempt, and the task is held. The hold has a 64-hex approval id bound to
+repository, issue, task version and the held run. A person with write access releases exactly one run with the comment
+`/harness approve <id>` on the issue (a bot's comment never counts); the approval is recorded as an event with the approver.
+The next execution of exactly that task version then takes the subscription although the cap is reached, and counts toward
+the 24-hour window; the approval is used up by it, a later task version or another task needs its own. Below the cap nothing
+changes. `FACTORY_SUBSCRIPTION_APPROVAL_CHANNEL` (a Slack channel id; production: #factory-todo, `C0CJZDHJMSB`) receives one
+German message per approval request with the issue link, the count ("12 von 12 Läufen in 24 Stunden") and the approve line; without it
+no message is sent. The status comment shows the wait ("Wartet auf Freigabe für einen Lauf über das Claude-Abo-Tageslimit") with
+the exact line, and `GET /v1/queue` lists the task at stage `awaiting-subscription-approval` with `subscriptionApproval`
+(repository, issueNumber, taskVersion, approvalId, line, runs, max) for the monitor's approve button.
 
 ## Escalation on retry
 
@@ -412,6 +425,15 @@ removes its ready grant. GitHub's own relation fields are authoritative; a small
   GraphQL request per 100 open managed tasks and reconciliation, not one request per issue. Blockers named only by a
   `Depends on:` line or the block still cost one request per distinct issue, as before. The pull request's author is
   checked for write access only for a pull request that carries a block, once per author and pass.
+
+## GitHub folder changes by coding runs
+
+There is no configuration key. A coding run may change files under `.github/` except the Factory files the SF Manager
+owns; the broker holds them back until a person approves their exact content, then pushes them and merges the
+pull request as `critical` (see [merging.md](merging.md), "Held-back GitHub folder changes"). Tasks that name such files
+are no longer blocked before the start; tasks naming agent instruction files, `CODEOWNERS`, `.gitmodules` or
+`.github/software-factory*.{yml,json}` still are. The GitHub App needs the repository permission
+**Workflows: Read and write** for the push after the approval.
 
 ## Regenerating generated files (`regenerate`)
 

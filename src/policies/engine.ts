@@ -65,6 +65,8 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
     if (budget.activeWorkers >= config.execution.maxParallelWorkers) return deny('Maximum parallel workers reached');
     // A start the runtime refused is not repeated until something it depends on changed (software-factory#53).
     if (task.refusal?.waiting) return deny(`Runtime refused the last start (${task.refusal.code}); waiting for a new grant, a policy or configuration change, or until ${task.refusal.until}`);
+    // A run beyond the Claude subscription's daily cap waits for a person's approval of exactly that run (SF #330).
+    if (task.subscriptionApproval && !task.subscriptionApproval.approved) return deny('Subscription approval required: the daily cap of the Claude subscription is reached; waiting for /harness approve');
     if (action.kind === 'retry_worker') {
       // A rework of a revised task continues the attempt at the earlier text whose pull request is still open (#188 step 5).
       const source = task.latest ?? (rework ? task.reworkFrom : undefined);
@@ -73,6 +75,9 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
       if (action.attempt !== task.nextAttempt) return deny('Retry proposal is not bound to the next concrete attempt');
     } else {
       if (task.latest) return deny('Current task version already executed; use retry for failures or revise the task');
+      // Where ready is a person's grant, a start without the label is refused by the runtime every time (SF #319): don't propose it.
+      // An approved run beyond the subscription cap continues the held execution, whose grant carries over (SF #330).
+      if (ctx.readyIsGrant && !task.subscriptionApproval?.approved && !task.issue.labels.includes('harness:ready')) return deny('Awaiting a person\'s grant: harness:ready is missing');
       // Zero, unless starts of this task version were refused before: their numbers stay taken.
       if (action.attempt !== task.nextAttempt) return deny('Initial execution must use the next free attempt number');
     }
