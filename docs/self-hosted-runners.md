@@ -97,6 +97,11 @@ job goes to it. Local slots finish what they hold and then idle (drain); the bro
 minutes, the local slots serve again, so jobs never wait for a pool that is not there. The local slots can be removed
 once the mode is `remote`.
 
+On the runtime host the routes are reachable from outside only through `runner-pool-gateway`
+(operations/temporal-runtime/runner-pool-gateway.mjs): Traefik routes `sf-runners.srv2127002.hstgr.cloud` (or
+`SF_RUNNER_POOL_HOST` in the deploy path's `.env`) to it, and it forwards these two routes and nothing else to the
+broker. The token comes from the GitHub environment secret `BROKER_RUNNER_POOL_TOKEN` through the deployment.
+
 The pool's own stack, with the agent that holds the token and the setup script for the machine, is in
 `operations/runner-pool/` (README there).
 
