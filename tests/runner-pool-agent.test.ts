@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error plain JavaScript module of the remote pool (operations/runner-pool, #360)
-import { createAgent } from '../operations/runner-pool/agent.mjs';
+import { cause, createAgent } from '../operations/runner-pool/agent.mjs';
 
 type Call = { path: string; slot: string; auth: string };
 function broker(answers: Record<string, () => Response>) {
@@ -53,6 +53,15 @@ describe('remote pool agent (#360)', () => {
     expect(await agent.pass()).toBe(0);
     await expect(readFile(join(root, '1', 'jitconfig'))).rejects.toThrow();
     expect(lines).toContainEqual({ event: 'pool-agent-claim-failed', slot: '2', status: 401 });
+  });
+  it('logs why a call failed when fetch only reports a TypeError', async () => {
+    const root = await slotsDir('1');
+    const lines: Record<string, unknown>[] = [];
+    const call = async () => { throw new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo ENOTFOUND host'), { code: 'ENOTFOUND' }) }); };
+    await createAgent({ root, url: 'https://broker.example.test', token, call, log: (l: Record<string, unknown>) => lines.push(l) }).pass();
+    expect(lines).toEqual([{ event: 'pool-agent-failed', slot: '1', error: 'TypeError', cause: 'ENOTFOUND' }]);
+    expect(cause(new TypeError('fetch failed', { cause: new DOMException('timed out', 'TimeoutError') }))).toBe('TimeoutError');
+    expect(cause(new Error('plain'))).toBeUndefined();
   });
   it('ignores directories that are not slot names', async () => {
     const root = await slotsDir('1', 'Bad Name');

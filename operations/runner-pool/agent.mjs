@@ -21,6 +21,20 @@ export async function busy(root, slot) {
   return await exists(join(root, slot, 'jitconfig')) || await exists(join(root, slot, 'busy'));
 }
 
+/**
+ * Why a call failed, without message text: fetch reports every network failure as a bare TypeError and keeps the reason
+ * (DNS, connection, certificate, timeout) as an error code on its cause.
+ */
+export function cause(error) {
+  const reason = error instanceof Error ? error.cause : undefined;
+  if (reason && typeof reason === 'object') {
+    const code = 'code' in reason ? reason.code : undefined;
+    if (typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code)) return code;
+    if (reason instanceof Error) return reason.name;
+  }
+  return undefined;
+}
+
 export function createAgent({ root, url, token, call = fetch, log = line => console.log(JSON.stringify(line)) }) {
   const known = new Map();
   const post = async (path, slot) => call(`${url.replace(/\/$/, '')}/v1/runner-pool/${path}`, {
@@ -51,7 +65,7 @@ export function createAgent({ root, url, token, call = fetch, log = line => cons
         log({ event: 'pool-agent-dispensed', slot });
         written++;
       } catch (error) {
-        log({ event: 'pool-agent-failed', slot, error: error instanceof Error ? error.name : 'Error' });
+        log({ event: 'pool-agent-failed', slot, error: error instanceof Error ? error.name : 'Error', cause: cause(error) });
       }
     }
     return written;
