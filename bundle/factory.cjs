@@ -75254,7 +75254,9 @@ var codingExecutionSchema = external_exports.strictObject({
    * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
    * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
    */
-  fallbacks: codingFallbackSchema.array().min(1).max(2).optional()
+  fallbacks: codingFallbackSchema.array().min(1).max(2).optional(),
+  /** Broker to executor only: probe the credit of the agent although no fallback follows (the daily cap removed the subscription). Absent for executions dispatched before. */
+  probe: external_exports.literal(true).optional()
 }).refine((r) => r.worker === "claude" || r.effort !== "max", { path: ["effort"] }).refine((r) => r.worker === "claude" === /^claude-/.test(r.model), { path: ["model"] });
 
 // src/runtime/agent-selection.ts
@@ -75277,7 +75279,7 @@ var agentSelectionSchema = external_exports.strictObject({
   skipped: external_exports.strictObject({ ...agentSchema.shape, reason: external_exports.enum(["exhausted", "missing-key", "rejected"]) }).array().max(3)
 });
 async function selectAgent(input2, probe) {
-  const { fallbacks, ...plain } = input2;
+  const { fallbacks, probe: _probe, ...plain } = input2;
   const candidates = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...fallbacks ?? []];
   const skipped = [];
   for (const candidate of candidates) {
@@ -75831,7 +75833,7 @@ async function main(args = process.argv.slice(2)) {
     let request2 = codingExecutionSchema.parse(JSON.parse(process.env.SF_CODING_REQUEST ?? ""));
     if (Buffer.byteLength(JSON.stringify(request2)) > 6e4 || !process.env.GITHUB_OUTPUT) throw new Error("Invalid coding executor request");
     let credential2 = "api-key";
-    if (request2.fallbacks) {
+    if (request2.fallbacks || request2.probe) {
       const chosen = await selectAgent(request2, providerProbe(process.env));
       await (0, import_promises6.writeFile)(values.output ?? "coding-agent.json", JSON.stringify(chosen.selection));
       const label2 = (a) => `${a.worker}${a.credential === "subscription" ? " subscription" : ""}`;
