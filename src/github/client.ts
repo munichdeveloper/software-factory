@@ -13,7 +13,7 @@ const normalizeIssue = (i: RawIssue): Issue => ({ number: i.number, title: i.tit
   state: i.state === 'closed' ? 'closed' : 'open', labels: i.labels.map(l => typeof l === 'string' ? l : l.name ?? ''), updatedAt: i.updated_at,
   createdAt: i.created_at, authorType: i.user?.type });
 type PRNode = { number: number; state: string; merged: boolean; mergedAt: string | null; body: string; title?: string;
-  headRefName?: string; headRefOid?: string; headRepository?: { nameWithOwner: string } | null; author?: { login: string } | null; editor?: { login: string } | null; mergedBy?: { login: string; __typename: string } | null;
+  headRefName?: string; headRefOid?: string; headRepository?: { nameWithOwner: string } | null; author?: { login: string } | null; editor?: { login: string } | null; lastEditedAt?: string | null; mergedBy?: { login: string; __typename: string } | null;
   closingIssuesReferences: { nodes: { number: number; repository: { nameWithOwner: string } }[]; pageInfo: { hasNextPage: boolean } } };
 
 const settledAfterMs = 48 * 60 * 60 * 1000;
@@ -124,27 +124,31 @@ export class GitHubClient implements GitHubPort {
   private async pullRequests(): Promise<PullRequest[]> {
     const result: PullRequest[] = [];
     let cursor: string | null = null;
+    // Write access per account, asked once per pass (not per page).
+    const writers = new Map<string, Promise<boolean>>();
+    const writer = (login: string) => { if (!writers.has(login)) writers.set(login, this.canApprove(login)); return writers.get(login)!; };
     do {
       const data: { repository: { pullRequests: { nodes: PRNode[]; pageInfo: { hasNextPage: boolean; endCursor: string } } } } = await this.api.graphql(`
         query($owner:String!, $repo:String!, $cursor:String) {
           repository(owner:$owner, name:$repo) {
             pullRequests(first:50, after:$cursor, orderBy:{field:UPDATED_AT,direction:DESC}) {
-              nodes { number state merged mergedAt body title headRefName headRefOid headRepository { nameWithOwner } author { login } editor { login } mergedBy { login __typename } closingIssuesReferences(first:100) {
+              nodes { number state merged mergedAt body title headRefName headRefOid headRepository { nameWithOwner } author { login } editor { login } lastEditedAt mergedBy { login __typename } closingIssuesReferences(first:100) {
                 nodes { number repository { nameWithOwner } } pageInfo { hasNextPage }
               }} pageInfo { hasNextPage endCursor }
             }
           }
         }`, { ...this.target, cursor });
       const connection = data.repository.pullRequests;
-      const writers = new Map<string, Promise<boolean>>();
-      const writer = (login: string) => { if (!writers.has(login)) writers.set(login, this.canApprove(login)); return writers.get(login)!; };
       for (const pr of connection.nodes) {
         // The block names a task only in text written by an account with write access and, if edited since, last edited
         // by an account with write access too (the author or another maintainer).
         const block = parseMeta(pr.body ?? '');
         const hasBlock = block.problems.length > 0 || block.meta.task !== undefined;
-        const editor = pr.editor?.login;
-        const trusted = hasBlock && !!pr.author?.login && await writer(pr.author.login) && (!editor || editor === pr.author.login || await writer(editor));
+        // Unedited is proven by an empty lastEditedAt; an edited description whose editor GitHub no longer resolves is
+        // not trusted (fail closed).
+        const editor = pr.editor?.login, edited = !!pr.lastEditedAt;
+        const trusted = hasBlock && !!pr.author?.login && await writer(pr.author.login)
+          && (!edited || (!!editor && (editor === pr.author.login || await writer(editor))));
         if (pr.closingIssuesReferences.pageInfo.hasNextPage) throw new Error(`PR #${pr.number} has over 100 closing links; refusing incomplete reconciliation`);
         result.push({ number: pr.number, state: pr.state === 'OPEN' ? 'open' : 'closed', merged: pr.merged, mergedAt: pr.mergedAt ?? undefined,
           title: pr.title, headRefName: pr.headRefName, headSha: pr.headRefOid,

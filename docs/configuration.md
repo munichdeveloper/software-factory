@@ -422,7 +422,7 @@ removes its ready grant. GitHub's own relation fields are authoritative; a small
   the task they are linked to by other means); nothing is guessed.
 - **Trust.** The block is honoured only in text written by an account with write access: for a pull request its
   author must have write access, and so must its last editor if the description was edited (the author or another
-  maintainer); for a task the same rule as for the rest of the task text applies
+  maintainer; an edited description whose editor GitHub no longer resolves is not trusted); for a task the same rule as for the rest of the task text applies
   (a change after the approval by an account without write access is not approved text). Native relations need
   write (triage) access on GitHub itself.
 - **Request budget.** The native relations of all open managed tasks, with the state of each blocker, come from one

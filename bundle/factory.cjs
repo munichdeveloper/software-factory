@@ -71199,28 +71199,28 @@ var GitHubClient = class {
   async pullRequests() {
     const result = [];
     let cursor = null;
+    const writers = /* @__PURE__ */ new Map();
+    const writer = (login) => {
+      if (!writers.has(login)) writers.set(login, this.canApprove(login));
+      return writers.get(login);
+    };
     do {
       const data = await this.api.graphql(`
         query($owner:String!, $repo:String!, $cursor:String) {
           repository(owner:$owner, name:$repo) {
             pullRequests(first:50, after:$cursor, orderBy:{field:UPDATED_AT,direction:DESC}) {
-              nodes { number state merged mergedAt body title headRefName headRefOid headRepository { nameWithOwner } author { login } editor { login } mergedBy { login __typename } closingIssuesReferences(first:100) {
+              nodes { number state merged mergedAt body title headRefName headRefOid headRepository { nameWithOwner } author { login } editor { login } lastEditedAt mergedBy { login __typename } closingIssuesReferences(first:100) {
                 nodes { number repository { nameWithOwner } } pageInfo { hasNextPage }
               }} pageInfo { hasNextPage endCursor }
             }
           }
         }`, { ...this.target, cursor });
       const connection = data.repository.pullRequests;
-      const writers = /* @__PURE__ */ new Map();
-      const writer = (login) => {
-        if (!writers.has(login)) writers.set(login, this.canApprove(login));
-        return writers.get(login);
-      };
       for (const pr of connection.nodes) {
         const block = parseMeta(pr.body ?? "");
         const hasBlock = block.problems.length > 0 || block.meta.task !== void 0;
-        const editor = pr.editor?.login;
-        const trusted = hasBlock && !!pr.author?.login && await writer(pr.author.login) && (!editor || editor === pr.author.login || await writer(editor));
+        const editor = pr.editor?.login, edited = !!pr.lastEditedAt;
+        const trusted = hasBlock && !!pr.author?.login && await writer(pr.author.login) && (!edited || !!editor && (editor === pr.author.login || await writer(editor)));
         if (pr.closingIssuesReferences.pageInfo.hasNextPage) throw new Error(`PR #${pr.number} has over 100 closing links; refusing incomplete reconciliation`);
         result.push({
           number: pr.number,
