@@ -192,9 +192,9 @@ Which values a container sees is decided by the application's compose file, not 
   value from GitHub overrides the hand-kept one while every other `.env` value stays in effect. A service that lists
   only `.env` never sees the GitHub values; one that lists only `.sf-deploy.env` (like the SF Monitor with
   `envFile: null`) needs no file on the host.
-- Compose interpolation (`${NAME}` inside the compose file) reads only `<release>/.env`, because the release
-  directory is the project directory. Values from `.sf-deploy.env` are **not** available there; reference them through
-  `env_file` instead.
+- Compose interpolation (`${NAME}` inside the compose file) takes the deploy shell's environment (for example
+  `SF_RELEASE_SHA`) and then `<release>/.env`, because the release directory is the project directory.
+  `.sf-deploy.env` is **not** an interpolation source; reference its values through `env_file` instead.
 - A value only one service may see (for example a database URL with DDL rights that only a `migrate` service needs)
   can be withheld from the others by setting it empty in their `environment:` block, which beats `env_file`.
 
