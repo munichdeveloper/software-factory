@@ -24,6 +24,7 @@ const safe = (s: string) => s.replaceAll('@', '@\u200b').replaceAll('<', '&lt;')
 const factsKey = (f: MergeFacts) => ({ ...f, comments: [], labels: f.labels.filter(l => !l.startsWith('sf:risk-') && l !== needsHumanLabel).sort(),
   nativeRequiredChecks: [...f.nativeRequiredChecks].sort(),
   checks: [...f.checks].sort((a, b) => `${a.name}:${a.state}`.localeCompare(`${b.name}:${b.state}`)) });
+const requiredPassing = new Set(['success', 'skipped']);
 export function mergeGate(f: MergeFacts, config: Config): string | null {
   if (f.state !== 'open' || f.draft || !f.sameRepository) return 'PR ist geschlossen, ein Entwurf oder stammt aus einem anderen Repository/Zielbranch.';
   if (f.labels.includes('sf:blocked') || f.labels.includes('harness:blocked')) return 'PR wurde ausdrücklich blockiert.';
@@ -37,7 +38,9 @@ export function mergeGate(f: MergeFacts, config: Config): string | null {
   if (f.mergeState !== 'CLEAN') return `GitHub meldet ${f.mergeState}; kein Merge bei veraltetem, blockiertem oder unklarem Stand.`;
   for (const name of new Set([...config.merge.requiredChecks, ...f.nativeRequiredChecks])) {
     const checks = f.checks.filter(c => c.name === name);
-    if (!checks.length || checks.some(c => c.state !== 'success')) return `Prüfung ${name} fehlt, läuft noch oder ist nicht erfolgreich.`;
+    // A job its workflow skipped on purpose (an `if:` such as path-based CI, #234) passes, as on GitHub; a missing,
+    // pending, neutral or failed one does not. A workflow change that skips a required job is a critical path anyway.
+    if (!checks.length || checks.some(c => !requiredPassing.has(c.state))) return `Prüfung ${name} fehlt, läuft noch oder ist nicht erfolgreich.`;
   }
   if (f.checks.some(c => !['success', 'neutral', 'skipped'].includes(c.state))) return 'Mindestens eine weitere Prüfung ist offen oder fehlgeschlagen.';
   return null;
