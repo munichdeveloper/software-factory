@@ -66,7 +66,6 @@ these values; tests that need a database get a throwaway one from the validation
 
 The Factory's own runtime (broker, workers, Temporal) follows level B for its host: `broker.env`, `worker.env` and
 `runtime-db.env` stay hand-kept in `SFM_CONFIG_DIR` on the host, and the keys the broker needs from GitHub
-(`BROKER_OPENAI_API_KEY`, `BROKER_ANTHROPIC_API_KEY`, `SLACK_BOT_TOKEN`, `BROKER_WEBHOOK_SECRET`, `BROKER_MONITOR_TOKEN`, …)
-are secrets of this repository's `production` environment passed through `deploy-env`
+are secrets of this repository's `production` environment passed through `deploy-env` (full list there)
 ([the Factory's own runtime](deploy.md#the-factorys-own-runtime)). Changes go through a deployment, never by editing
 files on the host.

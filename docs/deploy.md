@@ -252,10 +252,15 @@ This repository deploys its own runtime stack (broker, worker and their database
   each merge there (`operations/image/compose.yaml`, data in the volume `sfm_manager-data`). They reach the broker
   (`runtime-broker:8095`) through the internal network `sf-runtime-api`, which this stack creates, and Traefik
   through `sfm_front`. Nothing about the Manager is pinned here.
-- Credentials (`*.env`) and `registry.json` stay on the host in the deploy path and never pass through GitHub.
-  The exception is the broker's merge review key: the wrapper passes the repository secret
-  `BROKER_OPENAI_API_KEY` as `OPENAI_API_KEY` through `deploy-env`, and the broker lists `.sf-deploy.env`
-  after `broker.env` (see `docs/temporal-runtime.md`).
+- Hand-kept credentials (`broker.env`, `worker.env`, `runtime-db.env` in `SFM_CONFIG_DIR`) and `registry.json` stay
+  on the host and never pass through GitHub. The keys the broker takes from GitHub are secrets of this repository's
+  `production` environment (the deploy job's environment), passed through the wrapper's `deploy-env`:
+  `BROKER_OPENAI_API_KEY`, `BROKER_ANTHROPIC_API_KEY`, `BROKER_OPENROUTER_API_KEY`, `BROKER_TYPESAFE_API_KEY`,
+  `SLACK_BOT_TOKEN`, `BROKER_WEBHOOK_SECRET` and `BROKER_MONITOR_TOKEN` (arriving as `OPENAI_API_KEY`,
+  `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `TYPESAFE_API_KEY`, `SLACK_BOT_TOKEN`, `FACTORY_WEBHOOK_SECRET`,
+  `FACTORY_MONITOR_TOKEN`), plus the variable `FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY`. The broker lists
+  `.sf-deploy.env` after `broker.env`, so these override the host file. Rotating one is a redeploy
+  (`workflow_dispatch` of `factory-deploy.yml`), which recreates every `sfm-*` container (see `docs/temporal-runtime.md`).
 - The public host name of the Manager, `SFM_HOST` in the host's `.env`, is read by the Manager's own deployment
   (its `deploy.envFile` links that file).
 
