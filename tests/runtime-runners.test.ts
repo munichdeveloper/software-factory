@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { refusedForBilling, RunnerDispenser, RunnerFallback, runnerLabel, runPageSize, startRunnerFallback, type RunnerJob, type RunnerRepositoryPort, type RunnerRun } from '../src/runtime/runners.js';
+import { refusedForBilling, RemoteRunnerPool, RunnerDispenser, RunnerFallback, runnerLabel, runPageSize, startRunnerFallback, type RunnerJob, type RunnerRepositoryPort, type RunnerRun } from '../src/runtime/runners.js';
 
 const refusedJob = (runId: number): RunnerJob => ({ id: runId * 10, runId, status: 'completed', conclusion: 'failure', labels: ['ubuntu-latest'],
   runnerId: null, steps: 0, startedAt: '2026-11-17T15:08:58Z', completedAt: '2026-11-17T15:09:00Z' });
@@ -308,5 +308,73 @@ describe('RunnerDispenser', () => {
         expect(dispenser.tracking()).toBe(false);
       } finally { stop(); }
     } finally { vi.useRealTimers(); }
+  });
+});
+
+const waiting = (repo: FakeRepo, runId: number) => {
+  repo.queued.push({ id: runId, status: 'queued', conclusion: null, createdAt: new Date().toISOString() });
+  repo.jobList.set(runId, [{ ...refusedJob(runId), status: 'queued', conclusion: null, labels: [runnerLabel] }]);
+};
+describe('RemoteRunnerPool (#359)', () => {
+  const switched = () => { const a = new FakeRepo(1, 'o/a'); a.variableValue = { value: runnerLabel, updatedAt: new Date().toISOString() }; return a; };
+  it('hands one configuration per waiting job and nothing while no job waits', async () => {
+    let now = 1_000_000; const a = switched();
+    const pool = new RemoteRunnerPool(new RunnerFallback([a], quiet), null, { ...quiet, now: () => now, demandMaxAgeMs: 0 });
+    expect(await pool.claim('r1')).toBeNull();
+    waiting(a, 5);
+    // Queued runs are listed every other demand pass (in_progress and waiting in between, #325): the next pass lists
+    // in-progress runs and does not see the new run yet.
+    expect(await pool.claim('r0')).toBeNull();
+    expect(await pool.claim('r1')).toMatch(/^jit:o\/a:sf-remote-r1-/);
+    // The configuration covers the one waiting job during the pickup window: a second slot gets nothing.
+    expect(await pool.claim('r2')).toBeNull();
+    waiting(a, 6);
+    expect(await pool.claim('r2')).toMatch(/^jit:o\/a:sf-remote-r2-/);
+    expect(a.configs).toBe(2);
+    // After the pickup window an unpicked configuration no longer counts.
+    now += 121_000;
+    expect(pool.pending().size).toBe(0);
+  });
+  it('rejects invalid slot names', async () => {
+    const pool = new RemoteRunnerPool(new RunnerFallback([switched()], quiet), null, quiet);
+    await expect(pool.claim('../x')).rejects.toThrow('INVALID_RUNNER_SLOT');
+    expect(() => pool.release('A B')).toThrow('INVALID_RUNNER_SLOT');
+  });
+  it('asks GitHub once for several claims within the demand window', async () => {
+    const a = switched(); waiting(a, 5);
+    const pool = new RemoteRunnerPool(new RunnerFallback([a], quiet), null, quiet);
+    await pool.claim('r1'); const runs = a.runsCalls;
+    await pool.claim('r2'); await pool.claim('r3');
+    expect(a.runsCalls).toBe(runs);
+  });
+  it('drains the local slots while the remote pool is live and takes over again when it goes quiet', async () => {
+    let now = Date.now(); const log: Record<string, unknown>[] = [];
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    for (const slot of ['1', '2']) await mkdir(join(dir, slot));
+    await writeFile(join(dir, '2', 'busy'), '');
+    const a = switched(); const fallback = new RunnerFallback([a], quiet);
+    const dispenser = new RunnerDispenser(fallback, dir, line => log.push(line));
+    const pool = new RemoteRunnerPool(fallback, dispenser, { ...quiet, now: () => now, demandMaxAgeMs: 0 });
+    dispenser.attach(pool);
+    waiting(a, 5);
+    expect(await pool.claim('r1')).not.toBeNull();
+    waiting(a, 6);
+    // Live remote pool: the idle local slot 1 gets nothing, busy slot 2 keeps its job.
+    expect(await dispenser.pass()).toBe(0);
+    expect(log).toContainEqual({ event: 'runner-pool-mode', mode: 'draining', localBusySlots: 1 });
+    // The remote pool stops claiming: the local slots serve again, minus what the pool still holds.
+    now += 301_000;
+    expect(await dispenser.pass()).toBe(1);
+    expect(log.at(-2)).toEqual({ event: 'runner-pool-mode', mode: 'local', localBusySlots: 1 });
+  });
+  it('counts configurations the local slots have not picked up yet', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1'));
+    const a = switched(); const fallback = new RunnerFallback([a], quiet);
+    const dispenser = new RunnerDispenser(fallback, dir, () => {});
+    waiting(a, 5);
+    expect(await dispenser.pass()).toBe(1);
+    const pool = new RemoteRunnerPool(fallback, dispenser, { ...quiet, demandMaxAgeMs: 0 });
+    expect(await pool.claim('r1')).toBeNull();
   });
 });
