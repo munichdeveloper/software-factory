@@ -409,3 +409,11 @@ Tests that need a database can request one in the validation plan (`.github/soft
 Without `services` nothing changes. With it, the hosted validation starts an empty `postgres:<version>` container before `install` and `test`, published on `127.0.0.1` only, with a fixed test user and database (`test`, no password, nothing secret), and passes the connection URL to every project command in the variable named by `env`. `env` follows the rules of `environment` (upper case, no reserved keys such as `DATABASE_URL`) and may not repeat an `environment` key. The container and its volumes are removed after the validation (`database-stop` check). Other services than Postgres are not supported.
 
 A database that does not start (or is not ready within a minute) is reported as its own check `database-start`, the report reason is `TEST_INFRASTRUCTURE_FAILED`, and `install`, `test` and `browser` do not run. This is not a failure of the change: no rework starts (`execution.rework` only reacts to `CHECK_FAILED`), and the issue is blocked with a hint to fix the validation plan or the runner.
+
+### Summarising generated output in the merge review (`summarize`)
+
+A check-only `generated` entry (without `regenerate`) can set `"summarize": true`: the merge review then shows files under its `paths` as a short summary instead of their full content, like regenerated entries, while CI keeps running the command and fails when the committed files differ. The plan of the base commit decides; a PR cannot mark its own files. Paths naming protected files are refused, as for `regenerate`. Example: a Drizzle migration's snapshot, while the SQL migration stays reviewed in full:
+
+```json
+{ "generated": [{ "command": "npx drizzle-kit generate", "paths": ["drizzle/meta"], "summarize": true }] }
+```
