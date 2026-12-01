@@ -8,6 +8,7 @@ import { readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const slotPattern = /^[a-z0-9-]{1,40}$/;
+export const tokenPattern = /^[A-Za-z0-9._~+/=-]+$/;
 const exists = path => stat(path).then(() => true, () => false);
 
 /** Slot directories below the slots root; their names are the slot names the broker sees. */
@@ -36,7 +37,7 @@ export function cause(error) {
 }
 
 export function createAgent({ root, url, token, call = fetch, log = line => console.log(JSON.stringify(line)) }) {
-  const known = new Map();
+  const known = new Map(), failing = new Set();
   const post = async (path, slot) => call(`${url.replace(/\/$/, '')}/v1/runner-pool/${path}`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ slot }),
     signal: AbortSignal.timeout(30000),
@@ -54,6 +55,8 @@ export function createAgent({ root, url, token, call = fetch, log = line => cons
         }
         known.set(slot, 'idle');
         const response = await post('claim', slot);
+        // Successful claims stay silent; say once that the broker answers again after network failures.
+        if (failing.delete(slot)) log({ event: 'pool-agent-recovered', slot, status: response.status });
         if (response.status === 204) continue;
         if (!response.ok) { log({ event: 'pool-agent-claim-failed', slot, status: response.status }); continue; }
         const { jitconfig } = await response.json();
@@ -65,6 +68,7 @@ export function createAgent({ root, url, token, call = fetch, log = line => cons
         log({ event: 'pool-agent-dispensed', slot });
         written++;
       } catch (error) {
+        failing.add(slot);
         log({ event: 'pool-agent-failed', slot, error: error instanceof Error ? error.name : 'Error', cause: cause(error) });
       }
     }
@@ -79,6 +83,8 @@ async function main() {
   if (!/^https:\/\//.test(url)) throw new Error('SF_POOL_BROKER_URL must be an https URL');
   const token = (await readFile(process.env.SF_POOL_TOKEN_FILE ?? '/run/secrets/pool_token', 'utf8')).trim();
   if (token.length < 32) throw new Error('pool token missing or shorter than 32 characters');
+  // A pasted token can carry invisible control characters, which fetch refuses in the header with a bare TypeError.
+  if (!tokenPattern.test(token)) throw new Error('pool token holds characters a bearer token cannot have (control characters from pasting?)');
   const agent = createAgent({ root, url, token });
   console.log(JSON.stringify({ event: 'pool-agent-started', slots: await slots(root) }));
   for (;;) {
