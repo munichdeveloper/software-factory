@@ -100,6 +100,18 @@ export const followupOrigin = (body: string): number | null =>
   body.includes('<!-- harness:followup:') ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 /** Context reference of a rescue attempt (issue #188 step 7). */
 export const rescueMarker = 'urn:sf-rescue';
+/** Time for independent validation and result collection after the coding agent's limit (not configurable). */
+export const validationAllowanceMinutes = 15;
+/** Overall execution limit: coding limit + validation allowance + dispatch grace. */
+export const overallLimitMinutes = (codingMinutes: number, config: Config): number => codingMinutes + validationAllowanceMinutes + config.execution.dispatchGraceMinutes;
+/** Phase of a run still active after `elapsedMs` since dispatch, for the cancellation summary. */
+export function runPhase(elapsedMs: number, codingMinutes: number, config: Config, runStatus?: string): string {
+  const minutes = elapsedMs / 60000, grace = config.execution.dispatchGraceMinutes;
+  if (runStatus === 'queued' || runStatus === 'waiting' || runStatus === 'requested' || runStatus === 'pending') return 'dispatch wait';
+  if (minutes <= codingMinutes + grace) return 'coding';
+  if (minutes <= codingMinutes + grace + validationAllowanceMinutes) return 'validation';
+  return 'collect';
+}
 export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()): Task[] {
   // Rescue attempts of the whole repository within the last 24 hours (execution.rescue.maxPerDay).
   const dayAgo = now.getTime() - 24 * 3600 * 1000;
@@ -140,7 +152,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
         ...(rejected ? { rejected, ...(rejection?.data.type === 'admission_rejected' ? { rejectedPolicy: rejection.data.policyHash } : {}) } : {}),
         orphaned: active && !!runtime && (issue.state === 'closed' || input.taskVersion !== version),
         ambiguous: !runtime && !run && !result && elapsed > config.execution.dispatchGraceMinutes * 60000,
-        timedOut: runtime?.phase !== 'awaiting-approval' && !!(run || runtime) && active && elapsed > input.limits.timeoutMinutes * 60000 });
+        timedOut: runtime?.phase !== 'awaiting-approval' && !!(run || runtime) && active && elapsed > overallLimitMinutes(input.limits.timeoutMinutes, config) * 60000 });
     }
     const currentExecutions = executions.filter(e => e.input.taskVersion === version);
     currentExecutions.sort((a, b) => a.attempt - b.attempt);

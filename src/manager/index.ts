@@ -5,7 +5,7 @@ import { actionSchema, planSchema, riskSplitKeyPrefix, riskSplitPartMarker, size
 import { sizeSplitPart } from '../state/size-split.js';
 import { actionId, executionId, hash, taskVersion } from '../state/identity.js';
 import { decodeEvent, type HarnessEvent } from '../state/events.js';
-import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailureCode, reconstruct, type Task } from '../state/reconstruct.js';
+import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailureCode, reconstruct, runPhase, overallLimitMinutes, validationAllowanceMinutes, type Task } from '../state/reconstruct.js';
 import { lastBlockLabelEventId } from '../state/blocks.js';
 import { managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
 import { evaluate, policyVersion, type Budget } from '../policies/engine.js';
@@ -359,7 +359,14 @@ export class Manager {
         }
         const runs = await this.github.runs(this.config.manager.workflow);
         for (const e of task.executions.filter(e => e.timedOut && e.run)) {
-          if (runs.some(r => r.id === e.run!.id && r.status !== 'completed')) await this.github.cancelRun(e.run!.id);
+          // Re-checked against the live Actions state: a completed run is not cancelled, its result is collected.
+          const live = runs.find(r => r.id === e.run!.id);
+          if (!live || live.status === 'completed') continue;
+          const phase = runPhase(this.now().getTime() - new Date(live.createdAt).getTime(), e.input.limits.timeoutMinutes, this.config, live.status);
+          await this.github.cancelRun(e.run!.id);
+          await this.event(task.issue.number, `result:${e.input.executionId}`, { type: 'result', result: { contractVersion: '1.0', executionId: e.input.executionId, issueNumber: task.issue.number,
+            status: 'cancelled', summary: `Cancelled after exceeding the overall time limit of ${overallLimitMinutes(e.input.limits.timeoutMinutes, this.config)} min (coding ${e.input.limits.timeoutMinutes} min + validation ${validationAllowanceMinutes} min + dispatch grace ${this.config.execution.dispatchGraceMinutes} min); phase at cancel time: ${phase}`,
+            artifacts: [live.url], error: 'EXECUTION_TIME_LIMIT', proposedActions: [] } });
         }
         return true;
       }

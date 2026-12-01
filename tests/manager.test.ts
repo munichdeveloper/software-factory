@@ -57,8 +57,21 @@ describe('manager integration with simulated GitHub responses', () => {
   });
   it('8: cancels timed out runs before a retry can begin', async () => {
     const { github, run } = setup(); github.state.issues.push(issue()); await run();
-    await run(new StaticPlanner(), new Date(clock.getTime() + 31 * 60000));
+    await run(new StaticPlanner(), new Date(clock.getTime() + 56 * 60000));
     expect(github.mutations).toContain('cancel:1'); expect(github.dispatches).toBe(1);
+    expect(JSON.stringify([...github.state.comments.values()])).toContain('phase at cancel time: collect');
+  });
+  it('8b: a run in validation past the coding limit is not cancelled before the overall limit', async () => {
+    const { github, run } = setup(); github.state.issues.push(issue()); await run();
+    await run(new StaticPlanner(), new Date(clock.getTime() + 50 * 60000));
+    expect(github.mutations).not.toContain('cancel:1');
+  });
+  it('8c: a run that completed meanwhile is not cancelled', async () => {
+    const { github, run } = setup(); github.state.issues.push(issue()); await run();
+    const live = github.runs.bind(github);
+    github.runs = async () => { const runs = await live(); runs.forEach(r => { r.status = 'completed'; r.conclusion = 'success'; }); return runs; };
+    await run(new StaticPlanner(), new Date(clock.getTime() + 56 * 60000));
+    expect(github.mutations).not.toContain('cancel:1');
   });
   it('10: deduplicates follow-ups by stable semantic key across runs', async () => {
     const { github, run } = setup(); github.state.issues.push(issue()); await finishedAttempt(github, 1, 'blocked');
