@@ -3,6 +3,7 @@ import type { Server } from 'node:http';
 import { blockedReason, runtimeServer, type RuntimeBinding } from '../src/runtime/server.js';
 import { brokerReason } from '../src/runtime/worker.js';
 import type { RuntimeStore } from '../src/runtime/store.js';
+import type { RemoteRunnerPool } from '../src/runtime/runners.js';
 import { config, MemoryGitHub } from './helpers.js';
 import { StaticPlanner } from '../src/llm/provider.js';
 
@@ -173,5 +174,50 @@ describe('reason codes for refused worker calls (software-factory#93)', () => {
     expect(await brokerReason(reply(JSON.stringify({ code: 'RUNTIME_OPERATION_BLOCKED', reason: 'GITHUB_HTTP_403' })))).toBe('GITHUB_HTTP_403');
     expect(await brokerReason(reply(JSON.stringify({ reason: 'not a code' })))).toBe('BROKER_REJECTED_OR_UNAVAILABLE');
     expect(await brokerReason(reply('<html>proxy error</html>'))).toBe('BROKER_REJECTED_OR_UNAVAILABLE');
+  });
+});
+
+describe('remote runner pool routes (#359)', () => {
+  async function poolServer(claim: (slot: string) => Promise<string | null>) {
+    const managerToken = 'm'.repeat(32), workerToken = 'w'.repeat(32), poolToken = 'p'.repeat(32);
+    const pool = { claim: vi.fn(claim), release: vi.fn() };
+    const server = runtimeServer({ managerToken, workerToken, bindings: [], store: {} as RuntimeStore,
+      runnerPool: { token: poolToken, pool: pool as unknown as RemoteRunnerPool } });
+    servers.push(server); await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address(); if (!address || typeof address === 'string') throw new Error('No test listener');
+    const call = (path: string, body: unknown, token = poolToken, method = 'POST') => fetch(`http://127.0.0.1:${address.port}${path}`, {
+      method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, ...(method === 'GET' ? {} : { body: JSON.stringify(body) }) });
+    return { call, pool, managerToken, workerToken };
+  }
+  it('claims and releases with the pool token only', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const f = await poolServer(async slot => slot === 'r1' ? 'jit-config' : null);
+    const claimed = await f.call('/v1/runner-pool/claim', { slot: 'r1' });
+    expect(claimed.status).toBe(200); expect(await claimed.json()).toEqual({ jitconfig: 'jit-config' });
+    expect((await f.call('/v1/runner-pool/claim', { slot: 'r2' })).status).toBe(204);
+    expect((await f.call('/v1/runner-pool/release', { slot: 'r1' })).status).toBe(200);
+    expect(f.pool.release).toHaveBeenCalledWith('r1');
+    expect((await f.call('/v1/runner-pool/claim', { slot: 'r1' }, f.managerToken)).status).toBe(401);
+    expect((await f.call('/v1/runner-pool/claim', { slot: '../etc' })).status).toBe(400);
+    expect((await f.call('/v1/runner-pool/claim', { slot: 'r1', repository: 'o/a' })).status).toBe(400);
+    // The pool token opens nothing else.
+    expect((await f.call('/v1/queue', undefined, 'p'.repeat(32), 'GET')).status).toBe(401);
+    expect(warn.mock.calls.map(c => c[0])).toContain(JSON.stringify({ event: 'runner-pool-auth-failed', failuresThisMinute: 1 }));
+  });
+  it('rate limits repeated failed authentication', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const f = await poolServer(async () => 'jit');
+    for (let i = 0; i < 10; i++) expect((await f.call('/v1/runner-pool/claim', { slot: 'r1' }, 'x'.repeat(32))).status).toBe(401);
+    expect((await f.call('/v1/runner-pool/claim', { slot: 'r1' })).status).toBe(429);
+  });
+  it('requires a separate, long pool token and answers 404 without a pool', async () => {
+    const managerToken = 'm'.repeat(32), workerToken = 'w'.repeat(32), pool = {} as RemoteRunnerPool;
+    expect(() => runtimeServer({ managerToken, workerToken, bindings: [], store: {} as RuntimeStore, runnerPool: { token: managerToken, pool } })).toThrow('SEPARATE_RUNTIME_TOKENS_REQUIRED');
+    expect(() => runtimeServer({ managerToken, workerToken, bindings: [], store: {} as RuntimeStore, runnerPool: { token: 'short', pool } })).toThrow('SEPARATE_RUNTIME_TOKENS_REQUIRED');
+    const server = runtimeServer({ managerToken, workerToken, bindings: [], store: {} as RuntimeStore });
+    servers.push(server); await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address(); if (!address || typeof address === 'string') throw new Error('No test listener');
+    const response = await fetch(`http://127.0.0.1:${address.port}/v1/runner-pool/claim`, { method: 'POST', headers: { Authorization: `Bearer ${'p'.repeat(32)}` }, body: '{"slot":"r1"}' });
+    expect(response.status).toBe(404);
   });
 });
