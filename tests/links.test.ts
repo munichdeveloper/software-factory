@@ -71,3 +71,15 @@ it('names a malformed block line by its number only, never by its text', () => {
   expect(parsed.meta).toEqual({}); expect(parsed.problems[0]).toContain('line 2 of the block');
   expect(parsed.problems[0]).not.toContain('@'); expect(parsed.problems[0]).not.toContain('`x`');
 });
+it('keeps a ready grant while an open blocker in another repository holds the task, and starts on it afterwards', () => {
+  const g = new MemoryGitHub(), t0 = issue(5); t0.labels.push('harness:ready'); g.state.issues.push(t0); g.state.readyIsGrant = true;
+  g.state.externalBlockers = new Map([[5, ['other/repo#7']]]);
+  const waiting = task(5, g.state);
+  expect(waiting.blocked).toBe(true); expect(waiting.desiredStatus).toBe('ready');
+  g.state.externalBlockers = new Map();
+  const free = task(5, g.state);
+  expect(free.blocked).toBe(false); expect(free.desiredStatus).toBe('ready');
+});
+it('a fork branch named like a Factory branch links nothing', () => {
+  expect(task(72, world([pr({ headRefName: 'sf/issue-72/abc', foreignHead: true })])).hasOpenPR).toBe(false);
+});

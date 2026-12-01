@@ -393,14 +393,15 @@ merely writes `#72` in its description does not belong to task 72: it neither mo
 removes its ready grant. GitHub's own relation fields are authoritative; a small metadata block is the fallback.
 
 - **Pull request to task.** A pull request belongs to a task when (1) it is the Factory's own pull request for the
-  task (branch `sf/issue-<n>/…`), (2) GitHub lists the task under the pull request's closing references (the
+  task (branch `sf/issue-<n>/…` in this repository; the same name in a fork links nothing), (2) GitHub lists the task under the pull request's closing references (the
   "Development" link, set by `Closes #<n>` / `Fixes #<n>` or by hand in the sidebar), or (3) its description carries
   the metadata block with `task: <n>`. The `#<n>` mentions in a description are read for the reconcile survey as plain
   context only.
 - **Dependencies.** GitHub's native "blocked by" relations of a task are read as its dependencies. The
   `Depends on: #12, #13` line and the block's `depends-on` keep working; all sources are merged, block the task until
   every named issue is closed, and are listed together on the task's status comment. A native blocker in another
-  repository holds the task as well while it is open (named `owner/repo#n` in the block reason); a closed one is ignored.
+  repository holds the task as well while it is open (named `owner/repo#n` in the block reason; a `harness:ready`
+  grant is kept while it waits); a closed one is ignored.
 - **Stack membership.** The position i/n has no GitHub field: it stays in the `Stack: #<origin> (<part>/<parts>)`
   line or in the block's `stack` key.
 - **The metadata block.** One block per text:

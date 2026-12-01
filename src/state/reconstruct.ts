@@ -1,5 +1,5 @@
 import type { Config } from '../config/index.js';
-import type { Issue, Snapshot, Status, WorkflowRun } from '../types.js';
+import type { Issue, PullRequest, Snapshot, Status, WorkflowRun } from '../types.js';
 import type { WorkerInput, WorkerResult } from '../workers/contract.js';
 import { decodeEvent, type BlockCause, type HarnessEvent } from './events.js';
 import { currentAutomaticBlock } from './blocks.js';
@@ -193,20 +193,22 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       : unresolvedNames.length ? 'dependencies' : !criteria.length || protectedPaths ? 'specification'
       : semanticBlock ? 'planner' : latest?.result?.status === 'blocked' ? 'worker' : undefined;
     // Explicit links only (software-factory#324): the Factory's own branch, GitHub's closing references, or a trusted
-    // `sf:meta` block naming the task. A mention in the text of a pull request links nothing.
+    // `sf:meta` block naming the task. A mention in the text of a pull request links nothing. A branch name proves
+    // nothing in a fork (anyone can name a branch sf/issue-72/…): only a branch of this repository counts.
+    const ownBranch = (p: PullRequest) => !p.foreignHead ? p.headRefName : undefined;
     const linked = snapshot.prs.filter(p => p.closingIssues.includes(issue.number) || p.metaTask === issue.number ||
-      !!p.headRefName?.startsWith(`sf/issue-${issue.number}/`));
+      !!ownBranch(p)?.startsWith(`sf/issue-${issue.number}/`));
     const prProblems = issue.state === 'open' ? linked.filter(p => p.state === 'open').flatMap(p => (p.metaProblems ?? []).map(m => `pull request #${p.number}: ${m}`)) : [];
     const hasOpenPR = linked.some(p => p.state === 'open');
     const hasClosingMerge = linked.some(p => p.merged && p.closingIssues.includes(issue.number) &&
       (!issue.reopenedAt || (!!p.mergedAt && p.mergedAt > issue.reopenedAt)));
     // The only open pull requests are the ones the Factory published for this task's own attempts: a rework replaces them.
-    const ownPRsOnly = linked.filter(p => p.state === 'open').every(p => executions.some(e => p.headRefName === `sf/issue-${issue.number}/${e.input.executionId}`));
+    const ownPRsOnly = linked.filter(p => p.state === 'open').every(p => executions.some(e => ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`));
     // A revised task without an attempt of its own continues the open pull request of the last attempt at an earlier text
     // when that one waited for a rework (issue #188 step 5, variant A): editing the issue no longer drops the rework.
     // Where ready is a person's grant, the revised text needs its own grant first; until then the task waits on its pull request.
     const carried = !latest && hasOpenPR && (!snapshot.readyIsGrant || issue.labels.includes('harness:ready')) ? executions.filter(e => e.input.taskVersion !== version && !e.rejected && !!e.result &&
-      linked.some(p => p.state === 'open' && p.headRefName === `sf/issue-${issue.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
+      linked.some(p => p.state === 'open' && ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
     const source = latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     // The broker's merge review asked for changes to the pull request this very attempt published (and it is still open).
@@ -235,7 +237,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // A task that only waits for its dependencies keeps a person's ready grant (SF #319): the label stays, the start is
     // denied while the dependencies are open, and the task starts on that grant once they are closed. Moving it to
     // blocked would take the label off and revoke the grant (READY_APPROVAL_REVOKED), although nobody withdrew it.
-    else if (blockReason && unresolved.length && snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && !latest) desiredStatus = 'ready';
+    else if (blockReason && unresolvedNames.length && snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && !latest) desiredStatus = 'ready';
     else if (blockReason) desiredStatus = 'blocked';
     // A rework of revised text runs on a grant for that text (issue #188 step 5): the label stays until the rework started.
     else if (reworkable) desiredStatus = reworkFrom && snapshot.readyIsGrant ? 'ready' : 'failed';

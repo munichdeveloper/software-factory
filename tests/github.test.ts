@@ -57,7 +57,7 @@ describe('Octokit adapter against simulated REST and GraphQL HTTP responses', ()
         nodes: [{ number: 7, state: 'OPEN', repository: { nameWithOwner: 'other/repo' } }, { number: 8, state: 'CLOSED', repository: { nameWithOwner: 'other/repo' } }],
         pageInfo: { hasNextPage: false } } }], pageInfo: { hasNextPage: false, endCursor: '' } } } } });
       if (url.pathname === '/graphql') return json({ data: { repository: { pullRequests: { nodes: [{ number: 9, state: 'OPEN', merged: false, title: 'x',
-        headRefName: 'feature/x', author: { login: 'alice' }, editor: { login: editor }, body: '<!-- sf:meta\ntask: 1\n-->', closingIssuesReferences: {
+        headRefName: 'feature/x', headRepository: { nameWithOwner: editor === 'bob' ? 'owner/target' : 'someone/fork' }, author: { login: 'alice' }, editor: { login: editor }, body: '<!-- sf:meta\ntask: 1\n-->', closingIssuesReferences: {
         nodes: [], pageInfo: { hasNextPage: false } } }], pageInfo: { hasNextPage: false, endCursor: '' } } } } });
       const user = url.pathname.match(/collaborators\/([^/]+)\/permission$/)?.[1];
       if (user) return json({ permission: permissions[user] ?? 'none' });
@@ -68,7 +68,9 @@ describe('Octokit adapter against simulated REST and GraphQL HTTP responses', ()
     const edited = await snapshot('bob');
     expect(edited.prs[0]!.metaTask).toBe(1);
     expect(edited.externalBlockers?.get(1)).toEqual(['other/repo#7']);
-    expect((await snapshot('mallory')).prs[0]!.metaTask).toBeUndefined();
+    expect(edited.prs[0]!.foreignHead).toBeUndefined();
+    const forked = await snapshot('mallory');
+    expect(forked.prs[0]!.metaTask).toBeUndefined(); expect(forked.prs[0]!.foreignHead).toBe(true);
   });
   it('observes Temporal repositories without requiring a legacy Actions workflow', async () => {
     const gh = new GitHubClient('owner/target', 'token', 1000, transport(url => {

@@ -70467,12 +70467,13 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const protectedPaths = issue2.state === "open" ? protectedPathBlockReason(issue2.title, issue2.body) : void 0;
     const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
     const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolvedNames.length ? "dependencies" : !criteria.length || protectedPaths ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
-    const linked = snapshot2.prs.filter((p) => p.closingIssues.includes(issue2.number) || p.metaTask === issue2.number || !!p.headRefName?.startsWith(`sf/issue-${issue2.number}/`));
+    const ownBranch = (p) => !p.foreignHead ? p.headRefName : void 0;
+    const linked = snapshot2.prs.filter((p) => p.closingIssues.includes(issue2.number) || p.metaTask === issue2.number || !!ownBranch(p)?.startsWith(`sf/issue-${issue2.number}/`));
     const prProblems = issue2.state === "open" ? linked.filter((p) => p.state === "open").flatMap((p) => (p.metaProblems ?? []).map((m) => `pull request #${p.number}: ${m}`)) : [];
     const hasOpenPR = linked.some((p) => p.state === "open");
     const hasClosingMerge = linked.some((p) => p.merged && p.closingIssues.includes(issue2.number) && (!issue2.reopenedAt || !!p.mergedAt && p.mergedAt > issue2.reopenedAt));
-    const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => p.headRefName === `sf/issue-${issue2.number}/${e.input.executionId}`));
-    const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && p.headRefName === `sf/issue-${issue2.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
+    const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`));
+    const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
     const source = latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     const requestedBy = source?.result?.status === "success" && hasOpenPR ? events.flatMap((e) => e.data.type === "merge_changes_requested" && e.data.executionId === source.input.executionId ? [e.data] : []).at(-1) : void 0;
@@ -70492,7 +70493,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     else if (issueStatus(issue2) === "done") desiredStatus = "backlog";
     else if (executions.some((e) => e.active)) desiredStatus = executions.some((e) => e.ambiguous) ? "blocked" : executions.some((e) => e.runtime?.phase === "awaiting-approval") ? "awaiting-approval" : "running";
     else if (hasClosingMerge) desiredStatus = "done";
-    else if (blockReason && unresolved.length && snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && !latest) desiredStatus = "ready";
+    else if (blockReason && unresolvedNames.length && snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && !latest) desiredStatus = "ready";
     else if (blockReason) desiredStatus = "blocked";
     else if (reworkable) desiredStatus = reworkFrom && snapshot2.readyIsGrant ? "ready" : "failed";
     else if (snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && latest?.result && ["failed", "cancelled"].includes(latest.result.status) && attemptsUsed < attemptLimit) desiredStatus = "ready";
@@ -71203,7 +71204,7 @@ var GitHubClient = class {
         query($owner:String!, $repo:String!, $cursor:String) {
           repository(owner:$owner, name:$repo) {
             pullRequests(first:50, after:$cursor, orderBy:{field:UPDATED_AT,direction:DESC}) {
-              nodes { number state merged mergedAt body title headRefName headRefOid author { login } editor { login } mergedBy { login __typename } closingIssuesReferences(first:100) {
+              nodes { number state merged mergedAt body title headRefName headRefOid headRepository { nameWithOwner } author { login } editor { login } mergedBy { login __typename } closingIssuesReferences(first:100) {
                 nodes { number repository { nameWithOwner } } pageInfo { hasNextPage }
               }} pageInfo { hasNextPage endCursor }
             }
@@ -71229,6 +71230,7 @@ var GitHubClient = class {
           title: pr.title,
           headRefName: pr.headRefName,
           headSha: pr.headRefOid,
+          ...pr.headRepository?.nameWithOwner.toLowerCase() === this.repository.toLowerCase() ? {} : { foreignHead: true },
           mergedBy: pr.mergedBy ? {
             login: pr.mergedBy.__typename === "Bot" && !pr.mergedBy.login.endsWith("[bot]") ? `${pr.mergedBy.login}[bot]` : pr.mergedBy.login,
             type: pr.mergedBy.__typename
