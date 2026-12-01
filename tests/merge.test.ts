@@ -116,6 +116,11 @@ it.each(['BEHIND', 'BLOCKED', 'UNKNOWN', 'DIRTY', 'pending', 'failure', 'missing
   if (gate === 'changes_requested') x.f.reviewDecision = 'CHANGES_REQUESTED'; if (gate === 'rules') x.f.strictChecks = false;
   expect(mergeGate(x.f, x.cfg)).toBeTruthy(); await x.run(); expect(x.api.merge).not.toHaveBeenCalled();
 });
+it('a required check its workflow skipped passes; a missing, pending or neutral one does not (path-based CI)', () => {
+  const x = fixture(); x.f.checks[0]!.state = 'skipped';
+  expect(mergeGate(x.f, x.cfg)).toBeNull();
+  for (const state of ['neutral', 'queued', 'cancelled']) { x.f.checks[0]!.state = state; expect(mergeGate(x.f, x.cfg)).toContain('test-backend'); }
+});
 it('requires exact current human approval in supervised mode and accepts only authorized approvers', async () => {
   const x = fixture(); x.cfg.autonomy.overrides.merge_pr = 'approval';
   await x.run(); const body = x.f.comments.find(c => c.body.includes('/harness approve'))!.body;
