@@ -17,7 +17,11 @@ export interface RunnerJob {
 export interface RunnerRun { id: number; status: string; conclusion: string | null; createdAt: string }
 export type RunnerRunStatus = 'completed' | 'queued' | 'in_progress' | 'waiting';
 /** What one dispense pass found for one repository; ok is false when it could not be read, so nothing is known. */
-export interface RunnerDemand { repo: RunnerRepositoryPort; ok: boolean; jobs: number; queued: { runId: number; jobId: number }[] }
+export interface RunnerDemand {
+  repo: RunnerRepositoryPort; ok: boolean; jobs: number; queued: { runId: number; jobId: number }[];
+  /** Runs with pool jobs that have not ended (empty when not read). */
+  runs?: number[];
+}
 /**
  * The run status each dispense pass lists, in turn: one run list per repository and pass. Queued runs every other
  * pass; in_progress runs (a matrix or follow-up job waiting while others run) and waiting runs (environment approval)
@@ -206,7 +210,7 @@ export class RunnerFallback {
         continue;
       }
       this.watched.set(repo.repositoryId, watched);
-      result.push({ repo, ok: true, jobs: queued.length, queued });
+      result.push({ repo, ok: true, jobs: queued.length, queued, runs: [...watched] });
     }
     for (const repo of unread) result.push({ repo, ok: false, jobs: 0, queued: [] });
     return result;
@@ -228,8 +232,10 @@ export class RunnerFallback {
  * token and have no network path to the broker, so a job cannot ask for registrations itself.
  */
 const reasonEveryMs = 600000, waitAlertMs = 1800000, alertRetryMaxMs = 1800000;
-/** A pool job seen waiting: since when, and whether its alert is delivered or when the next delivery attempt is due. */
-interface WaitingJob { repositoryId: number; repository: string; runId: number; since: number; alerted: boolean; attempts: number; retryAt: number }
+/** A pool job seen waiting, and since when. */
+interface WaitingJob { repositoryId: number; repository: string; runId: number; since: number }
+/** The alert of one run: delivered, or when the next delivery attempt is due. Kept until the run ends. */
+interface RunAlert { repositoryId: number; alerted: boolean; attempts: number; retryAt: number }
 export class RunnerDispenser {
   private assigned = new Map<string, number>();
   constructor(private fallback: RunnerFallback, private slotsDir: string, private log: (line: Record<string, unknown>) => void = line => console.log(JSON.stringify(line)),
@@ -237,6 +243,8 @@ export class RunnerDispenser {
     private switchedMaxAgeMs = 600000, private now: () => Date = () => new Date()) {}
   /** Waiting pool jobs by job id, the last reason per repository and when each repository and reason was last logged. */
   private waiting = new Map<number, WaitingJob>();
+  /** Alert state per run id: one alert per run, also when its pool jobs wait one after another. */
+  private runAlerts = new Map<number, RunAlert>();
   /** True while pool jobs are tracked as waiting: their passes must go on after the last repository left the pool. */
   tracking(): boolean { return this.waiting.size > 0; }
   private lastReason = new Map<number, string>(); private reasonLogged = new Map<string, number>();
@@ -269,7 +277,7 @@ export class RunnerDispenser {
     // Looked at even without an idle slot (one run list per switched repository), so a waiting job never goes unnoticed.
     const demand = await this.fallback.demand(this.switchedMaxAgeMs), nowMs = this.now().getTime();
     let handed = 0;
-    for (const { repo, ok, jobs, queued } of demand) {
+    for (const { repo, ok, jobs, queued, runs } of demand) {
       // Not read this pass: what is known about its waiting jobs stays, the wait keeps counting.
       if (!ok) continue;
       let left = jobs - (pending.get(repo.repositoryId) ?? 0), given = 0, why = '';
@@ -299,21 +307,30 @@ export class RunnerDispenser {
       const seen = new Set(queued.map(q => q.jobId));
       for (const [id, job] of this.waiting) if (job.repositoryId === repo.repositoryId && !seen.has(id)) this.waiting.delete(id);
       for (const q of queued) if (!this.waiting.has(q.jobId)) {
-        this.waiting.set(q.jobId, { repositoryId: repo.repositoryId, repository: repo.repository, runId: q.runId, since: nowMs, alerted: false, attempts: 0, retryAt: 0 });
+        this.waiting.set(q.jobId, { repositoryId: repo.repositoryId, repository: repo.repository, runId: q.runId, since: nowMs });
       }
+      // A run's alert state goes once the run has ended (no pool job left that has not completed) and nothing of it waits.
+      const open = new Set(runs ?? []), waitingRuns = new Set(queued.map(q => q.runId));
+      for (const [runId, alert] of this.runAlerts) if (alert.repositoryId === repo.repositoryId && !open.has(runId) && !waitingRuns.has(runId)) this.runAlerts.delete(runId);
     }
     // A repository no longer switched (and not merely unreadable) gets no runner from the pool any more.
     const listed = new Set(demand.map(d => d.repo.repositoryId)), gone = new Map<number, WaitingJob[]>();
     for (const [id, job] of this.waiting) if (!listed.has(job.repositoryId)) { gone.set(job.repositoryId, [...gone.get(job.repositoryId) ?? [], job]); this.waiting.delete(id); }
+    for (const [runId, alert] of this.runAlerts) if (!listed.has(alert.repositoryId)) this.runAlerts.delete(runId);
     for (const [repositoryId, jobs] of gone) this.noteReason(repositoryId, jobs[0]!.repository, 'repository-not-switched', [...new Set(jobs.map(j => j.runId))]);
     await this.alertLongWaits(new Set(demand.filter(d => d.ok).map(d => d.repo.repositoryId)), nowMs);
     return handed;
   }
-  /** One Slack alert per run whose pool jobs wait longer than 30 minutes; a failed delivery is retried with a capped backoff. */
+  /**
+   * One Slack alert per run whose pool jobs wait longer than 30 minutes, kept per run until the run ends: a matrix or
+   * follow-up job of an alerted run that waits later alerts no second time. A failed delivery is retried with a capped
+   * backoff.
+   */
   private async alertLongWaits(read: Set<number>, nowMs: number) {
     const due = new Map<number, WaitingJob[]>();
     for (const job of this.waiting.values()) {
-      if (job.alerted || !read.has(job.repositoryId) || nowMs - job.since <= waitAlertMs || nowMs < job.retryAt) continue;
+      const alert = this.runAlerts.get(job.runId);
+      if (alert?.alerted || !read.has(job.repositoryId) || nowMs - job.since <= waitAlertMs || nowMs < (alert?.retryAt ?? 0)) continue;
       due.set(job.runId, [...due.get(job.runId) ?? [], job]);
     }
     for (const [runId, jobs] of due) {
@@ -322,11 +339,11 @@ export class RunnerDispenser {
       this.log({ event: 'runner-wait-alert', repositoryId: first.repositoryId, repository: first.repository, runId, jobs: jobs.length, reason: why });
       const delivered = await this.fallback.notify(`SF Runner: ${jobs.length === 1 ? 'Ein Job wartet' : `${jobs.length} Jobs warten`} seit ${minutes} Minuten `
         + `auf den Runner-Pool und ${jobs.length === 1 ? 'wird' : 'werden'} nicht bedient. Repository ${first.repository}, Run ${runId}, letzter Grund: ${why}.`);
-      for (const job of jobs) {
-        if (delivered) { job.alerted = true; continue; }
-        job.attempts++;
-        job.retryAt = nowMs + Math.min(60000 * 2 ** (job.attempts - 1), alertRetryMaxMs);
-      }
+      const alert = this.runAlerts.get(runId) ?? { repositoryId: first.repositoryId, alerted: false, attempts: 0, retryAt: 0 };
+      this.runAlerts.set(runId, alert);
+      if (delivered) { alert.alerted = true; continue; }
+      alert.attempts++;
+      alert.retryAt = nowMs + Math.min(60000 * 2 ** (alert.attempts - 1), alertRetryMaxMs);
     }
   }
 }

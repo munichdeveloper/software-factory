@@ -208,6 +208,32 @@ describe('RunnerDispenser', () => {
     at += 60000; await dispenser.pass();
     expect(posts).toHaveLength(1);
   });
+  it('alerts once per run when matrix or follow-up jobs of the same run wait one after another', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1')); await writeFile(join(dir, '1', 'busy'), '');
+    const a = switchedRepo(); a.queued = [run(9)]; a.jobList.set(9, [{ ...queuedJob(9), id: 91 }]);
+    let at = Date.parse('2026-11-30T10:00:00Z'); const now = () => new Date(at);
+    const posts: string[] = [];
+    const fallback = new RunnerFallback([a], { ...quiet, now, alerts: { post: async t => { posts.push(t); } } });
+    const dispenser = new RunnerDispenser(fallback, dir, () => {}, 600000, now);
+    await dispenser.pass();
+    at += 31 * 60000; await dispenser.pass();
+    expect(posts).toHaveLength(1);
+    // The first job runs now; a follow-up job of the same run queues and also waits longer than 30 minutes.
+    a.queued = [];
+    a.jobList.set(9, [{ ...queuedJob(9), id: 91, status: 'in_progress' }, { ...queuedJob(9), id: 92 }]);
+    at += 60000; await dispenser.pass();
+    for (let i = 0; i < 4; i++) { at += 10 * 60000; await dispenser.pass(); }
+    // A matrix job of the same run queues later still.
+    a.jobList.set(9, [{ ...queuedJob(9), id: 91, status: 'completed' }, { ...queuedJob(9), id: 92, status: 'in_progress' }, { ...queuedJob(9), id: 93 }]);
+    for (let i = 0; i < 4; i++) { at += 10 * 60000; await dispenser.pass(); }
+    expect(posts).toHaveLength(1);
+    // Another run that waits gets its own alert.
+    a.queued = [run(10)]; a.jobList.set(10, [{ ...queuedJob(10), id: 101 }]);
+    for (let i = 0; i < 6; i++) { at += 10 * 60000; await dispenser.pass(); }
+    expect(posts).toHaveLength(2);
+    expect(posts[1]).toContain('Run 10');
+  });
   it('keeps the wait and the alert state while the runs of a repository cannot be read', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
     await mkdir(join(dir, '1')); await writeFile(join(dir, '1', 'busy'), '');
