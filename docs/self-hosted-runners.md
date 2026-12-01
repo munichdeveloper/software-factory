@@ -97,6 +97,9 @@ job goes to it. Local slots finish what they hold and then idle (drain); the bro
 minutes, the local slots serve again, so jobs never wait for a pool that is not there. The local slots can be removed
 once the mode is `remote`.
 
+The pool's own stack, with the agent that holds the token and the setup script for the machine, is in
+`operations/runner-pool/` (README there).
+
 ### Configuration
 
 | Broker environment             | Meaning                                                        |
