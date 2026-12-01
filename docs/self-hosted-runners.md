@@ -3,7 +3,7 @@
 GitHub-hosted runners stay the default. When the account's Actions budget is used up, GitHub refuses every job in
 private repositories before it starts ("The job was not started because recent account payments have failed or your
 spending limit needs to be increased"); public repositories are not affected. The Factory can then move the jobs of
-private repositories to its own runners on the runtime host and back once the new billing month starts.
+private repositories to its own runner pool (a machine of its own) and back once the new billing month starts.
 
 ## Runner selection
 
@@ -24,16 +24,16 @@ A repository's own CI workflows (for example `test.yml`) need the same `runs-on`
 | `SF_RUNNER`      | Jobs run on                                     |
 | ---------------- | ----------------------------------------------- |
 | unset or empty   | GitHub-hosted `ubuntu-latest`                   |
-| `sf-self-hosted` | the Factory's runner pool on the runtime host   |
+| `sf-self-hosted` | the Factory's remote runner pool (own machine)  |
 
 ## Runner pool
 
-The runtime host (`operations/temporal-runtime/compose.production.yaml`) runs two runner slots. Each slot is a
-runner container (`operations/runner/Dockerfile`, the official `actions-runner` image) and its own Docker daemon
-(`docker:dind`) sharing one network namespace, so jobs can use `docker`, `docker compose` and services on
-`localhost` as on a hosted runner. Per slot the daemon is limited to 2 CPUs and 5 GB memory. The host has 4 CPUs and
-16 GB; the runtime itself needs well under 4 GB. Two slots means at most two jobs at a time; further jobs wait in
-GitHub's queue until a slot is free.
+In production the pool runs on a machine of its own, away from the runtime host (`operations/runner-pool/`, see
+[Remote pool](#remote-pool-software-factory359)); the runtime host runs no runners since software-factory#361. The
+pool has two runner slots. Each slot is a runner container (`operations/runner/Dockerfile`, the official
+`actions-runner` image) and its own Docker daemon (`docker:dind`) sharing one network namespace, so jobs can use
+`docker`, `docker compose` and services on `localhost` as on a hosted runner. Per slot the daemon is limited to 2 CPUs
+and 5 GB memory. Two slots means at most two jobs at a time; further jobs wait in GitHub's queue until a slot is free.
 
 Runners are ephemeral just-in-time runners: each takes exactly one job and is then removed by GitHub. Between jobs
 the slot wipes its workspace, temporary files and everything in its Docker daemon, running service containers
@@ -56,9 +56,10 @@ credentials: every process of a job can reach it, with or without the variable.
 
 ### Hand-out
 
-The runners hold no credentials. The broker, which has a GitHub App token per repository, writes a just-in-time
-configuration (`generate-jitconfig`, label `sf-self-hosted`) into an idle slot's volume when a job with that label
-waits in a switched repository. A slot is idle when it has neither a `jitconfig` nor a `busy` file. The runner marks
+The runners hold no credentials. The broker, which has a GitHub App token per repository, creates a just-in-time
+configuration (`generate-jitconfig`, label `sf-self-hosted`) for an idle slot when a job with that label waits in a
+switched repository; the remote pool's agent fetches it and writes it into the slot's volume. (With
+`FACTORY_RUNNER_SLOTS_DIR` the broker can also write it into local slot volumes it shares; production no longer does.) A slot is idle when it has neither a `jitconfig` nor a `busy` file. The runner marks
 itself `busy`, reads and deletes the configuration, runs the job and clears `busy` again. Configurations already
 handed out count against waiting jobs, so a job never gets two runners.
 
@@ -95,7 +96,8 @@ share one look at GitHub.
 job goes to it. Local slots finish what they hold and then idle (drain); the broker logs `runner-pool-mode` with
 `local`, `draining` or `remote` and the number of busy local slots. When the remote pool stops asking for five
 minutes, the local slots serve again, so jobs never wait for a pool that is not there. The local slots can be removed
-once the mode is `remote`.
+once the mode is `remote`; on production they were removed in software-factory#361 after the remote pool had run a
+real job (Backofficer CI, 2026-12-01).
 
 On the runtime host the routes are reachable from outside only through `runner-pool-gateway`
 (operations/temporal-runtime/runner-pool-gateway.mjs): Traefik routes `sf-runners.srv2127002.hstgr.cloud` (or
@@ -110,7 +112,7 @@ The pool's own stack, with the agent that holds the token and the setup script f
 | Broker environment             | Meaning                                                        |
 | ------------------------------ | -------------------------------------------------------------- |
 | `FACTORY_RUNNER_FALLBACK`      | `on` enables switching and hand-out; anything else disables it |
-| `FACTORY_RUNNER_SLOTS_DIR`     | directory with one subdirectory per slot                       |
+| `FACTORY_RUNNER_SLOTS_DIR`     | local slots only: directory with one subdirectory per slot (unset on production) |
 | `FACTORY_RUNNER_ALERT_CHANNEL` | Slack channel for switch notices (needs `SLACK_BOT_TOKEN`)     |
 | `FACTORY_RUNNER_REPOSITORIES`  | extra private repositories outside the registry, `id:owner/name` |
 | `FACTORY_RUNNER_POOL_TOKEN`    | enables the remote pool routes; the pool's bearer token        |
@@ -121,6 +123,6 @@ The GitHub App needs, in addition to its usual permissions, **Administration: wr
 ### Security
 
 The Docker daemons run privileged and the runners can mount and change packet filter rules: a job can take over the
-runtime host. The pool therefore only serves the account's own private repositories, never public ones or forks. The
-runner network is separate from the runtime networks; the slot volume is the only thing the broker and runners share
-and it only carries one-job configurations.
+machine its slot runs on. That machine is therefore not the runtime host: it holds no runtime credentials, has no
+inbound ports and no route to private networks, and reaches the broker only through the gateway's two routes with
+the pool token. The pool only serves the account's own private repositories, never public ones or forks.
