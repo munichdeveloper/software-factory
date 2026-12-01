@@ -70721,7 +70721,9 @@ var validationPlanSchema = external_exports.strictObject({
 var validationCheckSchema = external_exports.strictObject({
   name: external_exports.enum(["install", "test", "build", "browser-install", "browser", "compose-config", "docker-start", "docker-smoke", "docker-stop", "database-start", "database-stop", "generated", "source-integrity"]),
   status: external_exports.enum(["passed", "failed", "skipped"]),
-  exitCode: external_exports.number().int().min(-1).max(255).nullable()
+  exitCode: external_exports.number().int().min(-1).max(255).nullable(),
+  /** The last lines of a failed check's output. */
+  output: external_exports.string().max(6e3).optional()
 });
 var validationReportSchema = external_exports.strictObject({
   version: external_exports.literal(1),
@@ -70888,7 +70890,7 @@ var observationSchema = external_exports.strictObject({
   validation: external_exports.strictObject({
     status: external_exports.enum(["passed", "failed", "unsupported", "invalid"]),
     reason: external_exports.string().regex(/^[A-Z_]{1,40}$/),
-    failed: external_exports.strictObject({ name: external_exports.string().regex(/^[a-z-]{1,30}$/), exitCode: external_exports.number().int().nullable() }).array().max(10),
+    failed: external_exports.strictObject({ name: external_exports.string().regex(/^[a-z-]{1,30}$/), exitCode: external_exports.number().int().nullable(), output: external_exports.string().max(6e3).optional() }).array().max(10),
     runId: external_exports.number().int().positive().safe()
   }).optional(),
   /**
@@ -71756,7 +71758,7 @@ var validationReasons = {
   VALIDATION_SETUP_FAILED: "the validation environment could not be set up",
   SOURCE_CHANGED: "the checks modified the source files",
   CHECKS_COMPLETED: "all checks completed",
-  TEST_INFRASTRUCTURE_FAILED: "the test infrastructure the validation plan requests (services.postgres) did not start; no rework is started, fix the validation plan or runner and retry"
+  TEST_INFRASTRUCTURE_FAILED: "the test infrastructure did not start: the database the validation plan requests (services.postgres) or the browser setup (`browser-install`, or Chromium that could not be launched by `browser`); no rework is started, fix the validation plan or runner and retry"
 };
 function blocked(task, repository, readyIsGrant, config2) {
   const result = task.latest.result, validation = task.latest.runtime?.validation;
@@ -71770,6 +71772,7 @@ function blocked(task, repository, readyIsGrant, config2) {
     const failed = validation?.failed.map((c) => `\`${c.name}\`${c.exitCode === null ? "" : ` (exit code ${c.exitCode})`}`) ?? [];
     state.push(`**Blocked because the independent validation ${verdict === "failed" ? "failed" : `ended as \`${verdict}\``}**${validation ? `: ${validationReasons[validation.reason] ?? validation.reason}` : ""}.`);
     if (failed.length) state.push(`Failed checks: ${failed.join(", ")}.`);
+    for (const c of validation?.failed ?? []) if (c.output) state.push("", `Last output of \`${c.name}\` (unverified program output):`, "```text", c.output.replace(/```/g, "'''"), "```");
     if (validation) state.push(
       `Validation run: https://github.com/${repository}/actions/runs/${validation.runId}`,
       // The job log only carries the verdict; the output of each check is uploaded as a separate artifact of that run.
@@ -75435,6 +75438,16 @@ function hostedWritable(target) {
     }
   };
 }
+var excerptLines = 40;
+var excerptChars = 6e3;
+function outputExcerpt(output2) {
+  const escape2 = String.fromCharCode(27), printable = (c) => c === "\n" || c === "	" || c >= " " && c !== String.fromCharCode(127);
+  const plain = [...output2.replace(new RegExp(`${escape2}\\[[0-9;?]*[ -/]*[@-~]`, "g"), "").replace(/\r\n?/g, "\n")].filter(printable).join("").split("\n").map((line) => line.trimEnd());
+  while (plain.length && !plain[plain.length - 1]) plain.pop();
+  const text = plain.slice(-excerptLines).join("\n").trim();
+  return text ? text.slice(-excerptChars) : void 0;
+}
+var browserLaunchFailure = /Failed to launch|executable doesn't exist/i;
 async function fingerprint(root, paths) {
   const entries = [];
   for (const path4 of [...new Set(paths)].sort()) {
@@ -75541,10 +75554,15 @@ async function runCodingValidation(options) {
   };
   if (!["success", "blocked"].includes(artifact.result.status) || !artifact.changes.length) return { ...report, status: "unsupported", reason: "NO_PUBLISHABLE_CHANGES" };
   const started = Date.now(), budget = plan.timeoutMinutes * 60;
+  let lastOutput = "";
   const check2 = async (name, args, limit3 = 300) => {
     const remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit3, remaining), environment).catch(() => -1) : -1;
-    report.checks.push({ name, status: exitCode === 0 ? "passed" : "failed", exitCode });
+    lastOutput = "";
+    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit3, remaining), environment, (text) => {
+      lastOutput = text;
+    }).catch(() => -1) : -1;
+    const output2 = exitCode === 0 ? void 0 : outputExcerpt(lastOutput);
+    report.checks.push({ name, status: exitCode === 0 ? "passed" : "failed", exitCode, ...output2 ? { output: output2 } : {} });
     return exitCode === 0;
   };
   const environment = { ...plan.environment, CI: "true", COMPOSE_PROJECT_NAME: `${plan.composeProjectPrefix}-${options.workflowRunId}` };
@@ -75591,12 +75609,27 @@ async function runCodingValidation(options) {
         const built = await check2("build", ["npm", "run", "build"]);
         if (packageFile.scripts["test:e2e"]) {
           if (built) {
-            try {
-              await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "node_modules/playwright/cli.js"));
-              await check2("browser-install", ["node", "node_modules/playwright/cli.js", "install", "chromium"], 180);
-            } catch {
+            let browserReady = true;
+            const playwright = await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "node_modules/playwright/cli.js")).then(() => true, () => false);
+            if (playwright) {
+              browserReady = await check2("browser-install", ["node", "node_modules/playwright/cli.js", "install", "chromium"], 180);
+              if (browserReady && !("CHROMIUM_PATH" in plan.environment)) {
+                let printed = "";
+                const remaining = Math.floor(budget - (Date.now() - started) / 1e3);
+                const exitCode = remaining > 0 ? await command("browser-path", ["node", "-e", 'process.stdout.write(require("playwright").chromium.executablePath())'], Math.min(60, remaining), environment, (text) => {
+                  printed = text;
+                }).catch(() => -1) : -1;
+                const path4 = printed.trim().split("\n").pop()?.trim() ?? "";
+                if (exitCode === 0 && /^\/[\w@.+/-]+$/.test(path4) && !path4.includes("..")) environment.CHROMIUM_PATH = path4;
+              }
             }
-            await check2("browser", ["npm", "run", "test:e2e"]);
+            if (browserReady) {
+              const launched = await check2("browser", ["npm", "run", "test:e2e"]);
+              if (!launched && browserLaunchFailure.test(lastOutput)) report.reason = "TEST_INFRASTRUCTURE_FAILED";
+            } else {
+              report.reason = "TEST_INFRASTRUCTURE_FAILED";
+              report.checks.push({ name: "browser", status: "skipped", exitCode: null });
+            }
           } else report.checks.push({ name: "browser", status: "skipped", exitCode: null });
         } else report.checks.push({ name: "browser", status: "skipped", exitCode: null });
         if (plan.profile === "npm-docker") {
@@ -75665,7 +75698,7 @@ function runnerDockerHost(env = process.env) {
   return /^tcp:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(env.DOCKER_HOST ?? "") ? env.DOCKER_HOST : void 0;
 }
 function hostedValidationCommand(target, logs) {
-  return async (name, args, seconds, values) => {
+  return async (name, args, seconds, values, capture) => {
     await (0, import_promises4.mkdir)(logs, { recursive: true });
     const docker = runnerDockerHost();
     const tool = (value) => value && /^\/[\w./-]+$/.test(value) && !value.includes("..") ? value : void 0;
@@ -75693,15 +75726,17 @@ function hostedValidationCommand(target, logs) {
         ],
         { cwd: target, env: { PATH: process.env.PATH, LANG: "C.UTF-8" }, stdio: ["ignore", "pipe", "pipe"] }
       );
-      let text = "", size = 0;
+      let text = "", size = 0, tail = "";
       const consume = (chunk) => {
         if (size < 64e3) text += chunk.subarray(0, 64e3 - size).toString();
         size += chunk.length;
+        tail = (tail + chunk.toString()).slice(-64e3);
       };
       child.stdout.on("data", consume);
       child.stderr.on("data", consume);
       child.once("error", () => resolveExit(-1));
       child.once("exit", (code) => {
+        capture?.(tail);
         void (0, import_promises4.writeFile)((0, import_node_path4.join)(logs, `${name}.log`), text).finally(() => resolveExit(code ?? -1));
       });
     });

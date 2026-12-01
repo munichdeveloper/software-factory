@@ -158,3 +158,45 @@ it('reports a database that does not start as its own check, runs nothing else a
   expect(report.checks.map(c => `${c.name}:${c.status}`)).toEqual(['database-start:failed', 'database-stop:passed', 'source-integrity:passed']);
   expect(report.checks.some(c => ['test', 'browser'].includes(c.name))).toBe(false);
 });
+async function browserFixture() {
+  const f = await fixture(); await materializeCodingArtifact(f.root, f.artifact, f.request);
+  await writeFile(join(f.root, 'package.json'), JSON.stringify({ scripts: { test: 'node test.mjs', build: 'node build.mjs', 'test:e2e': 'playwright test' } }));
+  await mkdir(join(f.root, 'node_modules/playwright'), { recursive: true }); await writeFile(join(f.root, 'node_modules/playwright/cli.js'), '');
+  return f;
+}
+const chromium = '/home/sf-validator/.cache/ms-playwright/chromium-1/chrome-linux/chrome';
+it('hands the installed Chromium to the browser check as CHROMIUM_PATH', async () => {
+  const f = await browserFixture(), seen: Record<string, string | undefined> = {};
+  const report = await runCodingValidation({ target: f.root, artifact: f.artifact, plan: defaultValidationPlan(), workflowRunId: 31, hosted: true,
+    command: async (name, _a, _s, env, capture) => { seen[name] = env.CHROMIUM_PATH; if (name === 'browser-path') capture?.(`${chromium}\n`); return 0; } });
+  expect(report.status).toBe('passed'); expect(seen['browser-install']).toBeUndefined(); expect(seen.browser).toBe(chromium);
+});
+it('lets a CHROMIUM_PATH of the plan win over the installed browser', async () => {
+  const f = await browserFixture(), commands: string[] = [], seen: Record<string, string | undefined> = {};
+  const plan = validationPlanSchema.parse({ environment: { CHROMIUM_PATH: '/usr/bin/chromium' } });
+  await runCodingValidation({ target: f.root, artifact: f.artifact, plan, workflowRunId: 32, hosted: true,
+    command: async (name, _a, _s, env, capture) => { commands.push(name); seen[name] = env.CHROMIUM_PATH; if (name === 'browser-path') capture?.(chromium); return 0; } });
+  expect(commands).not.toContain('browser-path'); expect(seen.browser).toBe('/usr/bin/chromium');
+});
+it('ends a failed browser install as a test-infrastructure failure and skips the browser check', async () => {
+  const f = await browserFixture(), commands: string[] = [];
+  const report = await runCodingValidation({ target: f.root, artifact: f.artifact, plan: defaultValidationPlan(), workflowRunId: 33, hosted: true,
+    command: async (name, _a, _s, _e, capture) => { commands.push(name); if (name === 'browser-install') { capture?.('download failed'); return 1; } return 0; } });
+  expect(report.status).toBe('failed'); expect(report.reason).toBe('TEST_INFRASTRUCTURE_FAILED'); expect(commands).not.toContain('browser');
+  expect(report.checks.map(c => `${c.name}:${c.status}`)).toContain('browser:skipped'); expect(report.checks.find(c => c.name === 'browser-install')?.output).toBe('download failed');
+});
+it('treats a browser that cannot be launched as a test-infrastructure failure', async () => {
+  const f = await browserFixture();
+  const report = await runCodingValidation({ target: f.root, artifact: f.artifact, plan: defaultValidationPlan(), workflowRunId: 34, hosted: true,
+    command: async (name, _a, _s, _e, capture) => { if (name === 'browser') { capture?.("browserType.launch: Failed to launch chromium because executable doesn't exist at /usr/bin/chromium"); return 1; } return 0; } });
+  expect(report.status).toBe('failed'); expect(report.reason).toBe('TEST_INFRASTRUCTURE_FAILED');
+});
+it('keeps an ordinary failing e2e test a change defect and carries the last 40 lines of its output', async () => {
+  const f = await browserFixture(), lines = Array.from({ length: 60 }, (_, i) => `line ${i + 1}`).join('\n');
+  const report = await runCodingValidation({ target: f.root, artifact: f.artifact, plan: defaultValidationPlan(), workflowRunId: 35, hosted: true,
+    command: async (name, _a, _s, _e, capture) => { if (name === 'browser') { capture?.(`${lines}\n`); return 1; } return 0; } });
+  expect(report.status).toBe('failed'); expect(report.reason).toBe('CHECK_FAILED');
+  const output = report.checks.find(c => c.name === 'browser')?.output?.split('\n');
+  expect(output).toHaveLength(40); expect(output![0]).toBe('line 21'); expect(output![39]).toBe('line 60');
+  expect(report.checks.find(c => c.name === 'test')?.output).toBeUndefined();
+});

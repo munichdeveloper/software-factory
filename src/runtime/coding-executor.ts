@@ -198,6 +198,8 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       if (report && failed.length) try {
         const logs = (await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: report.workflowRunId, per_page: 100 }))
           .filter(a => a.name === `coding-validation-logs-${previousId}` && !a.expired && a.size_in_bytes <= 2000000);
+        // Without the log artifact the report's own excerpt of each failed check stands in for it.
+        if (logs.length !== 1) for (const c of failed.slice(0, 3)) if (c.output) entries.push(...outputEntries(c.name, c.output));
         if (logs.length === 1) {
           const wanted = failed.slice(0, 3).map(c => `${c.name}.log`);
           const files = unzipSync(await this.download(target, logs[0]!.id, 2000000, 'VALIDATION_LOG_LIMIT'), { filter: entry => wanted.includes(entry.name) && entry.originalSize <= 70000 });
