@@ -17,6 +17,7 @@ import type { QueueBoard } from './queue.js';
 import { loadAnalytics, type AnalyticsIssueSync } from './analytics.js';
 import type { OutcomeReader } from './outcomes.js';
 import { loadMetrics } from './metrics.js';
+import type { RemoteRunnerPool } from './runners.js';
 
 export interface RuntimeBinding { repository: RuntimeRepository; controller: RuntimeController;
   /** A planner, or a choice made from the repository configuration that is current at each reconciliation. */
@@ -41,7 +42,9 @@ export interface ServerOptions { managerToken: string; workerToken: string; bind
   /** Runtime events (validation_failed, start_refused …), derived from every reconciliation; served at GET …/events. */
   events?: RuntimeEvents;
   /** Asks the schedule for a reconciliation soon (POST …/nudge, GitHub webhooks through the SF Manager); see ReconcileSchedule. */
-  nudge?: (repositoryId: number) => boolean }
+  nudge?: (repositoryId: number) => boolean;
+  /** Remote runner pool (POST /v1/runner-pool/claim|release, software-factory#359): its own token opens these routes and nothing else. */
+  runnerPool?: { token: string; pool: RemoteRunnerPool } }
 /** `since` of an events request: an ISO time, default the last 24 hours, never more than 30 days back. */
 function eventsSince(url: string | undefined): Date {
   const value = new URL(url ?? '/', 'http://localhost').searchParams.get('since');
@@ -50,6 +53,8 @@ function eventsSince(url: string | undefined): Date {
   return new Date(Math.max(since, floor));
 }
 const registrationSchema = z.strictObject({ repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/), githubInstallationId: z.number().int().positive().safe() });
+/** Failed pool authentications per minute before the pool routes answer 429 for the rest of that minute. */
+const runnerPoolAuthLimit = 10;
 const secureEqual = (a: string, b: string) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y); };
 const actorSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}(?:\[bot\])?$/);
 async function read(request: IncomingMessage): Promise<unknown> {
@@ -109,6 +114,9 @@ export function runtimeServer(options: ServerOptions) {
   if (new Set(options.bindings.map(b => b.repository.repositoryId)).size !== options.bindings.length) throw new Error('DUPLICATE_REPOSITORY_BINDING');
   const monitorToken = options.monitorToken || undefined;
   if (monitorToken && (monitorToken.length < 32 || secureEqual(monitorToken, options.managerToken) || secureEqual(monitorToken, options.workerToken))) throw new Error('SEPARATE_RUNTIME_TOKENS_REQUIRED');
+  const poolToken = options.runnerPool?.token;
+  if (poolToken !== undefined && (poolToken.length < 32 || [options.managerToken, options.workerToken, monitorToken ?? ''].some(t => secureEqual(poolToken, t)))) throw new Error('SEPARATE_RUNTIME_TOKENS_REQUIRED');
+  const poolFailures = { minute: 0, count: 0 };
   return createServer(async (request, response) => {
     try {
       const path = new URL(request.url ?? '/', 'http://localhost').pathname, token = request.headers.authorization?.replace(/^Bearer /, '') ?? '';
@@ -141,6 +149,27 @@ export function runtimeServer(options: ServerOptions) {
         const query = new URL(request.url ?? '/', 'http://localhost').searchParams;
         if (query.get('repository') && !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(query.get('repository')!)) { send(response, 400, { code: 'INVALID_REPOSITORY' }); return; }
         send(response, 200, await loadMetrics(options.store, query)); return;
+      }
+      if (path.startsWith('/v1/runner-pool/')) {
+        // The remote runner pool: its token claims one-job runner configurations and nothing else.
+        if (!options.runnerPool) { send(response, 404, { code: 'NOT_FOUND' }); return; }
+        const minute = Math.floor(Date.now() / 60000);
+        if (poolFailures.minute !== minute) { poolFailures.minute = minute; poolFailures.count = 0; }
+        if (poolFailures.count >= runnerPoolAuthLimit) { send(response, 429, { code: 'RATE_LIMITED' }); return; }
+        if (!secureEqual(token, options.runnerPool.token)) {
+          poolFailures.count++;
+          console.warn(JSON.stringify({ event: 'runner-pool-auth-failed', failuresThisMinute: poolFailures.count }));
+          send(response, 401, { code: 'UNAUTHORIZED' }); return;
+        }
+        if (request.method !== 'POST') throw new Error('METHOD');
+        const { slot } = z.strictObject({ slot: z.string().regex(/^[a-z0-9-]{1,40}$/) }).parse(await read(request));
+        if (path === '/v1/runner-pool/claim') {
+          const jitconfig = await options.runnerPool.pool.claim(slot);
+          if (jitconfig === null) { response.writeHead(204, { 'Cache-Control': 'no-store' }); response.end(); return; }
+          send(response, 200, { jitconfig }); return;
+        }
+        if (path === '/v1/runner-pool/release') { options.runnerPool.pool.release(slot); send(response, 200, { ok: true }); return; }
+        throw new Error('NOT_FOUND');
       }
       const worker = path.startsWith('/v1/worker/');
       if (!secureEqual(token, worker ? options.workerToken : options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }

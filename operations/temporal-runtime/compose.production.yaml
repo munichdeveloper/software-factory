@@ -181,6 +181,29 @@ services:
     depends_on:
       runtime-net: { condition: service_started }
       runtime-broker: { condition: service_healthy }
+  # Public entrance of the remote runner pool (software-factory#361, docs/self-hosted-runners.md): Traefik routes the
+  # pool's host name here, and the gateway forwards only the claim and release routes to the broker. It holds no token
+  # (the pool's token passes through to the broker) and is the only service of the runtime in Traefik's network.
+  runner-pool-gateway:
+    <<: *service
+    image: node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d
+    user: node
+    read_only: true
+    command: [node, /gateway/runner-pool-gateway.mjs]
+    environment: { SF_BROKER_URL: 'http://runtime-broker:8095' }
+    volumes: ['./operations/temporal-runtime/runner-pool-gateway.mjs:/gateway/runner-pool-gateway.mjs:ro']
+    networks: [front, runtime-api]
+    mem_limit: 64m
+    labels:
+      traefik.enable: 'true'
+      traefik.docker.network: sfm_front
+      traefik.http.routers.sf-runner-pool.rule: Host(`${SF_RUNNER_POOL_HOST:-sf-runners.srv2127002.hstgr.cloud}`) && PathPrefix(`/v1/runner-pool/`)
+      traefik.http.routers.sf-runner-pool.entrypoints: websecure
+      traefik.http.routers.sf-runner-pool.tls: 'true'
+      traefik.http.routers.sf-runner-pool.tls.certresolver: letsencrypt
+      traefik.http.services.sf-runner-pool.loadbalancer.server.port: '8096'
+    depends_on:
+      runtime-net: { condition: service_started }
   # Self-hosted runner pool (software-factory#110): two slots, each a runner and its own Docker daemon sharing one
   # network namespace, so a job's containers are reachable on localhost as on a hosted runner. The broker hands out
   # work only while the Actions budget is used up and only for private repositories; otherwise the runners idle.
@@ -239,8 +262,8 @@ networks:
   # Shared with the SF Manager's own deployment (munichdeveloper/sf-manager, operations/image/compose.yaml): only
   # the broker API is attached here; the fixed name lets the other project join it.
   runtime-api: { name: sf-runtime-api, internal: true }
-  # Traefik's network, which Traefik is attached to; no service here uses it any more, the SF Manager's web service
-  # joins it as sfm_front. Declared with its existing name so it stays stable.
+  # Traefik's network, which Traefik is attached to; here only the runner pool gateway uses it, the SF Manager's web
+  # service joins it as sfm_front. Declared with its existing name so it stays stable.
   front: { name: sfm_front }
   temporal: { external: true, name: sf-temporal_access }
   # The runner pool's own network with internet access; nothing of the runtime is attached to it.
