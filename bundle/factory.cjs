@@ -72304,7 +72304,7 @@ var Manager = class {
     const at = snapshot2.readyIsGrant ? task.issue.readyAt : task.issue.managedAt;
     return at?.replace(/\D/g, "").slice(0, 17) || void 0;
   }
-  async execute(action, task, snapshot2) {
+  async execute(action, task, snapshot2, decidedLabels) {
     const live2 = await this.github.getIssue(task.issue.number);
     if (taskVersion(live2) !== action.taskVersion || !live2.labels.includes(managedLabel)) throw new Error("Task changed during execution; deferred to next run");
     if (live2.labels.includes("harness:blocked") && (!task.issue.labels.includes("harness:blocked") || lastBlockLabelEventId(live2) !== lastBlockLabelEventId(task.issue))) throw new Error("Block changed during execution; deferred to next run");
@@ -72318,6 +72318,7 @@ var Manager = class {
           }
         }
         if (action.status === "ready" && snapshot2.readyIsGrant && !live2.labels.includes("harness:ready")) return journaled;
+        if (snapshot2.readyIsGrant && live2.labels.includes("harness:ready") && (!decidedLabels.includes("harness:ready") || !task.issue.labels.includes("harness:ready"))) return journaled;
         const labels2 = withStatus(live2, action.status);
         if ([...live2.labels].sort().join("\0") === [...labels2].sort().join("\0")) return journaled;
         if (action.status === "blocked" && !live2.labels.includes("harness:blocked")) {
@@ -72527,6 +72528,7 @@ ${marker2}`;
       tasks = reconstruct(snapshot2, this.config, this.now());
     }
     this.observed = snapshot2;
+    const decided = new Map(tasks.map((t) => [t.issue.number, t.issue.labels]));
     report.tasks = tasks.length;
     for (const t of tasks) {
       if (t.blockReason) {
@@ -72618,7 +72620,7 @@ ${marker2}`;
         if (decision.outcome !== "allow" || this.config.execution.dryRun) continue;
         const rejectionsBefore = this.rejections.length;
         if (starting) outcomes2.set(action.issueNumber, "START_NOT_EXECUTED");
-        record2.executed = await this.execute(action, task, snapshot2);
+        record2.executed = await this.execute(action, task, snapshot2, decided.get(action.issueNumber) ?? task.issue.labels);
         const refused = this.rejections.slice(rejectionsBefore).find((r) => !r.recorded && r.issueNumber === action.issueNumber);
         if (refused && /^[A-Z][A-Z0-9_]{0,79}$/.test(refused.code)) await this.audit(action, "refused", refused.code, grant);
         if (starting && record2.executed) {
