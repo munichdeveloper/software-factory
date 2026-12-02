@@ -73344,6 +73344,14 @@ var GitHubMergePort = class {
     if (!pr.draft) return;
     await this.api.graphql("mutation($id:ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { isDraft } } }", { id: pr.node_id });
   }
+  /** The checks of a base commit, read like those of a head (check runs, else the Actions jobs). */
+  async baseChecks(base) {
+    const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: "latest", per_page: 100 }).then((list2) => list2.map((c) => ({ name: c.name, state: c.status === "completed" ? c.conclusion ?? "unknown" : c.status }))).catch(async (error62) => {
+      if (!forbidden(error62)) throw error62;
+      return (await this.actionJobs(base)).map(({ name, state }) => ({ name, state }));
+    });
+    return runs;
+  }
   async rerunFailed(number4, head, checks) {
     const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, event: "pull_request", per_page: 100 });
     let count2 = 0;
@@ -73688,6 +73696,8 @@ var threadsReview = (threads) => ({
   reason: clip3(`Es gibt ${threads.length} ungel\xF6ste Review-Diskussion(en) am PR. Arbeite jeden Kommentar im Code ein und pushe einen neuen Commit; die Factory l\xF6st Diskussionen nicht selbst auf.`, 3e3),
   findings: threads.slice(0, 15).map((t, i) => ({ path: `Review-Diskussion ${i + 1}`, severity: "blocking", explanation: clip3(t, 2e3) }))
 });
+var baseRedCache = /* @__PURE__ */ new Map();
+var baseChanged = "Basis hat sich ge\xE4ndert; Branch wird aktualisiert und neu gepr\xFCft";
 var behind = (f, config2) => config2.merge.protection === "factory" ? !!f.behindBy : f.mergeState === "BEHIND";
 var passingStates = /* @__PURE__ */ new Set(["success", "neutral", "skipped"]);
 var permanentContextErrors = /* @__PURE__ */ new Set([
@@ -73749,6 +73759,27 @@ ${safe2(text)}`) : Buffer.alloc(0);
       `**Freigegeben von @${click.login} \xFCber den GitHub-Check.** Die Freigabe gilt nur f\xFCr diesen Head, diese Basis und dieses Review.`
     );
     return { applied: true };
+  }
+  /** Names of the checks that are red (failure) on the base commit; one read per base sha. An unreadable base counts as green. */
+  baseRed(base) {
+    const id = `${this.api.repository.toLowerCase()}@${base}`;
+    let known = baseRedCache.get(id);
+    if (!known) {
+      known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then((list2) => new Set(list2.filter((c) => c.state === "failure").map((c) => c.name)), () => {
+        baseRedCache.delete(id);
+        return /* @__PURE__ */ new Set();
+      });
+      baseRedCache.set(id, known);
+      if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value);
+    }
+    return known;
+  }
+  /** Whether the Factory handed this head over because of red or pending checks (not for review, conflict or risk). */
+  handedOverForChecks(f, red) {
+    const repository = this.api.repository.toLowerCase();
+    const keys = [`merge-handover:merge-checks-wait:${hash2({ head: f.head })}`];
+    if (red.length) keys.push(`merge-handover:${hash2({ protocol: "sf-merge-checks-rework-v1", repository, head: f.head, checks: red.map((c) => `${c.name}:${c.state}`).sort() })}`);
+    return this.events(f).some((e) => keys.includes(e.key));
   }
   async explain(f, reason) {
     await this.event(
@@ -74249,6 +74280,26 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         if (f.state === "open" && !f.draft) {
           const required2 = [.../* @__PURE__ */ new Set([...this.config.merge.requiredChecks, ...f.nativeRequiredChecks])];
           const failed = f.checks.filter((c) => required2.includes(c.name) && failedCheck(c.state));
+          const checksOpen = failed.length > 0 || required2.some((name) => !f.checks.some((c) => c.name === name && passingStates.has(c.state)));
+          const updateKey = `branch-update:${hash2({ head: f.head, base: f.base })}`;
+          if (checksOpen && f.sameRepository && !blockedLabel(f) && this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length && !["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(f.reviewDecision ?? "") && !this.events(f).some((e) => e.key === updateKey)) {
+            phase = "Branch-Aktualisierung bei roter Pr\xFCfung";
+            if (f.labels.includes(needsHumanLabel) && this.handedOverForChecks(f, f.checks.filter((c) => failedCheck(c.state)))) await this.needsHuman(f, false);
+            this.note(number4, "branch-update", baseChanged);
+            if (await this.updateBranch(f, snapshot2, ownership, adopted, `${baseChanged}. Pflichtpr\xFCfungen, Validierung und KI-Review folgen f\xFCr den neuen Stand.`)) report.updated++;
+            continue;
+          }
+          if (failed.length && this.api.baseChecks) {
+            const onBase = await this.baseRed(f.base);
+            const same = failed.filter((c) => onBase.has(c.name));
+            if (same.length === failed.length) {
+              phase = "Basis ebenfalls rot";
+              const names = same.map((c) => c.name).join(", ");
+              this.note(number4, "checks", `Basis ist ebenfalls rot (Pr\xFCfung ${names}); wartet auf Korrektur der Basis`);
+              await this.explain(f, `Basis ist ebenfalls rot (Pr\xFCfung ${names}); wartet auf Korrektur der Basis. Kein Rework und keine \xDCbergabe, bis sich die Basis \xE4ndert.`);
+              continue;
+            }
+          }
           if (failed.length) {
             phase = "Fehlgeschlagene Pflichtpr\xFCfung wiederholen";
             if (this.api.rerunFailed && await this.api.rerunFailed(number4, f.head, required2)) {
