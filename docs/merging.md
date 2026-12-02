@@ -92,8 +92,8 @@ merge:
   updateBranch: true
   requiredChecks: [test-backend, test-frontend, test-docker]
   validationWorkflow: test.yml # Started after a branch update only when it declares workflow_dispatch.
-  maxReviewsPerRun: 2
-  maxActionsPerRun: 1
+  maxReviewsPerRun: 2 # Fresh AI reviews per pass.
+  maxActionsPerRun: 1 # Merges per pass; branch updates are not limited.
   review:
     model: gpt-6.1-sol
     reasoningEffort: high
@@ -104,6 +104,13 @@ merge:
     maxParts: 4 # Larger change sets are reviewed in up to this many parts (1: never).
   postMergeWorkflows: [] # Explicit workflow_dispatch hooks, e.g. docker-publish.yml.
 ```
+
+Every pass reads every candidate pull request (#381). Branch updates, re-runs of failed
+checks, hand-overs and status notes are not limited, so one pull request can never hold the
+others back. Only fresh AI reviews (`maxReviewsPerRun`) and merges (`maxActionsPerRun`) are
+limited: a merge moves the base, so further merges wait for the next pass, which checks them
+against the new base. A pull request left for lack of review or merge budget is handled first
+in the next pass.
 
 Generated files are not loaded as full content. The merge reads the validation plan
 (`.github/software-factory.validation.json`) from the **base** commit, never the head,

@@ -730,3 +730,43 @@ describe('held-back GitHub folder files (software-factory#320)', () => {
     expect(x.f.comments.at(-1)!.body).toContain('kein Kommentar der Factory');
   });
 });
+describe('merge pass budget (#381)', () => {
+  function several(numbers: number[]) {
+    const x = fixture(); x.cfg.merge.updateBranch = true;
+    const prs = new Map(numbers.map(n => [n, { ...structuredClone(x.f), number: n, head: String(n % 10).repeat(40), comments: [] as MergeFacts['comments'] }]));
+    vi.mocked(x.api.candidates).mockResolvedValue(numbers);
+    vi.mocked(x.api.facts).mockImplementation(async n => structuredClone(prs.get(n)!));
+    vi.mocked(x.api.comment).mockImplementation(async (n, body) => { prs.get(n)!.comments.push({ id: prs.get(n)!.comments.length + 1, body, author: 'github-actions[bot]', createdAt: clock.toISOString() }); });
+    vi.mocked(x.api.update).mockImplementation(async n => { const p = prs.get(n)!; p.head = 'e'.repeat(40); p.behindBy = 0; p.mergeState = 'CLEAN'; p.checks = []; return p.head; });
+    vi.mocked(x.api.merge).mockImplementation(async n => { const p = prs.get(n)!; p.state = 'closed'; p.mergeSha = 'd'.repeat(40); p.mergeActorType = 'Bot'; return p.mergeSha; });
+    return { ...x, prs };
+  }
+  it('updates every branch behind its base in one pass and still reaches a green pull request after them', async () => {
+    const x = several([351, 364, 379]); x.cfg.merge.maxActionsPerRun = 1;
+    for (const n of [351, 364]) Object.assign(x.prs.get(n)!, { behindBy: 3, mergeState: 'BEHIND' });
+    const report = await x.run();
+    expect(x.api.update).toHaveBeenCalledTimes(2); expect(report.updated).toBe(2);
+    expect(x.api.merge).toHaveBeenCalledTimes(1); expect(x.api.merge).toHaveBeenCalledWith(379, '9'.repeat(40), 'squash');
+  });
+  it('merges once per pass, keeps going for the others and merges the waiting one first in the next pass', async () => {
+    const x = several([10, 11, 12]); x.cfg.merge.maxActionsPerRun = 1; x.cfg.merge.maxReviewsPerRun = 5;
+    const observed: [number, string, string | null | undefined][] = [];
+    await x.run({ observe: (n, step, detail) => observed.push([n, step, detail]) });
+    expect(x.api.merge).toHaveBeenCalledTimes(1); expect(x.api.merge).toHaveBeenLastCalledWith(10, '0'.repeat(40), 'squash');
+    expect(observed.filter(([, step]) => step === 'waiting').map(([n]) => n)).toEqual([11, 12]);
+    const manager = new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, {});
+    await manager.run(structuredClone(x.snapshot));
+    await manager.run(structuredClone(x.snapshot));
+    expect(vi.mocked(x.api.merge).mock.calls.map(c => c[0])).toEqual([10, 11, 12]);
+  });
+  it('reviews within the budget and reviews a pull request that waited first in the next pass', async () => {
+    const x = several([20, 21, 22]); x.cfg.merge.maxReviewsPerRun = 1; x.cfg.merge.maxActionsPerRun = 3;
+    x.review.decision = 'defer';
+    const manager = new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, {});
+    await manager.run(structuredClone(x.snapshot));
+    expect(x.reviewer.review.mock.calls.map(c => c[0].facts.number)).toEqual([20]);
+    await manager.run(structuredClone(x.snapshot));
+    await manager.run(structuredClone(x.snapshot));
+    expect(x.reviewer.review.mock.calls.map(c => c[0].facts.number)).toEqual([20, 21, 22]);
+  });
+});

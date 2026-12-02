@@ -74153,14 +74153,18 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
   run(snapshot2) {
     return withLlmContext({}, () => this.pass(snapshot2));
   }
+  /** Pull requests the last pass left for lack of review or merge budget; the next pass handles them first (#381). */
+  waitedForBudget = /* @__PURE__ */ new Set();
   async pass(snapshot2) {
     const report = { reviewed: 0, updated: 0, merged: 0, errors: [] };
     if (!this.config.factory.enabled || !this.config.merge.enabled || this.config.execution.dryRun || this.config.autonomy.profile === "advisory") return report;
     if (permission(this.config, "merge_pr") === "deny") return report;
     await this.stacks(snapshot2, report);
-    for (const number4 of await this.api.candidates()) {
+    const candidates = await this.api.candidates(), waited = this.waitedForBudget;
+    this.waitedForBudget = /* @__PURE__ */ new Set();
+    const ordered = [...candidates.filter((n) => waited.has(n)), ...candidates.filter((n) => !waited.has(n))];
+    for (const number4 of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number4, issueNumber: snapshot2.prs.find((p) => p.number === number4)?.closingIssues[0] ?? null });
-      if (report.reviewed >= this.config.merge.maxReviewsPerRun || report.updated + report.merged >= this.config.merge.maxActionsPerRun) break;
       let f;
       let phase = "GitHub-Zustand lesen";
       try {
@@ -74295,8 +74299,8 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
           if (pending.length && !actionRequired) {
             const waitKey = `merge-checks-wait:${hash2({ head: f.head })}`;
             const since = this.events(f).find((e) => e.key === waitKey)?.at;
-            const waited = since ? Date.now() - Date.parse(since) : 0;
-            if (waited > pendingChecksLimitMs) {
+            const waited2 = since ? Date.now() - Date.parse(since) : 0;
+            if (waited2 > pendingChecksLimitMs) {
               phase = "\xDCbergabe wegen wartender Pr\xFCfungen";
               const why = `Die Pr\xFCfung ${pending.join(", ")} l\xE4uft seit mehr als ${Math.round(pendingChecksLimitMs / 36e5)} Stunden oder fehlt weiterhin.`;
               if (owner && !adopted) {
@@ -74396,6 +74400,11 @@ Gepr\xFCfter Head: \`${f.head}\`.`
         });
         let planned;
         const plan = () => planned ??= load2().then((input2) => reviewParts(input2, maxContextBytes, maxParts));
+        if (!cached2 && report.reviewed >= this.config.merge.maxReviewsPerRun) {
+          this.waitedForBudget.add(number4);
+          this.note(number4, "waiting", "KI-Review folgt im n\xE4chsten Durchlauf (Review-Kontingent dieses Durchlaufs ausgesch\xF6pft).");
+          continue;
+        }
         let reviewNote = "", riskNote = "";
         const configuredAssessor = this.options.assessor;
         const assessor = configuredAssessor && { assess: async (i) => {
@@ -74629,6 +74638,11 @@ ${riskNote ? `${riskNote}
         if (gate) {
           this.note(number4, "gate", gate);
           await this.explain(live2, gate);
+          continue;
+        }
+        if (report.merged >= this.config.merge.maxActionsPerRun) {
+          this.waitedForBudget.add(number4);
+          this.note(number4, "waiting", "Merge folgt im n\xE4chsten Durchlauf gegen die neue Basis (Merge-Kontingent dieses Durchlaufs ausgesch\xF6pft).");
           continue;
         }
         await this.event(live2, `merge-intent:${reviewKey}`, { type: "merge_intent", prNumber: number4, head: f.head, base: f.base, reviewKey });
