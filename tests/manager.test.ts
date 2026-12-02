@@ -57,7 +57,8 @@ describe('manager integration with simulated GitHub responses', () => {
   });
   it('8: cancels timed out runs before a retry can begin', async () => {
     const { github, run } = setup(); github.state.issues.push(issue()); await run();
-    await run(new StaticPlanner(), new Date(clock.getTime() + 31 * 60000));
+    await run(new StaticPlanner(), new Date(clock.getTime() + 41 * 60000)); expect(github.mutations).not.toContain('cancel:1');
+    await run(new StaticPlanner(), new Date(clock.getTime() + 81 * 60000));
     expect(github.mutations).toContain('cancel:1'); expect(github.dispatches).toBe(1);
   });
   it('10: deduplicates follow-ups by stable semantic key across runs', async () => {

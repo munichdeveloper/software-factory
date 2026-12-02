@@ -5,7 +5,7 @@ import { actionSchema, planSchema, riskSplitKeyPrefix, riskSplitPartMarker, size
 import { sizeSplitPart } from '../state/size-split.js';
 import { actionId, executionId, hash, taskVersion } from '../state/identity.js';
 import { decodeEvent, type HarnessEvent } from '../state/events.js';
-import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailureCode, reconstruct, type Task } from '../state/reconstruct.js';
+import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailureCode, reconstruct, overallLimitMinutes, runPhase, type Task } from '../state/reconstruct.js';
 import { lastBlockLabelEventId } from '../state/blocks.js';
 import { managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
 import { evaluate, policyVersion, type Budget } from '../policies/engine.js';
@@ -353,13 +353,27 @@ export class Manager {
         return true;
       }
       case 'cancel_worker': {
-        for (const execution of task.executions.filter(e => (e.timedOut || e.orphaned) && e.runtime)) {
-          if (!this.options.workerRuntime) throw new Error('Temporal cancellation requires the runtime');
-          await this.options.workerRuntime.cancel(execution.input.executionId);
-        }
         const runs = await this.github.runs(this.config.manager.workflow);
-        for (const e of task.executions.filter(e => e.timedOut && e.run)) {
-          if (runs.some(r => r.id === e.run!.id && r.status !== 'completed')) await this.github.cancelRun(e.run!.id);
+        for (const execution of task.executions.filter(e => (e.timedOut || e.orphaned) && (e.runtime || e.run))) {
+          const id = execution.input.executionId;
+          const elapsed = this.now().getTime() - new Date(execution.runtime?.createdAt ?? execution.run?.createdAt ?? execution.at).getTime();
+          const phase = runPhase(execution, elapsed, execution.input.limits.timeoutMinutes);
+          // Check the actual state right before cancelling: a run that finished meanwhile is collected, not cancelled.
+          if (execution.runtime) {
+            if (!this.options.workerRuntime) throw new Error('Temporal cancellation requires the runtime');
+            if (execution.timedOut && !execution.orphaned) {
+              const live = (await this.options.workerRuntime.observations([id]))[0];
+              if (live && live.status !== 'running') continue;
+            }
+            await this.options.workerRuntime.cancel(id);
+          } else if (execution.timedOut && execution.run) {
+            const live = runs.find(r => r.id === execution.run!.id);
+            if (!live || live.status === 'completed') continue;
+            await this.github.cancelRun(execution.run.id);
+          } else continue;
+          if (execution.timedOut && !execution.result) await this.event(task.issue.number, `result:${id}`, { type: 'result', result: { contractVersion: '1.0', executionId: id, issueNumber: task.issue.number,
+            status: 'cancelled', summary: `Cancelled: exceeded the overall execution limit of ${overallLimitMinutes(execution.input.limits.timeoutMinutes, this.config.execution.dispatchGraceMinutes)} min after ${Math.round(elapsed / 60000)} min; phase at cancel time: ${phase}`,
+            artifacts: [], error: 'EXECUTION_TIMEOUT', proposedActions: [] } });
         }
         return true;
       }

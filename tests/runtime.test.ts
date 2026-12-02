@@ -58,8 +58,19 @@ describe('regular Factory manager on Temporal', () => {
   });
   it('routes a real execution timeout back to Temporal cancellation', async () => {
     const f = fixture(); await f.run(); f.observations[0]!.phase = 'running';
-    await f.run(new Date(clock.getTime() + 31 * 60000));
+    const overall = f.cfg.execution.workerTimeoutMinutes + 40 + f.cfg.execution.dispatchGraceMinutes;
+    await f.run(new Date(clock.getTime() + (overall - 1) * 60000)); expect(f.runtime.cancel).not.toHaveBeenCalled();
+    await f.run(new Date(clock.getTime() + (overall + 1) * 60000));
     expect(f.runtime.cancel).toHaveBeenCalledWith(f.observations[0]!.executionId); expect(f.github.mutations.some(m => m.startsWith('cancel:'))).toBe(false);
+    const results = (f.github.state.comments.get(1) ?? []).map(c => decodeEvent(c, f.cfg.manager.trustedActors)?.data).filter(d => d?.type === 'result');
+    expect(results[0]).toMatchObject({ result: { summary: expect.stringContaining('phase at cancel time: validation') } });
+  });
+  it('does not cancel a run that completed before the cancellation', async () => {
+    const f = fixture(); await f.run(); f.observations[0]!.phase = 'running';
+    const real = f.runtime.observations; let calls = 0;
+    f.runtime.observations = async ids => { const out = await real(ids); if (++calls > 1) return out.map(o => ({ ...o, status: 'completed' as const, phase: 'completed' as const })); return out; };
+    await f.run(new Date(clock.getTime() + 81 * 60000));
+    expect(f.runtime.cancel).not.toHaveBeenCalled();
   });
 });
 describe('runtime transport boundary', () => {

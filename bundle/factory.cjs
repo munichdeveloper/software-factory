@@ -65514,7 +65514,7 @@ var configSchema = external_exports.strictObject({
     maxParallelWorkers: bounded(1, 20, 1),
     maxRetries: bounded(0, 5, 2),
     maxNewIssues: bounded(0, 20, 3),
-    workerTimeoutMinutes: bounded(1, 30, 30),
+    workerTimeoutMinutes: bounded(1, 60, 30),
     dispatchGraceMinutes: bounded(1, 60, 10),
     /** A failed independent validation starts a further attempt, within maxRetries, instead of waiting for a person. */
     rework: external_exports.boolean().default(false),
@@ -70298,6 +70298,14 @@ var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refus
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 var rescueMarker = "urn:sf-rescue";
+var validationAllowanceMinutes = 40;
+var overallLimitMinutes = (codingMinutes, dispatchGraceMinutes) => codingMinutes + validationAllowanceMinutes + dispatchGraceMinutes;
+function runPhase(e, elapsedMs, codingMinutes) {
+  const phase = e.runtime?.phase;
+  if (phase === "publishing") return "collect";
+  if (phase === "starting" || phase === "awaiting-approval" || phase === "authorizing" || !e.runtime && e.run?.status === "queued") return "dispatch wait";
+  return elapsedMs > codingMinutes * 6e4 ? "validation" : "coding";
+}
 function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
   const dayAgo = now.getTime() - 24 * 3600 * 1e3;
   const rescuesToday = [...snapshot2.comments.values()].reduce((n, comments) => n + comments.filter((c) => {
@@ -70359,7 +70367,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
         ...rejected ? { rejected, ...rejection?.data.type === "admission_rejected" ? { rejectedPolicy: rejection.data.policyHash } : {} } : {},
         orphaned: active && !!runtime && (issue2.state === "closed" || input2.taskVersion !== version2),
         ambiguous: !runtime && !run && !result && elapsed > config2.execution.dispatchGraceMinutes * 6e4,
-        timedOut: runtime?.phase !== "awaiting-approval" && !!(run || runtime) && active && elapsed > input2.limits.timeoutMinutes * 6e4
+        timedOut: runtime?.phase !== "awaiting-approval" && !!(run || runtime) && active && elapsed > overallLimitMinutes(input2.limits.timeoutMinutes, config2.execution.dispatchGraceMinutes) * 6e4
       });
     }
     const currentExecutions = executions.filter((e) => e.input.taskVersion === version2);
@@ -72294,13 +72302,33 @@ ${marker2}`;
         return true;
       }
       case "cancel_worker": {
-        for (const execution of task.executions.filter((e) => (e.timedOut || e.orphaned) && e.runtime)) {
-          if (!this.options.workerRuntime) throw new Error("Temporal cancellation requires the runtime");
-          await this.options.workerRuntime.cancel(execution.input.executionId);
-        }
         const runs = await this.github.runs(this.config.manager.workflow);
-        for (const e of task.executions.filter((e2) => e2.timedOut && e2.run)) {
-          if (runs.some((r) => r.id === e.run.id && r.status !== "completed")) await this.github.cancelRun(e.run.id);
+        for (const execution of task.executions.filter((e) => (e.timedOut || e.orphaned) && (e.runtime || e.run))) {
+          const id = execution.input.executionId;
+          const elapsed = this.now().getTime() - new Date(execution.runtime?.createdAt ?? execution.run?.createdAt ?? execution.at).getTime();
+          const phase = runPhase(execution, elapsed, execution.input.limits.timeoutMinutes);
+          if (execution.runtime) {
+            if (!this.options.workerRuntime) throw new Error("Temporal cancellation requires the runtime");
+            if (execution.timedOut && !execution.orphaned) {
+              const live3 = (await this.options.workerRuntime.observations([id]))[0];
+              if (live3 && live3.status !== "running") continue;
+            }
+            await this.options.workerRuntime.cancel(id);
+          } else if (execution.timedOut && execution.run) {
+            const live3 = runs.find((r) => r.id === execution.run.id);
+            if (!live3 || live3.status === "completed") continue;
+            await this.github.cancelRun(execution.run.id);
+          } else continue;
+          if (execution.timedOut && !execution.result) await this.event(task.issue.number, `result:${id}`, { type: "result", result: {
+            contractVersion: "1.0",
+            executionId: id,
+            issueNumber: task.issue.number,
+            status: "cancelled",
+            summary: `Cancelled: exceeded the overall execution limit of ${overallLimitMinutes(execution.input.limits.timeoutMinutes, this.config.execution.dispatchGraceMinutes)} min after ${Math.round(elapsed / 6e4)} min; phase at cancel time: ${phase}`,
+            artifacts: [],
+            error: "EXECUTION_TIMEOUT",
+            proposedActions: []
+          } });
         }
         return true;
       }
@@ -75245,7 +75273,7 @@ var codingExecutionSchema = external_exports.strictObject({
   model,
   effort,
   limits: external_exports.strictObject({
-    timeoutMinutes: external_exports.number().int().min(1).max(30),
+    timeoutMinutes: external_exports.number().int().min(1).max(60),
     maxFiles: external_exports.literal(100),
     maxPatchBytes: external_exports.literal(5e6),
     /** Spend cap of the attempt (harness: Claude Code --max-budget-usd); absent for executions dispatched before caps existed. */
