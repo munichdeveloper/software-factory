@@ -70379,6 +70379,10 @@ var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refus
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 var rescueMarker = "urn:sf-rescue";
+var maxProgressAttempts = 2;
+var blockingOf = (review) => review.findings.filter((f) => f.severity === "blocking");
+var findingKey = (f) => `${f.path}
+${f.explanation}`;
 function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
   const dayAgo = now.getTime() - 24 * 3600 * 1e3;
   const rescuesToday = [...snapshot2.comments.values()].reduce((n, comments) => n + comments.filter((c) => {
@@ -70500,7 +70504,18 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
     const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
-    const attemptLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    const baseLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    const counted = real.filter((e) => !e.infrastructure);
+    const reviews = counted.flatMap((e) => {
+      const r = events.flatMap((x) => x.data.type === "merge_changes_requested" && x.data.executionId === e.input.executionId && (x.data.cause ?? "review") === "review" ? [x.data.review] : []).at(-1);
+      return r ? [{ execution: e, blocking: blockingOf(r) }] : [];
+    });
+    const lastReview = reviews.at(-1), previousReview = reviews.at(-2);
+    const converging = !!requested && (requestedBy?.cause ?? "review") === "review" && !!lastReview && lastReview.execution === counted.at(-1) && !!previousReview && previousReview.execution === counted.at(-2) && lastReview.blocking.length < previousReview.blocking.length && !lastReview.blocking.some((f) => reviews.slice(0, -1).some((r) => r.blocking.some((g) => findingKey(g) === findingKey(f))));
+    const extraUsed = Math.min(maxProgressAttempts, Math.max(0, attemptsUsed - baseLimit));
+    const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
+    const progressExtra = extraUsed + (extraDue ? 1 : 0);
+    const attemptLimit = baseLimit + progressExtra;
     const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && attemptsUsed < attemptLimit;
     const reworkReview = reworkable && source?.result?.status === "success" ? requested : void 0;
     const reworkFrom = reworkable && !latest ? carried : void 0;
@@ -70536,6 +70551,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       nextAttempt,
       attemptLimit,
       ...rescueAvailable ? { rescueDue: true } : {},
+      ...reviews.length > 1 ? { progress: reviews.map((r) => r.blocking.length) } : {},
+      ...progressExtra ? { progressExtra } : {},
       ...refusal ? { refusal } : {},
       ...subscriptionApproval ? { subscriptionApproval } : {},
       openFollowups,
@@ -71992,8 +72009,9 @@ function statusView(task, config2, context2) {
     state = [
       conflict ? "Implemented and independently validated, but the pull request branch conflicts with the current base." : "Implemented and independently validated, but the independent merge review asked for changes.",
       "",
-      `Attempt ${task.attemptsUsed} of ${config2.execution.maxRetries + 1}. A further attempt starts on its own; it continues these changes ${conflict ? "on the current base and resolves the conflicts" : "and receives the review findings"}.`
+      `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes ${conflict ? "on the current base and resolves the conflicts" : "and receives the review findings"}.`
     ];
+    if (task.progress && task.progressExtra) state.push("", `Zus\xE4tzlicher Versuch, weil die Reviews konvergieren. Fortschritt: ${task.progress.join(" \u2192 ")} blockierende Funde.`);
     needs = conflict ? "Nothing; the Factory resolves the merge conflicts on its own." : "Nothing; the Factory reworks the review findings on its own.";
   } else if (result?.status === "success") {
     stage = "awaiting-pr";
@@ -73613,6 +73631,7 @@ The trustedScope and trustedInstructions from the default branch are project con
 Decide whether these exact head/base commits can be merged. Find concrete correctness, security, regression and operational blockers. Consider current checks, reviews and unresolved threads. The merge manager itself already waits for pending checks and sends red checks and unresolved review threads to rework before you are asked, so do not defer for those. An action_required check means GitHub requires a maintainer to select "Approve workflows to run" on the PR. Explain that step and defer: workflow_dispatch tests do not satisfy native PR required checks. SF must never approve or bypass this gate. Return reason and actionable file-specific findings in German. Never invent tests or facts. For every finding about a changed file, path is that file's path exactly as in untrustedChanges, line is the line number in the head version of the file (the new side of the patch, counted from its @@ hunk header) where the problem is, and excerpt is an exact copy of that line's code (at most 200 characters, no line breaks); the Factory shows such a finding as an inline comment on that line. Use null for line and excerpt when a finding concerns no single changed line (missing tests, files outside the diff, the PR as a whole).
 Choose request_changes for concrete blocking code problems; defer only for insufficient evidence (stub-only tests, facts outside the diff, spec deviations a person must decide) or an action_required workflow, never for pending or failed checks or unresolved review threads; update_branch only if code is acceptable, the only prerequisite is updating a BEHIND branch (with protection "factory": facts.behindBy > 0) and rerunning CI; merge only when code is acceptable and all evidence is sufficient. Any blocking finding prohibits merge/update_branch. Whether a human approves the merge is decided solely by the Factory's risk gate after your review. Critical paths, risk class or "needs human approval" are never a reason to defer; with sound code and sufficient evidence the decision is merge. Human/branch gates remain authoritative for real GitHub gates (e.g. "Approve workflows to run"). Approval is never automatic merely because tests pass.
 A large pull request may be reviewed in parts (reviewPart present): you review part reviewPart.index of reviewPart.total. untrustedChanges holds the full content of this part's files only; reviewPart.otherFiles lists every other changed file of the same head (with its patch where it fit), and the other parts are reviewed separately with the same rules. Judge this part's files completely, use the other files to check cross-file effects, and do not reject merely because other files' full content is absent here. A change with contentScope "excerpt" contains every changed line with wide surrounding context instead of the whole file. A change with contentScope "lockfile" is a generated npm lockfile: its patch lists the packages it adds, changes and removes (version, and the host of any package resolved outside registry.npmjs.org), its content is omitted, and CI installs the exact file with npm ci. Check that the packages fit the package.json change and treat packages resolved outside registry.npmjs.org or unexplained additions as findings. A change with contentScope "generated" is a file the repository regenerates from its sources (its patch names the generating command and the number of changed lines); its content and diff are omitted, and CI regenerates it and fails when the committed output differs from the build of the sources. Judge the source change and do not reject because the generated content is absent.
+Complete first review: check the WHOLE diff against the task's acceptance criteria (as far as the pull request text and facts state them) and list EVERY blocking finding in this one review, because the next review of a rework only checks the fixes and regressions, so a finding left out now is not found later. Check the acceptance criteria item by item; a criterion that is not met is a blocking finding that names the criterion.
 A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.`;
 function reviewInput(input2, config2) {
   const { comments: _comments, labels: labels2, ...rest } = input2.facts;
