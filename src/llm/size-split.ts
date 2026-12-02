@@ -6,7 +6,7 @@ import { maxSplitDepth, maxSplitParts, sizeSplitKey, sizeSplitMarker as splitPar
 import { permission } from '../policies/engine.js';
 import { stackBranch } from '../state/stack.js';
 import { proposal, type Planner } from './provider.js';
-import { claudeEffort, logFallback, type ClaudeCall } from './claude.js';
+import { claudeEffort, logFallback, type ClaudeCall, type FallbackTarget } from './claude.js';
 import { openaiTokens, recordLlmCall } from './analytics.js';
 
 /**
@@ -82,10 +82,10 @@ export class ClaudeSizeSplitter implements SizeSplitter {
 }
 /** Claude first, OpenAI when Claude gives no valid split. */
 export class FallbackSizeSplitter implements SizeSplitter {
-  constructor(private primary: SizeSplitter, private secondary: SizeSplitter) {}
+  constructor(private primary: SizeSplitter, private secondary: SizeSplitter, private to: FallbackTarget = 'openai') {}
   async split(input: SizeSplitInput, config: Config): Promise<SizeSplit> {
     try { return await this.primary.split(input, config); }
-    catch (error) { logFallback('size-split', error); return this.secondary.split(input, config); }
+    catch (error) { logFallback('size-split', error, this.to); return this.secondary.split(input, config); }
   }
 }
 

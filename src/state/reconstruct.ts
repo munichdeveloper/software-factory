@@ -1,12 +1,13 @@
 import type { Config } from '../config/index.js';
-import type { Issue, Snapshot, Status, WorkflowRun } from '../types.js';
+import type { Issue, PullRequest, Snapshot, Status, WorkflowRun } from '../types.js';
 import type { WorkerInput, WorkerResult } from '../workers/contract.js';
 import { decodeEvent, type BlockCause, type HarnessEvent } from './events.js';
 import { currentAutomaticBlock } from './blocks.js';
-import { acceptanceCriteria, dependencies, issueStatus } from './lifecycle.js';
+import { acceptanceCriteria, declaredDependencies, issueStatus } from './lifecycle.js';
 import { taskVersion } from './identity.js';
 import { protectedPathBlockReason } from './protected-paths.js';
 import { splitComplete, splitPartsOf, waitsForPart } from './size-split.js';
+import { issueMeta } from './meta.js';
 import { stackOf } from './stack.js';
 import { subscriptionApprovalCode, subscriptionApprovalUsage } from './subscription-approval.js';
 import { policyVersion } from '../policies/engine.js';
@@ -63,6 +64,10 @@ export interface Task {
   subscriptionApproval?: SubscriptionHold;
   blocked: boolean; blockReason?: string;
   hasOpenPR: boolean; hasClosingMerge: boolean; criteria: string[];
+  /** Every dependency: the `Depends on:` line, the `sf:meta` block and GitHub's native "blocked by", merged. */
+  dependsOn: number[];
+  /** Problems of `sf:meta` blocks of the task text and its open pull requests; ignored, named on the status comment. */
+  metaProblems: string[];
   /**
    * The latest attempt failed only its independent validation, or the independent merge review asked for changes to its
    * pull request, and a further attempt is allowed to repair it.
@@ -177,32 +182,41 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const subscriptionApproval: SubscriptionHold | undefined = heldLast ? { executionId: heldLast.input.executionId, runs: usage?.runs ?? null, max: usage?.max ?? null,
       approved: !!approvedEvent, ...(approvedEvent?.data.type === 'subscription_approved' ? { approver: approvedEvent.data.approver } : {}) } : undefined;
     const criteria = acceptanceCriteria(issue.body);
-    const deps = dependencies(issue.body);
+    const nativeDeps = snapshot.nativeDependencies?.get(issue.number) ?? [];
+    const deps = [...new Set([...declaredDependencies(issue), ...nativeDeps])];
+    const metaProblems = issue.state === 'open' ? issueMeta(issue).problems : [];
     const unresolved = deps.filter(n => snapshot.dependencyStates.get(n) !== true);
+    const unresolvedNames = [...unresolved.map(n => `#${n}`), ...snapshot.externalBlockers?.get(issue.number) ?? []];
     const automaticBlock = currentAutomaticBlock(issue, events, config.manager.trustedActors);
     const explicitBlock = issue.labels.includes('harness:blocked') && !automaticBlock;
     const semanticBlock = automaticBlock?.cause === 'planner' && automaticBlock.taskVersion === version;
     // A task asking for changes the coding worker may not make (CI workflows, agent files) is never started.
     const protectedPaths = issue.state === 'open' ? protectedPathBlockReason(issue.title, issue.body) : undefined;
-    const blockReason = unresolved.length ? `Unresolved dependencies: ${unresolved.map(n => `#${n}`).join(', ')}`
+    const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(', ')}`
       : !criteria.length ? 'Missing Acceptance criteria section'
       : protectedPaths ? protectedPaths
       : explicitBlock ? 'Issue explicitly marked blocked; clear the blocked label to resume'
       : semanticBlock ? 'Planner marked task blocked; revise the task or clear the blocked label' : undefined;
     const automaticBlockCause: BlockCause | undefined = executions.some(e => e.ambiguous) ? 'dispatch'
-      : unresolved.length ? 'dependencies' : !criteria.length || protectedPaths ? 'specification'
+      : unresolvedNames.length ? 'dependencies' : !criteria.length || protectedPaths ? 'specification'
       : semanticBlock ? 'planner' : latest?.result?.status === 'blocked' ? 'worker' : undefined;
-    const linked = snapshot.prs.filter(p => p.closingIssues.includes(issue.number) || p.referencedIssues.includes(issue.number));
+    // Explicit links only (software-factory#324): the Factory's own branch, GitHub's closing references, or a trusted
+    // `sf:meta` block naming the task. A mention in the text of a pull request links nothing. A branch name proves
+    // nothing in a fork (anyone can name a branch sf/issue-72/…): only a branch of this repository counts.
+    const ownBranch = (p: PullRequest) => !p.foreignHead ? p.headRefName : undefined;
+    const linked = snapshot.prs.filter(p => p.closingIssues.includes(issue.number) || p.metaTask === issue.number ||
+      !!ownBranch(p)?.startsWith(`sf/issue-${issue.number}/`));
+    const prProblems = issue.state === 'open' ? linked.filter(p => p.state === 'open').flatMap(p => (p.metaProblems ?? []).map(m => `pull request #${p.number}: ${m}`)) : [];
     const hasOpenPR = linked.some(p => p.state === 'open');
     const hasClosingMerge = linked.some(p => p.merged && p.closingIssues.includes(issue.number) &&
       (!issue.reopenedAt || (!!p.mergedAt && p.mergedAt > issue.reopenedAt)));
     // The only open pull requests are the ones the Factory published for this task's own attempts: a rework replaces them.
-    const ownPRsOnly = linked.filter(p => p.state === 'open').every(p => executions.some(e => p.headRefName === `sf/issue-${issue.number}/${e.input.executionId}`));
+    const ownPRsOnly = linked.filter(p => p.state === 'open').every(p => executions.some(e => ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`));
     // A revised task without an attempt of its own continues the open pull request of the last attempt at an earlier text
     // when that one waited for a rework (issue #188 step 5, variant A): editing the issue no longer drops the rework.
     // Where ready is a person's grant, the revised text needs its own grant first; until then the task waits on its pull request.
     const carried = !latest && hasOpenPR && (!snapshot.readyIsGrant || issue.labels.includes('harness:ready')) ? executions.filter(e => e.input.taskVersion !== version && !e.rejected && !!e.result &&
-      linked.some(p => p.state === 'open' && p.headRefName === `sf/issue-${issue.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
+      linked.some(p => p.state === 'open' && ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
     const source = latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     // The broker's merge review asked for changes to the pull request this very attempt published (and it is still open).
@@ -246,7 +260,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // A task that only waits for its dependencies keeps a person's ready grant (SF #319): the label stays, the start is
     // denied while the dependencies are open, and the task starts on that grant once they are closed. Moving it to
     // blocked would take the label off and revoke the grant (READY_APPROVAL_REVOKED), although nobody withdrew it.
-    else if (blockReason && unresolved.length && snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && !latest) desiredStatus = 'ready';
+    else if (blockReason && unresolvedNames.length && snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && !latest) desiredStatus = 'ready';
     else if (blockReason) desiredStatus = 'blocked';
     // A rework of revised text runs on a grant for that text (issue #188 step 5): the label stays until the rework started.
     else if (reworkable) desiredStatus = reworkFrom && snapshot.readyIsGrant ? 'ready' : 'failed';
@@ -271,7 +285,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
       ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
-      blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, reworkable,
+      blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
       ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}),
       ...(member ? { stack: member.origin } : {}) };
   });

@@ -88,7 +88,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   const running = task.executions.find(e => e.active && e.runtime?.status === 'running' && e.runtime.phase !== 'awaiting-approval') ?? task.executions.find(e => e.active && e.run);
   const waiting = task.executions.some(e => e.active && e.runtime?.phase === 'awaiting-approval');
   const result = task.latest?.result;
-  const links = (result?.artifacts ?? []).filter(a => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
+  const prLinks = (result?.artifacts ?? []).filter(a => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
   const grant = 'An authorized person applies the label `harness:ready`. Nothing else is missing; the run starts on the next reconciliation.';
   let state: string[], needs = 'Nothing.', awaitsGrant = false, stage: QueueStage = 'queued';
   // A refusal of this reconciliation, or one recorded earlier that still holds.
@@ -99,7 +99,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   else if (running) { state = ['A worker is running.']; stage = 'running'; }
   else if (task.blockReason && !(result?.status === 'blocked' && task.automaticBlockCause === 'worker')) {
     state = [`**Blocked: ${task.blockReason}.**`]; stage = 'blocked';
-    needs = task.blockReason.startsWith('Unresolved dependencies') ? 'Close the issues this task depends on, or remove them from its `Depends on:` line.'
+    needs = task.blockReason.startsWith('Unresolved dependencies') ? 'Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.'
       : task.blockReason.startsWith('Missing Acceptance') ? 'Add a section `## Acceptance criteria` with at least one list item to the task text.'
       : task.blockReason.startsWith(protectedPathBlockPrefix) ? 'The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally.'
       : task.automaticBlockCause === 'planner' ? 'The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is.'
@@ -169,7 +169,11 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   // What the latest finished agent run cost, once the broker recorded its usage.
   const spent = task.latest?.runtime?.usage;
   if (spent && task.issue.state === 'open') model.push(...(model.length ? [] : ['']), usageNoteEn(spent));
-  return { awaitsGrant, stage, body: [statusMarker, `**Software Factory** · \`${task.desiredStatus}\``, '', ...state, ...model, '', `**Needed from you:** ${needs}`,
-    ...(links.length ? ['', `**Pull request:** ${links.join(', ')}`] : []),
+  // Facts only (numbers and fixed text): the dependencies of all sources merged, and what in a metadata block was ignored.
+  const extra: string[] = [];
+  if (task.issue.state === 'open' && task.dependsOn.length) extra.push('', `**Dependencies** (\`Depends on:\` line, \`sf:meta\` block and GitHub "blocked by", combined): ${task.dependsOn.map(n => `#${n}`).join(', ')}.`);
+  if (task.issue.state === 'open' && task.metaProblems.length) extra.push('', ...task.metaProblems.map(p => `**Ignored metadata:** ${p}.`));
+  return { awaitsGrant, stage, body: [statusMarker, `**Software Factory** · \`${task.desiredStatus}\``, '', ...state, ...model, ...extra, '', `**Needed from you:** ${needs}`,
+    ...(prLinks.length ? ['', `**Pull request:** ${prLinks.join(', ')}`] : []),
     '', '_Kept up to date by the Factory. Editing or deleting this comment changes nothing._'].join('\n') };
 }
