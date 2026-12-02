@@ -49,6 +49,31 @@ describe('Octokit adapter against simulated REST and GraphQL HTTP responses', ()
     expect(state.prs[0]!.mergedBy).toEqual({ login: 'merge-agent[bot]', type: 'Bot' });
     expect(requested.some(u => u.includes('page=2'))).toBe(true);
   });
+  it('trusts a metadata block edited by another maintainer and holds tasks on open blockers of other repositories (#367)', async () => {
+    const permissions: Record<string, string> = { alice: 'write', bob: 'maintain', mallory: 'read' };
+    const snapshot = (editor: string) => new GitHubClient('owner/target', 'token', 1000, transport((url, _method, body) => {
+      if (isHistory(url, body)) return history();
+      if (url.pathname === '/graphql' && JSON.stringify(body).includes('blockedBy')) return json({ data: { repository: { issues: { nodes: [{ number: 1, blockedBy: {
+        nodes: [{ number: 7, state: 'OPEN', repository: { nameWithOwner: 'other/repo' } }, { number: 8, state: 'CLOSED', repository: { nameWithOwner: 'other/repo' } }],
+        pageInfo: { hasNextPage: false } } }], pageInfo: { hasNextPage: false, endCursor: '' } } } } });
+      if (url.pathname === '/graphql') return json({ data: { repository: { pullRequests: { nodes: [{ number: 9, state: 'OPEN', merged: false, title: 'x',
+        lastEditedAt: '2026-11-06T10:00:00Z', headRefName: 'feature/x', headRepository: { nameWithOwner: editor === 'bob' ? 'owner/target' : 'someone/fork' }, author: { login: 'alice' }, editor: editor === 'ghost' ? null : { login: editor }, body: '<!-- sf:meta\ntask: 1\n-->', closingIssuesReferences: {
+        nodes: [], pageInfo: { hasNextPage: false } } }], pageInfo: { hasNextPage: false, endCursor: '' } } } } });
+      const user = url.pathname.match(/collaborators\/([^/]+)\/permission$/)?.[1];
+      if (user) return json({ permission: permissions[user] ?? 'none' });
+      if (url.pathname.endsWith('/issues/1/comments') || url.pathname.endsWith('/issues/1/timeline')) return json([]);
+      if (url.pathname.endsWith('/issues')) return json([{ number: 1, title: 'task', body: '', state: 'open', labels: [{ name: 'harness:managed' }], updated_at: '2026-11-06T10:00:00Z' }]);
+      return json({ default_branch: 'main', has_issues: true });
+    })).snapshot(null);
+    const edited = await snapshot('bob');
+    expect(edited.prs[0]!.metaTask).toBe(1);
+    expect(edited.externalBlockers?.get(1)).toEqual(['other/repo#7']);
+    expect(edited.prs[0]!.foreignHead).toBeUndefined();
+    // Edited, but GitHub no longer resolves the editor: not trusted.
+    expect((await snapshot('ghost')).prs[0]!.metaTask).toBeUndefined();
+    const forked = await snapshot('mallory');
+    expect(forked.prs[0]!.metaTask).toBeUndefined(); expect(forked.prs[0]!.foreignHead).toBe(true);
+  });
   it('observes Temporal repositories without requiring a legacy Actions workflow', async () => {
     const gh = new GitHubClient('owner/target', 'token', 1000, transport(url => {
       if (url.pathname === '/graphql') return json({ data: { repository: { pullRequests: { nodes: [], pageInfo: { hasNextPage: false } } } } });

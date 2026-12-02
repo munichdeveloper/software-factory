@@ -17,6 +17,7 @@ import { JevPlanner } from '../llm/jev-planner.js';
 import { CachedRiskSplitter, ClaudeRiskSplitter, FallbackRiskSplitter, OpenAIRiskSplitter, RiskSplitPlanner } from '../llm/risk-split.js';
 import { CachedSizeSplitter, ClaudeSizeSplitter, FallbackSizeSplitter, OpenAISizeSplitter, SizeSplitPlanner } from '../llm/size-split.js';
 import { claudeModels, claudeStructured } from '../llm/claude.js';
+import { claudeCodeSettings, claudeCodeStructured, claudeWithSubscription } from '../llm/claude-code.js';
 import { Reconciler } from './reconcile.js';
 import { ModelRouter, RouterAlerts, Routing, routerEndpoint } from '../llm/router.js';
 import { routedPlanner, routedReviewer, type RoutedModels } from '../llm/routed-models.js';
@@ -150,6 +151,9 @@ export async function main(args = process.argv.slice(2)) {
   // Used-up agent credit (workers.coding.agents) goes to this channel, at most three times per agent.
   // The broker's own Anthropic key (deploy secret BROKER_ANTHROPIC_API_KEY): planner, merge review and risk ask Claude first.
   const claude = process.env.ANTHROPIC_API_KEY ? claudeStructured(process.env.ANTHROPIC_API_KEY) : undefined, models = claudeModels(process.env);
+  // The Claude subscription (deploy secret BROKER_CLAUDE_CODE_OAUTH_TOKEN) through the Claude Code CLI in the image: the
+  // last fallback of every broker model call, after the API key and OpenAI (Johannes, 2026-12-02). Not for cost reports.
+  const claudeCode = claudeCodeSettings(process.env), subscription = claudeCode ? claudeCodeStructured(claudeCode) : undefined;
   const creditChannel = process.env.FACTORY_CREDIT_ALERT_CHANNEL;
   const creditAlerts = process.env.SLACK_BOT_TOKEN && creditChannel ? new CreditAlerts(store, new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN), creditChannel) : undefined;
   // Runs on the Claude subscription (credential subscription) per 24 hours across all repositories; the cap goes to the credit channel.
@@ -261,7 +265,7 @@ export async function main(args = process.argv.slice(2)) {
           usage: () => subscriptionCap.usage(), approvalRequested: async request => { try { await subscriptionCap.approvalRequested(request); } catch { /* a notice never fails a run */ } } },
         // Survey of related work before a first attempt (SF #255): GitHub facts, condensed by Claude Haiku with the
         // broker's key; without the key only the overlap facts. FACTORY_RECONCILE=off turns it off.
-        process.env.FACTORY_RECONCILE === 'off' ? undefined : new Reconciler(api, claude)),
+        process.env.FACTORY_RECONCILE === 'off' ? undefined : new Reconciler(api, claudeWithSubscription(claude, subscription))),
         publish: async (snapshot, binding, artifact, createdAt, validation) => { const config = await repository.config();
           // The agent that ran: the executor's stored choice for a priority list, otherwise the configured agent.
           const chosen = await storedSelection(effects(snapshot, binding), snapshot.admission.input.executionId, () => controller.authorize(snapshot, binding));
@@ -284,18 +288,24 @@ export async function main(args = process.argv.slice(2)) {
       const routed: RoutedModels = { routing, repository: item.repository, claude, openaiKey: process.env.OPENAI_API_KEY ?? '' };
       // Risk isolation (SF #210): the split texts come from the planner's Claude model (they write tasks), Claude first.
       const plainSplitter = new OpenAIRiskSplitter(process.env.OPENAI_API_KEY ?? '');
-      const splitter = new CachedRiskSplitter(claude ? new FallbackRiskSplitter(new ClaudeRiskSplitter(claude, models.planner), plainSplitter) : plainSplitter);
+      const riskSplitChain = claude ? new FallbackRiskSplitter(new ClaudeRiskSplitter(claude, models.planner), plainSplitter) : plainSplitter;
+      const splitter = new CachedRiskSplitter(subscription ? new FallbackRiskSplitter(riskSplitChain, new ClaudeRiskSplitter(subscription, models.planner), 'subscription') : riskSplitChain);
       // Size split (SF #315): the same models cut a task that is too large for one run into the tasks that replace it.
       const plainSizeSplitter = new OpenAISizeSplitter(process.env.OPENAI_API_KEY ?? '');
-      const sizeSplitter = new CachedSizeSplitter(claude ? new FallbackSizeSplitter(new ClaudeSizeSplitter(claude, models.planner), plainSizeSplitter) : plainSizeSplitter);
+      const sizeSplitChain = claude ? new FallbackSizeSplitter(new ClaudeSizeSplitter(claude, models.planner), plainSizeSplitter) : plainSizeSplitter;
+      const sizeSplitter = new CachedSizeSplitter(subscription ? new FallbackSizeSplitter(sizeSplitChain, new ClaudeSizeSplitter(subscription, models.planner), 'subscription') : sizeSplitChain);
       const sized = (inner: Planner) => new SizeSplitPlanner(new RiskSplitPlanner(inner, splitter), sizeSplitter);
       const openai = new OpenAIPlanner(process.env.OPENAI_API_KEY ?? ''), deterministic = sized(new StaticPlanner()),
         jev = sized(new JevPlanner(routing, item.repository, new StaticPlanner(), splitter, sizeSplitter));
-      const planner = new SizeSplitPlanner(routedPlanner(routed, claude ? new FallbackPlanner(new ClaudePlanner(claude, models.planner), openai) : openai), sizeSplitter);
+      // Every configured chain ends with the subscription when the broker has one: API key, OpenAI, then the subscription.
+      const plannerChain = claude ? new FallbackPlanner(new ClaudePlanner(claude, models.planner), openai) : openai;
+      const planner = new SizeSplitPlanner(routedPlanner(routed, subscription ? new FallbackPlanner(plannerChain, new ClaudePlanner(subscription, models.planner), 'subscription') : plannerChain), sizeSplitter);
       const reviewer = (config: Config) => { const plain = new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? '', config);
-        return routedReviewer(routed, config, claude ? new FallbackMergeReviewer(new ClaudeMergeReviewer(claude, models.review, config), plain) : plain); };
+        const chain = claude ? new FallbackMergeReviewer(new ClaudeMergeReviewer(claude, models.review, config), plain) : plain;
+        return routedReviewer(routed, config, subscription ? new FallbackMergeReviewer(chain, new ClaudeMergeReviewer(subscription, models.review, config), 'subscription') : chain); };
       const assessor = (config: Config) => { const plain = new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? '', config);
-        return claude ? new FallbackRiskAssessor(new ClaudeRiskAssessor(claude, models.risk, config), plain) : plain; };
+        const chain = claude ? new FallbackRiskAssessor(new ClaudeRiskAssessor(claude, models.risk, config), plain) : plain;
+        return subscription ? new FallbackRiskAssessor(chain, new ClaudeRiskAssessor(subscription, models.risk, config), 'subscription') : chain; };
       // The merge pass as a check run on each pull request (issue #208), with its own token limited to checks:write so
       // that an installation without that permission only loses the check run, never the broker's other tokens.
       const checkRuns = item.githubInstallationId ? new GitHubCheckRuns(item.repository, scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
