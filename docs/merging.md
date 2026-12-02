@@ -207,6 +207,30 @@ person approves with `/harness approve <id>` (the id also binds the assessment)
 or, with `aboveThreshold: block`, merges by hand. `critical` is never merged
 automatically. With `merge_pr: approval` the class is only shown.
 
+### When an approval carries over a base update
+
+A granted approval stays valid while the pull request's own change stays the same.
+With each approval the merge manager journals (`merge_approval_granted`) the
+fingerprint of the pull request's own change (hash of the changed files with
+status and diff against the merge base), the risk class, the task version and the
+approver. After a branch update by the Factory (the base merged in, no other
+commit) the earlier approval still applies, without a new `/harness approve`,
+when all of this holds: the fingerprint is identical, the risk class is not
+higher than the approved one, the approver's approval is not revoked and the
+task is unchanged. The required checks, the merge gate and the new AI review
+(no `request_changes`, no `blocking` finding) are checked as always. The pull
+request gets the note "Freigabe von @name gilt weiter: eigene Änderung
+unverändert, nur Basis aktualisiert."; the carried-over approval is journaled
+again, so it survives further base updates. It stays the approval of the id the
+person approved: `/harness revoke <id>` with that id ends it.
+
+Any other change needs a new approval, as before: a commit that changes the own
+diff, a higher risk class, a blocking finding, a revised task, or a changed
+review or risk configuration for the same head. The Factory then says so on the
+pull request, on the task and in the Slack approval message ("Die Freigabe von
+@name gilt nicht mehr, weil ...") before it posts the new id. Held-back GitHub
+folder changes keep their own approval, bound to the pushed head.
+
 ### Overruling a deferral
 
 When the AI review for the current head ends with `defer` and has no `blocking`
