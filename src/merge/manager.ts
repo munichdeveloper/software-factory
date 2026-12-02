@@ -17,6 +17,8 @@ import type { MergeObserver } from '../runtime/merge.js';
 import { dependencies } from '../state/lifecycle.js';
 import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
 import { isGitHubFolderPath } from '../workers/coding.js';
+import { exhaustionOf, type Exhaustion } from '../llm/exhaustion.js';
+import { reviewPausedText } from '../runtime/provider-hold.js';
 import { approvalIdentifier, checkRunName, checkRunView, type CheckApprovals, type MergeCheckRuns } from './check-run.js';
 
 const safe = (s: string) => s.replaceAll('@', '@\u200b').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -92,6 +94,17 @@ export interface MergeOptions {
   checkRuns?: MergeCheckRuns;
   /** The approvals the check-run buttons stand for (issue #246); without it the check run has no button. */
   approvals?: CheckApprovals;
+  /** The provider hold of review and risk calls (SF #393), kept across passes; without it every pass asks the chain. */
+  reviewHold?: ReviewHoldPort;
+}
+/** The broker's review hold (runtime/provider-hold.ts) for one repository. */
+export interface ReviewHoldPort {
+  /** True while every review account is used up: no review or risk call (a due probe runs inside). */
+  held(): Promise<boolean>;
+  /** The reviewer or risk chain answered only with exhaustion. */
+  exhausted(accounts: Exhaustion[]): Promise<void>;
+  /** A review or risk call succeeded. */
+  succeeded(): Promise<void>;
 }
 /** A pull request the Factory published for a task, with the outcome it was published with. */
 interface Ownership { task: Snapshot['issues'][number]; status: string; publishedHead: string | null }
@@ -501,6 +514,11 @@ export class MergeManager {
     this.waitedForBudget = new Set(); this.failedLastPass = new Set();
     const ordered = [...candidates.filter(n => waited.has(n) && !failed.has(n)), ...candidates.filter(n => !waited.has(n) && !failed.has(n)),
       ...candidates.filter(n => failed.has(n))];
+    // Every review account answered that it is used up (SF #393): no further review or risk call in this pass. Pull
+    // requests that need one wait with their order kept; everything else (checks, updates, cached verdicts) goes on.
+    let paused = false;
+    const hold = this.options.reviewHold;
+    const pause = (number: number) => { paused = true; this.waitedForBudget.add(number); this.note(number, 'waiting', `${reviewPausedText}.`); };
     for (const number of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number, issueNumber: snapshot.prs.find(p => p.number === number)?.closingIssues[0] ?? null });
       let f: MergeFacts | undefined;
@@ -732,14 +750,19 @@ export class MergeManager {
         const plan = () => planned ??= load().then(input => reviewParts(input, maxContextBytes, maxParts));
         // Which model did the work, when the model router was asked (router.review, router.risk); shown, never journaled.
         // The review budget of this pass is used up: the pull request is reviewed first in the next pass (#381).
+        if ((!cached || riskKey && !cachedRisk) && (paused || await hold?.held().catch(() => false))) { pause(number); continue; }
         if (!cached && report.reviewed >= this.config.merge.maxReviewsPerRun) {
           this.waitedForBudget.add(number);
           this.note(number, 'waiting', 'KI-Review folgt im nächsten Durchlauf (Review-Kontingent dieses Durchlaufs ausgeschöpft).'); continue;
         }
         let reviewNote = '', riskNote = '';
         const configuredAssessor = this.options.assessor;
+        // Whether a call of this pull request reached a working account, and the accounts its risk chain found used up.
+        const calls = { answered: false, riskExhausted: null as Exhaustion[] | null };
         const assessor: RiskAssessor | undefined = configuredAssessor && { assess: async i => {
-          const assessed = await configuredAssessor.assess({ ...i, pullRequest: number }); riskNote = routeNoteDe(routeOutcome(assessed)); return assessed; } };
+          try {
+            const assessed = await configuredAssessor.assess({ ...i, pullRequest: number }); riskNote = routeNoteDe(routeOutcome(assessed)); calls.answered = true; return assessed;
+          } catch (error) { calls.riskExhausted = exhaustionOf(error) ?? calls.riskExhausted; throw error; } } };
         // Review and risk assessment are independent and run in parallel; the assessment never rejects (failures are critical).
         // The fresh review with the locations of its findings (only for the GitHub review's inline comments).
         let located: LocatedReview | undefined;
@@ -762,6 +785,7 @@ export class MergeManager {
           const result = mergeReviewSchema.parse(plainReview(located));
           // Router evaluation: the verdict on what the (routed) coding model wrote, once per fresh review.
           recordLlmVerdict('review', result.decision, rejects(result));
+          calls.answered = true;
           return result;
         })();
         const assessing: Promise<RiskRecord | null> = !riskKey ? Promise.resolve(null) : cachedRisk?.data.type === 'merge_risk' ? Promise.resolve(cachedRisk.data.risk)
@@ -783,6 +807,9 @@ export class MergeManager {
             .catch((error: unknown) => console.warn(JSON.stringify({ event: 'merge-review-publish-failed', repository: this.api.repository, pullRequest: number,
               status: error && typeof error === 'object' && 'status' in error ? error.status : null, message: error instanceof Error ? error.message.slice(0, 300) : 'unknown' })));
         }
+        // The risk chain answered only with exhaustion: its assessment is not journaled, and the pass makes no further calls.
+        if (calls.riskExhausted) { await hold?.exhausted(calls.riskExhausted).catch(() => {}); pause(number); continue; }
+        if (calls.answered) await hold?.succeeded().catch(() => {});
         this.note(number, 'review', null, riskRecord && riskRecord.source !== 'error' ? riskRecord.class : null);
         if (riskKey && riskRecord) {
           // A failed assessment is not journaled, so the next pass assesses again; until then it counts as critical.
@@ -915,6 +942,10 @@ export class MergeManager {
         phase = 'Workflows nach Merge';
         await this.postMerge(live, sha);
       } catch (error) {
+        // The reviewer chain answered only with exhaustion (SF #393): not this pull request's failure. It waits for the
+        // review with its order kept, and the pass makes no further review call.
+        const exhausted = exhaustionOf(error);
+        if (exhausted) { await hold?.exhausted(exhausted).catch(() => {}); pause(number); continue; }
         const status = error instanceof Error && 'status' in error && error.status !== undefined ? String(error.status)
           : error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'unavailable';
         report.errors.push(`PR #${number}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);

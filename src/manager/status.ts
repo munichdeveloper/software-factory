@@ -60,7 +60,9 @@ export const queueStages = ['starting', 'running', 'awaiting-approval', 'awaitin
 export type QueueStage = typeof queueStages[number];
 export type StatusContext = { repository: string; readyIsGrant: boolean; rejection?: string; queued?: boolean;
   /** Why the last reconciliation did not start this startable task (software-factory#313), a fixed code. */
-  hold?: string };
+  hold?: string;
+  /** The provider hold's reason where the runtime refused the start with PROVIDER_HOLD (SF #393), the Factory's own text. */
+  providerHold?: string };
 /** What a hold means, in the status comment's words; unknown codes are named as they are. */
 const holdReasons: Record<string, string> = {
   PLANNER_NOT_PROPOSED: 'the planner did not propose this task for a start',
@@ -112,6 +114,10 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     stage = 'awaiting-subscription-approval';
     state = [`**Wartet auf Freigabe für einen Lauf über das Claude-Abo-Tageslimit**${runs === null ? '' : ` (${runs} von ${max} Läufen in 24 Stunden)`}. Es wurde kein Versuch verbraucht.`];
     needs = `Eine Person mit Schreibrecht gibt genau diesen einen Lauf frei: Button im SF Monitor oder dieser Kommentar am Issue: \`${subscriptionApprovalLine(subscriptionApprovalId(context.repository, task.issue.number, task.version, task.subscriptionApproval.executionId))}\``;
+  } else if (rejection === 'PROVIDER_HOLD') {
+    // Every configured provider account is used up (SF #393): the task stays queued, nothing ran and no attempt is spent.
+    state = [`**${context.providerHold ?? 'Alle konfigurierten Konten erschöpft'}.** Die Factory startet keinen Lauf, bis ein Konto wieder antwortet; es wird kein Versuch verbraucht.`];
+    needs = 'Nichts; die Factory fragt die Konten höchstens alle 15 Minuten mit einer kleinen Anfrage ab und startet die Aufgabe in ihrer Reihenfolge von selbst, sobald ein Konto wieder antwortet. Guthaben oder Kontingent aufzuladen beschleunigt das.';
   } else if (rejection) {
     const ready = rejection.startsWith('READY_');
     // A retry after a failed attempt says so; "ready to run" alone hid that the previous run had failed.
