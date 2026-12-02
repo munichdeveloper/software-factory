@@ -114,6 +114,35 @@ reason, and logs `runner-wait-alert`. A failed delivery logs `runner-alert-faile
 minutes, at most every 30 minutes. To find out why a job is not served, search the broker log for the run id in
 `runner-not-served` and `runner-wait-alert`.
 
+## No progress (`no_progress`)
+
+The broker's sanity check (`src/runtime/sanity.ts`, `monitoring:` in the configuration) reports every open task and every
+Factory-managed pull request (own PRs and `sf:automerge` PRs) that has not moved for `monitoring.noProgressMinutes`
+(default 120). Progress is a change of queue stage, status label, latest attempt or phase, pull request head, merge step
+or check state. The finding names the issue or pull request, stage, the Factory's own reason and the minutes waited; it is
+posted once to the monitoring Slack channel (recommended: `#factory-todo`), posted again as resolved when progress resumes,
+and listed in `GET /v1/repositories/{id}/findings`. `GET /v1/queue` marks the entry or pull request with `stalledSince`
+and `stalledReason` while the finding is open. The check states come from the merge pass; a change of one check's state
+counts as progress even at the same head. The clocks live in the broker's memory: after a restart they start over and
+the first pass opens no time-based finding. A finding that was open before the restart stays open (it is not posted as
+resolved and not posted again) and its clock continues from the stored finding, unless its task or pull request has
+left the stage or reason it was reported with, which resolves it.
+
+What to do, by stage or step in the finding:
+
+- `awaiting-grant`: set `harness:ready` (marked "waiting for a person").
+- `awaiting-approval`, `awaiting-subscription-approval`: approve or cancel the run in the SF Manager or SF Monitor.
+- Pull request step `approval-required` or `handover` (`sf:needs-human`): approve with `/harness approve` on the pull request, or review and merge it.
+- `awaiting-pr`, `failed`, `blocked`: review and merge the pull request, revise the task text, or clear the block.
+- `refused`, `retry`, `queued`, `running`, pull request steps `checks`, `checks-failed`, `conflict`: nothing a person must do by rule; look at the reason code, the queue entry and the broker log. A refusal with a waiting period ends by itself, red checks need a fix or a re-run.
+
+A contradiction is reported at once, without waiting (reason `RETRY_NOT_SCHEDULED` in the queue): stage `retry` (the
+status comment says the Factory retries or reworks on its own) although no run is active, none was started in the last
+reconciliation and the Manager proposes no further attempt (retry or rework), for example a failed latest attempt while
+the task's own pull request is open. A retry the Manager proposes but cannot start yet (no free slot, a hold) is not a
+contradiction; it is reported after `noProgressMinutes` like anything else. Nothing acts on it automatically: close or revise the pull request, or
+revise the task text, so that the Factory can start the next attempt.
+
 ## Practical limits
 
 - Install one canonical wrapper. It serializes manager/bootstrap runs. Local

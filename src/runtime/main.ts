@@ -56,7 +56,7 @@ import { SlackSink } from '../notifications/slack.js';
 import { GitHubMergePort } from '../merge/github.js';
 import { MergeManager } from '../merge/manager.js';
 import { CheckApprovals, GitHubCheckRuns } from '../merge/check-run.js';
-import type { MergeObserver } from './merge.js';
+import type { CheckStatesObserver, MergeObserver } from './merge.js';
 import { BrokerLife, WorkerWatch } from './broker-health.js';
 import { assertCanaryConfig, bindCanaryRepository, canaryLabel, canaryRepository, runCanary } from './canary.js';
 import { ClaudeMergeReviewer, FallbackMergeReviewer, OpenAIMergeReviewer } from '../merge/reviewer.js';
@@ -307,11 +307,11 @@ export async function main(args = process.argv.slice(2)) {
       const workflowsApi = item.githubInstallationId ? scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
         privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '', installationId: item.githubInstallationId, repositoryId: item.repositoryId,
         permissions: { contents: 'write', workflows: 'write' } }) : undefined;
-      const mergeManager = (config: Config, observe?: MergeObserver) => new MergeManager(
+      const mergeManager = (config: Config, observe?: MergeObserver, observeChecks?: CheckStatesObserver) => new MergeManager(
         new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi),
         config, reviewer(config), `temporal-merge:${item.repositoryId}`, github,
-        { ownedOnly: !!item.issueNumbers, assessor: assessor(config), ...(observe ? { observe } : {}), ...(checkRuns ? { checkRuns, approvals } : {}) });
-      const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe) => mergeManager(config, observe).run(snapshot));
+        { ownedOnly: !!item.issueNumbers, assessor: assessor(config), ...(observe ? { observe } : {}), ...(observeChecks ? { observeChecks } : {}), ...(checkRuns ? { checkRuns, approvals } : {}) });
+      const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe, observeChecks) => mergeManager(config, observe, observeChecks).run(snapshot));
       if (checkRuns) merge.checkApproval = (config, click) => mergeManager(config).checkApproval(click);
       return { repository, controller, planner: config => config.llm.provider === 'static' ? deterministic : config.llm.provider === 'jev' ? jev : planner, merge,
         outcomes: new GitHubOutcomeReader(api, owner, repo) };

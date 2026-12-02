@@ -34,6 +34,18 @@ describe('queue view', () => {
     expect(repository(board, w).entries.map(e => [e.issueNumber, e.stage])).toEqual([[1, 'running'], [2, 'awaiting-grant']]);
   });
 
+  it('marks entries with an open no_progress finding with stalledSince and the reason, and leaves the others unmarked', async () => {
+    const w = new World({ readyLabel: true }), board = new QueueBoard(() => w.now);
+    w.open(1); w.grant(1); w.open(2);
+    const manager = new Manager(w.github, w.cfg, new StaticPlanner(), { correlationId: 'temporal:42', now: () => w.now, workerRuntime: w.controller });
+    const report = await manager.run();
+    const stalled = { tasks: new Map([[1, { since: '2026-11-06T08:00:00.000Z', reason: 'RUNNING' }]]), pullRequests: new Map() };
+    board.observed(w.repo, w.cfg, manager.settledSnapshot, report, manager.lastRejections, undefined, undefined, stalled);
+    const [one, two] = repository(board, w).entries.sort((a, b) => a.issueNumber - b.issueNumber);
+    expect(one).toMatchObject({ stalledSince: '2026-11-06T08:00:00.000Z', stalledReason: 'RUNNING' });
+    expect(two).not.toHaveProperty('stalledSince');
+  });
+
   it('never lets a failing interim view abort the reconciliation', async () => {
     const w = new World({ readyLabel: true }), board = new QueueBoard(() => w.now);
     w.open(1); w.grant(1);

@@ -102,9 +102,11 @@ export async function reconcileBinding(binding: RuntimeBinding, options: Pick<Se
   const executed = report.decisions.filter(d => d.executed).map(d => `${d.action.kind}#${d.action.issueNumber}${d.action.status ? `:${d.action.status}` : ''}`);
   if (executed.length || report.errors.length || report.blockers.length) console.log(JSON.stringify({ event: 'factory-reconcile',
     repositoryId: binding.repository.repositoryId, outcome: report.outcome, executed, errors: report.errors, blockers: report.blockers }));
-  await options.monitor?.observed(binding.repository, config, manager.lastSnapshot, report);
+  await options.monitor?.observed(binding.repository, config, manager.lastSnapshot, report,
+    { rejections: manager.lastRejections, holds: manager.lastHolds, merges: binding.merge?.progress(), checks: binding.merge?.checkStates() });
   await options.events?.observed(binding.repository, config, manager.lastSnapshot, manager.lastPreflightRefusals, manager.lastHolds);
-  options.queue?.observed(binding.repository, config, manager.settledSnapshot, report, manager.lastRejections, binding.merge?.progress(), manager.lastHolds);
+  options.queue?.observed(binding.repository, config, manager.settledSnapshot, report, manager.lastRejections, binding.merge?.progress(), manager.lastHolds,
+    options.monitor?.stalled(binding.repository.repositoryId));
   await options.analytics?.observed(binding.repository.repository, manager.settledSnapshot, binding.merge?.progress(), binding.outcomes);
   return report;
 }

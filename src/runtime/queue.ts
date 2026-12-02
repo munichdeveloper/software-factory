@@ -8,6 +8,7 @@ import type { Snapshot, Status } from '../types.js';
 import type { Execution } from '../state/reconstruct.js';
 import { reworkOf, retryOf } from './coding-context.js';
 import type { MergeProgress } from './merge.js';
+import type { StalledView } from './sanity.js';
 
 /**
  * The Factory's job queue as the broker last saw it: every open managed task of every bound repository, with where it
@@ -42,6 +43,8 @@ export interface QueueEntry {
   runs: QueueRun[];
   /** Where the broker's merge pass last left the task's pull request; null without a pull request or merge pass. */
   merge: MergeProgress | null;
+  /** Only while a no_progress finding is open (sanity check): the time of the last progress and the Factory's own reason. */
+  stalledSince?: string; stalledReason?: string;
   /** When the task's pull request was merged, from the reconciliation's own pull request list. */
   mergedAt: string | null;
   /**
@@ -92,6 +95,8 @@ export interface QueuePullRequest {
   title: string | null;
   state: 'open' | 'closed' | null; mergedAt: string | null;
   merge: MergeProgress;
+  /** Only while a no_progress finding is open for the pull request. */
+  stalledSince?: string; stalledReason?: string;
 }
 /**
  * When the schedule reconciles next (software-factory#197). A pass reconciles the repositories one after another and the
@@ -207,14 +212,16 @@ export class QueueBoard {
   }
   /** After a reconciliation that completed. Never throws: the queue view must not fail a reconciliation. */
   observed(target: Target, config: Config, snapshot: Snapshot | undefined, report: RunReport, rejections?: ReadonlyMap<number, string>,
-    merges?: ReadonlyMap<number, MergeProgress>, holds?: ReadonlyMap<number, string>) {
+    merges?: ReadonlyMap<number, MergeProgress>, holds?: ReadonlyMap<number, string>, stalled?: StalledView) {
     try {
       const now = this.now();
-      const entries = snapshot ? queueEntries(snapshot, config, report, target.repository, rejections, now, merges, holds) : [];
+      const mark = (s?: { since: string; reason: string }) => s ? { stalledSince: s.since, stalledReason: s.reason } : {};
+      const entries = (snapshot ? queueEntries(snapshot, config, report, target.repository, rejections, now, merges, holds) : [])
+        .map(e => ({ ...e, ...mark(stalled?.tasks.get(e.issueNumber)) }));
       const active = snapshot ? reconstruct(snapshot, config, now).reduce((n, t) => n + t.executions.filter(e => e.active).length, 0) : 0;
       this.repositories.set(target.repositoryId, { repositoryId: target.repositoryId, repository: target.repository, observedAt: now.toISOString(),
         outcome: report.outcome, failure: null, reconcilingSince: null, slots: snapshot ? { active, max: config.execution.maxParallelWorkers } : null, entries,
-        pullRequests: snapshot ? otherPullRequests(entries, snapshot, target.repository, merges) : [] });
+        pullRequests: snapshot ? otherPullRequests(entries, snapshot, target.repository, merges).map(p => ({ ...p, ...mark(stalled?.pullRequests.get(p.number)) })) : [] });
     } catch { this.failed(target, 'QUEUE_VIEW_FAILED'); }
   }
   /** A reconciliation of the repository starts. */

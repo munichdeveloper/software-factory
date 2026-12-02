@@ -12,6 +12,8 @@ export const mergeSteps = ['checks', 'checks-failed', 'conflict', 'branch-update
 export type MergeStep = typeof mergeSteps[number];
 export interface MergeProgress { pullRequest: number; step: MergeStep; detail: string | null; risk: string | null; at: string }
 export type MergeObserver = (pullRequest: number, step: MergeStep, detail?: string | null, risk?: string | null) => void;
+/** Told the check states (`name:state`, sorted, joined) of each pull request the merge pass read; for the sanity check only. */
+export type CheckStatesObserver = (pullRequest: number, states: string) => void;
 /** Progress older than this is dropped: the pull request left the merge pass (merged long ago, closed or no longer a candidate). */
 const progressTtlMs = 48 * 3600000;
 
@@ -28,7 +30,9 @@ export class RuntimeMerge {
   /** Applies a click on the approval button of the check run (issue #246); set where the broker has check runs. */
   checkApproval?: (config: Config, click: { pullRequest: number; head: string; identifier: string; login: string; deliveryId: string }) => Promise<{ applied: boolean }>;
   private progressByPr = new Map<number, MergeProgress>();
-  constructor(private repositoryId: number, private pass: (config: Config, snapshot: Snapshot, observe: MergeObserver) => Promise<MergePassReport>,
+  private checksByPr = new Map<number, string>();
+  constructor(private repositoryId: number,
+    private pass: (config: Config, snapshot: Snapshot, observe: MergeObserver, observeChecks: CheckStatesObserver) => Promise<MergePassReport>,
     private intervalMs = 180000, private now: () => number = Date.now) {}
   /** Starts a pass unless merging is off, one is running or the last started recently. Never rejects. */
   start(config: Config, snapshot: Snapshot): Promise<void> | null {
@@ -38,7 +42,7 @@ export class RuntimeMerge {
       const previous = this.progressByPr.get(pullRequest);
       this.progressByPr.set(pullRequest, { pullRequest, step, detail: detail ? detail.slice(0, 400) : null,
         risk: risk ?? previous?.risk ?? null, at: new Date(this.now()).toISOString() });
-    }).then(report => {
+    }, (pullRequest, states) => { this.checksByPr.set(pullRequest, states); }).then(report => {
       this.errors = report.errors.map(e => `Merge: ${e}`);
       // Errors carry pull request numbers and HTTP status codes only.
       if (report.reviewed || report.updated || report.merged || report.errors.length) console.log(JSON.stringify({ event: 'factory-merge',
@@ -56,5 +60,11 @@ export class RuntimeMerge {
     const cutoff = this.now() - progressTtlMs;
     for (const [n, p] of this.progressByPr) if (Date.parse(p.at) < cutoff) this.progressByPr.delete(n);
     return this.progressByPr;
+  }
+  /** The check states the merge pass last read per pull request it still shows progress for (sanity check: a change is progress). */
+  checkStates(): ReadonlyMap<number, string> {
+    const progress = this.progress();
+    for (const n of this.checksByPr.keys()) if (!progress.has(n)) this.checksByPr.delete(n);
+    return this.checksByPr;
   }
 }

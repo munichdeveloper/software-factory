@@ -454,18 +454,20 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore {
     return rows.map(r => ({ key: r.key, kind: r.kind, issueNumber: r.issue_number, detail: r.detail, firstSeen: r.first_seen.toISOString(),
       lastSeen: r.last_seen.toISOString(), resolvedAt: r.resolved_at?.toISOString() ?? null }));
   }
-  async syncFindings(repositoryId: number, findings: Finding[], kinds: readonly FindingKind[], now: Date) {
-    const { rows } = await this.pool.query<{ key: string; kind: FindingKind; issue_number: number | null; detail: string }>(
-      'SELECT key, kind, issue_number, detail FROM factory_runtime_findings WHERE repository_id=$1 AND resolved_at IS NULL AND kind = ANY($2)', [repositoryId, [...kinds]]);
+  async syncFindings(repositoryId: number, findings: Finding[], kinds: readonly FindingKind[], now: Date, keep?: (f: Finding) => boolean) {
+    const { rows } = await this.pool.query<{ key: string; kind: FindingKind; issue_number: number | null; detail: string; last_seen: Date }>(
+      'SELECT key, kind, issue_number, detail, last_seen FROM factory_runtime_findings WHERE repository_id=$1 AND resolved_at IS NULL AND kind = ANY($2)', [repositoryId, [...kinds]]);
     const open = new Map(rows.map(r => [r.key, { key: r.key, kind: r.kind, issueNumber: r.issue_number, detail: r.detail }]));
-    const current = new Set(findings.map(f => f.key));
-    const opened = findings.filter(f => !open.has(f.key)), resolved = [...open.values()].filter(f => !current.has(f.key));
+    const seen = new Map(rows.map(r => [r.key, new Date(r.last_seen).toISOString()]));
+    const current = new Set(findings.map(f => f.key)), gone = [...open.values()].filter(f => !current.has(f.key));
+    const opened = findings.filter(f => !open.has(f.key)), resolved = gone.filter(f => !keep?.(f));
+    const kept = gone.filter(f => keep?.(f)).map(f => ({ ...f, lastSeen: seen.get(f.key)! }));
     for (const f of findings) await this.pool.query(`INSERT INTO factory_runtime_findings(repository_id,key,kind,issue_number,detail,first_seen,last_seen)
       VALUES($1,$2,$3,$4,$5,$6,$6) ON CONFLICT(repository_id,key) DO UPDATE SET detail=excluded.detail, last_seen=excluded.last_seen,
       first_seen=CASE WHEN factory_runtime_findings.resolved_at IS NULL THEN factory_runtime_findings.first_seen ELSE excluded.first_seen END, resolved_at=NULL`,
     [repositoryId, f.key, f.kind, f.issueNumber, f.detail, now]);
     if (resolved.length) await this.pool.query('UPDATE factory_runtime_findings SET resolved_at=$3 WHERE repository_id=$1 AND key = ANY($2) AND resolved_at IS NULL',
       [repositoryId, resolved.map(f => f.key), now]);
-    return { opened, resolved };
+    return { opened, resolved, kept };
   }
 }

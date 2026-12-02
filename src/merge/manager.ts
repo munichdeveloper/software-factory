@@ -13,7 +13,7 @@ import { routeNoteDe, routeOutcome } from '../llm/router.js';
 import { combineReviews, contextLimitError, defaultMaxParts, partsLimitError, reviewParts } from './parts.js';
 import { recordLlmVerdict, setLlmSubject, withLlmContext } from '../llm/analytics.js';
 import { reconstruct } from '../state/reconstruct.js';
-import type { MergeObserver } from '../runtime/merge.js';
+import type { CheckStatesObserver, MergeObserver } from '../runtime/merge.js';
 import { dependencies } from '../state/lifecycle.js';
 import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
 import { isGitHubFolderPath } from '../workers/coding.js';
@@ -83,6 +83,8 @@ export interface MergeOptions {
   assessor?: RiskAssessor;
   /** Told where each pull request stands after this pass looked at it (the queue view's merge step); display only. */
   observe?: MergeObserver;
+  /** Told the check states of each pull request this pass read (the sanity check counts a change as progress); display only. */
+  observeChecks?: CheckStatesObserver;
   /** Shows the same steps as a check run on the head of each pull request (issue #208); display only. */
   checkRuns?: MergeCheckRuns;
   /** The approvals the check-run buttons stand for (issue #246); without it the check run has no button. */
@@ -426,6 +428,7 @@ export class MergeManager {
     // other check passing is the Factory's own check run alone.
     if (own && f.mergeState === 'UNSTABLE' && f.checks.every(c => passingStates.has(c.state))) f.mergeState = 'CLEAN';
     this.heads.set(number, f.head);
+    try { this.options.observeChecks?.(number, f.checks.map(c => `${c.name}:${c.state}`).sort().join(',')); } catch { /* display only: never fails the pass */ }
     return f;
   }
   private owned(f: MergeFacts, snapshot: Snapshot) { return this.ownership(f, snapshot)?.task; }
