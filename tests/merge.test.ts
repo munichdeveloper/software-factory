@@ -10,6 +10,8 @@ import { OpenAIMergeReviewer } from '../src/merge/reviewer.js';
 import { deliverNotifications } from '../src/notifications/slack.js';
 import { ModelRouter, routedCall, Routing } from '../src/llm/router.js';
 
+/** A review as the model returns it under the strict output schema (deferral fields always present). */
+const modelOutput = (review: MergeReview) => ({ ...review, deferCause: null, missingContext: [] });
 function fixture(decision: MergeReview['decision'] = 'merge') {
   const cfg = config(); cfg.merge.enabled = true; cfg.autonomy.overrides.merge_pr = 'allow'; cfg.llm.provider = 'openai';
   const f: MergeFacts = { number: 52, title: 'Feature', body: '', head: 'a'.repeat(40), base: 'b'.repeat(40), headBranch: 'feature', baseBranch: 'main',
@@ -225,12 +227,12 @@ it('uses real structured Responses review with no tools, keeps untrusted code in
     const body = JSON.parse(String(init!.body)); expect(body.tools).toBeUndefined(); expect(body.store).toBe(false);
     expect(body.text.format.strict).toBe(true); expect(body.instructions).toContain('not just green CI');
     expect(JSON.parse(body.input).untrustedChanges[0].path).toBe('file.txt');
-    return new Response(JSON.stringify({ status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(x.review) }] }] }));
+    return new Response(JSON.stringify({ status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(modelOutput(x.review)) }] }] }));
   });
-  expect(await new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).toEqual(x.review);
+  expect(await new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).toEqual(modelOutput(x.review));
   x.cfg.llm.provider = 'static'; await expect(new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).rejects.toThrow('real OpenAI');
   // An explicit OpenAI reviewer with deterministic planning; still never without a key.
-  x.cfg.merge.review.provider = 'openai'; expect(await new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).toEqual(x.review);
+  x.cfg.merge.review.provider = 'openai'; expect(await new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).toEqual(modelOutput(x.review));
   await expect(new OpenAIMergeReviewer('', x.cfg, fetcher).review(input)).rejects.toThrow('real OpenAI');
   x.cfg.llm.provider = 'openai'; fetcher.mockResolvedValue(new Response(JSON.stringify({ status: 'incomplete' })));
   await expect(new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).rejects.toThrow('incomplete');
@@ -241,7 +243,7 @@ it('does not give the review the risk or hand-over labels, and tells it not to d
   let sent: { instructions: string; input: string } | undefined;
   const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
     sent = JSON.parse(String(init!.body));
-    return new Response(JSON.stringify({ status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(x.review) }] }] }));
+    return new Response(JSON.stringify({ status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(modelOutput(x.review)) }] }] }));
   });
   await new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input);
   expect(JSON.parse(sent!.input).untrustedFacts.labels).toEqual(['harness:managed']);
@@ -728,5 +730,48 @@ describe('held-back GitHub folder files (software-factory#320)', () => {
     const x = held(); x.f.comments = x.f.comments.filter(c => c.id !== 800); x.approve(); await x.run();
     expect(x.pushHeldBack).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
     expect(x.f.comments.at(-1)!.body).toContain('kein Kommentar der Factory');
+  });
+});
+
+describe('repository context for deferrals on evidence outside the diff (letterflow#100)', () => {
+  const migration = 'supabase/migrations/20261130150000_set_environment.sql';
+  function withRepository(second: MergeReview['decision'] = 'merge') {
+    const x = fixture();
+    x.api.repositoryFiles = vi.fn(async () => ({ paths: ['file.txt', migration, '.env', 'src/app.ts'], truncated: false }));
+    x.api.readFiles = vi.fn(async (_ref: string, paths: string[]) => paths.map(path => ({ path, content: 'create function acq.set_environment() ...' })));
+    x.reviewer.review.mockImplementation(async (input: ReviewInput) => input.repositoryContext
+      ? { decision: second, reason: second === 'merge' ? 'Funktion liegt auf der Basis.' : 'Weiter unklar.', findings: [], deferCause: second === 'defer' ? 'human' as const : null, missingContext: [] }
+      : { decision: 'defer', reason: 'Funktion nicht im Diff.', findings: [{ path: 'file.txt', severity: 'blocking', explanation: 'Definition fehlt.' }],
+        deferCause: 'repository' as const, missingContext: [{ path: migration, reason: 'Definition der Funktion' }, { path: 'file.txt', reason: 'schon im Diff' }] });
+    return x;
+  }
+  it('gives the review the head file list without sensitive files, loads the named files once and merges on the second verdict', async () => {
+    const x = withRepository();
+    expect((await x.run()).merged).toBe(1);
+    expect(x.reviewer.review).toHaveBeenCalledTimes(2);
+    const first = x.reviewer.review.mock.calls[0]![0];
+    expect(first.repositoryFiles).toEqual({ paths: ['file.txt', 'src/app.ts', migration], truncated: false });
+    expect(x.api.readFiles).toHaveBeenCalledTimes(1);
+    expect(x.api.readFiles).toHaveBeenCalledWith('a'.repeat(40), [migration], expect.any(Number));
+    expect(x.reviewer.review.mock.calls[1]![0].repositoryContext![0]!.path).toBe(migration);
+    const journal = x.f.comments.find(c => c.body.includes('KI-Entscheidung: merge'))!.body;
+    expect(journal).toContain(`Nachgeladen aus dem Head (außerhalb des Diffs): \`${migration}\``);
+    // The journaled review keeps its old shape: no deferral fields.
+    const event = x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).find(d => d?.type === 'merge_review');
+    expect(event?.type === 'merge_review' && Object.keys(event.review).sort()).toEqual(['decision', 'findings', 'reason']);
+  });
+  it('asks only once and shows the remaining cause of a deferral', async () => {
+    const x = withRepository('defer');
+    await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(2); expect(x.api.merge).not.toHaveBeenCalled();
+    expect(x.f.comments.find(c => c.body.includes('KI-Entscheidung: defer'))!.body).toContain('Grund der Zurückstellung: braucht Fakten oder eine Entscheidung einer Person.');
+  });
+  it('loads nothing for a deferral a person has to resolve', async () => {
+    const x = withRepository();
+    x.reviewer.review.mockImplementation(async () => ({ decision: 'defer', reason: 'Preis unklar.', findings: [], deferCause: 'human' as const, missingContext: [{ path: migration, reason: 'x' }] }));
+    await x.run(); expect(x.api.readFiles).not.toHaveBeenCalled(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+  });
+  it('reviews as before when the file list cannot be read', async () => {
+    const x = withRepository('merge'); x.api.repositoryFiles = vi.fn(async () => { throw new Error('tree unavailable'); });
+    await x.run(); expect(x.reviewer.review.mock.calls[0]![0].repositoryFiles).toBeUndefined();
   });
 });

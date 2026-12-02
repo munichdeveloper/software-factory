@@ -6,7 +6,8 @@ import { hash, taskVersion } from '../state/identity.js';
 import type { GitHubPort } from '../github/port.js';
 import { permission, policyVersion } from '../policies/engine.js';
 import { stackBranch, stackBranchOrigin, stackComplete, stackOf } from '../state/stack.js';
-import { locatedReviewSchema, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
+import { locatedReviewSchema, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput, type DeferCause } from './contract.js';
+import { deferCauseDe, lookupRequest, repositoryFileList } from './repository-context.js';
 import { pullRequestReview } from './review-comments.js';
 import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
@@ -653,7 +654,12 @@ export class MergeManager {
           if (revalidated) input.validationNote = `The Factory run that published this pull request was blocked by its independent validation at commit ${revalidated}. The pull request text still describes that commit. People with write access pushed fixes since; the current head was validated again and is judged by its current checks.`;
           return input; });
         let planned: Promise<ReviewInput[]> | undefined;
-        const plan = () => planned ??= load().then(input => reviewParts(input, maxContextBytes, maxParts));
+        // Every part also gets the head's file list, so a review can name files outside the diff it needs (letterflow#100).
+        // Without the list (an older port or a failed read) the review runs as before.
+        const plan = () => planned ??= load().then(async input => {
+          const parts = reviewParts(input, maxContextBytes, maxParts);
+          const files = this.api.repositoryFiles ? await this.api.repositoryFiles(current.head).then(l => repositoryFileList(l.paths, l.truncated), () => undefined) : undefined;
+          return files ? parts.map(p => ({ ...p, repositoryFiles: files })) : parts; });
         // Which model did the work, when the model router was asked (router.review, router.risk); shown, never journaled.
         let reviewNote = '', riskNote = '';
         const configuredAssessor = this.options.assessor;
@@ -662,6 +668,8 @@ export class MergeManager {
         // Review and risk assessment are independent and run in parallel; the assessment never rejects (failures are critical).
         // The fresh review with the locations of its findings (only for the GitHub review's inline comments).
         let located: LocatedReview | undefined;
+        // Display only (never journaled): why the review deferred, and which files outside the diff it was given.
+        let deferCause: DeferCause | undefined; const lookups: string[] = [];
         const reviewing: Promise<MergeReview> = cached?.data.type === 'merge_review' ? Promise.resolve(cached.data.review) : (async () => {
           report.reviewed++;
           phase = 'Vollständigen Änderungskontext laden';
@@ -670,9 +678,25 @@ export class MergeManager {
           this.note(number, 'review', parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
           const reviews: LocatedReview[] = [];
           for (const part of parts) {
-            const reviewed = await this.reviewer.review(part);
+            let reviewed = await this.reviewer.review(part);
             reviewNote = routeNoteDe(routeOutcome(reviewed));
-            const parsed = locatedReviewSchema.parse(reviewed); reviews.push(parsed);
+            let parsed = locatedReviewSchema.parse(reviewed);
+            // A deferral for evidence in files outside the diff: those files once from the head, then the same part again.
+            const wanted = this.api.readFiles ? lookupRequest(parsed, part) : [];
+            const room = maxContextBytes - Buffer.byteLength(JSON.stringify(part));
+            if (wanted.length && room > 0) {
+              phase = 'Repository-Kontext nachladen';
+              const repositoryContext = await this.api.readFiles!(current.head, wanted, room);
+              lookups.push(...repositoryContext.filter(c => c.content !== null).map(c => c.path));
+              if (repositoryContext.some(c => c.content !== null)) {
+                phase = 'KI-Review mit Repository-Kontext';
+                reviewed = await this.reviewer.review({ ...part, repositoryContext });
+                reviewNote = routeNoteDe(routeOutcome(reviewed));
+                parsed = locatedReviewSchema.parse(reviewed);
+              }
+            }
+            if (parsed.decision === 'defer' && parsed.deferCause && !deferCause) deferCause = parsed.deferCause;
+            reviews.push(parsed);
             // A part that does not approve decides for the whole pull request; the remaining parts are not reviewed.
             if (rejects(parsed)) break;
           }
@@ -693,7 +717,7 @@ export class MergeManager {
         const writtenByFactory = !!held || (/^sf\/stack-\d+$/.test(f.headBranch) && (await load().then(i => i.changes, () => [])).some(c => isGitHubFolderPath(c.path)));
         const riskRecord: RiskRecord | null = assessed && writtenByFactory && assessed.class !== 'critical' ? { ...assessed, class: 'critical' } : assessed;
         await this.event(f, `merge-review:${reviewKey}`, { type: 'merge_review', head: f.head, base: f.base, reviewKey, review, verdictKey },
-          `**KI-Entscheidung: ${review.decision}**\n\n${review.reason}\n\n${review.findings.map(x => `- ${x.severity}: ${x.path} – ${x.explanation}`).join('\n')}\n\n${reviewNote ? `${reviewNote}\n\n` : ''}Head: \`${f.head}\`; Basis: \`${f.base}\`.`);
+          `**KI-Entscheidung: ${review.decision}**\n\n${review.reason}\n\n${review.findings.map(x => `- ${x.severity}: ${x.path} – ${x.explanation}`).join('\n')}\n\n${review.decision === 'defer' && deferCause ? `Grund der Zurückstellung: ${deferCauseDe[deferCause]}.\n\n` : ''}${lookups.length ? `Nachgeladen aus dem Head (außerhalb des Diffs): ${lookups.map(p => `\`${p}\``).join(', ')}.\n\n` : ''}${reviewNote ? `${reviewNote}\n\n` : ''}Head: \`${f.head}\`; Basis: \`${f.base}\`.`);
         if (located && this.api.review) {
           phase = 'GitHub-Review veröffentlichen';
           // Display only, once per fresh review: a refused or failed review never holds the merge decision back.
@@ -753,7 +777,7 @@ export class MergeManager {
         // the approval and merge path decides it for a review that lets the change through.
         if (handOver || (rejects(review) && !overruledBy)) { phase = 'Übergabe-Label setzen'; await this.needsHuman(f, handOver); }
         if (rejects(review) && !overruledBy) {
-          let detail = `KI-Entscheidung: ${review.decision}.`;
+          let detail = `KI-Entscheidung: ${review.decision}.${review.decision === 'defer' && deferCause ? ` Grund: ${deferCauseDe[deferCause]}.` : ''}`;
           if (overridable) {
             detail += ` Eine Person mit Freigaberecht kann die Zurückstellung überstimmen mit diesem Kommentar am PR: ${approvalLine}`;
             await this.explain(f, `Das KI-Review hat die Entscheidung zurückgestellt (defer), ohne blockierenden Befund. Der Kommentar \`${approvalLine}\` überstimmt die Zurückstellung (nur für diesen Head, diese Basis und dieses Review)${riskGate ? `; er deckt auch die Freigabe für Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo} ab` : ''}.`);

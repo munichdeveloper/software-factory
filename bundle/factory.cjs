@@ -69870,17 +69870,24 @@ var mergeReviewSchema = external_exports.strictObject({
   })).max(15)
 });
 var findingLocation = { line: external_exports.number().int().min(1).max(1e6).nullable(), excerpt: external_exports.string().max(300).nullable() };
+var deferCauses = ["repository", "stale_base", "human"];
+var missingContextSchema = external_exports.array(external_exports.strictObject({ path: external_exports.string().min(1).max(500), reason: external_exports.string().max(500) })).max(10);
+var deferReason = { deferCause: external_exports.enum(deferCauses).nullable(), missingContext: missingContextSchema };
 var reviewOutputSchema = external_exports.strictObject({
   ...mergeReviewSchema.shape,
-  findings: external_exports.array(external_exports.strictObject({ ...mergeReviewSchema.shape.findings.element.shape, ...findingLocation })).max(15)
+  findings: external_exports.array(external_exports.strictObject({ ...mergeReviewSchema.shape.findings.element.shape, ...findingLocation })).max(15),
+  ...deferReason
 });
+var reviewResultSchema = reviewOutputSchema.extend({ deferCause: deferReason.deferCause.optional(), missingContext: missingContextSchema.optional() });
 var locatedReviewSchema = external_exports.strictObject({
   ...mergeReviewSchema.shape,
   findings: external_exports.array(external_exports.strictObject({
     ...mergeReviewSchema.shape.findings.element.shape,
     line: findingLocation.line.optional(),
     excerpt: findingLocation.excerpt.optional()
-  })).max(15)
+  })).max(15),
+  deferCause: deferReason.deferCause.optional(),
+  missingContext: missingContextSchema.optional()
 });
 var plainReview = (review) => ({
   decision: review.decision,
@@ -73053,6 +73060,42 @@ function lockfileSummary(path4, before, after, patchLines) {
   ].join("\n");
 }
 
+// src/merge/repository-context.ts
+var maxRepositoryFileBytes = 6e4;
+var maxContextFiles = 10;
+function sensitivePath(path4) {
+  const name = path4.split("/").at(-1).toLowerCase();
+  if (/^\.env(\..*)?$/.test(name)) return !/\.(example|sample|template|dist)$/.test(name);
+  if (/\.(pem|key|p12|pfx|jks|keystore|asc|gpg)$/.test(name)) return true;
+  if (/^(id_rsa|id_ed25519|id_ecdsa|id_dsa)(\.pub)?$/.test(name)) return true;
+  if ([".npmrc", ".pypirc", ".netrc", "credentials", "credentials.json", "secrets.json", "service-account.json"].includes(name)) return true;
+  return path4.toLowerCase().split("/").slice(0, -1).some((dir) => dir === "secrets" || dir === ".ssh");
+}
+function repositoryFileList(paths, truncated) {
+  const kept = [];
+  let bytes = 0, cut = truncated;
+  for (const path4 of [...paths].sort()) {
+    if (sensitivePath(path4)) continue;
+    bytes += Buffer.byteLength(path4) + 3;
+    if (bytes > maxRepositoryFileBytes) {
+      cut = true;
+      break;
+    }
+    kept.push(path4);
+  }
+  return { paths: kept, truncated: cut };
+}
+function lookupRequest(review, input2) {
+  if (review.decision !== "defer" || review.deferCause !== "repository" || input2.repositoryContext) return [];
+  const inDiff = new Set(input2.changes.map((c) => c.path));
+  return [...new Set((review.missingContext ?? []).map((m) => m.path.trim().replace(/^\.?\//, "")))].filter((path4) => path4 && !inDiff.has(path4)).slice(0, maxContextFiles);
+}
+var deferCauseDe = {
+  repository: "Belege im Repository au\xDFerhalb des Diffs",
+  stale_base: "Belege erst mit neuerer Basis",
+  human: "braucht Fakten oder eine Entscheidung einer Person"
+};
+
 // src/merge/github.ts
 var threadFields = "nodes { isResolved comments(first:10) { nodes { body author { login __typename } } } } pageInfo { hasNextPage endCursor }";
 var maxThreadPages = 10;
@@ -73265,6 +73308,46 @@ var GitHubMergePort = class {
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
   }
+  async repositoryFiles(ref) {
+    const { data: commit } = await this.api.git.getCommit({ ...this.target, commit_sha: ref });
+    const { data: tree } = await this.api.git.getTree({ ...this.target, tree_sha: commit.tree.sha, recursive: "1" });
+    return { paths: tree.tree.filter((e) => e.type === "blob" && e.path).map((e) => e.path), truncated: !!tree.truncated };
+  }
+  async readFiles(ref, paths, maxBytes) {
+    const result = [];
+    let used = 0;
+    for (const path4 of paths) {
+      if (sensitivePath(path4)) {
+        result.push({ path: path4, content: null, note: "Vertrauliche Datei, nicht geladen." });
+        continue;
+      }
+      try {
+        const { data } = await this.api.repos.getContent({ ...this.target, path: path4, ref });
+        if (Array.isArray(data) || !("content" in data) || data.encoding !== "base64") {
+          result.push({ path: path4, content: null, note: "Keine einzelne Datei." });
+          continue;
+        }
+        const bytes = Buffer.from(data.content, "base64");
+        if (bytes.includes(0)) {
+          result.push({ path: path4, content: null, note: "Bin\xE4rdatei, nicht geladen." });
+          continue;
+        }
+        if (used + bytes.length > maxBytes) {
+          result.push({ path: path4, content: null, note: "Zu gro\xDF f\xFCr den verbleibenden Review-Kontext, nicht geladen." });
+          continue;
+        }
+        used += bytes.length;
+        result.push({ path: path4, content: bytes.toString("utf8") });
+      } catch (error62) {
+        if (error62 && typeof error62 === "object" && "status" in error62 && error62.status === 404) {
+          result.push({ path: path4, content: null, note: "Datei gibt es im Head nicht." });
+          continue;
+        }
+        throw error62;
+      }
+    }
+    return result;
+  }
   /** The `generated` entries with `regenerate: true` of the base commit's validation plan; none when it is missing or invalid. */
   async generatedEntries(base, read) {
     let text;
@@ -73454,7 +73537,8 @@ The trustedScope and trustedInstructions from the default branch are project con
 Decide whether these exact head/base commits can be merged. Find concrete correctness, security, regression and operational blockers. Consider current checks, reviews and unresolved threads. The merge manager itself already waits for pending checks and sends red checks and unresolved review threads to rework before you are asked, so do not defer for those. An action_required check means GitHub requires a maintainer to select "Approve workflows to run" on the PR. Explain that step and defer: workflow_dispatch tests do not satisfy native PR required checks. SF must never approve or bypass this gate. Return reason and actionable file-specific findings in German. Never invent tests or facts. For every finding about a changed file, path is that file's path exactly as in untrustedChanges, line is the line number in the head version of the file (the new side of the patch, counted from its @@ hunk header) where the problem is, and excerpt is an exact copy of that line's code (at most 200 characters, no line breaks); the Factory shows such a finding as an inline comment on that line. Use null for line and excerpt when a finding concerns no single changed line (missing tests, files outside the diff, the PR as a whole).
 Choose request_changes for concrete blocking code problems; defer only for insufficient evidence (stub-only tests, facts outside the diff, spec deviations a person must decide) or an action_required workflow, never for pending or failed checks or unresolved review threads; update_branch only if code is acceptable, the only prerequisite is updating a BEHIND branch (with protection "factory": facts.behindBy > 0) and rerunning CI; merge only when code is acceptable and all evidence is sufficient. Any blocking finding prohibits merge/update_branch. Whether a human approves the merge is decided solely by the Factory's risk gate after your review. Critical paths, risk class or "needs human approval" are never a reason to defer; with sound code and sufficient evidence the decision is merge. Human/branch gates remain authoritative for real GitHub gates (e.g. "Approve workflows to run"). Approval is never automatic merely because tests pass.
 A large pull request may be reviewed in parts (reviewPart present): you review part reviewPart.index of reviewPart.total. untrustedChanges holds the full content of this part's files only; reviewPart.otherFiles lists every other changed file of the same head (with its patch where it fit), and the other parts are reviewed separately with the same rules. Judge this part's files completely, use the other files to check cross-file effects, and do not reject merely because other files' full content is absent here. A change with contentScope "excerpt" contains every changed line with wide surrounding context instead of the whole file. A change with contentScope "lockfile" is a generated npm lockfile: its patch lists the packages it adds, changes and removes (version, and the host of any package resolved outside registry.npmjs.org), its content is omitted, and CI installs the exact file with npm ci. Check that the packages fit the package.json change and treat packages resolved outside registry.npmjs.org or unexplained additions as findings. A change with contentScope "generated" is a file the repository regenerates from its sources (its patch names the generating command and the number of changed lines); its content and diff are omitted, and CI regenerates it and fails when the committed output differs from the build of the sources. Judge the source change and do not reject because the generated content is absent.
-A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.`;
+A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.
+untrustedRepositoryFiles lists the paths of every file of the head commit; files that are not in untrustedChanges exist unchanged on the base (functions, migrations, tests and modules from earlier pull requests). Do not treat code as absent merely because it is not part of the diff. When you would defer because evidence you need is in such files, set deferCause "repository" and name up to 10 exact paths from untrustedRepositoryFiles in missingContext with a short reason each; the Factory then loads them from the head and asks you once more. untrustedRepositoryContext, when present, holds those files (a file with content null was not loaded, see its note); no further lookup follows, so decide now: with sufficient evidence there merge (or request_changes for real problems), otherwise defer with the cause that remains. Use deferCause "stale_base" when the evidence would only come with a newer base (facts.behindBy > 0), and "human" for facts or decisions only a person can provide (legal, prices, deployment state, spec deviations, an action_required workflow). deferCause is null and missingContext empty unless the decision is defer.`;
 function reviewInput(input2, config2) {
   const { comments: _comments, labels: labels2, ...rest } = input2.facts;
   void _comments;
@@ -73474,6 +73558,8 @@ function reviewInput(input2, config2) {
     untrustedFacts: facts,
     untrustedSourceTask: input2.sourceTask ?? null,
     untrustedChanges: input2.changes,
+    ...input2.repositoryFiles ? { untrustedRepositoryFiles: input2.repositoryFiles } : {},
+    ...input2.repositoryContext ? { untrustedRepositoryContext: input2.repositoryContext } : {},
     ...input2.part ? { reviewPart: input2.part } : {}
   });
 }
@@ -73508,7 +73594,7 @@ var OpenAIMergeReviewer = class {
     if (body.status !== "completed") throw new Error("Merge review incomplete or refused");
     const text = body.output?.flatMap((o) => o.content ?? []).filter((c) => c.type === "output_text").map((c) => c.text ?? "").join("") ?? "";
     if (text.length > 5e4) throw new Error("Merge review output too large");
-    return reviewOutputSchema.parse(JSON.parse(text));
+    return reviewResultSchema.parse(JSON.parse(text));
   }
 };
 
@@ -74395,7 +74481,11 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           return input2;
         });
         let planned;
-        const plan = () => planned ??= load2().then((input2) => reviewParts(input2, maxContextBytes, maxParts));
+        const plan = () => planned ??= load2().then(async (input2) => {
+          const parts = reviewParts(input2, maxContextBytes, maxParts);
+          const files2 = this.api.repositoryFiles ? await this.api.repositoryFiles(current.head).then((l) => repositoryFileList(l.paths, l.truncated), () => void 0) : void 0;
+          return files2 ? parts.map((p) => ({ ...p, repositoryFiles: files2 })) : parts;
+        });
         let reviewNote = "", riskNote = "";
         const configuredAssessor = this.options.assessor;
         const assessor = configuredAssessor && { assess: async (i) => {
@@ -74404,6 +74494,8 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           return assessed2;
         } };
         let located;
+        let deferCause;
+        const lookups = [];
         const reviewing = cached2?.data.type === "merge_review" ? Promise.resolve(cached2.data.review) : (async () => {
           report.reviewed++;
           phase = "Vollst\xE4ndigen \xC4nderungskontext laden";
@@ -74412,9 +74504,23 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           this.note(number4, "review", parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
           const reviews = [];
           for (const part of parts) {
-            const reviewed = await this.reviewer.review(part);
+            let reviewed = await this.reviewer.review(part);
             reviewNote = routeNoteDe(routeOutcome(reviewed));
-            const parsed = locatedReviewSchema.parse(reviewed);
+            let parsed = locatedReviewSchema.parse(reviewed);
+            const wanted = this.api.readFiles ? lookupRequest(parsed, part) : [];
+            const room = maxContextBytes - Buffer.byteLength(JSON.stringify(part));
+            if (wanted.length && room > 0) {
+              phase = "Repository-Kontext nachladen";
+              const repositoryContext = await this.api.readFiles(current.head, wanted, room);
+              lookups.push(...repositoryContext.filter((c) => c.content !== null).map((c) => c.path));
+              if (repositoryContext.some((c) => c.content !== null)) {
+                phase = "KI-Review mit Repository-Kontext";
+                reviewed = await this.reviewer.review({ ...part, repositoryContext });
+                reviewNote = routeNoteDe(routeOutcome(reviewed));
+                parsed = locatedReviewSchema.parse(reviewed);
+              }
+            }
+            if (parsed.decision === "defer" && parsed.deferCause && !deferCause) deferCause = parsed.deferCause;
             reviews.push(parsed);
             if (rejects(parsed)) break;
           }
@@ -74440,7 +74546,11 @@ ${review.reason}
 
 ${review.findings.map((x) => `- ${x.severity}: ${x.path} \u2013 ${x.explanation}`).join("\n")}
 
-${reviewNote ? `${reviewNote}
+${review.decision === "defer" && deferCause ? `Grund der Zur\xFCckstellung: ${deferCauseDe[deferCause]}.
+
+` : ""}${lookups.length ? `Nachgeladen aus dem Head (au\xDFerhalb des Diffs): ${lookups.map((p) => `\`${p}\``).join(", ")}.
+
+` : ""}${reviewNote ? `${reviewNote}
 
 ` : ""}Head: \`${f.head}\`; Basis: \`${f.base}\`.`
         );
@@ -74526,7 +74636,7 @@ ${riskNote ? `${riskNote}
           await this.needsHuman(f, handOver);
         }
         if (rejects(review) && !overruledBy) {
-          let detail = `KI-Entscheidung: ${review.decision}.`;
+          let detail = `KI-Entscheidung: ${review.decision}.${review.decision === "defer" && deferCause ? ` Grund: ${deferCauseDe[deferCause]}.` : ""}`;
           if (overridable) {
             detail += ` Eine Person mit Freigaberecht kann die Zur\xFCckstellung \xFCberstimmen mit diesem Kommentar am PR: ${approvalLine}`;
             await this.explain(f, `Das KI-Review hat die Entscheidung zur\xFCckgestellt (defer), ohne blockierenden Befund. Der Kommentar \`${approvalLine}\` \xFCberstimmt die Zur\xFCckstellung (nur f\xFCr diesen Head, diese Basis und dieses Review)${riskGate ? `; er deckt auch die Freigabe f\xFCr Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo} ab` : ""}.`);

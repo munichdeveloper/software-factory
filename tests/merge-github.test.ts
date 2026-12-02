@@ -328,3 +328,11 @@ it.each([undefined, 'not json', '{"version":2}'])('keeps full loading without a 
   const x = fixture({ files: bundleFiles, basePlan });
   await expect(x.api.context(await x.api.facts(52), 60, 250000)).rejects.toThrow(/cannot be reviewed completely|incomplete/);
 });
+it('loads review context files from the head within the byte budget and never sensitive files', async () => {
+  const x = fixture();
+  expect(await x.api.readFiles(head, ['.env', 'a.txt', 'b.txt'], 4)).toEqual([
+    { path: '.env', content: null, note: 'Vertrauliche Datei, nicht geladen.' },
+    { path: 'a.txt', content: 'new' },
+    { path: 'b.txt', content: null, note: 'Zu groß für den verbleibenden Review-Kontext, nicht geladen.' }]);
+  expect(x.calls.filter(c => c.path.includes('/contents/')).map(c => c.path.split('/contents/')[1])).toEqual(['a.txt', 'b.txt']);
+});

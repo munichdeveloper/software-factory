@@ -36,9 +36,12 @@ it('places findings with a diff line inline and lists all others in the body, ne
   for (const text of ['Token ohne Prüfung', 'Name unklar', 'Paket unerwartet', 'Test fehlt']) expect(out.fallbackBody).toContain(text);
 });
 it('journals the review without locations, so the stored schema stays unchanged', () => {
-  const located = reviewOutputSchema.parse({ decision: 'merge', reason: 'ok', findings: [{ path: 'a', severity: 'warning', explanation: 'e', line: 1, excerpt: 'x' }] });
+  const located = reviewOutputSchema.parse({ decision: 'merge', reason: 'ok', findings: [{ path: 'a', severity: 'warning', explanation: 'e', line: 1, excerpt: 'x' }],
+    deferCause: null, missingContext: [] });
   expect(mergeReviewSchema.parse(plainReview(located))).toEqual({ decision: 'merge', reason: 'ok', findings: [{ path: 'a', severity: 'warning', explanation: 'e' }] });
   // Strict structured output: every key of a finding is required (nullable instead of optional).
   const schema = z.toJSONSchema(reviewOutputSchema) as { properties: { findings: { items: { required: string[] } } } };
   expect(schema.properties.findings.items.required.sort()).toEqual(['excerpt', 'explanation', 'line', 'path', 'severity']);
+  // The deferral fields are output only and required (nullable/empty) for strict structured output.
+  expect((z.toJSONSchema(reviewOutputSchema) as { required: string[] }).required).toEqual(expect.arrayContaining(['deferCause', 'missingContext']));
 });

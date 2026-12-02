@@ -17,7 +17,28 @@ The decision, findings, explanation, head SHA and base SHA are recorded on the P
 Decisions are reused only for the same complete input and policy. A changed head,
 base, checks, reviews or merge configuration causes a new decision. PR text and
 source are untrusted data, never authority to approve or bypass gates. The model
-has no tools or GitHub credentials. The task planner cannot execute `merge_pr`.
+has no tools or GitHub credentials; files outside the diff reach it only through the one lookup described below. The task planner cannot execute `merge_pr`.
+
+## Files outside the diff and the cause of a deferral
+
+The review used to see only the changed files. Code the diff calls but an earlier pull request added (a database
+function, a migration, a module) looked absent, and the review deferred although the evidence was on the base
+(letterflow#100). Now:
+
+- **File list of the head.** Every review (part) gets `untrustedRepositoryFiles`: the paths of all files of the head
+  commit, sorted, without sensitive files (`.env*` except `.env.example`, key and certificate files, `.npmrc`,
+  credential files, `secrets/` and `.ssh/` folders), at most about 60 KB of paths (`truncated` beyond that). If the
+  list cannot be read, the review runs as before.
+- **Cause of a deferral.** The model output carries `deferCause` (`repository`, `stale_base`, `human`, or null) and
+  `missingContext` (up to 10 exact paths from the list, each with a reason). Both are output only: the journaled
+  review keeps its shape, so older releases still read the journal, and review keys do not change.
+- **One lookup.** A `defer` with cause `repository` makes the Factory load the named files from the immutable head
+  (never sensitive files, binaries or paths of the diff; together at most what is left of
+  `merge.review.maxContextBytes` for that part) and review the same part once more with `untrustedRepositoryContext`.
+  That second verdict counts; it never triggers another lookup. The journal comment names the loaded files
+  ("Nachgeladen aus dem Head") and, for a remaining deferral, its cause ("Grund der Zurückstellung"); the monitor note
+  of a hand-over shows the cause too.
+- Loaded files are untrusted data like the diff. No new configuration key: the behaviour applies to every new review.
 
 ## The review on GitHub (pull request review with inline comments)
 

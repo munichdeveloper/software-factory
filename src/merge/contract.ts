@@ -15,13 +15,29 @@ export type MergeReview = z.infer<typeof mergeReviewSchema>;
  * in the head version of the file, `excerpt`: a short exact copy of that line; both null when the finding has no line.
  */
 const findingLocation = { line: z.number().int().min(1).max(1000000).nullable(), excerpt: z.string().max(300).nullable() };
+/**
+ * Why a review defers (output only, never journaled): 'repository' – the missing evidence is in files of this repository
+ * outside the diff (the Factory loads the files named in missingContext from the head and asks once more); 'stale_base' –
+ * the evidence would only come with a newer base; 'human' – facts a person must provide or decide. null without a deferral.
+ */
+export const deferCauses = ['repository', 'stale_base', 'human'] as const;
+export type DeferCause = typeof deferCauses[number];
+/** Files of the head commit outside the diff the review needs to judge it, exact paths from repositoryFiles. */
+const missingContextSchema = z.array(z.strictObject({ path: z.string().min(1).max(500), reason: z.string().max(500) })).max(10);
+const deferReason = { deferCause: z.enum(deferCauses).nullable(), missingContext: missingContextSchema };
 /** What the model returns: the journaled review plus the location of every finding (all keys required for strict output). */
 export const reviewOutputSchema = z.strictObject({ ...mergeReviewSchema.shape,
-  findings: z.array(z.strictObject({ ...mergeReviewSchema.shape.findings.element.shape, ...findingLocation })).max(15) });
+  findings: z.array(z.strictObject({ ...mergeReviewSchema.shape.findings.element.shape, ...findingLocation })).max(15), ...deferReason });
+/**
+ * How a reviewer reads the model's answer: the strict output, where the deferral fields may be missing (an answer in the
+ * shape before they existed is still a valid review; it just asks for no files).
+ */
+export const reviewResultSchema = reviewOutputSchema.extend({ deferCause: deferReason.deferCause.optional(), missingContext: missingContextSchema.optional() });
 /** A review with or without locations: what a reviewer may return and what the merge manager reads. */
 export const locatedReviewSchema = z.strictObject({ ...mergeReviewSchema.shape,
   findings: z.array(z.strictObject({ ...mergeReviewSchema.shape.findings.element.shape,
-    line: findingLocation.line.optional(), excerpt: findingLocation.excerpt.optional() })).max(15) });
+    line: findingLocation.line.optional(), excerpt: findingLocation.excerpt.optional() })).max(15),
+  deferCause: deferReason.deferCause.optional(), missingContext: missingContextSchema.optional() });
 export type LocatedReview = z.infer<typeof locatedReviewSchema>;
 /** The review as journaled: the locations are dropped (they only place the GitHub review's inline comments). */
 export const plainReview = (review: LocatedReview): MergeReview => ({ decision: review.decision, reason: review.reason,
@@ -52,6 +68,16 @@ export interface ReviewInput { facts: MergeFacts; trustedScope: string; trustedI
   changes: ReviewChange[];
   /** Trusted note from the broker about the validation the PR text describes (a repaired blocked run, issue #188). */
   validationNote?: string;
+  /**
+   * Paths of all files of the head commit (the review names files it needs from here in missingContext). `truncated`: the
+   * list is incomplete (very large repositories).
+   */
+  repositoryFiles?: { paths: string[]; truncated: boolean };
+  /**
+   * Files of the head commit outside the diff that an earlier pass of the same review asked for (missingContext), loaded
+   * once by the Factory. `content` null with a `note` when a file was not loaded (missing, sensitive, too large, binary).
+   */
+  repositoryContext?: { path: string; content: string | null; note?: string }[];
   /** Set when a large change set is reviewed in parts: which part this is and the pull request's other changed files. */
   part?: { index: number; total: number; otherFiles: { path: string; status: string; lines: number; patch?: string }[] } }
 export interface MergeReviewer { review(input: ReviewInput): Promise<MergeReview | LocatedReview> }
@@ -64,6 +90,10 @@ export interface MergePort {
   candidates(): Promise<number[]>;
   facts(number: number): Promise<MergeFacts>;
   context(facts: MergeFacts, maxFiles: number, maxBytes: number): Promise<ReviewInput>;
+  /** Paths of every file (blob) of the commit `ref`; `truncated` when GitHub returned an incomplete tree. */
+  repositoryFiles?(ref: string): Promise<{ paths: string[]; truncated: boolean }>;
+  /** The text of `paths` at the commit `ref`, together at most `maxBytes`; a file not loaded has content null and a note. */
+  readFiles?(ref: string, paths: string[], maxBytes: number): Promise<{ path: string; content: string | null; note?: string }[]>;
   comment(number: number, body: string): Promise<void>;
   /** Merges the base into the branch while its head is `head`; throws MERGE_CONFLICT when the two conflict. */
   update(number: number, head: string): Promise<string>;

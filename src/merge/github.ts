@@ -5,6 +5,7 @@ import { needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, typ
 import { findingMarker } from './review-comments.js';
 import { isWorkflowFile } from './workflow-risk.js';
 import { isLockfile, lockfileSummary } from './lockfile.js';
+import { sensitivePath } from './repository-context.js';
 import { validationPlanSchema } from '../runtime/validation-contract.js';
 import { stackBranch, stackBranchOrigin } from '../state/stack.js';
 
@@ -183,6 +184,30 @@ export class GitHubMergePort implements MergePort {
       if (Buffer.byteLength(JSON.stringify({ facts: { ...facts, comments: [] }, instructions, changes })) > maxBytes) throw new Error('Review context exceeds limit; no truncated approval');
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
+  }
+  async repositoryFiles(ref: string) {
+    const { data: commit } = await this.api.git.getCommit({ ...this.target, commit_sha: ref });
+    const { data: tree } = await this.api.git.getTree({ ...this.target, tree_sha: commit.tree.sha, recursive: '1' });
+    return { paths: tree.tree.filter(e => e.type === 'blob' && e.path).map(e => e.path!), truncated: !!tree.truncated };
+  }
+  async readFiles(ref: string, paths: string[], maxBytes: number) {
+    const result: { path: string; content: string | null; note?: string }[] = [];
+    let used = 0;
+    for (const path of paths) {
+      if (sensitivePath(path)) { result.push({ path, content: null, note: 'Vertrauliche Datei, nicht geladen.' }); continue; }
+      try {
+        const { data } = await this.api.repos.getContent({ ...this.target, path, ref });
+        if (Array.isArray(data) || !('content' in data) || data.encoding !== 'base64') { result.push({ path, content: null, note: 'Keine einzelne Datei.' }); continue; }
+        const bytes = Buffer.from(data.content, 'base64');
+        if (bytes.includes(0)) { result.push({ path, content: null, note: 'Binärdatei, nicht geladen.' }); continue; }
+        if (used + bytes.length > maxBytes) { result.push({ path, content: null, note: 'Zu groß für den verbleibenden Review-Kontext, nicht geladen.' }); continue; }
+        used += bytes.length; result.push({ path, content: bytes.toString('utf8') });
+      } catch (error) {
+        if (error && typeof error === 'object' && 'status' in error && error.status === 404) { result.push({ path, content: null, note: 'Datei gibt es im Head nicht.' }); continue; }
+        throw error;
+      }
+    }
+    return result;
   }
   /** The `generated` entries with `regenerate: true` of the base commit's validation plan; none when it is missing or invalid. */
   private async generatedEntries(base: string, read: (path: string, ref: string, optional?: boolean) => Promise<string>) {
