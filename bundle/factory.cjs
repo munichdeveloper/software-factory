@@ -74659,7 +74659,7 @@ ${riskNote ? `${riskNote}
         phase = "Workflows nach Merge";
         await this.postMerge(live2, sha6);
       } catch (error62) {
-        const status = error62 instanceof Error && "status" in error62 ? String(error62.status) : "unavailable";
+        const status = error62 instanceof Error && "status" in error62 && error62.status !== void 0 ? String(error62.status) : error62 instanceof Error && "code" in error62 && typeof error62.code === "string" ? error62.code : "unavailable";
         report.errors.push(`PR #${number4}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
         this.note(number4, "error", `${phase} konnte nicht best\xE4tigt werden (${status}).`);
         const reasons = {
