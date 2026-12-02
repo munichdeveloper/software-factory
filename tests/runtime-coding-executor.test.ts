@@ -304,6 +304,13 @@ describe('a capped run whose list is only the API agent and the subscription', (
     expect(await f.poll()).not.toHaveProperty('subscriptionApproval');
     expect(requested).toEqual([]);
   });
+  it('sends no probe to an execution dispatched before probes existed, so its request stays the dispatched one', async () => {
+    const f = fixture(snapshot, path => path === `/git/ref/heads/sf-temporal-executor/${id}` ? { object: { sha: snapshot.baseSha } } : undefined,
+      undefined, undefined, undefined, undefined, { allowed: async () => false, usage: async () => ({ runs: 12, max: 12 }) });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
+    await f.poll(); await f.poll();
+    expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5' }); expect(f.requests[0]).not.toHaveProperty('probe');
+  });
   it('sends no probe below the cap or for an uncapped single agent', async () => {
     const below = dispatching(true); await below.poll();
     expect(below.requests[0]).not.toHaveProperty('probe'); expect(below.requests[0]).toHaveProperty('fallbacks');

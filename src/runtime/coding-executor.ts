@@ -375,6 +375,16 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
         return { usd: coding.maxCostUsd ?? defaultCodingBudgetUsd };
       } })).usd;
+    // Probe the one agent the cap left (see below), decided once and stored like the budget: an execution dispatched
+    // before probes existed keeps its request without one, so a later poll does not change the dispatched payload.
+    const probe = (await effects.perform({ key: 'coding-probe', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
+      validate: z.strictObject({ probe: z.boolean() }).parse, reconcile: async () => null,
+      apply: async () => {
+        if (others.length || !capped) return { probe: false };
+        try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { probe: false }; }
+        catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
+        return { probe: true };
+      } })).probe;
     const request = codingExecutionSchema.parse({ contractVersion: '3.0', executionId: input.executionId, worker: first!.agent,
       task: { id: `github:${snapshot.repository}#${input.issueNumber}`, version: input.taskVersion, description,
         acceptanceCriteria: input.acceptanceCriteria, contextReferences: [...input.contextReferences, ...extra.entries, ...survey.entries.slice(0, room)] }, baseSha: snapshot.baseSha,
@@ -382,7 +392,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       limits: { timeoutMinutes: input.limits.timeoutMinutes, maxFiles: 100, maxPatchBytes: 5000000, ...(budget === null ? {} : { maxCostUsd: budget }) },
       // The cap removed the subscription and nothing is left behind the first agent: still probe its credit, so an empty
       // balance holds for the subscription approval instead of failing.
-      ...(!others.length && capped ? { probe: true } : {}),
+      ...(probe ? { probe: true } : {}),
       ...(others.length ? { fallbacks: others.map(a => ({ worker: a.agent, model: a.model, effort: a.reasoningEffort, ...(a.credential ? { credential: a.credential } : {}) })) } : {}) });
     const serialized = JSON.stringify(request); if (Buffer.byteLength(serialized) > 60000) throw new Error('EXECUTOR_REQUEST_LIMIT');
     const ref = `sf-temporal-executor/${input.executionId}`, name = `SF Temporal ${input.executionId} ${binding}`;
