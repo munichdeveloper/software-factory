@@ -19,6 +19,13 @@ base, checks, reviews or merge configuration causes a new decision. PR text and
 source are untrusted data, never authority to approve or bypass gates. The model
 has no tools or GitHub credentials. The task planner cannot execute `merge_pr`.
 
+## One complete first review
+
+The first review of a pull request checks the whole diff against the task's acceptance criteria, item by item, and
+lists every blocking finding in that one review; a criterion that is not met is a finding of its own. The next review
+of a rework only checks the fixes and regressions, so findings left out of the first review would cost extra rework
+rounds.
+
 ## The review on GitHub (pull request review with inline comments)
 
 Every fresh AI review is also published as a GitHub pull request review of the reviewed head, so findings show up at
@@ -164,6 +171,14 @@ into the branch (GitHub "Update branch"), dispatches the validation workflow for
 new head and reviews only that head. A review of a stale state would only be repeated
 after the update. Each head/base pair is updated at most once.
 
+A red or pending required check does not skip this update: a branch behind its base is
+brought up to date first (note "Basis hat sich geändert; Branch wird aktualisiert und neu
+geprüft"), without a rework attempt, and only an updated head that is still red goes to the
+re-run and rework or hand-over described below. A PR handed over only because of checks is
+picked up again when its base moved. A required check that is red on the base head as well
+(same name, one cached read per base sha) is not a defect of the change: the PR waits with
+"Basis ist ebenfalls rot" until the base changes.
+
 A head the review already rejected is not updated: a newer base alone does not change a rejection. With
 `merge.refreshDeferredAfterHours: <n>` (optional, 1–720, off without it) a **deferral** is the exception: when the
 review deferred the head at least n hours ago, the base has moved on since that review, the branch is behind and the
@@ -188,6 +203,18 @@ not wait for them and does not review it:
   `sf:needs-human` hand it over to a person; with
   `notifications.slack.events.handover_required` that is announced on Slack. Commits a
   person with write access pushes to resolve it are adopted.
+
+Later commits on a Factory pull request (after the published, validated commit) are adopted
+when every commit author has write access or is in `manager.trustedActors`. Where an author
+does not qualify (a Claude session commits as `Claude <noreply@anthropic.com>`, which GitHub
+maps to the unrelated account `claude`), the **pusher** of the head decides: if that account
+has write access (or is in `manager.trustedActors`), the commits are adopted whatever the
+author identity. The pusher is read from the repository activity
+(`GET /repos/{owner}/{repo}/activity`, `ref` = the branch, `activity_type=push`, the push whose
+`after` is the head); this costs at most one extra request per adopted head and only when the
+authors alone do not qualify. If neither qualifies, the message names the pusher and the
+authors. The adopted head goes through checks, validation and review and stays in the monitor
+queue under its task.
 
 A failed update caused by a conflict no longer ends the merge pass for the other pull
 requests.

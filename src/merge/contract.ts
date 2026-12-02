@@ -89,11 +89,15 @@ export interface MergePort {
    * '' where it knows neither); null when `head` does not contain `from`.
    */
   pushedSince?(from: string, head: string): Promise<string[] | null>;
+  /** Login of the account that pushed `head` to `branch` (repository activity); null where it is not recorded. */
+  pusherOf?(branch: string, head: string): Promise<string | null>;
   /**
    * Adds (`on`) or removes the `sf:needs-human` label of a pull request or of its task (display and filter only; never
    * read as authorization).
    */
   needsHuman?(number: number, on: boolean): Promise<void>;
+  /** The checks of the base commit `base` (one extra read per base sha; the manager caches it); empty or absent when unknown. */
+  baseChecks?(base: string): Promise<{ name: string; state: string }[]>;
   /**
    * The open pull request from the stack branch of `origin` to the default branch, created (with the adopt label) where
    * the branch exists, is ahead of the default branch and has none; null when there is nothing to propose.

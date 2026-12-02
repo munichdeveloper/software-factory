@@ -230,6 +230,9 @@ it('uses real structured Responses review with no tools, keeps untrusted code in
   const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
     const body = JSON.parse(String(init!.body)); expect(body.tools).toBeUndefined(); expect(body.store).toBe(false);
     expect(body.text.format.strict).toBe(true); expect(body.instructions).toContain('not just green CI');
+    expect(body.instructions).toContain('check the WHOLE diff against the task\'s acceptance criteria');
+    expect(body.instructions).toContain('list EVERY blocking finding in this one review');
+    expect(body.instructions).toContain('item by item');
     expect(JSON.parse(body.input).untrustedChanges[0].path).toBe('file.txt');
     return new Response(JSON.stringify({ status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(x.review) }] }] }));
   });
@@ -295,6 +298,20 @@ it('validates and reviews a blocked run again once people with write access repa
   const y = temporal('blocked'); y.f.head = 'f'.repeat(40); Object.assign(y.api, { pushedSince: vi.fn(async () => ['stranger']) });
   await y.owned(); y.f.draft = false; await y.owned();
   expect(y.api.merge).not.toHaveBeenCalled(); expect(y.reviewer.review).not.toHaveBeenCalled();
+});
+it('adopts later commits by an author without write access when the pusher has write access', async () => {
+  const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
+  const pusherOf = vi.fn(async () => 'maintainer'); Object.assign(x.api, { pushedSince: vi.fn(async () => ['claude']), pusherOf });
+  expect((await x.owned()).merged).toBe(1);
+  expect(pusherOf).toHaveBeenCalledTimes(1); expect(pusherOf).toHaveBeenCalledWith(x.f.headBranch, 'f'.repeat(40));
+  expect(x.api.dispatch).toHaveBeenCalledWith('test.yml', x.f.headBranch);
+  expect(x.api.merge).toHaveBeenCalledWith(52, 'f'.repeat(40), 'squash');
+});
+it('refuses later commits when neither authors nor pusher have write access and names both', async () => {
+  const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
+  Object.assign(x.api, { pushedSince: vi.fn(async () => ['claude']), pusherOf: vi.fn(async () => 'stranger') });
+  await x.owned(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.reviewer.review).not.toHaveBeenCalled();
+  const body = x.f.comments.at(-1)!.body; expect(body).toContain('claude'); expect(body).toContain('gepusht von stranger');
 });
 it('does not merge a Factory pull request whose head was changed by someone else', async () => {
   const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
@@ -383,6 +400,64 @@ it('re-runs a failed required check once before review, and lets the failure sta
   await x.owned(); expect(x.rerunFailed).toHaveBeenCalledWith(52, 'a'.repeat(40), x.cfg.merge.requiredChecks);
   expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('einmal wiederholt');
   await x.owned(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('test-backend');
+});
+describe('a changed base is re-evaluated before a red check counts as a defect (#376)', () => {
+  const kinds = (x: { f: MergeFacts; cfg: ReturnType<typeof config> }) => x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type);
+  function red() {
+    const x = temporal(); x.f.draft = false; x.f.checks[0]!.state = 'failure'; x.f.behindBy = 2;
+    x.api.update = vi.fn(async () => { x.f.head = 'c'.repeat(40); x.f.behindBy = 0; return x.f.head; });
+    const needsHuman = vi.fn(async (n: number, on: boolean) => { if (n === 52) x.f.labels = on ? [...new Set([...x.f.labels, 'sf:needs-human'])] : x.f.labels.filter(l => l !== 'sf:needs-human'); });
+    Object.assign(x.api, { needsHuman });
+    return x;
+  }
+  it('updates a red branch behind its base first: no re-run, no rework', async () => {
+    const x = red();
+    expect((await x.owned()).updated).toBe(1);
+    expect(x.api.update).toHaveBeenCalledTimes(1); expect(x.rerunFailed).not.toHaveBeenCalled();
+    expect(kinds(x)).not.toContain('merge_changes_requested'); expect(kinds(x)).not.toContain('merge_handover');
+    expect(x.f.comments.at(-1)!.body).toContain('Basis hat sich geändert; Branch wird aktualisiert und neu geprüft');
+  });
+  it('updates a branch with a missing required check first', async () => {
+    const x = red(); x.f.checks = [];
+    expect((await x.owned()).updated).toBe(1); expect(x.api.update).toHaveBeenCalledTimes(1);
+  });
+  it('does not update while unresolved threads block it', async () => {
+    const x = red(); x.f.unresolvedThreads = ['bitte ändern'];
+    await x.owned(); expect(x.api.update).not.toHaveBeenCalled();
+  });
+  it('treats the updated head as the change\'s own defect when it is red again, and updates once per base', async () => {
+    const x = red();
+    x.api.update = vi.fn(async () => { x.f.head = 'c'.repeat(40); x.f.behindBy = 0; x.f.checks[0]!.state = 'failure'; return x.f.head; });
+    await x.owned(); expect(x.api.update).toHaveBeenCalledTimes(1);
+    x.cfg.execution.rework = false;
+    await x.owned();
+    expect(x.api.update).toHaveBeenCalledTimes(1); expect(x.rerunFailed).toHaveBeenCalled();
+    expect(kinds(x)).toContain('merge_handover');
+  });
+  it('waits without rework while the base is red in the same check, and updates once the base changed', async () => {
+    const x = red(); x.f.behindBy = 0;
+    const baseChecks = vi.fn(async () => [{ name: 'test-backend', state: 'failure' }]);
+    Object.assign(x.api, { baseChecks });
+    await x.owned(); await x.owned();
+    expect(baseChecks).toHaveBeenCalledTimes(1); expect(x.api.update).not.toHaveBeenCalled();
+    expect(kinds(x)).not.toContain('merge_changes_requested'); expect(kinds(x)).not.toContain('merge_handover'); expect(x.rerunFailed).not.toHaveBeenCalled();
+    expect(x.f.comments.at(-1)!.body).toContain('Basis ist ebenfalls rot (Prüfung test-backend); wartet auf Korrektur der Basis');
+    x.f.base = 'e'.repeat(40); x.f.behindBy = 1; baseChecks.mockResolvedValue([{ name: 'test-backend', state: 'success' }]);
+    await x.owned(); expect(x.api.update).toHaveBeenCalledTimes(1);
+  });
+  it('picks a hand-over for red checks up again when the base moved, but leaves other hand-overs alone', async () => {
+    const x = red(); x.f.behindBy = 0; x.cfg.execution.rework = false;
+    await x.owned(); expect(x.f.labels).toContain('sf:needs-human'); expect(kinds(x)).toContain('merge_handover');
+    x.f.base = 'e'.repeat(40); x.f.behindBy = 1;
+    await x.owned(); expect(x.api.update).toHaveBeenCalledTimes(1); expect(x.f.labels).not.toContain('sf:needs-human');
+    const y = red(); y.f.labels = [...y.f.labels, 'sf:needs-human'];
+    await y.owned(); expect(y.api.update).toHaveBeenCalledTimes(1); expect(y.f.labels).toContain('sf:needs-human');
+  });
+  it('hands a conflict during the update to the conflict handling', async () => {
+    const x = red(); x.cfg.execution.rework = false; x.api.update = vi.fn(async () => { throw new Error('MERGE_CONFLICT'); });
+    await x.owned(); expect(kinds(x)).toContain('merge_handover');
+    expect(x.f.comments.at(-1)!.body).toContain('Merge-Konflikte');
+  });
 });
 it('an issue-scoped broker adopts no pull request by label', async () => {
   const x = temporal(); x.snapshot.comments.set(7, []); x.f.labels = ['sf:automerge']; x.f.draft = false;

@@ -70366,6 +70366,10 @@ var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refus
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 var rescueMarker = "urn:sf-rescue";
+var maxProgressAttempts = 2;
+var blockingOf = (review) => review.findings.filter((f) => f.severity === "blocking");
+var findingKey = (f) => `${f.path}
+${f.explanation}`;
 function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
   const dayAgo = now.getTime() - 24 * 3600 * 1e3;
   const rescuesToday = [...snapshot2.comments.values()].reduce((n, comments) => n + comments.filter((c) => {
@@ -70487,7 +70491,18 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
     const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
-    const attemptLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    const baseLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    const counted = real.filter((e) => !e.infrastructure);
+    const reviews = counted.flatMap((e) => {
+      const r = events.flatMap((x) => x.data.type === "merge_changes_requested" && x.data.executionId === e.input.executionId && (x.data.cause ?? "review") === "review" ? [x.data.review] : []).at(-1);
+      return r ? [{ execution: e, blocking: blockingOf(r) }] : [];
+    });
+    const lastReview = reviews.at(-1), previousReview = reviews.at(-2);
+    const converging = !!requested && (requestedBy?.cause ?? "review") === "review" && !!lastReview && lastReview.execution === counted.at(-1) && !!previousReview && previousReview.execution === counted.at(-2) && lastReview.blocking.length < previousReview.blocking.length && !lastReview.blocking.some((f) => reviews.slice(0, -1).some((r) => r.blocking.some((g) => findingKey(g) === findingKey(f))));
+    const extraUsed = Math.min(maxProgressAttempts, Math.max(0, attemptsUsed - baseLimit));
+    const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
+    const progressExtra = extraUsed + (extraDue ? 1 : 0);
+    const attemptLimit = baseLimit + progressExtra;
     const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && attemptsUsed < attemptLimit;
     const reworkReview = reworkable && source?.result?.status === "success" ? requested : void 0;
     const reworkFrom = reworkable && !latest ? carried : void 0;
@@ -70523,6 +70538,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       nextAttempt,
       attemptLimit,
       ...rescueAvailable ? { rescueDue: true } : {},
+      ...reviews.length > 1 ? { progress: reviews.map((r) => r.blocking.length) } : {},
+      ...progressExtra ? { progressExtra } : {},
       ...refusal ? { refusal } : {},
       ...subscriptionApproval ? { subscriptionApproval } : {},
       openFollowups,
@@ -71979,8 +71996,9 @@ function statusView(task, config2, context2) {
     state = [
       conflict ? "Implemented and independently validated, but the pull request branch conflicts with the current base." : "Implemented and independently validated, but the independent merge review asked for changes.",
       "",
-      `Attempt ${task.attemptsUsed} of ${config2.execution.maxRetries + 1}. A further attempt starts on its own; it continues these changes ${conflict ? "on the current base and resolves the conflicts" : "and receives the review findings"}.`
+      `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes ${conflict ? "on the current base and resolves the conflicts" : "and receives the review findings"}.`
     ];
+    if (task.progress && task.progressExtra) state.push("", `Zus\xE4tzlicher Versuch, weil die Reviews konvergieren. Fortschritt: ${task.progress.join(" \u2192 ")} blockierende Funde.`);
     needs = conflict ? "Nothing; the Factory resolves the merge conflicts on its own." : "Nothing; the Factory reworks the review findings on its own.";
   } else if (result?.status === "success") {
     stage = "awaiting-pr";
@@ -73486,6 +73504,14 @@ var GitHubMergePort = class {
     if (!pr.draft) return;
     await this.api.graphql("mutation($id:ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { isDraft } } }", { id: pr.node_id });
   }
+  /** The checks of a base commit, read like those of a head (check runs, else the Actions jobs). */
+  async baseChecks(base) {
+    const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: "latest", per_page: 100 }).then((list2) => list2.map((c) => ({ name: c.name, state: c.status === "completed" ? c.conclusion ?? "unknown" : c.status }))).catch(async (error62) => {
+      if (!forbidden(error62)) throw error62;
+      return (await this.actionJobs(base)).map(({ name, state }) => ({ name, state }));
+    });
+    return runs;
+  }
   async rerunFailed(number5, head, checks) {
     const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, event: "pull_request", per_page: 100 });
     let count2 = 0;
@@ -73527,6 +73553,10 @@ var GitHubMergePort = class {
     }
     if (status !== "ahead") return null;
     return commits.map((c) => c.author?.login ?? c.committer?.login ?? "");
+  }
+  async pusherOf(branch, head) {
+    const { data } = await this.api.request("GET /repos/{owner}/{repo}/activity", { ...this.target, ref: `refs/heads/${branch}`, activity_type: "push", per_page: 30 });
+    return data.find((a) => a.after === head)?.actor?.login ?? null;
   }
   async pushHeldBack(facts, data, approver) {
     const api = this.workflowsApi;
@@ -73596,6 +73626,7 @@ The trustedScope and trustedInstructions from the default branch are project con
 Decide whether these exact head/base commits can be merged. Find concrete correctness, security, regression and operational blockers. Consider current checks, reviews and unresolved threads. The merge manager itself already waits for pending checks and sends red checks and unresolved review threads to rework before you are asked, so do not defer for those. An action_required check means GitHub requires a maintainer to select "Approve workflows to run" on the PR. Explain that step and defer: workflow_dispatch tests do not satisfy native PR required checks. SF must never approve or bypass this gate. Return reason and actionable file-specific findings in German. Never invent tests or facts. For every finding about a changed file, path is that file's path exactly as in untrustedChanges, line is the line number in the head version of the file (the new side of the patch, counted from its @@ hunk header) where the problem is, and excerpt is an exact copy of that line's code (at most 200 characters, no line breaks); the Factory shows such a finding as an inline comment on that line. Use null for line and excerpt when a finding concerns no single changed line (missing tests, files outside the diff, the PR as a whole).
 Choose request_changes for concrete blocking code problems; defer only for insufficient evidence (stub-only tests, facts outside the diff, spec deviations a person must decide) or an action_required workflow, never for pending or failed checks or unresolved review threads; update_branch only if code is acceptable, the only prerequisite is updating a BEHIND branch (with protection "factory": facts.behindBy > 0) and rerunning CI; merge only when code is acceptable and all evidence is sufficient. Any blocking finding prohibits merge/update_branch. Whether a human approves the merge is decided solely by the Factory's risk gate after your review. Critical paths, risk class or "needs human approval" are never a reason to defer; with sound code and sufficient evidence the decision is merge. Human/branch gates remain authoritative for real GitHub gates (e.g. "Approve workflows to run"). Approval is never automatic merely because tests pass.
 A large pull request may be reviewed in parts (reviewPart present): you review part reviewPart.index of reviewPart.total. untrustedChanges holds the full content of this part's files only; reviewPart.otherFiles lists every other changed file of the same head (with its patch where it fit), and the other parts are reviewed separately with the same rules. Judge this part's files completely, use the other files to check cross-file effects, and do not reject merely because other files' full content is absent here. A change with contentScope "excerpt" contains every changed line with wide surrounding context instead of the whole file. A change with contentScope "lockfile" is a generated npm lockfile: its patch lists the packages it adds, changes and removes (version, and the host of any package resolved outside registry.npmjs.org), its content is omitted, and CI installs the exact file with npm ci. Check that the packages fit the package.json change and treat packages resolved outside registry.npmjs.org or unexplained additions as findings. A change with contentScope "generated" is a file the repository regenerates from its sources (its patch names the generating command and the number of changed lines); its content and diff are omitted, and CI regenerates it and fails when the committed output differs from the build of the sources. Judge the source change and do not reject because the generated content is absent.
+Complete first review: check the WHOLE diff against the task's acceptance criteria (as far as the pull request text and facts state them) and list EVERY blocking finding in this one review, because the next review of a rework only checks the fixes and regressions, so a finding left out now is not found later. Check the acceptance criteria item by item; a criterion that is not met is a blocking finding that names the criterion.
 A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.`;
 function reviewInput(input2, config2) {
   const { comments: _comments, labels: labels2, ...rest } = input2.facts;
@@ -73830,6 +73861,8 @@ var threadsReview = (threads) => ({
   reason: clip3(`Es gibt ${threads.length} ungel\xF6ste Review-Diskussion(en) am PR. Arbeite jeden Kommentar im Code ein und pushe einen neuen Commit; die Factory l\xF6st Diskussionen nicht selbst auf.`, 3e3),
   findings: threads.slice(0, 15).map((t, i) => ({ path: `Review-Diskussion ${i + 1}`, severity: "blocking", explanation: clip3(t, 2e3) }))
 });
+var baseRedCache = /* @__PURE__ */ new Map();
+var baseChanged = "Basis hat sich ge\xE4ndert; Branch wird aktualisiert und neu gepr\xFCft";
 var behind = (f, config2) => config2.merge.protection === "factory" ? !!f.behindBy : f.mergeState === "BEHIND";
 var passingStates = /* @__PURE__ */ new Set(["success", "neutral", "skipped"]);
 var permanentContextErrors = /* @__PURE__ */ new Set([
@@ -73891,6 +73924,27 @@ ${safe2(text)}`) : Buffer.alloc(0);
       `**Freigegeben von @${click.login} \xFCber den GitHub-Check.** Die Freigabe gilt nur f\xFCr diesen Head, diese Basis und dieses Review.`
     );
     return { applied: true };
+  }
+  /** Names of the checks that are red (failure) on the base commit; one read per base sha. An unreadable base counts as green. */
+  baseRed(base) {
+    const id = `${this.api.repository.toLowerCase()}@${base}`;
+    let known = baseRedCache.get(id);
+    if (!known) {
+      known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then((list2) => new Set(list2.filter((c) => c.state === "failure").map((c) => c.name)), () => {
+        baseRedCache.delete(id);
+        return /* @__PURE__ */ new Set();
+      });
+      baseRedCache.set(id, known);
+      if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value);
+    }
+    return known;
+  }
+  /** Whether the Factory handed this head over because of red or pending checks (not for review, conflict or risk). */
+  handedOverForChecks(f, red) {
+    const repository = this.api.repository.toLowerCase();
+    const keys = [`merge-handover:merge-checks-wait:${hash2({ head: f.head })}`];
+    if (red.length) keys.push(`merge-handover:${hash2({ protocol: "sf-merge-checks-rework-v1", repository, head: f.head, checks: red.map((c) => `${c.name}:${c.state}`).sort() })}`);
+    return this.events(f).some((e) => keys.includes(e.key));
   }
   async explain(f, reason) {
     await this.event(
@@ -74047,9 +74101,15 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     const unique = [...new Set(authors)];
     const trusted = await Promise.all(unique.map((a) => !!a && (this.config.manager.trustedActors.includes(a) || this.api.canApprove(a))));
     const outsiders = unique.filter((_, i) => !trusted[i]).map((a) => a || "unbekannt");
-    if (outsiders.length) return `${refused} Nachtr\xE4gliche Commits ohne Schreibrecht im Repository: ${outsiders.join(", ")}.`;
+    let who = unique.join(", ");
+    if (outsiders.length) {
+      const pusher = await this.api.pusherOf?.(f.headBranch, f.head).catch(() => null) ?? null;
+      if (!pusher || !(this.config.manager.trustedActors.includes(pusher) || await this.api.canApprove(pusher)))
+        return `${refused} Nachtr\xE4gliche Commits ohne Schreibrecht im Repository: ${outsiders.join(", ")} (gepusht von ${pusher ?? "unbekannt"}).`;
+      who = `${pusher} (Autoren: ${unique.map((a) => a || "unbekannt").join(", ")})`;
+    }
     await this.dispatch(f, this.config.merge.validationWorkflow, f.headBranch, f.head);
-    await this.explain(f, `Nachtr\xE4gliche Commits von ${unique.join(", ")} (Schreibrecht im Repository) werden \xFCbernommen: der neue Head durchl\xE4uft Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
+    await this.explain(f, `Nachtr\xE4gliche Commits von ${who} (Schreibrecht im Repository) werden \xFCbernommen: der neue Head durchl\xE4uft Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
     return null;
   }
   /**
@@ -74402,6 +74462,26 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         if (f.state === "open" && !f.draft) {
           const required2 = [.../* @__PURE__ */ new Set([...this.config.merge.requiredChecks, ...f.nativeRequiredChecks])];
           const failed2 = f.checks.filter((c) => required2.includes(c.name) && failedCheck(c.state));
+          const checksOpen = failed2.length > 0 || required2.some((name) => !f.checks.some((c) => c.name === name && passingStates.has(c.state)));
+          const updateKey = `branch-update:${hash2({ head: f.head, base: f.base })}`;
+          if (checksOpen && f.sameRepository && !blockedLabel(f) && this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length && !["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(f.reviewDecision ?? "") && !this.events(f).some((e) => e.key === updateKey)) {
+            phase = "Branch-Aktualisierung bei roter Pr\xFCfung";
+            if (f.labels.includes(needsHumanLabel) && this.handedOverForChecks(f, f.checks.filter((c) => failedCheck(c.state)))) await this.needsHuman(f, false);
+            this.note(number5, "branch-update", baseChanged);
+            if (await this.updateBranch(f, snapshot2, ownership, adopted, `${baseChanged}. Pflichtpr\xFCfungen, Validierung und KI-Review folgen f\xFCr den neuen Stand.`)) report.updated++;
+            continue;
+          }
+          if (failed2.length && this.api.baseChecks) {
+            const onBase = await this.baseRed(f.base);
+            const same = failed2.filter((c) => onBase.has(c.name));
+            if (same.length === failed2.length) {
+              phase = "Basis ebenfalls rot";
+              const names = same.map((c) => c.name).join(", ");
+              this.note(number5, "checks", `Basis ist ebenfalls rot (Pr\xFCfung ${names}); wartet auf Korrektur der Basis`);
+              await this.explain(f, `Basis ist ebenfalls rot (Pr\xFCfung ${names}); wartet auf Korrektur der Basis. Kein Rework und keine \xDCbergabe, bis sich die Basis \xE4ndert.`);
+              continue;
+            }
+          }
           if (failed2.length) {
             phase = "Fehlgeschlagene Pflichtpr\xFCfung wiederholen";
             if (this.api.rerunFailed && await this.api.rerunFailed(number5, f.head, required2)) {
@@ -75430,7 +75510,9 @@ var codingExecutionSchema = external_exports.strictObject({
    * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
    * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
    */
-  fallbacks: codingFallbackSchema.array().min(1).max(2).optional()
+  fallbacks: codingFallbackSchema.array().min(1).max(2).optional(),
+  /** Broker to executor only: probe the credit of the agent although no fallback follows (the daily cap removed the subscription). Absent for executions dispatched before. */
+  probe: external_exports.literal(true).optional()
 }).refine((r) => r.worker === "claude" || r.effort !== "max", { path: ["effort"] }).refine((r) => r.worker === "claude" === /^claude-/.test(r.model), { path: ["model"] });
 
 // src/runtime/agent-selection.ts
@@ -75454,6 +75536,7 @@ var agentSelectionSchema = external_exports.strictObject({
 });
 async function selectAgent(input2, probe) {
   const { fallbacks, ...plain } = input2;
+  delete plain.probe;
   const candidates = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...fallbacks ?? []];
   const skipped = [];
   for (const candidate of candidates) {
@@ -76007,7 +76090,7 @@ async function main(args = process.argv.slice(2)) {
     let request2 = codingExecutionSchema.parse(JSON.parse(process.env.SF_CODING_REQUEST ?? ""));
     if (Buffer.byteLength(JSON.stringify(request2)) > 6e4 || !process.env.GITHUB_OUTPUT) throw new Error("Invalid coding executor request");
     let credential2 = "api-key";
-    if (request2.fallbacks) {
+    if (request2.fallbacks || request2.probe) {
       const chosen = await selectAgent(request2, providerProbe(process.env));
       await (0, import_promises6.writeFile)(values.output ?? "coding-agent.json", JSON.stringify(chosen.selection));
       const label2 = (a) => `${a.worker}${a.credential === "subscription" ? " subscription" : ""}`;
