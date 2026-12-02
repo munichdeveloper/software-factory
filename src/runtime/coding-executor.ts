@@ -195,15 +195,20 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       } catch (error) { if (!missing(error)) throw error; entries.push(unavailableEntry('branch', branch)); }
       const failed = report?.checks.filter(c => c.status === 'failed') ?? [];
       if (report && failed.length) entries.push(failedChecksEntry(report));
-      if (report && failed.length) try {
-        const logs = (await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: report.workflowRunId, per_page: 100 }))
-          .filter(a => a.name === `coding-validation-logs-${previousId}` && !a.expired && a.size_in_bytes <= 2000000);
-        if (logs.length === 1) {
-          const wanted = failed.slice(0, 3).map(c => `${c.name}.log`);
-          const files = unzipSync(await this.download(target, logs[0]!.id, 2000000, 'VALIDATION_LOG_LIMIT'), { filter: entry => wanted.includes(entry.name) && entry.originalSize <= 70000 });
-          for (const name of wanted) if (files[name]) entries.push(...outputEntries(name.slice(0, -4), new TextDecoder().decode(files[name])));
-        }
-      } catch { /* The check names above stand on their own; their output is an aid, not a precondition. */ }
+      if (report && failed.length) {
+        // The stored excerpts of the report stand in for any check whose full log cannot be read (listing or download failed, log expired).
+        const logged = new Set<string>();
+        try {
+          const logs = (await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: report.workflowRunId, per_page: 100 }))
+            .filter(a => a.name === `coding-validation-logs-${previousId}` && !a.expired && a.size_in_bytes <= 2000000);
+          if (logs.length === 1) {
+            const wanted = failed.slice(0, 3).map(c => `${c.name}.log`);
+            const files = unzipSync(await this.download(target, logs[0]!.id, 2000000, 'VALIDATION_LOG_LIMIT'), { filter: entry => wanted.includes(entry.name) && entry.originalSize <= 70000 });
+            for (const name of wanted) if (files[name]) { const found = outputEntries(name.slice(0, -4), new TextDecoder().decode(files[name])); if (found.length) { entries.push(...found); logged.add(name.slice(0, -4)); } }
+          }
+        } catch { /* The check names above stand on their own; their output is an aid, not a precondition. */ }
+        for (const check of failed.slice(0, 3)) if (!logged.has(check.name) && check.output) entries.push(...outputEntries(check.name, check.output));
+      }
     }
     const named = namedRefs([input.description, ...input.acceptanceCriteria].join('\n')), refs: string[] = [], unavailable: string[] = [];
     const add = (commit: string, kind: 'branch' | 'commit' | 'pull', name: string) => { if (!seen.has(commit) && refs.length < maxContextRefs) { seen.add(commit); refs.push(refEntry(commit, kind, name)); } };

@@ -279,7 +279,8 @@ export class RuntimeController implements WorkerRuntimePort {
       const route = await this.route(id), usage = await this.usage(id);
       result.push({ issueNumber: row.snapshot.admission.input.issueNumber, executionId: id, workflowId: row.workflowId, runId: row.runId, status, phase: state.phase, binding: row.binding, createdAt: row.createdAt, result: row.result ?? stopped,
         ...(report ? { validation: { status: report.status, reason: report.reason, runId: report.workflowRunId,
-          failed: report.checks.filter(c => c.status === 'failed').map(c => ({ name: c.name, exitCode: c.exitCode })) } } : {}),
+          failed: report.checks.filter(c => c.status === 'failed').map(c => ({ name: c.name, exitCode: c.exitCode })),
+          ...(report.checks.some(c => c.status === 'failed' && c.output) ? { outputs: report.checks.flatMap(c => c.status === 'failed' && c.output ? [{ name: c.name, output: c.output }] : []).slice(0, 10) } : {}) } } : {}),
         ...(route ? { route } : {}), ...(usage ? { usage } : {}) });
     }
     return result;
