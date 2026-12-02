@@ -96,3 +96,38 @@ it('assesses risk per part and keeps the highest class', async () => {
   const record = await classifyRisk(changes, risk, assessor, [[changes[0]!], [changes[1]!]]);
   expect(assessor.assess).toHaveBeenCalledTimes(2); expect(record.class).toBe('high'); expect(record.reason).toContain('Bewertung in 2 Teilen');
 });
+
+// Unchanged base files a review asks for (needsFiles): one extra round per head.
+function needsFixture(answers: ((part: ReviewInput) => Record<string, unknown>)[], loaded: NonNullable<ReviewInput['baseFiles']> = []) {
+  const x = managerFixture([file('src/a.ts', 1)]);
+  let call = 0;
+  x.reviewer.review.mockImplementation(async (part: ReviewInput) => ({ reason: 'Geprüft.', findings: [], ...answers[Math.min(call++, answers.length - 1)]!(part) }) as MergeReview);
+  x.api.baseFiles = vi.fn(async (_f, paths: string[]) => loaded.filter(l => paths.includes(l.path)));
+  return x;
+}
+const asks = (...needsFiles: string[]) => () => ({ decision: 'defer', needsFiles });
+it('loads a requested base file and records the second review', async () => {
+  const x = needsFixture([asks('supabase/migrations/a.sql'), part => ({ decision: part.baseFiles?.[0]?.content === 'create function' ? 'merge' : 'defer' })],
+    [{ path: 'supabase/migrations/a.sql', content: 'create function' }]);
+  expect((await x.run()).merged).toBe(1);
+  expect(x.reviewer.review).toHaveBeenCalledTimes(2);
+  expect(x.api.baseFiles).toHaveBeenCalledWith(expect.anything(), ['supabase/migrations/a.sql'], expect.any(Number));
+});
+it('refuses a requested path outside the repository but still reviews again', async () => {
+  const x = needsFixture([asks('../outside.txt', '/abs/outside.txt', '.git/HEAD'), part => ({ decision: 'merge', reason: JSON.stringify(part.baseFiles) })]);
+  await x.run();
+  expect(x.api.baseFiles).toHaveBeenCalledWith(expect.anything(), [], expect.any(Number));
+  const second = x.reviewer.review.mock.calls[1]![0];
+  expect(second.baseFiles).toHaveLength(3); expect(second.baseFiles!.every(b => b.content === null && b.refused)).toBe(true);
+});
+it('runs no third round and defers with the missing paths when the second review still asks', async () => {
+  const x = needsFixture([asks('a.sql'), asks('a.sql', 'b.sql')], [{ path: 'a.sql', content: 'x' }]);
+  await x.run();
+  expect(x.reviewer.review).toHaveBeenCalledTimes(2); expect(x.api.merge).not.toHaveBeenCalled();
+  expect(x.f.comments.some(c => c.body.includes('defer') && c.body.includes('a.sql, b.sql'))).toBe(true);
+});
+it('does not load files when the review also has a blocking finding', async () => {
+  const x = needsFixture([() => ({ decision: 'defer', needsFiles: ['a.sql'], findings: [{ path: 'src/a.ts', severity: 'blocking', explanation: 'kaputt' }] })]);
+  await x.run();
+  expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(x.api.baseFiles).not.toHaveBeenCalled();
+});
