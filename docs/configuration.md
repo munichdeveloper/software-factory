@@ -219,6 +219,15 @@ step) keeps `agents`, since a stronger model would not change that outcome. The 
 `retryAgents` is optional without a default: a configuration without it keeps its hash and every attempt uses `agents`.
 Each repository needs the secret of every agent in both lists.
 
+### Extra attempts while the reviews converge
+
+When the attempts of a task version (`execution.maxRetries + 1`) are used up and the last failure is a merge review that
+requested changes, the task gets one further rework attempt if that review has fewer blocking findings than the review of
+the attempt before it and repeats none of the earlier blocking findings (same path and explanation). At most 2 such extra
+attempts per task version; the limit is the constant `maxProgressAttempts` in `src/state/reconstruct.ts` and has no
+configuration key. A review with as many or more blocking findings gets no extra attempt. `attempts.max` of `GET /v1/queue`
+includes the extra attempts, and the status comment says why ("Fortschritt: 3 → 2 → 1 blockierende Funde").
+
 ## Model router
 
 ```yaml
