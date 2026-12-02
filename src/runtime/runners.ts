@@ -68,12 +68,14 @@ export interface RunnerFallbackOptions {
   now?: () => Date; alerts?: RunnerAlerts;
   /** How far back a pass looks for refused jobs. */
   lookbackMs?: number;
+  /** How long a repository's visibility is trusted before GitHub is asked again (default one hour). */
+  visibilityMaxAgeMs?: number;
   log?: (line: Record<string, unknown>) => void;
 }
 
 export class RunnerFallback {
   private checkedRuns = new Set<number>(); private rerun = new Set<number>();
-  private privateRepos = new Map<number, boolean>(); private lastScan = new Map<number, Date>();
+  private privateRepos = new Map<number, { private: boolean; at: number }>(); private madePublic: RunnerRepositoryPort[] = []; private lastScan = new Map<number, Date>();
   /** The switched repositories as the last pass saw them: the dispenser reads them without asking GitHub again. */
   private onPool: { at: number; repos: RunnerRepositoryPort[]; unread: RunnerRepositoryPort[] } | undefined;
   /** Per repository, the runs with pool jobs that have not ended: read every dispense pass, whatever the run list shows. */
@@ -86,15 +88,39 @@ export class RunnerFallback {
     this.log = options.log ?? (line => console.log(JSON.stringify(line)));
   }
   private async privateOnly(unread: RunnerRepositoryPort[] = []): Promise<RunnerRepositoryPort[]> {
-    const result: RunnerRepositoryPort[] = [];
+    const result: RunnerRepositoryPort[] = [], now = this.now().getTime(), maxAge = this.options.visibilityMaxAgeMs ?? 3600000;
     for (const repo of this.repositories) {
-      try {
-        // Public repositories have free standard runners and must never run their (fork) jobs on the host.
-        if (!this.privateRepos.has(repo.repositoryId)) this.privateRepos.set(repo.repositoryId, await repo.isPrivate());
-        if (this.privateRepos.get(repo.repositoryId)) result.push(repo);
-      } catch (error) { unread.push(repo); this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'visibility', reason: reason(error) }); }
+      // Public repositories have free standard runners and must never run their (fork) jobs on the pool. Visibility can
+      // change, so it is asked again after maxAge; until GitHub answers, a repository counts as public.
+      const known = this.privateRepos.get(repo.repositoryId);
+      if (!known || now - known.at > maxAge) {
+        try {
+          const isPrivate = await repo.isPrivate();
+          if (known?.private && !isPrivate) this.madePublic.push(repo);
+          this.privateRepos.set(repo.repositoryId, { private: isPrivate, at: now });
+        } catch (error) {
+          this.privateRepos.delete(repo.repositoryId); unread.push(repo);
+          this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'visibility', reason: reason(error) });
+          continue;
+        }
+      }
+      if (this.privateRepos.get(repo.repositoryId)?.private) result.push(repo);
     }
     return result;
+  }
+  /** Removes SF_RUNNER from repositories that became public while switched, so their jobs go back to GitHub's runners. */
+  private async unswitchPublic() {
+    const repos = this.madePublic.splice(0);
+    for (const repo of repos) {
+      try {
+        if ((await repo.variable())?.value !== runnerLabel) continue;
+        await repo.setVariable(null);
+        this.log({ event: 'runner-fallback-public', repositoryId: repo.repositoryId });
+      } catch (error) {
+        this.madePublic.push(repo);
+        this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'public', reason: reason(error) });
+      }
+    }
   }
   /**
    * The repositories currently switched to the pool. With maxAgeMs, the last pass's answer is reused while it is that
@@ -128,6 +154,7 @@ export class RunnerFallback {
    */
   async pass(): Promise<'switched' | 'restored' | 'unchanged'> {
     const unread: RunnerRepositoryPort[] = [], now = this.now(), repos = await this.privateOnly(unread);
+    await this.unswitchPublic();
     const state = new Map<number, { value: string; updatedAt: string } | null>();
     for (const repo of repos) {
       try { state.set(repo.repositoryId, await repo.variable()); }
