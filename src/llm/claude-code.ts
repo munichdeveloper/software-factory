@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { ClaudeError, claudeCode, type ClaudeCall } from './claude.js';
 import { recordLlmCall } from './analytics.js';
+import { subscriptionResetAt } from '../runtime/agent-selection.js';
 
 /**
  * The Claude subscription as the broker's last fallback (Johannes, 2026-12-02: "Das Abo soll überall als Ausweichweg
@@ -51,6 +52,8 @@ const resultSchema = z.object({ is_error: z.boolean().optional(), subtype: z.str
   usage: z.object({ input_tokens: z.number().optional(), output_tokens: z.number().optional(),
     cache_read_input_tokens: z.number().nullable().optional(), cache_creation_input_tokens: z.number().nullable().optional() }).partial().optional() }).passthrough();
 
+/** Claude Code's answer that the subscription's usage limit is reached ("Claude AI usage limit reached|…", "You've hit your limit"). */
+const usageLimitText = /usage limit reached|hit your (?:usage )?limit|(?:5-hour|weekly) limit reached/i;
 /** One structured request over the Claude subscription. Throws ClaudeError with fixed codes only. */
 export function claudeCodeStructured(settings: ClaudeCodeSettings, run: ProcessRunner = runProcess): ClaudeCall {
   return async request => {
@@ -79,9 +82,13 @@ export function claudeCodeStructured(settings: ClaudeCodeSettings, run: ProcessR
       const usage = parsed.usage;
       const tokens = usage && typeof usage.input_tokens === 'number' && typeof usage.output_tokens === 'number'
         ? { input: usage.input_tokens, output: usage.output_tokens, cacheRead: usage.cache_read_input_tokens ?? 0, cacheWrite: usage.cache_creation_input_tokens ?? 0 } : null;
-      if (parsed.api_error_status) {
+      // The subscription's usage limit (its 5-hour or weekly window): Claude Code answers 429 or an error result with its
+      // usage-limit message, often with the reset time (SF #393). The result text of an error is the CLI's own message.
+      const message = parsed.is_error && typeof parsed.result === 'string' ? parsed.result : '';
+      const status = parsed.api_error_status || (usageLimitText.test(message) ? 429 : null);
+      if (status) {
         recordLlmCall('claude', request.model, request.effort, tokens, 'failed');
-        throw new ClaudeError(`CLAUDE_HTTP_${parsed.api_error_status}`, parsed.api_error_status);
+        throw new ClaudeError(`CLAUDE_HTTP_${status}`, status, { account: 'subscription', resetAt: subscriptionResetAt(message) });
       }
       // The structured answer; an older CLI may put the JSON into the result text instead.
       let answer = parsed.structured_output;

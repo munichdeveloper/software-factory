@@ -1,6 +1,6 @@
 import { WorkflowExecutionAlreadyStartedError, type Client } from '@temporalio/client';
 import { randomUUID } from 'node:crypto';
-import type { Config } from '../config/index.js';
+import { attemptAgents, type Config } from '../config/index.js';
 import type { GitHubPort } from '../github/port.js';
 import { hash } from '../state/identity.js';
 import { policyVersion } from '../policies/engine.js';
@@ -15,9 +15,10 @@ import type { ReadyApproval } from './contract.js';
 import { bindValidation, type ValidationPlan, type ValidationReport } from './validation-contract.js';
 import { retryOf, reworkOf } from './coding-context.js';
 import { subscriptionApprovalCode, subscriptionApprovalSummary } from '../state/subscription-approval.js';
-import { dependenciesFailureCode, dependenciesFailureSummary, infrastructureFailureCode, infrastructureFailureSummary } from '../state/reconstruct.js';
+import { dependenciesFailureCode, dependenciesFailureSummary, infrastructureFailureCode, infrastructureFailureSummary, providerExhaustedCode, providerExhaustedSummary } from '../state/reconstruct.js';
 import { blockedOnProtectedPath } from '../state/protected-paths.js';
 import { stackBranch, stackBranchOrigin, stackOf } from '../state/stack.js';
+import { accountOf, providerHoldCode, type AccountMark, type HoldDecision } from './provider-hold.js';
 
 export interface RuntimeRepository {
   repositoryId: number; repository: string; release: RuntimeRelease; retainedReleases?: RuntimeRelease[]; requireHumanGate: boolean;
@@ -38,6 +39,13 @@ export interface RuntimeRepository {
   executorWrapper?(): Promise<string | null>;
   /** Whether the current base still contains `sha`, i.e. the base only moved forward. Without it any move is stale. */
   baseContains?(sha: string): Promise<boolean>;
+  /**
+   * The provider hold of coding runs (SF #393): whether every account of a start's agents is used up. Without it no start
+   * is held for its providers.
+   */
+  providerHold?(accounts: AccountMark[]): Promise<HoldDecision>;
+  /** Whether the Factory's own daily cap of subscription runs is reached (FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY). */
+  subscriptionCapped?(): Promise<boolean>;
   coding?: { executor: CodingExecutionPort; publish(snapshot: RunSnapshot, binding: string, artifact: CodingArtifact, createdAt: string, validation?: ValidationReport): Promise<{ url: string }> };
 }
 export const retainedExpired = 'RETAINED_RELEASE_EXPIRED';
@@ -187,7 +195,24 @@ export class RuntimeController implements WorkerRuntimePort {
     return !(coding && coding.enabled && this.repo.executorWrapper &&
       await this.repo.executorWrapper() !== executorWrapper(this.repo.release.factorySha, this.repo.release.harnessSha, !!this.repo.validationPlan));
   }
-  async preflight(issueNumber: number, previousExecutionId?: string): Promise<void> {
+  /**
+   * The provider hold (SF #393): when every account of the agents this start would use (workers.coding.agents, or
+   * retryAgents for an escalated attempt, and the router's candidates) is used up or capped, the start is refused before
+   * an intent exists, so it costs no attempt; once per interval one start runs as the probe.
+   */
+  private async providerHeld(start: { escalate?: boolean; released?: boolean }) {
+    if (!this.repo.providerHold || !this.repo.coding) return;
+    const config = await this.repo.config(), coding = config.workers.coding;
+    if (!coding || !coding.enabled) return;
+    const listed = attemptAgents(coding, !!start.escalate);
+    const routed = !start.escalate && config.router?.enabled ? config.router.coding?.candidates ?? [] : [];
+    // An approved run beyond the daily cap takes the subscription although the cap is reached.
+    const capped = !start.released && listed.some(a => a.credential) && await this.repo.subscriptionCapped?.().catch(() => false) === true;
+    const decision = await this.repo.providerHold([...listed.map(a => ({ account: accountOf(a), ...(a.credential && capped ? { capped: true } : {}) })),
+      ...routed.map(c => ({ account: accountOf(c) }))]);
+    if (decision.held && !decision.probe) throw new RuntimeAdmissionRejected(providerHoldCode, decision.reason);
+  }
+  async preflight(issueNumber: number, previousExecutionId?: string, start: { escalate?: boolean; released?: boolean } = {}): Promise<void> {
     try {
       this.scope(issueNumber);
       // The broker dispatches only an executor workflow that pins its own release. Refused here, before an intent
@@ -199,6 +224,7 @@ export class RuntimeController implements WorkerRuntimePort {
         await ready(issueNumber, undefined, previous?.snapshot.admission.input.issueNumber === issueNumber ? previous.snapshot.readyApproval : undefined);
       }
     } catch (error) { const code = admissionCode(error); throw code ? new RuntimeAdmissionRejected(code) : error; }
+    await this.providerHeld(start);
   }
   async start(value: Admission): Promise<RuntimeObservation> {
     const admission = admissionSchema.parse(value), id = admission.input.executionId;
@@ -381,6 +407,9 @@ export class RuntimeController implements WorkerRuntimePort {
     if (!outcome) return null;
     if ('failed' in outcome && outcome.subscriptionApproval) return workerResultSchema.parse({ contractVersion: '1.0', executionId: id, issueNumber: snapshot.admission.input.issueNumber,
       status: 'failed', summary: subscriptionApprovalSummary(outcome.subscriptionApproval.runs, outcome.subscriptionApproval.max), error: subscriptionApprovalCode, artifacts: [], proposedActions: [] });
+    // Every agent met a used-up provider account (SF #393): nothing was done and no attempt is spent.
+    if ('failed' in outcome && outcome.exhausted) return workerResultSchema.parse({ contractVersion: '1.0', executionId: id, issueNumber: snapshot.admission.input.issueNumber,
+      status: 'failed', summary: providerExhaustedSummary, error: providerExhaustedCode, artifacts: [], proposedActions: [] });
     if ('failed' in outcome) return workerResultSchema.parse({ contractVersion: '1.0', executionId: id, issueNumber: snapshot.admission.input.issueNumber,
       status: 'failed', summary: outcome.dependencies ? dependenciesFailureSummary : outcome.beforeAgent ? infrastructureFailureSummary : 'Isolated coding executor failed',
       error: outcome.dependencies ? dependenciesFailureCode : outcome.beforeAgent ? infrastructureFailureCode : 'Inspect the scoped executor run', artifacts: [], proposedActions: [] });

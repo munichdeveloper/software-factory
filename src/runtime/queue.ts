@@ -8,6 +8,7 @@ import type { Snapshot, Status } from '../types.js';
 import type { Execution } from '../state/reconstruct.js';
 import { reworkOf, retryOf } from './coding-context.js';
 import type { MergeProgress } from './merge.js';
+import { providerHoldCode, type ProviderHoldView } from './provider-hold.js';
 
 /**
  * The Factory's job queue as the broker last saw it: every open managed task of every bound repository, with where it
@@ -84,6 +85,11 @@ export interface QueueRepository {
    * agent opened and handed over with the adopt label (merge.adoptLabel, sf:automerge). Newest progress first.
    */
   pullRequests: QueuePullRequest[];
+  /**
+   * The repository's active provider holds (SF #393): coding runs or merge reviews held because every configured account
+   * is used up, with since when, the reason, the exhausted accounts and the next probe. Absent without a hold.
+   */
+  providerHolds?: ProviderHoldView[];
 }
 /** A pull request without a managed task in the view, with the step the merge pass last left it at. */
 export interface QueuePullRequest {
@@ -134,7 +140,7 @@ function runs(task: Task): QueueRun[] {
 }
 
 function entry(task: Task, config: Config, snapshot: Snapshot, repository: string, rejection: string | undefined, waitsForSlot: boolean,
-  merges: ReadonlyMap<number, MergeProgress>, hold?: string): QueueEntry {
+  merges: ReadonlyMap<number, MergeProgress>, hold?: string, providerHold?: string): QueueEntry {
   const { stage } = statusView(task, config, { repository, readyIsGrant: !!snapshot.readyIsGrant, rejection, queued: waitsForSlot, hold });
   const active = task.executions.find(e => e.active), result = task.latest?.result;
   const label = task.issue.labels.find(l => priorityLabels.includes(l));
@@ -150,6 +156,8 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     : ['retry', 'failed', 'blocked'].includes(stage) ? fixedCode(task.latest?.runtime?.validation?.reason) ?? fixedCode(result?.error) ?? (result ? result.status.toUpperCase() : null)
     // A startable task the last reconciliation did not start, and why (software-factory#313).
     : stage === 'awaiting-subscription-approval' ? subscriptionApprovalCode
+    // Held by the provider hold (SF #393): the Factory's own reason naming the exhausted accounts.
+    : stage === 'queued' && rejection === providerHoldCode ? providerHold ?? providerHoldCode
     : stage === 'queued' && !waitsForSlot ? fixedCode(hold)
     : null;
   return {
@@ -174,11 +182,11 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
  * ran at least once (so a finished run can be seen with its merge).
  */
 export function queueEntries(snapshot: Snapshot, config: Config, report: RunReport, repository: string, rejections: ReadonlyMap<number, string> = new Map(), now = new Date(),
-  merges: ReadonlyMap<number, MergeProgress> = new Map(), holds: ReadonlyMap<number, string> = new Map()): QueueEntry[] {
+  merges: ReadonlyMap<number, MergeProgress> = new Map(), holds: ReadonlyMap<number, string> = new Map(), providerHold?: string): QueueEntry[] {
   const slotWaits = new Set(report.decisions.filter(d => d.decision.reason === 'Maximum parallel workers reached').map(d => d.action.issueNumber));
   const recent = (t: Task) => t.issue.state === 'open' || (now.getTime() - Date.parse(t.issue.updatedAt) < closedWindowMs && t.executions.some(e => !e.rejected));
   return reconstruct(snapshot, config, now).filter(recent)
-    .map(t => entry(t, config, snapshot, repository, rejections.get(t.issue.number), slotWaits.has(t.issue.number), merges, holds.get(t.issue.number)))
+    .map(t => entry(t, config, snapshot, repository, rejections.get(t.issue.number), slotWaits.has(t.issue.number), merges, holds.get(t.issue.number), providerHold))
     .sort((a, b) => stageOrder[a.stage] - stageOrder[b.stage] || (priorityOrder[a.priority ?? 'normal'] - priorityOrder[b.priority ?? 'normal'])
       || a.since.localeCompare(b.since) || a.issueNumber - b.issueNumber);
 }
@@ -200,6 +208,9 @@ export function otherPullRequests(entries: QueueEntry[], snapshot: Snapshot, rep
 export class QueueBoard {
   private repositories = new Map<number, QueueRepository>();
   private plan: QueueSchedule = { passStartedAt: null, nextPassAt: null };
+  /** The provider holds of a repository (SF #393); set by the broker, without it none are shown. */
+  providerHolds?: (repositoryId: number) => ProviderHoldView[];
+  private holdsOf(repositoryId: number) { try { return this.providerHolds?.(repositoryId) ?? []; } catch { return []; } }
   constructor(private now: () => Date = () => new Date(), private reconcileIntervalSeconds: number | null = null) {}
   private current(target: Target): QueueRepository {
     return this.repositories.get(target.repositoryId) ?? { repositoryId: target.repositoryId, repository: target.repository, observedAt: null,
@@ -210,7 +221,8 @@ export class QueueBoard {
     merges?: ReadonlyMap<number, MergeProgress>, holds?: ReadonlyMap<number, string>) {
     try {
       const now = this.now();
-      const entries = snapshot ? queueEntries(snapshot, config, report, target.repository, rejections, now, merges, holds) : [];
+      const providerHold = this.holdsOf(target.repositoryId).find(h => h.purpose === 'coding')?.reason;
+      const entries = snapshot ? queueEntries(snapshot, config, report, target.repository, rejections, now, merges, holds, providerHold) : [];
       const active = snapshot ? reconstruct(snapshot, config, now).reduce((n, t) => n + t.executions.filter(e => e.active).length, 0) : 0;
       this.repositories.set(target.repositoryId, { repositoryId: target.repositoryId, repository: target.repository, observedAt: now.toISOString(),
         outcome: report.outcome, failure: null, reconcilingSince: null, slots: snapshot ? { active, max: config.execution.maxParallelWorkers } : null, entries,
@@ -250,6 +262,7 @@ export class QueueBoard {
   /** Every bound repository, also those not reconciled since the broker started. */
   view(targets: Target[]): QueueView {
     return { generatedAt: this.now().toISOString(), reconcileIntervalSeconds: this.reconcileIntervalSeconds, ...this.plan,
-      repositories: targets.map(t => ({ ...this.current(t), repository: t.repository })).sort((a, b) => a.repository.localeCompare(b.repository)) };
+      repositories: targets.map(t => { const holds = this.holdsOf(t.repositoryId);
+        return { ...this.current(t), repository: t.repository, ...(holds.length ? { providerHolds: holds } : {}) }; }).sort((a, b) => a.repository.localeCompare(b.repository)) };
   }
 }
