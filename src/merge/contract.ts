@@ -52,6 +52,11 @@ export interface ReviewInput { facts: MergeFacts; trustedScope: string; trustedI
   changes: ReviewChange[];
   /** Trusted note from the broker about the validation the PR text describes (a repaired blocked run, issue #188). */
   validationNote?: string;
+  /**
+   * Set for the review of a rework attempt: the findings of the task's earlier `merge_changes_requested` review and the diff
+   * from the head that review judged to the current head (null where GitHub cannot compare the two).
+   */
+  rework?: { reviewedHead: string; findings: MergeReview['findings']; changesSince: { path: string; status: string; patch: string }[] | null };
   /** Set when a large change set is reviewed in parts: which part this is and the pull request's other changed files. */
   part?: { index: number; total: number; otherFiles: { path: string; status: string; lines: number; patch?: string }[] } }
 export interface MergeReviewer { review(input: ReviewInput): Promise<MergeReview | LocatedReview> }
@@ -64,6 +69,8 @@ export interface MergePort {
   candidates(): Promise<number[]>;
   facts(number: number): Promise<MergeFacts>;
   context(facts: MergeFacts, maxFiles: number, maxBytes: number): Promise<ReviewInput>;
+  /** The files changed from commit `from` to commit `to` (patches clipped); null when the two cannot be compared. */
+  changesSince?(from: string, to: string): Promise<{ path: string; status: string; patch: string }[] | null>;
   comment(number: number, body: string): Promise<void>;
   /** Merges the base into the branch while its head is `head`; throws MERGE_CONFLICT when the two conflict. */
   update(number: number, head: string): Promise<string>;

@@ -184,6 +184,16 @@ export class GitHubMergePort implements MergePort {
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
   }
+  async changesSince(from: string, to: string) {
+    try {
+      const { data } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${from}...${to}`, per_page: 100 });
+      let budget = 60000;
+      return (data.files ?? []).slice(0, 100).map(file => {
+        const patch = (file.patch ?? '(kein Diff verfügbar)').slice(0, Math.max(0, Math.min(budget, 20000)));
+        budget -= patch.length; return { path: file.filename, status: file.status, patch };
+      });
+    } catch (error) { if (error && typeof error === 'object' && 'status' in error && (error.status === 404 || error.status === 422)) return null; throw error; }
+  }
   /** The `generated` entries with `regenerate: true` of the base commit's validation plan; none when it is missing or invalid. */
   private async generatedEntries(base: string, read: (path: string, ref: string, optional?: boolean) => Promise<string>) {
     let text: string;
