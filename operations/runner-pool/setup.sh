@@ -2,10 +2,11 @@
 # Sets up or updates the remote runner pool (software-factory#360) on a fresh Debian 12/13 or Ubuntu 24.04 VM.
 # Run as root:  sudo bash setup.sh [--ref <commit|tag|branch>]
 # Asks once for the broker URL and the pool token, keeps both outside the checkout's tracked files, and starts the
-# stack (compose.yaml). Running it again updates the checkout to --ref and restarts the stack; it never asks again
-# unless .env or pool-token is missing.
+# stack (compose.yaml plus compose.slots.yaml, written by slots.sh). Running it again updates the checkout to --ref
+# and restarts the stack; it never asks again unless .env or pool-token is missing. The number of slots and the
+# machine's slot name come from SF_POOL_SLOTS (default 2) and SF_POOL_NAME (needed for a second machine) in .env.
 set -euo pipefail
-ref=main dir=/opt/sf-runner-pool repo=https://github.com/munichdeveloper/software-factory.git
+ref=main dir=/opt/sf-runner-pool repo=https://github.com/munichdeveloper/software-factory.git args=("$@")
 while (( $# )); do case "$1" in --ref) ref=$2; shift 2 ;; *) echo "unknown argument $1" >&2; exit 2 ;; esac; done
 [[ $(id -u) == 0 ]] || { echo "run as root (sudo)" >&2; exit 1; }
 
@@ -26,6 +27,10 @@ command -v git >/dev/null || apt-get install -y git
 if [[ -d $dir/.git ]]; then git -C "$dir" fetch --quiet origin "$ref"; else git clone --quiet "$repo" "$dir"; git -C "$dir" fetch --quiet origin "$ref"; fi
 git -C "$dir" checkout --quiet --detach FETCH_HEAD
 pool=$dir/operations/runner-pool
+# An update can bring a new version of this script; run that one instead of the rest of the old one.
+if [[ -z ${SF_POOL_SETUP_REEXEC:-} ]] && ! cmp -s "$0" "$pool/setup.sh"; then
+  SF_POOL_SETUP_REEXEC=1 exec bash "$pool/setup.sh" "${args[@]}"
+fi
 echo "runner pool at $(git -C "$dir" rev-parse --short HEAD)"
 
 if [[ ! -s $pool/.env ]]; then
@@ -45,6 +50,13 @@ fi
 # Only the agent's user (node, uid 1000) reads the token; the runners never mount it.
 chown 1000:1000 "$pool/pool-token"; chmod 0400 "$pool/pool-token"
 
-docker compose -f "$pool/compose.yaml" --project-directory "$pool" up -d --build --remove-orphans
-docker compose -f "$pool/compose.yaml" --project-directory "$pool" ps
-echo "pool started; agent log: docker compose -f $pool/compose.yaml logs -f agent"
+# Plain "docker compose" in the pool directory then uses both files.
+grep -q '^COMPOSE_FILE=' "$pool/.env" || printf 'COMPOSE_FILE=compose.yaml:compose.slots.yaml\n' >> "$pool/.env"
+bash "$pool/slots.sh" "$pool"
+cd "$pool"
+# --remove-orphans also stops slots beyond a lowered SF_POOL_SLOTS.
+docker compose up -d --build --remove-orphans
+# The agent mounts its script as a single file; a checkout replaces that file, so recreate the agent to read the new one.
+docker compose up -d --no-deps --force-recreate agent
+docker compose ps
+echo "pool started; agent log: cd $pool && docker compose logs -f agent"

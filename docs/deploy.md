@@ -177,6 +177,42 @@ set the secrets in the GitHub environment named by `deploy.environment` (default
 with `GITHUB_` or `DEPLOY_` are refused, so the deployment's SSH credentials can never reach the application. At most
 30 entries. A deployment whose wrapper does not pass a declared name warns that the wrapper is out of date.
 
+### Host `.env` and `.sf-deploy.env` together
+
+Two files reach the release directory, and the deployment treats them differently:
+
+| File | Written by | Content |
+|---|---|---|
+| `.env` | a person, once, on the host (`deploy.envFile`, default `<path>/.env`) | Hand-kept values. The deployment never writes it; it only links it into each release as `<release>/.env` and fails with `env-file-missing` when it is configured but absent. `envFile: null` links nothing |
+| `.sf-deploy.env` | every deployment, from the wrapper's `deploy-env` (`deploy.secrets`) | Values from the GitHub environment named by `deploy.environment`, rewritten on each deployment (mode 600), empty when nothing is passed |
+
+Which values a container sees is decided by the application's compose file, not by the Factory:
+
+- `env_file: [.env, .sf-deploy.env]` gives the container both files; for a name in both, the later file wins, so a
+  value from GitHub overrides the hand-kept one while every other `.env` value stays in effect. A service that lists
+  only `.env` never sees the GitHub values; one that lists only `.sf-deploy.env` (like the SF Monitor with
+  `envFile: null`) needs no file on the host.
+- Compose interpolation (`${NAME}` inside the compose file) takes the deploy shell's environment (for example
+  `SF_RELEASE_SHA`) and then `<release>/.env`, because the release directory is the project directory.
+  `.sf-deploy.env` is **not** an interpolation source; reference its values through `env_file` instead.
+- A value only one service may see (for example a database URL with DDL rights that only a `migrate` service needs)
+  can be withheld from the others by setting it empty in their `environment:` block, which beats `env_file`.
+
+A secret declared in `deploy.secrets` but unset in GitHub arrives empty: the deployment leaves it out of
+`.sf-deploy.env` and logs `Deployment environment left out (empty): NAME`. The container then keeps the `.env` value,
+or has none. So the order for a new runtime secret is: put the value into the GitHub environment first (through the
+SF Manager's Vault, see its user guide), then add the `deploy.secrets` entry, then check the deploy log for the name.
+Changing a value needs a new deployment (`workflow_dispatch` of `factory-deploy.yml` or the next merge); a running
+container keeps what it was started with.
+
+### Test and production values
+
+Some applications (letterflow) tell test from production by a prefix in the value itself, `test:` or `prod:`. The
+Factory passes such values unchanged; it does not read the prefix. The guard sits in the SF Manager's Vault: a `prod:`
+value may only go to the GitHub environment `production`, a `test:` value only to another named environment, and a
+tagged value never becomes a repository-wide secret, because repository secrets also back the `production`
+environment. Keep `deploy.environment` on the environment whose values the host should get.
+
 ## Recovery
 
 | Situation | Effect |
@@ -216,10 +252,15 @@ This repository deploys its own runtime stack (broker, worker and their database
   each merge there (`operations/image/compose.yaml`, data in the volume `sfm_manager-data`). They reach the broker
   (`runtime-broker:8095`) through the internal network `sf-runtime-api`, which this stack creates, and Traefik
   through `sfm_front`. Nothing about the Manager is pinned here.
-- Credentials (`*.env`) and `registry.json` stay on the host in the deploy path and never pass through GitHub.
-  The exception is the broker's merge review key: the wrapper passes the repository secret
-  `BROKER_OPENAI_API_KEY` as `OPENAI_API_KEY` through `deploy-env`, and the broker lists `.sf-deploy.env`
-  after `broker.env` (see `docs/temporal-runtime.md`).
+- Hand-kept credentials (`broker.env`, `worker.env`, `runtime-db.env` in `SFM_CONFIG_DIR`) and `registry.json` stay
+  on the host and never pass through GitHub. The keys the broker takes from GitHub are secrets of this repository's
+  `production` environment (the deploy job's environment), passed through the wrapper's `deploy-env`:
+  `BROKER_OPENAI_API_KEY`, `BROKER_ANTHROPIC_API_KEY`, `BROKER_OPENROUTER_API_KEY`, `BROKER_TYPESAFE_API_KEY`,
+  `SLACK_BOT_TOKEN`, `BROKER_WEBHOOK_SECRET` and `BROKER_MONITOR_TOKEN` (arriving as `OPENAI_API_KEY`,
+  `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `TYPESAFE_API_KEY`, `SLACK_BOT_TOKEN`, `FACTORY_WEBHOOK_SECRET`,
+  `FACTORY_MONITOR_TOKEN`), plus the variable `FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY`. The broker lists
+  `.sf-deploy.env` after `broker.env`, so these override the host file. Rotating one is a redeploy
+  (`workflow_dispatch` of `factory-deploy.yml`), which recreates every `sfm-*` container (see `docs/temporal-runtime.md`).
 - The public host name of the Manager, `SFM_HOST` in the host's `.env`, is read by the Manager's own deployment
   (its `deploy.envFile` links that file).
 
