@@ -9,6 +9,7 @@ import { Manager } from '../src/manager/index.js';
 import { StaticPlanner } from '../src/llm/provider.js';
 import { clock, config, issue, MemoryGitHub } from './helpers.js';
 import { hash } from '../src/state/identity.js';
+import { decodeEvent } from '../src/state/events.js';
 import type { WorkerResult } from '../src/workers/contract.js';
 import { createActivities } from '../src/runtime/worker.js';
 import type { CodingArtifact } from '../src/workers/coding.js';
@@ -111,6 +112,27 @@ describe('Temporal admission, identity and approval', () => {
     await expect(f.controller.gate(f.result.executionId, f.store.row!.binding, 'maintainer', true)).rejects.toThrow('STALE_SNAPSHOT');
     const plain = await fixture(); plain.repo.stackRef = vi.fn(async () => stack);
     await plain.controller.start(plain.admission); expect(plain.store.row!.snapshot.baseRef).toBeUndefined();
+  });
+  it('brings a stack branch with an old executor pin up to date before the part is dispatched', async () => {
+    const f = await fixture(true, true, '\nStack: #60 (2/2)\n'); const current = executorWrapper(release.factorySha, release.harnessSha, false);
+    let pin = 'old wrapper', head = '9'.repeat(40);
+    f.repo.coding = {} as never; f.repo.stackRef = async () => head; f.repo.executorWrapper = async ref => ref ? pin : current;
+    const updateStack = vi.fn(async () => { pin = current; head = '7'.repeat(40); return 'updated' as const; }); f.repo.updateStack = updateStack;
+    await f.controller.start(f.admission);
+    expect(updateStack).toHaveBeenCalledWith('sf/stack-60'); expect(f.store.row!.snapshot.baseSha).toBe('7'.repeat(40));
+    updateStack.mockClear(); await f.controller.start(f.admission); expect(updateStack).not.toHaveBeenCalled();
+  });
+  it('hands a stack branch that conflicts with the base over to a person, without a start', async () => {
+    const f = await fixture(true, true, '\nStack: #60 (2/2)\n');
+    f.github.state.issues.push({ ...issue(), number: 60, labels: ['harness:managed'] });
+    f.repo.coding = {} as never; f.repo.stackRef = async () => '9'.repeat(40); f.repo.executorWrapper = async ref => ref ? 'old wrapper' : executorWrapper(release.factorySha, release.harnessSha, false);
+    f.repo.updateStack = async () => 'conflict';
+    await expect(f.controller.start(f.admission)).rejects.toMatchObject({ code: 'STACK_BRANCH_CONFLICT' });
+    expect(f.store.row).toBeNull(); expect(f.start).not.toHaveBeenCalled();
+    expect(f.github.state.issues.find(i => i.number === 1)!.labels).toContain('sf:needs-human');
+    expect(f.github.state.issues.find(i => i.number === 60)!.labels).toContain('sf:needs-human');
+    const events = (f.github.state.comments.get(1) ?? []).map(c => decodeEvent(c, f.cfg.manager.trustedActors)?.data.type);
+    expect(events).toContain('stack_handover');
   });
   it('cannot cancel, observe or approve unrelated persisted runs through a canary binding', async () => {
     const f = await fixture(); await f.controller.start(f.admission); f.repo.issueNumbers = [2];
