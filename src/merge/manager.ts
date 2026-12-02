@@ -24,6 +24,11 @@ const safe = (s: string) => s.replaceAll('@', '@\u200b').replaceAll('<', '&lt;')
 const factsKey = (f: MergeFacts) => ({ ...f, comments: [], labels: f.labels.filter(l => !l.startsWith('sf:risk-') && l !== needsHumanLabel).sort(),
   nativeRequiredChecks: [...f.nativeRequiredChecks].sort(),
   checks: [...f.checks].sort((a, b) => `${a.name}:${a.state}`.localeCompare(`${b.name}:${b.state}`)) });
+/** Warnings of a rework review that describe a concrete defect (the reviewer marks them "Folgeaufgabe:"), as a list for follow-ups. */
+const followUps = (review: MergeReview, rework: unknown) => {
+  const items = rework ? review.findings.filter(x => x.severity === 'warning' && x.explanation.startsWith('Folgeaufgabe:')) : [];
+  return items.length ? `### Folgeaufgaben (nicht blockierend)\n\n${items.map(x => `- ${safe(x.path)} – ${safe(x.explanation.replace(/^Folgeaufgabe:\s*/, ''))}`).join('\n')}\n\n` : '';
+};
 const requiredPassing = new Set(['success', 'skipped']);
 export function mergeGate(f: MergeFacts, config: Config): string | null {
   if (f.state !== 'open' || f.draft || !f.sameRepository) return 'PR ist geschlossen, ein Entwurf oder stammt aus einem anderen Repository/Zielbranch.';
@@ -620,12 +625,18 @@ export class MergeManager {
         // Immutable head/base IDs bind all source/context files. Mutable facts and task intent are included explicitly.
         // The risk settings decide only whether a person approves; they are no input of the code review.
         const { risk: _risk, ...mergePolicy } = this.config.merge; void _risk;
-        const reviewKey = hash({ protocol: 'sf-merge-review-v1', repository: this.api.repository.toLowerCase(), sourceTask,
+        // A rework attempt is reviewed against the findings of the task's latest earlier review (none: a first review, as before).
+        const earlierRequest = owner ? (snapshot.comments.get(owner.number) ?? []).flatMap(c => {
+          const e = decodeEvent(c, this.config.manager.trustedActors)?.data;
+          return e?.type === 'merge_changes_requested' && e.prNumber === number && e.head !== f!.head && e.cause !== 'conflict' ? [e] : [];
+        }).at(-1) : undefined;
+        const reworkKey = earlierRequest ? { rework: { head: earlierRequest.head, findings: earlierRequest.review.findings } } : {};
+        const reviewKey = hash({ protocol: 'sf-merge-review-v1', repository: this.api.repository.toLowerCase(), sourceTask, ...reworkKey,
           facts: factsKey(f), merge: mergePolicy, policy: policyVersion(this.config) });
         const cached = this.events(f).find(e => e.data.type === 'merge_review' && e.data.reviewKey === reviewKey);
         // The same head, task, checks and policy without the base: a newer base alone does not change a rejection. Only
         // a new commit, a revised task or a changed configuration earns a new review (controla#123: 16 reviews of one head).
-        const verdictKey = hash({ protocol: 'sf-merge-verdict-v1', repository: this.api.repository.toLowerCase(), sourceTask, head: f.head,
+        const verdictKey = hash({ protocol: 'sf-merge-verdict-v1', repository: this.api.repository.toLowerCase(), sourceTask, ...reworkKey, head: f.head,
           checks: factsKey(f).checks, labels: factsKey(f).labels, merge: mergePolicy, policy: policyVersion(this.config) });
         const rejected = cached ? undefined : this.events(f).find(e => e.data.type === 'merge_review' && e.data.verdictKey === verdictKey && rejects(e.data.review));
         if (rejected?.data.type === 'merge_review') {
@@ -658,8 +669,10 @@ export class MergeManager {
         const current = f;
         const { maxFiles, maxContextBytes } = this.config.merge.review, maxParts = this.config.merge.review.maxParts ?? defaultMaxParts;
         // The whole context may span maxParts review parts; each part stays under maxContextBytes (issue #189).
-        const load = () => context ??= this.api.context(current, maxFiles, maxContextBytes * maxParts).then(input => {
+        const load = () => context ??= this.api.context(current, maxFiles, maxContextBytes * maxParts).then(async input => {
           if (sourceTask) input.sourceTask = sourceTask;
+          if (earlierRequest) input.rework = { reviewedHead: earlierRequest.head, findings: earlierRequest.review.findings,
+            changesSince: this.api.changesSince ? await this.api.changesSince(earlierRequest.head, current.head) : null };
           if (revalidated) input.validationNote = `The Factory run that published this pull request was blocked by its independent validation at commit ${revalidated}. The pull request text still describes that commit. People with write access pushed fixes since; the current head was validated again and is judged by its current checks.`;
           return input; });
         let planned: Promise<ReviewInput[]> | undefined;
@@ -708,7 +721,7 @@ export class MergeManager {
         const writtenByFactory = !!held || (/^sf\/stack-\d+$/.test(f.headBranch) && (await load().then(i => i.changes, () => [])).some(c => isGitHubFolderPath(c.path)));
         const riskRecord: RiskRecord | null = assessed && writtenByFactory && assessed.class !== 'critical' ? { ...assessed, class: 'critical' } : assessed;
         await this.event(f, `merge-review:${reviewKey}`, { type: 'merge_review', head: f.head, base: f.base, reviewKey, review, verdictKey },
-          `**KI-Entscheidung: ${review.decision}**\n\n${review.reason}\n\n${review.findings.map(x => `- ${x.severity}: ${x.path} – ${x.explanation}`).join('\n')}\n\n${reviewNote ? `${reviewNote}\n\n` : ''}Head: \`${f.head}\`; Basis: \`${f.base}\`.`);
+          `**KI-Entscheidung: ${review.decision}**\n\n${review.reason}\n\n${review.findings.map(x => `- ${x.severity}: ${x.path} – ${x.explanation}`).join('\n')}\n\n${followUps(review, earlierRequest)}${reviewNote ? `${reviewNote}\n\n` : ''}Head: \`${f.head}\`; Basis: \`${f.base}\`.`);
         if (located && this.api.review) {
           phase = 'GitHub-Review veröffentlichen';
           // Display only, once per fresh review: a refused or failed review never holds the merge decision back.
@@ -844,7 +857,7 @@ export class MergeManager {
         this.note(number, 'merged');
         f.state = 'closed'; f.mergeSha = sha;
         await this.event(live, `merge-completed:${f.head}`, { type: 'merge_completed', prNumber: number, head: f.head, mergeSha: sha },
-          `**Gemergt.** Die KI hat den geprüften Commit freigegeben; GitHub hat den Merge bestätigt: \`${sha}\`.`);
+          `**Gemergt.** Die KI hat den geprüften Commit freigegeben; GitHub hat den Merge bestätigt: \`${sha}\`.${followUps(review, earlierRequest) ? `\n\n${followUps(review, earlierRequest).trimEnd()}` : ''}`);
         if (stackOrigin !== null) { phase = 'Stack-Teil abschließen'; await this.closeStackPart(live, snapshot); continue; }
         phase = 'Workflows nach Merge';
         await this.postMerge(live, sha);

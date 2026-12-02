@@ -45,6 +45,16 @@ not posted again).
   in such a thread, it counts as an open review discussion like any other. Review threads are read page by page (up
   to 1000); each fresh review adds up to 15 threads, so long-running pull requests pass 100.
 
+## Review of a rework attempt (software-factory#352)
+
+When the task of a pull request has an earlier `merge_changes_requested` event (not a merge conflict), the review input adds
+`untrustedRework`: the findings of that earlier review (path, severity, explanation), its reviewed head and the diff from
+that head to the current head. In such a review a finding is `blocking` only if (a) an earlier blocking finding is not
+fixed, or (b) the change since the earlier reviewed head introduces the problem. Every other new problem is reported as a
+`warning`; a warning that describes a concrete defect starts with `Folgeaufgabe:` and is listed under "Folgeaufgaben" in the
+merge status comment (no issue is created automatically). The earlier findings are part of the review cache key. The first
+review of a pull request, without an earlier `merge_changes_requested`, is unchanged.
+
 ## Checks and review threads before the review
 
 The merge pass resolves these itself instead of handing the PR to a person (issue #251):
