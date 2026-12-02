@@ -290,6 +290,20 @@ it('validates and reviews a blocked run again once people with write access repa
   await y.owned(); y.f.draft = false; await y.owned();
   expect(y.api.merge).not.toHaveBeenCalled(); expect(y.reviewer.review).not.toHaveBeenCalled();
 });
+it('adopts later commits by an author without write access when the pusher has write access', async () => {
+  const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
+  const pusherOf = vi.fn(async () => 'maintainer'); Object.assign(x.api, { pushedSince: vi.fn(async () => ['claude']), pusherOf });
+  expect((await x.owned()).merged).toBe(1);
+  expect(pusherOf).toHaveBeenCalledTimes(1); expect(pusherOf).toHaveBeenCalledWith(x.f.headBranch, 'f'.repeat(40));
+  expect(x.api.dispatch).toHaveBeenCalledWith('test.yml', x.f.headBranch);
+  expect(x.api.merge).toHaveBeenCalledWith(52, 'f'.repeat(40), 'squash');
+});
+it('refuses later commits when neither authors nor pusher have write access and names both', async () => {
+  const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
+  Object.assign(x.api, { pushedSince: vi.fn(async () => ['claude']), pusherOf: vi.fn(async () => 'stranger') });
+  await x.owned(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.reviewer.review).not.toHaveBeenCalled();
+  const body = x.f.comments.at(-1)!.body; expect(body).toContain('claude'); expect(body).toContain('gepusht von stranger');
+});
 it('does not merge a Factory pull request whose head was changed by someone else', async () => {
   const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
   await x.owned(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('fremden Änderungen');
