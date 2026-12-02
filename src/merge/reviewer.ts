@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { Config } from '../config/index.js';
 import { needsHumanLabel, reviewOutputSchema, type MergeReviewer, type ReviewInput } from './contract.js';
-import { claudeEffort, logFallback, type ClaudeCall } from '../llm/claude.js';
+import { claudeEffort, logFallback, type ClaudeCall, type FallbackTarget } from '../llm/claude.js';
 import { openaiTokens, recordLlmCall } from '../llm/analytics.js';
 
 const reviewInstructions = `You are Software Factory's mandatory independent merge reviewer. Review code and deployment/security behavior, not just green CI.
@@ -59,12 +59,13 @@ export class ClaudeMergeReviewer implements MergeReviewer {
 }
 /** Claude first, OpenAI when Claude gives no valid review; the configuration guard is never bypassed. */
 export class FallbackMergeReviewer implements MergeReviewer {
-  constructor(private primary: MergeReviewer, private secondary: MergeReviewer) {}
+  constructor(private primary: MergeReviewer, private secondary: MergeReviewer, private to: FallbackTarget = 'openai') {}
   async review(input: ReviewInput) {
     try { return await this.primary.review(input); }
     catch (error) {
-      if (error instanceof Error && error.message === 'A real OpenAI merge reviewer is required') throw error;
-      logFallback('review', error);
+      // The OpenAI reviewer also refuses without a key; the subscription's reviewer checks the configuration guard itself.
+      if (this.to === 'openai' && error instanceof Error && error.message === 'A real OpenAI merge reviewer is required') throw error;
+      logFallback('review', error, this.to);
       return this.secondary.review(input);
     }
   }

@@ -81,7 +81,17 @@ CMD ["worker", "--file", "/app/package/worker-package.json"]
 
 # The broker of the commit being deployed, told which worker release serves its repositories and which previous
 # release it retains for runs admitted before the last host rollout.
+# Claude Code for the broker's subscription fallback (llm/claude-code.ts): pinned like the executor's CLAUDE_CODE_VERSION.
+# Its install script fetches the native binary of the image's platform, so it is installed with scripts.
+FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS claude-code
+ARG CLAUDE_CODE_VERSION=2.1.318
+RUN npm install --prefix /opt/claude-code --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+  && HOME=/tmp /opt/claude-code/node_modules/@anthropic-ai/claude-code/bin/claude.exe --version
+
 FROM base-runtime AS broker
+COPY --from=claude-code /opt/claude-code /opt/claude-code
+# Used only with the deploy secret BROKER_CLAUDE_CODE_OAUTH_TOKEN (CLAUDE_CODE_OAUTH_TOKEN); without it nothing runs.
+ENV CLAUDE_CODE_BIN=/opt/claude-code/node_modules/@anthropic-ai/claude-code/bin/claude.exe
 COPY --from=worker-build /app/package/worker-package.json /app/worker-release.json
 COPY --from=previous-worker-build /app/package/worker-package.json /app/previous-worker-release.json
 ENV FACTORY_RELEASE_FILE=/app/worker-release.json FACTORY_PREVIOUS_RELEASE_FILE=/app/previous-worker-release.json
