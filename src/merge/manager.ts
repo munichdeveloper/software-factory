@@ -6,7 +6,7 @@ import { hash, taskVersion } from '../state/identity.js';
 import type { GitHubPort } from '../github/port.js';
 import { permission, policyVersion } from '../policies/engine.js';
 import { stackBranch, stackBranchOrigin, stackComplete, stackOf } from '../state/stack.js';
-import { locatedReviewSchema, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
+import { emptyChangeError, locatedReviewSchema, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
 import { pullRequestReview } from './review-comments.js';
 import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
@@ -847,6 +847,23 @@ export class MergeManager {
         const message = error instanceof Error ? error.message : '';
         const path = error instanceof Error && 'path' in error && typeof error.path === 'string' ? error.path : null;
         const detail = `${reasons[message] ?? ''}${path ? ` Betroffene Datei: \`${path}\`.` : ''}`;
+        // The head adds nothing to the base (the same commit reached it another way): nothing is left to review or merge.
+        if (f && message === emptyChangeError && this.api.closePullRequest) {
+          const why = `Die Änderungen dieses PR sind bereits auf der Basis (\`${f.baseBranch}\`, Commit \`${f.base}\`); der Head \`${f.head}\` fügt nichts hinzu. Die Factory schließt den PR ohne Merge.`;
+          this.note(number, 'stopped', why);
+          try {
+            await this.api.closePullRequest(number, `### Software Factory – Änderung bereits auf der Basis\n\n${safe(why)}`);
+            f.state = 'closed';
+            const task = this.owned(f, snapshot);
+            // The change is on the base, as if the pull request had merged: the task is done, nothing is reworked or retried.
+            if (task && this.api.closeIssue) {
+              const live = this.tasks ? await this.tasks.getIssue(task.number) : task;
+              if (live.state === 'open') await this.api.closeIssue(task.number, `### Software Factory – Erledigt\n\n${safe(`Die Änderung ist bereits auf der Basis (\`${f.baseBranch}\`, Commit \`${f.base}\`); #${number} wurde ohne Merge geschlossen.`)}`);
+            }
+            await this.needsHuman(f, false, task).catch(() => {});
+          } catch { report.errors.push(`PR #${number}: closing the empty pull request not confirmed`); }
+          continue;
+        }
         // The same head always gives the same result: a person (or a new commit) has to take over, retrying changes nothing.
         if (f && permanentContextErrors.has(message)) {
           const why = `${phase} ist für diesen Stand nicht möglich. ${detail}`.trim();

@@ -69887,6 +69887,7 @@ var plainReview = (review) => ({
   reason: review.reason,
   findings: review.findings.map(({ path: path4, severity, explanation }) => ({ path: path4, severity, explanation }))
 });
+var emptyChangeError = "Change set is empty";
 
 // src/state/events.ts
 var marker = "<!-- software-factory:v1 -->";
@@ -73224,7 +73225,8 @@ var GitHubMergePort = class {
   async context(facts, maxFiles, maxBytes) {
     const { data: comparison } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${facts.base}...${facts.head}`, per_page: 1 });
     const files2 = comparison.files ?? [];
-    if (!files2.length || files2.length > maxFiles) throw new Error("Change set exceeds review file limit");
+    if (!files2.length) throw new Error(emptyChangeError);
+    if (files2.length > maxFiles) throw new Error("Change set exceeds review file limit");
     const read = async (path4, ref, optional2 = false) => {
       try {
         const { data } = await this.api.repos.getContent({ ...this.target, path: path4, ref });
@@ -73297,6 +73299,10 @@ var GitHubMergePort = class {
     const { data: pr } = await this.api.pulls.create({ ...this.target, head: branch, base: repo.default_branch, title, body });
     await this.api.issues.addLabels({ ...this.target, issue_number: pr.number, labels: [this.adoptLabel] });
     return pr.number;
+  }
+  async closePullRequest(number4, body) {
+    await this.api.issues.createComment({ ...this.target, issue_number: number4, body });
+    await this.api.pulls.update({ ...this.target, pull_number: number4, state: "closed" });
   }
   async closeIssue(number4, body) {
     await this.api.issues.createComment({ ...this.target, issue_number: number4, body });
@@ -74671,6 +74677,28 @@ ${riskNote ? `${riskNote}
         const message = error62 instanceof Error ? error62.message : "";
         const path4 = error62 instanceof Error && "path" in error62 && typeof error62.path === "string" ? error62.path : null;
         const detail = `${reasons[message] ?? ""}${path4 ? ` Betroffene Datei: \`${path4}\`.` : ""}`;
+        if (f && message === emptyChangeError && this.api.closePullRequest) {
+          const why = `Die \xC4nderungen dieses PR sind bereits auf der Basis (\`${f.baseBranch}\`, Commit \`${f.base}\`); der Head \`${f.head}\` f\xFCgt nichts hinzu. Die Factory schlie\xDFt den PR ohne Merge.`;
+          this.note(number4, "stopped", why);
+          try {
+            await this.api.closePullRequest(number4, `### Software Factory \u2013 \xC4nderung bereits auf der Basis
+
+${safe2(why)}`);
+            f.state = "closed";
+            const task = this.owned(f, snapshot2);
+            if (task && this.api.closeIssue) {
+              const live2 = this.tasks ? await this.tasks.getIssue(task.number) : task;
+              if (live2.state === "open") await this.api.closeIssue(task.number, `### Software Factory \u2013 Erledigt
+
+${safe2(`Die \xC4nderung ist bereits auf der Basis (\`${f.baseBranch}\`, Commit \`${f.base}\`); #${number4} wurde ohne Merge geschlossen.`)}`);
+            }
+            await this.needsHuman(f, false, task).catch(() => {
+            });
+          } catch {
+            report.errors.push(`PR #${number4}: closing the empty pull request not confirmed`);
+          }
+          continue;
+        }
         if (f && permanentContextErrors.has(message)) {
           const why = `${phase} ist f\xFCr diesen Stand nicht m\xF6glich. ${detail}`.trim();
           this.note(number4, "stopped", `${why} Ein neuer Commit startet die Pr\xFCfung neu.`);

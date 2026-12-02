@@ -251,6 +251,15 @@ merge:
 
 The concept and its reasoning are in [risk-based-merge.md](risk-based-merge.md).
 
+## Change already on the base
+
+If the head adds nothing to the base (an empty comparison, e.g. after a branch update because the same commit
+reached the base through another pull request), there is nothing to review. This is not the file limit
+(`merge.review.maxFiles`, which only applies when more files changed). The merge manager closes the adopted or
+Factory pull request without merging, with a comment that its changes are already on the base (naming the base
+commit), and records it as `stopped` with that reason. A task of the Factory behind the pull request is closed like
+a merged one: no rework, no retry. Partially applied changes are not detected.
+
 ## Held-back GitHub folder changes (software-factory#320)
 
 A coding run may change files under `.github/` (CI workflows, Dependabot, templates). Still off limits for it: the files
