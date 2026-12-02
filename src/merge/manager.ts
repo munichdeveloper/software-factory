@@ -686,6 +686,19 @@ export class MergeManager {
           // The same step as the first pass for this decision: a deferral (or changes without rework) is handed to a person.
           const wasBlocked = earlier.review.decision === 'request_changes' || earlier.review.findings.some(x => x.severity === 'blocking');
           const wasHandedOver = !!owner && !adopted && ((wasBlocked && !this.config.execution.rework) || earlier.review.decision === 'defer');
+          // A deferral that has waited long enough while the base moved on: the branch takes the current base, and the new
+          // head gets a fresh review. At most once per period, so a busy base does not turn into a review per base commit.
+          const refreshMs = (this.config.merge.refreshDeferredAfterHours ?? 0) * 3600000;
+          const lastUpdate = this.events(f).filter(e => e.data.type === 'branch_update').map(e => Date.parse(e.at)).reduce((a, b) => Math.max(a, b), 0);
+          if (refreshMs && earlier.review.decision === 'defer' && this.config.merge.updateBranch && behind(f, this.config) && earlier.base !== f.base &&
+            Date.now() - Date.parse(rejected.at) >= refreshMs && Date.now() - lastUpdate >= refreshMs && !f.unresolvedThreads.length &&
+            !['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(f.reviewDecision ?? '')) {
+            phase = 'Branch-Aktualisierung nach Zurückstellung';
+            const hours = Math.round((Date.now() - Date.parse(rejected.at)) / 3600000);
+            this.note(number, 'branch-update', `Zurückstellung seit ${hours} h; Branch lag ${f.behindBy ?? 'einige'} Commit(s) hinter der Basis.`);
+            if (await this.updateBranch(f, snapshot, ownership, adopted, `Das KI-Review hatte diesen PR vor ${hours} Stunden zurückgestellt (defer), seitdem ist die Basis weitergelaufen. Die Factory hat den Branch auf den aktuellen Stand gebracht; Pflichtprüfungen, Validierung und ein neues KI-Review folgen für den neuen Stand.`)) report.updated++;
+            continue;
+          }
           this.note(number, wasHandedOver ? 'handover' : 'review-rejected', `KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}). Ein neues Review folgt erst nach einem neuen Commit, einer geänderten Aufgabe oder Konfiguration.`);
           await this.event(f, `merge-status:${hash({ head: f.head, verdictKey })}`, { type: 'merge_status', head: f.head, base: f.base,
             reason: `Das KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}, Basis ${earlier.base.slice(0, 7)}).` },

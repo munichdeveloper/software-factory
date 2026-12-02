@@ -179,6 +179,13 @@ picked up again when its base moved. A required check that is red on the base he
 (same name, one cached read per base sha) is not a defect of the change: the PR waits with
 "Basis ist ebenfalls rot" until the base changes.
 
+A head the review already rejected is not updated: a newer base alone does not change a rejection. With
+`merge.refreshDeferredAfterHours: <n>` (optional, 1–720, off without it) a **deferral** is the exception: when the
+review deferred the head at least n hours ago, the base has moved on since that review, the branch is behind and the
+last branch update of the pull request is also at least n hours old, the Factory updates the branch once more. The new
+head gets new checks and a fresh review on the current base (hanging deferrals, letterflow#100). A request for changes
+or a pull request with open review threads or a GitHub review asking for changes is never refreshed this way.
+
 A branch that conflicts with its base (GitHub `mergeStateStatus` `DIRTY`, or an update
 GitHub refuses with a merge conflict) gets no pull-request checks, so the Factory does
 not wait for them and does not review it:
