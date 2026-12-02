@@ -224,6 +224,9 @@ it('uses real structured Responses review with no tools, keeps untrusted code in
   const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
     const body = JSON.parse(String(init!.body)); expect(body.tools).toBeUndefined(); expect(body.store).toBe(false);
     expect(body.text.format.strict).toBe(true); expect(body.instructions).toContain('not just green CI');
+    expect(body.instructions).toContain('check the WHOLE diff against the task\'s acceptance criteria');
+    expect(body.instructions).toContain('list EVERY blocking finding in this one review');
+    expect(body.instructions).toContain('item by item');
     expect(JSON.parse(body.input).untrustedChanges[0].path).toBe('file.txt');
     return new Response(JSON.stringify({ status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(x.review) }] }] }));
   });
