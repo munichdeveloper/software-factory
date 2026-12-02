@@ -3,7 +3,7 @@ import type { Config } from '../config/index.js';
 import { riskSplitKeyPrefix, riskSplitPartMarker, type Action, type Plan } from '../types.js';
 import type { Task } from '../state/reconstruct.js';
 import { proposal, type Planner } from './provider.js';
-import { claudeEffort, logFallback, type ClaudeCall } from './claude.js';
+import { claudeEffort, logFallback, type ClaudeCall, type FallbackTarget } from './claude.js';
 import { openaiTokens, recordLlmCall } from './analytics.js';
 
 /**
@@ -87,10 +87,10 @@ export class ClaudeRiskSplitter implements RiskSplitter {
 }
 /** Claude first, OpenAI when Claude gives no valid split. */
 export class FallbackRiskSplitter implements RiskSplitter {
-  constructor(private primary: RiskSplitter, private secondary: RiskSplitter) {}
+  constructor(private primary: RiskSplitter, private secondary: RiskSplitter, private to: FallbackTarget = 'openai') {}
   async split(input: RiskSplitInput, config: Config): Promise<RiskSplit> {
     try { return await this.primary.split(input, config); }
-    catch (error) { logFallback('risk', error); return this.secondary.split(input, config); }
+    catch (error) { logFallback('risk', error, this.to); return this.secondary.split(input, config); }
   }
 }
 
