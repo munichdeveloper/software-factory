@@ -340,6 +340,14 @@ export class RuntimeController implements WorkerRuntimePort {
     }
     return expired;
   }
+  async stage(id: string) {
+    const row = await this.store.get(this.repo.repositoryId, id);
+    if (!row) return null;
+    this.scope(row.snapshot.admission.input.issueNumber);
+    // Without the coding executor the worker runs the harness itself: no executor run and no separate validation.
+    if (row.snapshot.admission.input.worker !== 'codex') return 'coding' as const;
+    return await this.repo.coding?.executor.stage?.(row.snapshot, row.binding).catch(() => null) ?? null;
+  }
   async cancel(id: string) {
     const row = await this.store.get(this.repo.repositoryId, id);
     if (!row) throw new Error('UNKNOWN_RUN');

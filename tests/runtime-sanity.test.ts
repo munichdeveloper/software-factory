@@ -26,10 +26,11 @@ const later = (minutes: number) => new Date(clock.getTime() + minutes * 60000);
 /** A clock that moves on by one 3-minute step per pass, like the schedule the thresholds were written for. */
 const ticking = () => { let at = clock.getTime(); return () => new Date(at += 180000); };
 
-it('reports a run that outlives its worker timeout plus the grace, and a long approval wait', () => {
+it('reports a run that outlives its overall limit plus the grace, and a long approval wait', () => {
   const running = task(1, { executions: [execution(0, {}, 'running')] });
-  expect(inspect([running], config(), settings, later(89))).toEqual([]);
-  expect(kinds(inspect([running], config(), settings, later(91)))).toEqual(['run_stuck#1']);
+  // Overall limit 30 + 40 + 10 = 80 min, then stuckRunMinutes 60: a run still validating after its coding limit is not stuck.
+  expect(inspect([running], config(), settings, later(139))).toEqual([]);
+  expect(kinds(inspect([running], config(), settings, later(141)))).toEqual(['run_stuck#1']);
   const waiting = task(2, { executions: [execution(0, { runtime: { status: 'running', phase: 'awaiting-approval', createdAt: clock.toISOString() } as Execution['runtime'] }, 'running')] });
   expect(inspect([waiting], config(), settings, later(47 * 60))).toEqual([]);
   expect(kinds(inspect([waiting], config(), settings, later(49 * 60)))).toEqual(['approval_waiting#2']);

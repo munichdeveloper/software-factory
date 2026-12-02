@@ -19,6 +19,9 @@ function fixture() {
   const run = (now = clock) => new Manager(github, cfg, new StaticPlanner(), { correlationId: 'runtime-test', workerRuntime: runtime, now: () => now }).run();
   return { github, cfg, runtime, start, observations, run };
 }
+const at = (minutes: number) => new Date(clock.getTime() + minutes * 60000);
+const events = (f: ReturnType<typeof fixture>, type: string) => (f.github.state.comments.get(1) ?? [])
+  .map(c => decodeEvent(c, f.cfg.manager.trustedActors)?.data).filter(d => d?.type === type);
 describe('regular Factory manager on Temporal', () => {
   it('persists an intent and actual Temporal receipt; never dispatches GitHub Actions', async () => {
     const f = fixture(); expect((await f.run()).errors).toEqual([]);
@@ -56,10 +59,43 @@ describe('regular Factory manager on Temporal', () => {
     await f.run(); expect(f.start).toHaveBeenCalledOnce(); expect(f.github.state.issues[0]!.labels).toContain('harness:awaiting-pr');
     expect((f.github.state.comments.get(1) ?? []).some(c => decodeEvent(c, f.cfg.manager.trustedActors)?.data.type === 'result')).toBe(true);
   });
-  it('routes a real execution timeout back to Temporal cancellation', async () => {
-    const f = fixture(); await f.run(); f.observations[0]!.phase = 'running';
-    await f.run(new Date(clock.getTime() + 31 * 60000));
-    expect(f.runtime.cancel).toHaveBeenCalledWith(f.observations[0]!.executionId); expect(f.github.mutations.some(m => m.startsWith('cancel:'))).toBe(false);
+  it('does not cancel a run in validation past its coding limit before the overall limit, then cancels it and reports the phase', async () => {
+    const f = fixture(); await f.run(); const r = f.observations[0]!; r.phase = 'running';
+    f.runtime.stage = vi.fn(async () => 'validation' as const);
+    const coding = f.cfg.execution.workerTimeoutMinutes, overall = coding + 40 + f.cfg.execution.dispatchGraceMinutes;
+    await f.run(at(coding + 1)); await f.run(at(overall - 1)); expect(f.runtime.cancel).not.toHaveBeenCalled();
+    await f.run(at(overall + 1));
+    expect(f.runtime.cancel).toHaveBeenCalledWith(r.executionId); expect(f.github.mutations.some(m => m.startsWith('cancel:'))).toBe(false);
+    expect(events(f, 'timeout_cancelled')).toEqual([{ type: 'timeout_cancelled', executionId: r.executionId, phase: 'validation', elapsedMinutes: overall + 1, limitMinutes: overall }]);
+    // Asking to cancel is not the end of the run: no result is written while it still runs.
+    expect(events(f, 'result')).toEqual([]);
+    expect(reconstruct({ ...f.github.state, runtimeExecutions: f.observations }, f.cfg, at(overall + 1))[0]!.executions[0]!.result).toBeUndefined();
+    // Ended without a committed result (the runtime reports the stopped run): the result names the phase at cancel time.
+    Object.assign(r, { status: 'failed', phase: 'running', result: { contractVersion: '1.0', executionId: r.executionId, issueNumber: 1, status: 'failed',
+      summary: 'The run stopped before a result was committed (UNKNOWN_OR_CANCELLED_RUN).', artifacts: [], error: 'UNKNOWN_OR_CANCELLED_RUN', proposedActions: [] } });
+    expect(reconstruct({ ...f.github.state, runtimeExecutions: f.observations }, f.cfg, at(overall + 2))[0]!.executions[0]!.result).toMatchObject({
+      status: 'cancelled', error: 'EXECUTION_TIMEOUT', summary: `Cancelled: exceeded the overall execution limit of ${overall} min after ${overall + 1} min; phase at cancel time: validation` });
+  });
+  it.each([
+    ['running', 'coding', 'coding'], ['running', null, 'unknown'], ['running', undefined, 'unknown'],
+    ['starting', 'coding', 'dispatch wait'], ['authorizing', null, 'dispatch wait'], ['publishing', 'validation', 'collect'],
+  ] as const)('reports the phase at cancel time from the runtime phase %s and the executor stage %s as %s', async (phase, stage, expected) => {
+    const f = fixture(); await f.run(); f.observations[0]!.phase = phase;
+    const value = stage; if (value !== undefined) f.runtime.stage = vi.fn(async () => value);
+    await f.run(at(81));
+    expect(f.runtime.cancel).toHaveBeenCalledOnce(); expect(events(f, 'timeout_cancelled')).toMatchObject([{ phase: expected }]);
+  });
+  it('does not cancel a timed out run that completed between the snapshot and the cancellation, and collects its result', async () => {
+    const f = fixture(); await f.run(); const r = f.observations[0]!; r.phase = 'running';
+    const success = { contractVersion: '1.0' as const, executionId: r.executionId, issueNumber: 1, status: 'success' as const, summary: 'Validated change', artifacts: [], error: null, proposedActions: [] };
+    // The run delivers its result exactly after the Manager decided to cancel it: only the check right before cancel sees that.
+    const decided = () => (f.github.state.comments.get(1) ?? []).some(c => { const d = decodeEvent(c, f.cfg.manager.trustedActors)?.data;
+      return d?.type === 'decision' && d.outcome === 'allow' && JSON.parse(d.action).kind === 'cancel_worker'; });
+    const real = f.runtime.observations;
+    f.runtime.observations = async ids => { if (decided()) Object.assign(r, { status: 'completed', phase: 'completed', result: success }); return real(ids); };
+    await f.run(at(81));
+    expect(decided()).toBe(true); expect(f.runtime.cancel).not.toHaveBeenCalled(); expect(events(f, 'timeout_cancelled')).toEqual([]);
+    expect(reconstruct({ ...f.github.state, runtimeExecutions: f.observations }, f.cfg, at(82))[0]!.executions[0]!.result).toEqual(success);
   });
 });
 describe('runtime transport boundary', () => {
