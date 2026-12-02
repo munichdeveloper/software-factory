@@ -218,9 +218,20 @@ export async function main(args = process.argv.slice(2)) {
           return (await api.git.getRef({ owner, repo, ref: `heads/${branch}` })).data.object.sha;
         }
       };
-      repository.executorWrapper = async () => {
+      repository.updateStack = async branch => {
+        const base = (await new CodingRepository(item.repository, token, fetch, api).base()).branch;
         try {
-          const data = (await api.repos.getContent({ owner, repo, path: `.github/workflows/${item.executorWorkflow ?? codingWorkflow}`, ref: await repository.baseSha() })).data;
+          // 204: the branch already contains the base; 201: a merge commit was made.
+          const merged = await api.repos.merge({ owner, repo, base: branch, head: base, commit_message: `Merge ${base} into ${branch}` });
+          return merged.status === 201 ? 'updated' : 'current';
+        } catch (error) {
+          if (error && typeof error === 'object' && 'status' in error && error.status === 409) return 'conflict';
+          throw error;
+        }
+      };
+      repository.executorWrapper = async ref => {
+        try {
+          const data = (await api.repos.getContent({ owner, repo, path: `.github/workflows/${item.executorWorkflow ?? codingWorkflow}`, ref: ref ?? await repository.baseSha() })).data;
           return 'content' in data && data.encoding === 'base64' ? Buffer.from(data.content, 'base64').toString('utf8') : null;
         } catch (error) { if (error && typeof error === 'object' && 'status' in error && error.status === 404) return null; throw error; }
       };

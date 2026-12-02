@@ -69992,6 +69992,9 @@ var eventSchema = external_exports.strictObject({
       reviewKey: external_exports.string().length(64),
       decision: external_exports.enum(["request_changes", "defer", "conflict"])
     }),
+    // Written on the part of a stack when its stack branch conflicts with the default branch and a person must resolve it;
+    // the Slack notice handover_required reads it. No attempt is used.
+    external_exports.strictObject({ type: external_exports.literal("stack_handover"), origin: external_exports.number().int().positive(), branch: external_exports.string().max(100), base: external_exports.string().length(40) }),
     // Written once when a person approves, with `/harness approve <id>`, one coding run beyond the Claude subscription's daily cap (SF #330).
     // executionId is the held execution the approval answers; the next execution of that task version is the one released.
     external_exports.strictObject({ type: external_exports.literal("subscription_approved"), executionId: external_exports.string().length(32), approvalId: external_exports.string().regex(/^[a-f0-9]{64}$/), approver: external_exports.string().max(100) }),
@@ -70291,6 +70294,7 @@ function evaluate(action, ctx) {
 
 // src/state/reconstruct.ts
 var admissionRejectedSummary = "Runtime admission rejected before start";
+var dispatchFailedSummary = "dispatch_failed:";
 var infrastructureFailureCode = "EXECUTOR_INFRASTRUCTURE_FAILURE";
 var infrastructureFailureSummary = "The coding run failed before the agent started";
 var freeInfrastructureFailures = 3;
@@ -70345,7 +70349,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       const elapsed = now.getTime() - new Date(runtime?.createdAt ?? run?.createdAt ?? event.at).getTime();
       const active = runtime ? runtime.status === "running" : run ? run.status !== "completed" : !result;
       const rejection = events.find((e) => e.data.type === "admission_rejected" && e.data.executionId === input2.executionId);
-      const rejected = result?.status === "cancelled" && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? "UNKNOWN" : void 0;
+      const rejected = result?.status === "cancelled" && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? "UNKNOWN" : result?.status === "failed" && !run && result.summary.startsWith(dispatchFailedSummary) ? result.error ?? "UNKNOWN" : void 0;
       executions.push({
         input: input2,
         attempt,
@@ -71710,6 +71714,19 @@ Decision: ${intent.actionId}
         detail: e.data.decision === "conflict" ? "Der Branch hat Merge-Konflikte mit der Basis, die die Factory nicht selbst aufl\xF6st (Nacharbeit aus oder Versuche aufgebraucht). Bitte aufl\xF6sen; Commits mit Schreibrecht \xFCbernimmt die Factory." : e.data.decision === "defer" ? "Das KI-Review \xFCberl\xE4sst die Entscheidung einem Menschen (defer). Begr\xFCndung im PR." : "Das KI-Review verlangt \xC4nderungen, automatische Nacharbeit (execution.rework) ist aus. Bitte nachbessern; Commits mit Schreibrecht \xFCbernimmt die Factory."
       });
     }
+  }
+  if (settings.events.handover_required?.enabled) for (const task of snapshot2.issues) for (const e of events(task.number)) {
+    if (e.data.type !== "stack_handover" || !afterStart(e.at)) continue;
+    await deliver(task.number, {
+      event: "handover_required",
+      number: task.number,
+      title: task.title,
+      actor: "Software Factory",
+      url: `https://github.com/${github.repository}/issues/${task.number}`,
+      repository: github.repository,
+      reviewKey: hash2({ branch: e.data.branch, base: e.data.base }),
+      detail: `Der Stack-Branch \`${e.data.branch}\` hat Merge-Konflikte mit der Basis, die die Factory nicht selbst aufl\xF6st; es wurde kein Versuch verbraucht. Bitte den Branch aufl\xF6sen (Stack von #${e.data.origin}).`
+    });
   }
   if (settings.events.grant_required?.enabled) for (const wait of grantWaits) {
     await deliver(wait.number, {

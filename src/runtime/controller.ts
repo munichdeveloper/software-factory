@@ -35,7 +35,12 @@ export interface RuntimeRepository {
    */
   stackRef?(branch: string): Promise<string>;
   /** The executor workflow file at the current base, or null where it is missing. */
-  executorWrapper?(): Promise<string | null>;
+  executorWrapper?(ref?: string): Promise<string | null>;
+  /**
+   * Merges the default branch into the stack branch (as GitHub's branch update does for a pull request that is behind).
+   * `conflict` leaves the branch untouched.
+   */
+  updateStack?(branch: string): Promise<'current' | 'updated' | 'conflict'>;
   /** Whether the current base still contains `sha`, i.e. the base only moved forward. Without it any move is stale. */
   baseContains?(sha: string): Promise<boolean>;
   coding?: { executor: CodingExecutionPort; publish(snapshot: RunSnapshot, binding: string, artifact: CodingArtifact, createdAt: string, validation?: ValidationReport): Promise<{ url: string }> };
@@ -182,6 +187,27 @@ export class RuntimeController implements WorkerRuntimePort {
       deploymentVersion: { deploymentName, buildId } })).workerDeploymentVersionInfo;
     return info?.deploymentVersion?.deploymentName === deploymentName && info.deploymentVersion.buildId === buildId;
   }
+  /**
+   * A stack branch is created once and moves only with its own parts, so it falls behind the default branch, and its
+   * executor workflow pins the runtime release of its creation. Before a part is dispatched the default branch is merged
+   * into it where its wrapper differs from the runtime's. A conflict hands the stack over to a person; no attempt is used.
+   */
+  private async syncStack(branch: string, issueNumber: number): Promise<void> {
+    if (!this.repo.updateStack || !this.repo.executorWrapper || !this.repo.coding) return;
+    const coding = (await this.repo.config()).workers.coding;
+    if (!coding || !coding.enabled) return;
+    const expected = executorWrapper(this.repo.release.factorySha, this.repo.release.harnessSha, !!this.repo.validationPlan);
+    if (await this.repo.executorWrapper(branch) === expected) return;
+    if (await this.repo.updateStack(branch) !== 'conflict') return;
+    const origin = stackBranchOrigin(branch)!, label = 'sf:needs-human';
+    const mark = async (number: number) => { const i = await this.repo.github.getIssue(number); if (!i.labels.includes(label)) await this.repo.github.updateIssue(number, { labels: [...i.labels, label] }); };
+    await mark(issueNumber);
+    // The origin issue may lie outside the scope of this binding; the part carries the hand-over then.
+    if (origin !== issueNumber) await mark(origin).catch(() => {});
+    await this.repo.github.writeEvent(issueNumber, { version: 1, key: `stack-handover:${branch}:${await this.repo.baseSha()}`, at: new Date().toISOString(), correlationId: branch,
+      data: { type: 'stack_handover', origin, branch, base: await this.repo.baseSha() } });
+    throw new Error('STACK_BRANCH_CONFLICT');
+  }
   async executorWrapperCurrent(): Promise<boolean> {
     const coding = this.repo.coding && this.repo.executorWrapper ? (await this.repo.config()).workers.coding : false;
     return !(coding && coding.enabled && this.repo.executorWrapper &&
@@ -218,6 +244,7 @@ export class RuntimeController implements WorkerRuntimePort {
         await this.reworked(admission.input);
         const baseRef = await this.base(admission.input.issueNumber);
         const stacked = !!baseRef && baseRef !== this.repo.baseRef && !!this.repo.stackRef;
+        if (stacked) { await this.repo.stackRef!(baseRef); await this.syncStack(baseRef, admission.input.issueNumber); }
         const snapshot = snapshotSchema.parse({ version: 1, repositoryId: this.repo.repositoryId, repository: this.repo.repository,
           release: this.repo.release, admission, baseSha: stacked ? await this.repo.stackRef!(baseRef) : await this.repo.baseSha(), specHash: admission.input.taskVersion,
           ...(baseRef ? { baseRef } : {}), ...(this.repo.executorWorkflow ? { executorWorkflow: this.repo.executorWorkflow } : {}),

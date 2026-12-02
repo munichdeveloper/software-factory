@@ -276,6 +276,13 @@ export async function deliverNotifications(github: GitHubPort, config: Config, s
           : 'Das KI-Review verlangt Änderungen, automatische Nacharbeit (execution.rework) ist aus. Bitte nachbessern; Commits mit Schreibrecht übernimmt die Factory.' });
     }
   }
+  // A stack branch that conflicts with the default branch: the stack waits for a person (sf:needs-human), no attempt is used.
+  if (settings.events.handover_required?.enabled) for (const task of snapshot.issues) for (const e of events(task.number)) {
+    if (e.data.type !== 'stack_handover' || !afterStart(e.at)) continue;
+    await deliver(task.number, { event: 'handover_required', number: task.number, title: task.title, actor: 'Software Factory',
+      url: `https://github.com/${github.repository}/issues/${task.number}`, repository: github.repository, reviewKey: hash({ branch: e.data.branch, base: e.data.base }),
+      detail: `Der Stack-Branch \`${e.data.branch}\` hat Merge-Konflikte mit der Basis, die die Factory nicht selbst auflöst; es wurde kein Versuch verbraucht. Bitte den Branch auflösen (Stack von #${e.data.origin}).` });
+  }
   // A task that waits only for a person's `harness:ready` (software-factory#127). The wait is the Manager's own finding of
   // this reconciliation, the same one its status comment states. Each wait is announced once: before the first run, and
   // again only when a further attempt after a run waits for a new grant. No `since` cutoff: a wait is current by definition.

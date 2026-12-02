@@ -14,6 +14,8 @@ import type { MergeReview } from '../merge/contract.js';
 
 /** Summary of the cancelled result the Manager writes when the runtime definitely refused a start. */
 export const admissionRejectedSummary = 'Runtime admission rejected before start';
+/** Summary prefix of a failed result whose executor run was never dispatched (a refusal before an Actions run exists). */
+export const dispatchFailedSummary = 'dispatch_failed:';
 /** A refused start is offered again at the latest after this wait, doubling per refusal in a row (software-factory#53). */
 /** Error code and summary of a coding run that failed before any agent started (runner or workspace setup). */
 export const infrastructureFailureCode = 'EXECUTOR_INFRASTRUCTURE_FAILURE';
@@ -134,7 +136,9 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       // A result cannot release a slot while the corresponding workflow is still running.
       const active = runtime ? runtime.status === 'running' : run ? run.status !== 'completed' : !result;
       const rejection = events.find(e => e.data.type === 'admission_rejected' && e.data.executionId === input.executionId);
-      const rejected = result?.status === 'cancelled' && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? 'UNKNOWN' : undefined;
+      // A dispatch refused before any Actions run exists is a refused start as well: it is no attempt and backs off.
+      const rejected = result?.status === 'cancelled' && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? 'UNKNOWN'
+        : result?.status === 'failed' && !run && result.summary.startsWith(dispatchFailedSummary) ? result.error ?? 'UNKNOWN' : undefined;
       executions.push({ input, attempt, actionId, at: event.at, run, runtime, result, active,
         ...(!rejected && result?.status === 'failed' && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {}),
         ...(rejected ? { rejected, ...(rejection?.data.type === 'admission_rejected' ? { rejectedPolicy: rejection.data.policyHash } : {}) } : {}),
