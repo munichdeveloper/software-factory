@@ -269,6 +269,55 @@ describe('the executor\'s agent choice', () => {
   });
 });
 
+describe('a capped run whose list is only the API agent and the subscription', () => {
+  const id = snapshot.admission.input.executionId, approvalId = subscriptionApprovalId('owner/target', 2, snapshot.admission.input.taskVersion, id);
+  const agents = [{ agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium' }, { agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high', credential: 'subscription' }];
+  const api = { worker: 'claude' as const, model: 'claude-sonnet-5-5', effort: 'medium' as const };
+  const setup = (allowed: boolean, selection: AgentSelection | null, list: unknown[] = agents, requested: unknown[] = []) => {
+    const runs = { total_count: 1, workflow_runs: [{ id: 12, display_title: `SF Temporal ${id} ${hash(snapshot)}`, head_sha: snapshot.baseSha, actor: { login: 'factory[bot]' },
+      run_attempt: 1, event: 'workflow_dispatch', status: 'completed', conclusion: 'failure' }] };
+    const f = fixture(snapshot, path => path.endsWith('/runs') ? runs
+      : path === '/actions/runs/12/artifacts' ? { total_count: selection ? 1 : 0, artifacts: selection ? [{ id: 17, name: `coding-agent-${id}`, size_in_bytes: 300, expired: false }] : [] }
+      : path === '/actions/artifacts/17/zip' ? new Response(zipSync({ 'coding-agent.json': strToU8(JSON.stringify(selection)) }) as BodyInit) : undefined,
+      undefined, undefined, undefined, undefined, { allowed: async () => allowed, usage: async () => ({ runs: 12, max: 12 }),
+        approvalRequested: async request => { requested.push(request); } });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents: list } as typeof f.cfg.workers.coding;
+    return f;
+  };
+  // A fixture without a finished run, so the executor dispatches and the request can be read.
+  const dispatching = (allowed: boolean, list: unknown[] = agents) => {
+    const f = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, { allowed: async () => allowed, usage: async () => ({ runs: 12, max: 12 }) });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents: list } as typeof f.cfg.workers.coding;
+    return f;
+  };
+  it('asks the executor to probe the remaining agent and holds for approval when its balance is empty', async () => {
+    const d = dispatching(false); await d.poll();
+    expect(d.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5', probe: true });
+    expect(d.requests[0]).not.toHaveProperty('fallbacks');
+    const requested: unknown[] = [];
+    const f = setup(false, { version: 1, executionId: id, selected: null, skipped: [{ ...api, reason: 'exhausted' }] }, agents, requested);
+    expect(await f.poll()).toEqual({ failed: true, subscriptionApproval: { runs: 12, max: 12, approvalId } });
+    expect(requested).toHaveLength(1);
+  });
+  it('runs the API agent when it has credit, so nothing is held', async () => {
+    const requested: unknown[] = [], f = setup(false, { version: 1, executionId: id, selected: api, skipped: [] }, agents, requested);
+    expect(await f.poll()).not.toHaveProperty('subscriptionApproval');
+    expect(requested).toEqual([]);
+  });
+  it('sends no probe to an execution dispatched before probes existed, so its request stays the dispatched one', async () => {
+    const f = fixture(snapshot, path => path === `/git/ref/heads/sf-temporal-executor/${id}` ? { object: { sha: snapshot.baseSha } } : undefined,
+      undefined, undefined, undefined, undefined, { allowed: async () => false, usage: async () => ({ runs: 12, max: 12 }) });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
+    await f.poll(); await f.poll();
+    expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5' }); expect(f.requests[0]).not.toHaveProperty('probe');
+  });
+  it('sends no probe below the cap or for an uncapped single agent', async () => {
+    const below = dispatching(true); await below.poll();
+    expect(below.requests[0]).not.toHaveProperty('probe'); expect(below.requests[0]).toHaveProperty('fallbacks');
+    const single = fixture(); await single.poll(); expect(single.requests[0]).not.toHaveProperty('probe');
+  });
+});
+
 describe('a run beyond the Claude subscription cap', () => {
   const id = snapshot.admission.input.executionId, approvalId = subscriptionApprovalId('owner/target', 2, snapshot.admission.input.taskVersion, id);
   const agents = [{ agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' }, { agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high' },
