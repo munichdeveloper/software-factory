@@ -15,7 +15,7 @@ function quoted(text: string): string {
 const validationReasons: Record<string, string> = {
   CHECK_FAILED: 'at least one check failed', NO_PUBLISHABLE_CHANGES: 'the worker produced no changes', UNSUPPORTED_PROJECT: 'this project type is not supported by the validation',
   VALIDATION_SETUP_FAILED: 'the validation environment could not be set up', SOURCE_CHANGED: 'the checks modified the source files', CHECKS_COMPLETED: 'all checks completed',
-  TEST_INFRASTRUCTURE_FAILED: 'the test infrastructure the validation plan requests (services.postgres) did not start; no rework is started, fix the validation plan or runner and retry',
+  TEST_INFRASTRUCTURE_FAILED: 'the test infrastructure did not work (the services.postgres database did not start, or the browser setup (`browser-install`) or launch failed); no rework is started, fix the validation plan or runner and retry',
 };
 
 /**
@@ -37,6 +37,8 @@ function blocked(task: Task, repository: string, readyIsGrant: boolean, config: 
     const failed = validation?.failed.map(c => `\`${c.name}\`${c.exitCode === null ? '' : ` (exit code ${c.exitCode})`}`) ?? [];
     state.push(`**Blocked because the independent validation ${verdict === 'failed' ? 'failed' : `ended as \`${verdict}\``}**${validation ? `: ${validationReasons[validation.reason] ?? validation.reason}` : ''}.`);
     if (failed.length) state.push(`Failed checks: ${failed.join(', ')}.`);
+    // Program output, repeated as inert plain text in a code-free quotation (last lines of each failed check).
+    for (const entry of validation?.outputs?.slice(0, 3) ?? []) state.push('', `Last output of \`${entry.name}\` (unverified program output):`, ...entry.output.split('\n').slice(-40).map(line => `> ${quoted(line)}`.trimEnd()));
     if (validation) state.push(`Validation run: https://github.com/${repository}/actions/runs/${validation.runId}`,
       // The job log only carries the verdict; the output of each check is uploaded as a separate artifact of that run.
       `Output of the checks: download the artifact \`coding-validation-logs-${task.latest!.input.executionId}\` in the "Artifacts" section at the bottom of that run page (one log file per check, kept for 7 days).`);
