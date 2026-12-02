@@ -144,6 +144,7 @@ The wrapper names them in the action's `deploy-env` input, one `NAME=value` per 
           deploy-env: |
             OPENAI_API_KEY=${{ secrets.BROKER_OPENAI_API_KEY }}
             ANTHROPIC_API_KEY=${{ secrets.BROKER_ANTHROPIC_API_KEY }}
+            CLAUDE_CODE_OAUTH_TOKEN=${{ secrets.BROKER_CLAUDE_CODE_OAUTH_TOKEN }}
             OPENROUTER_API_KEY=${{ secrets.BROKER_OPENROUTER_API_KEY }}
             TYPESAFE_API_KEY=${{ secrets.BROKER_TYPESAFE_API_KEY }}
 ```
@@ -255,10 +256,10 @@ This repository deploys its own runtime stack (broker, worker and their database
 - Hand-kept credentials (`broker.env`, `worker.env`, `runtime-db.env` in `SFM_CONFIG_DIR`) and `registry.json` stay
   on the host and never pass through GitHub. The keys the broker takes from GitHub are secrets of this repository's
   `production` environment (the deploy job's environment), passed through the wrapper's `deploy-env`:
-  `BROKER_OPENAI_API_KEY`, `BROKER_ANTHROPIC_API_KEY`, `BROKER_OPENROUTER_API_KEY`, `BROKER_TYPESAFE_API_KEY`,
-  `SLACK_BOT_TOKEN`, `BROKER_WEBHOOK_SECRET` and `BROKER_MONITOR_TOKEN` (arriving as `OPENAI_API_KEY`,
-  `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `TYPESAFE_API_KEY`, `SLACK_BOT_TOKEN`, `FACTORY_WEBHOOK_SECRET`,
-  `FACTORY_MONITOR_TOKEN`), plus the variable `FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY`. The broker lists
+  `BROKER_OPENAI_API_KEY`, `BROKER_ANTHROPIC_API_KEY`, `BROKER_CLAUDE_CODE_OAUTH_TOKEN`, `BROKER_OPENROUTER_API_KEY`,
+  `BROKER_TYPESAFE_API_KEY`, `SLACK_BOT_TOKEN`, `BROKER_WEBHOOK_SECRET` and `BROKER_MONITOR_TOKEN` (arriving as
+  `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENROUTER_API_KEY`, `TYPESAFE_API_KEY`,
+  `SLACK_BOT_TOKEN`, `FACTORY_WEBHOOK_SECRET`, `FACTORY_MONITOR_TOKEN`), plus the variable `FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY`. The broker lists
   `.sf-deploy.env` after `broker.env`, so these override the host file. Rotating one is a redeploy
   (`workflow_dispatch` of `factory-deploy.yml`), which recreates every `sfm-*` container (see `docs/temporal-runtime.md`).
 - The public host name of the Manager, `SFM_HOST` in the host's `.env`, is read by the Manager's own deployment

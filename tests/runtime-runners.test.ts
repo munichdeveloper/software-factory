@@ -12,7 +12,7 @@ class FakeRepo implements RunnerRepositoryPort {
   variableValue: { value: string; updatedAt: string } | null = null;
   reruns: number[] = []; sets: (string | null)[] = []; configs = 0;
   runList: RunnerRun[] = []; jobList = new Map<number, RunnerJob[]>(); queued: RunnerRun[] = [];
-  constructor(public repositoryId: number, public repository: string, private privateRepo = true, private now = () => new Date()) {}
+  constructor(public repositoryId: number, public repository: string, public privateRepo = true, private now = () => new Date()) {}
   async isPrivate() { return this.privateRepo; }
   async variable() { this.variableCalls++; return this.variableValue; }
   async setVariable(value: string | null) { this.sets.push(value); this.variableValue = value === null ? null : { value, updatedAt: this.now().toISOString() }; }
@@ -49,6 +49,23 @@ describe('RunnerFallback', () => {
     expect(alerts).toHaveLength(1);
     expect(await fallback.pass()).toBe('unchanged');
     expect(a.reruns).toEqual([11]);
+  });
+  it('asks for visibility again and takes a repository that became public off the pool', async () => {
+    let at = now.getTime();
+    const a = new FakeRepo(1, 'o/a', true, () => new Date(at)); a.variableValue = { value: runnerLabel, updatedAt: now.toISOString() };
+    const fallback = new RunnerFallback([a], { ...quiet, now: () => new Date(at), visibilityMaxAgeMs: 60000 });
+    expect(await fallback.switched()).toEqual([a]);
+    a.privateRepo = false;
+    expect(await fallback.switched()).toEqual([a]);
+    at += 61000;
+    expect(await fallback.switched()).toEqual([]);
+    expect(await fallback.pass()).toBe('unchanged');
+    expect(a.sets).toEqual([null]);
+  });
+  it('treats a repository as public while its visibility cannot be read', async () => {
+    const a = new FakeRepo(1, 'o/a'); a.variableValue = { value: runnerLabel, updatedAt: now.toISOString() };
+    a.isPrivate = async () => { throw new Error('HTTP'); };
+    expect(await new RunnerFallback([a], { ...quiet, now: () => now }).switched()).toEqual([]);
   });
   it('does nothing without refused jobs', async () => {
     const a = new FakeRepo(1, 'o/a'); a.runList = [{ id: 12, status: 'completed', conclusion: 'failure', createdAt: now.toISOString() }]; a.jobList.set(12, [failedTest(12)]);

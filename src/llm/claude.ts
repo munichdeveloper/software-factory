@@ -68,7 +68,12 @@ export function claudeStructured(key: string, client?: Anthropic): ClaudeCall {
   };
 }
 
-/** One log line when Claude failed and OpenAI was asked instead: fixed codes only. */
-export function logFallback(role: 'planner' | 'review' | 'risk' | 'size-split', error: unknown) {
-  console.warn(JSON.stringify({ event: 'factory-llm-fallback', role, from: 'claude', to: 'openai', code: claudeCode(error) }));
+/**
+ * Where a fallback chain goes next: 'openai' after the Claude API key, 'subscription' (the Claude subscription through
+ * Claude Code, llm/claude-code.ts) after everything before it failed.
+ */
+export type FallbackTarget = 'openai' | 'subscription';
+/** One log line when a provider failed and the next one was asked instead: fixed codes only. */
+export function logFallback(role: 'planner' | 'review' | 'risk' | 'size-split', error: unknown, to: FallbackTarget = 'openai') {
+  console.warn(JSON.stringify({ event: 'factory-llm-fallback', role, from: to === 'openai' ? 'claude' : 'chain', to, code: claudeCode(error) }));
 }
