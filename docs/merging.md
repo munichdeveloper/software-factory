@@ -112,6 +112,12 @@ limited: a merge moves the base, so further merges wait for the next pass, which
 against the new base. A pull request left for lack of review or merge budget is handled first
 in the next pass.
 
+When a step of one pull request fails (review provider timeout, invalid model answer, GitHub
+error), the pass notes it on that pull request and goes on with the next candidate (#391); the
+failed one is handled last in the next pass. Only a rate limit or exhausted quota (HTTP 403 or
+429) ends the pass early. For an error without a known reason the status names the error class
+(`TimeoutError`, `SyntaxError`, `ZodError` ...), never its message.
+
 Generated files are not loaded as full content. The merge reads the validation plan
 (`.github/software-factory.validation.json`) from the **base** commit, never the head,
 so a PR cannot declare its own files generated. A changed file under the `paths` of a

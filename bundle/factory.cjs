@@ -74155,14 +74155,21 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
   }
   /** Pull requests the last pass left for lack of review or merge budget; the next pass handles them first (#381). */
   waitedForBudget = /* @__PURE__ */ new Set();
+  /** Pull requests whose step failed in the last pass; the next pass handles them after all others (#391). */
+  failedLastPass = /* @__PURE__ */ new Set();
   async pass(snapshot2) {
     const report = { reviewed: 0, updated: 0, merged: 0, errors: [] };
     if (!this.config.factory.enabled || !this.config.merge.enabled || this.config.execution.dryRun || this.config.autonomy.profile === "advisory") return report;
     if (permission(this.config, "merge_pr") === "deny") return report;
     await this.stacks(snapshot2, report);
-    const candidates = await this.api.candidates(), waited = this.waitedForBudget;
+    const candidates = await this.api.candidates(), waited = this.waitedForBudget, failed = this.failedLastPass;
     this.waitedForBudget = /* @__PURE__ */ new Set();
-    const ordered = [...candidates.filter((n) => waited.has(n)), ...candidates.filter((n) => !waited.has(n))];
+    this.failedLastPass = /* @__PURE__ */ new Set();
+    const ordered = [
+      ...candidates.filter((n) => waited.has(n) && !failed.has(n)),
+      ...candidates.filter((n) => !waited.has(n) && !failed.has(n)),
+      ...candidates.filter((n) => failed.has(n))
+    ];
     for (const number4 of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number4, issueNumber: snapshot2.prs.find((p) => p.number === number4)?.closingIssues[0] ?? null });
       let f;
@@ -74252,11 +74259,11 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         }
         if (f.state === "open" && !f.draft) {
           const required2 = [.../* @__PURE__ */ new Set([...this.config.merge.requiredChecks, ...f.nativeRequiredChecks])];
-          const failed = f.checks.filter((c) => required2.includes(c.name) && failedCheck(c.state));
-          if (failed.length) {
+          const failed2 = f.checks.filter((c) => required2.includes(c.name) && failedCheck(c.state));
+          if (failed2.length) {
             phase = "Fehlgeschlagene Pflichtpr\xFCfung wiederholen";
             if (this.api.rerunFailed && await this.api.rerunFailed(number4, f.head, required2)) {
-              this.note(number4, "checks", `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} wird einmal wiederholt.`);
+              this.note(number4, "checks", `Pflichtpr\xFCfung ${failed2.map((c) => c.name).join(", ")} wird einmal wiederholt.`);
               await this.explain(f, "Eine Pflichtpr\xFCfung ist fehlgeschlagen und wird einmal wiederholt, falls die Ursache die Ausf\xFChrungsumgebung war (z. B. Netzwerk bei der Installation).");
               continue;
             }
@@ -74277,9 +74284,9 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
             });
             continue;
           }
-          if (failed.length) {
-            this.note(number4, "checks-failed", `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} ist fehlgeschlagen.`);
-            await this.explain(f, `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} ist fehlgeschlagen; kein Review und kein Merge f\xFCr diesen Stand.`);
+          if (failed2.length) {
+            this.note(number4, "checks-failed", `Pflichtpr\xFCfung ${failed2.map((c) => c.name).join(", ")} ist fehlgeschlagen.`);
+            await this.explain(f, `Pflichtpr\xFCfung ${failed2.map((c) => c.name).join(", ")} ist fehlgeschlagen; kein Review und kein Merge f\xFCr diesen Stand.`);
             continue;
           }
           if (f.unresolvedThreads.length && canRework) {
@@ -74694,9 +74701,12 @@ ${riskNote ? `${riskNote}
           });
           continue;
         }
-        if (f) await this.explain(f, `${phase} konnte nicht best\xE4tigt werden (${status}). ${detail} Kein ungepr\xFCfter Stand wird freigegeben; vorhandene Intents bleiben zur Wiederaufnahme erhalten.`).catch(() => {
+        const unknown2 = !reasons[message] && error62 instanceof Error && /^[A-Za-z]{1,40}$/.test(error62.name) ? ` Fehlerart: ${error62.name}.` : "";
+        if (f) await this.explain(f, `${phase} konnte nicht best\xE4tigt werden (${status}). ${detail}${unknown2} Kein ungepr\xFCfter Stand wird freigegeben; vorhandene Intents bleiben zur Wiederaufnahme erhalten.`).catch(() => {
         });
-        break;
+        this.failedLastPass.add(number4);
+        if (status === "403" || status === "429") break;
+        continue;
       }
     }
     return report;

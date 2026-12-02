@@ -769,4 +769,28 @@ describe('merge pass budget (#381)', () => {
     await manager.run(structuredClone(x.snapshot));
     expect(x.reviewer.review.mock.calls.map(c => c[0].facts.number)).toEqual([20, 21, 22]);
   });
+  it('goes on after a pull request whose review fails and handles that one last in the next pass (#391)', async () => {
+    const x = several([30, 31, 32]); x.cfg.merge.maxActionsPerRun = 5; x.cfg.merge.maxReviewsPerRun = 5;
+    const ok = x.reviewer.review.getMockImplementation()!;
+    x.reviewer.review.mockImplementation(async input => {
+      if (input.facts.number === 30) throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+      return ok(input);
+    });
+    const manager = new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, {});
+    const report = await manager.run(structuredClone(x.snapshot));
+    expect(vi.mocked(x.api.merge).mock.calls.map(c => c[0])).toEqual([31, 32]);
+    expect(report.errors).toHaveLength(1);
+    expect(x.prs.get(30)!.comments.at(-1)!.body).toContain('Fehlerart: TimeoutError.');
+    x.reviewer.review.mockClear();
+    vi.mocked(x.api.candidates).mockResolvedValue([30, 33]);
+    x.prs.set(33, { ...structuredClone(x.prs.get(31)!), number: 33, state: 'open', mergeSha: null, head: '3'.repeat(40), comments: [] });
+    await manager.run(structuredClone(x.snapshot));
+    expect(x.reviewer.review.mock.calls.map(c => c[0].facts.number)).toEqual([33, 30]);
+  });
+  it('ends the pass on a rate limit (#391)', async () => {
+    const x = several([40, 41]); x.cfg.merge.maxReviewsPerRun = 5;
+    x.reviewer.review.mockRejectedValue(Object.assign(new Error('Merge review provider unavailable'), { status: 429 }));
+    const report = await x.run();
+    expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(report.errors).toHaveLength(1);
+  });
 });
