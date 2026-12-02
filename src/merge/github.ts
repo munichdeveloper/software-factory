@@ -307,6 +307,10 @@ export class GitHubMergePort implements MergePort {
     if (status !== 'ahead') return null;
     return commits.map(c => c.author?.login ?? c.committer?.login ?? '');
   }
+  async pusherOf(branch: string, head: string) {
+    const { data } = await this.api.request('GET /repos/{owner}/{repo}/activity', { ...this.target, ref: `refs/heads/${branch}`, activity_type: 'push', per_page: 30 });
+    return (data as { after?: string; actor?: { login?: string } | null }[]).find(a => a.after === head)?.actor?.login ?? null;
+  }
   async pushHeldBack(facts: MergeFacts, data: HeldBackData, approver: string) {
     const api = this.workflowsApi;
     if (!api) throw new Error('HELD_BACK_NO_WORKFLOWS_TOKEN');
