@@ -451,14 +451,24 @@ export class MergeManager {
   }
   /** One merge pass; its model calls are recorded for analytics under the pull request (and issue) they review. */
   run(snapshot: Snapshot) { return withLlmContext({}, () => this.pass(snapshot)); }
+  /** Pull requests the last pass left for lack of review or merge budget; the next pass handles them first (#381). */
+  private waitedForBudget = new Set<number>();
+  /** Pull requests whose step failed in the last pass; the next pass handles them after all others (#391). */
+  private failedLastPass = new Set<number>();
   private async pass(snapshot: Snapshot) {
     const report: { reviewed: number; updated: number; merged: number; errors: string[] } = { reviewed: 0, updated: 0, merged: 0, errors: [] };
     if (!this.config.factory.enabled || !this.config.merge.enabled || this.config.execution.dryRun || this.config.autonomy.profile === 'advisory') return report;
     if (permission(this.config, 'merge_pr') === 'deny') return report;
     await this.stacks(snapshot, report);
-    for (const number of await this.api.candidates()) {
+    // Every candidate is read in every pass (#381): branch updates, check handling and status notes are not limited, so
+    // one pull request can never hold the others back. Only fresh reviews (maxReviewsPerRun) and merges (maxActionsPerRun)
+    // are limited; a pull request that waited for one of them last pass comes first in this pass.
+    const candidates = await this.api.candidates(), waited = this.waitedForBudget, failed = this.failedLastPass;
+    this.waitedForBudget = new Set(); this.failedLastPass = new Set();
+    const ordered = [...candidates.filter(n => waited.has(n) && !failed.has(n)), ...candidates.filter(n => !waited.has(n) && !failed.has(n)),
+      ...candidates.filter(n => failed.has(n))];
+    for (const number of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number, issueNumber: snapshot.prs.find(p => p.number === number)?.closingIssues[0] ?? null });
-      if (report.reviewed >= this.config.merge.maxReviewsPerRun || report.updated + report.merged >= this.config.merge.maxActionsPerRun) break;
       let f: MergeFacts | undefined;
       let phase = 'GitHub-Zustand lesen';
       try {
@@ -668,6 +678,11 @@ export class MergeManager {
         let planned: Promise<ReviewInput[]> | undefined;
         const plan = () => planned ??= load().then(input => reviewParts(input, maxContextBytes, maxParts));
         // Which model did the work, when the model router was asked (router.review, router.risk); shown, never journaled.
+        // The review budget of this pass is used up: the pull request is reviewed first in the next pass (#381).
+        if (!cached && report.reviewed >= this.config.merge.maxReviewsPerRun) {
+          this.waitedForBudget.add(number);
+          this.note(number, 'waiting', 'KI-Review folgt im nächsten Durchlauf (Review-Kontingent dieses Durchlaufs ausgeschöpft).'); continue;
+        }
         let reviewNote = '', riskNote = '';
         const configuredAssessor = this.options.assessor;
         const assessor: RiskAssessor | undefined = configuredAssessor && { assess: async i => {
@@ -830,6 +845,11 @@ export class MergeManager {
         }
         const gate = mergeGate(live, this.config);
         if (gate) { this.note(number, 'gate', gate); await this.explain(live, gate); continue; }
+        // One merge moves the base: further merges wait for the next pass, which checks them against the new base (#381).
+        if (report.merged >= this.config.merge.maxActionsPerRun) {
+          this.waitedForBudget.add(number);
+          this.note(number, 'waiting', 'Merge folgt im nächsten Durchlauf gegen die neue Basis (Merge-Kontingent dieses Durchlaufs ausgeschöpft).'); continue;
+        }
         await this.event(live, `merge-intent:${reviewKey}`, { type: 'merge_intent', prNumber: number, head: f.head, base: f.base, reviewKey });
         phase = 'GitHub-Merge';
         this.note(number, 'merging');
@@ -869,8 +889,14 @@ export class MergeManager {
           await this.needsHuman(f, true).catch(() => {});
           continue;
         }
-        if (f) await this.explain(f, `${phase} konnte nicht bestätigt werden (${status}). ${detail} Kein ungeprüfter Stand wird freigegeben; vorhandene Intents bleiben zur Wiederaufnahme erhalten.`).catch(() => {});
-        break;
+        // Only the error class is shown (TimeoutError, SyntaxError, ZodError ...): messages may carry provider text or secrets.
+        const unknown = !reasons[message] && error instanceof Error && /^[A-Za-z]{1,40}$/.test(error.name) ? ` Fehlerart: ${error.name}.` : '';
+        if (f) await this.explain(f, `${phase} konnte nicht bestätigt werden (${status}). ${detail}${unknown} Kein ungeprüfter Stand wird freigegeben; vorhandene Intents bleiben zur Wiederaufnahme erhalten.`).catch(() => {});
+        // One failing pull request must not hold the others back (#391): the pass goes on and handles this one last next
+        // time. Only a rate limit or exhausted quota (403/429) ends the pass, since every further call would fail the same way.
+        this.failedLastPass.add(number);
+        if (status === '403' || status === '429') break;
+        continue;
       }
     }
     return report;

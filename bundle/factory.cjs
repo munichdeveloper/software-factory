@@ -74295,14 +74295,25 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
   run(snapshot2) {
     return withLlmContext({}, () => this.pass(snapshot2));
   }
+  /** Pull requests the last pass left for lack of review or merge budget; the next pass handles them first (#381). */
+  waitedForBudget = /* @__PURE__ */ new Set();
+  /** Pull requests whose step failed in the last pass; the next pass handles them after all others (#391). */
+  failedLastPass = /* @__PURE__ */ new Set();
   async pass(snapshot2) {
     const report = { reviewed: 0, updated: 0, merged: 0, errors: [] };
     if (!this.config.factory.enabled || !this.config.merge.enabled || this.config.execution.dryRun || this.config.autonomy.profile === "advisory") return report;
     if (permission(this.config, "merge_pr") === "deny") return report;
     await this.stacks(snapshot2, report);
-    for (const number5 of await this.api.candidates()) {
+    const candidates = await this.api.candidates(), waited = this.waitedForBudget, failed = this.failedLastPass;
+    this.waitedForBudget = /* @__PURE__ */ new Set();
+    this.failedLastPass = /* @__PURE__ */ new Set();
+    const ordered = [
+      ...candidates.filter((n) => waited.has(n) && !failed.has(n)),
+      ...candidates.filter((n) => !waited.has(n) && !failed.has(n)),
+      ...candidates.filter((n) => failed.has(n))
+    ];
+    for (const number5 of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number5, issueNumber: snapshot2.prs.find((p) => p.number === number5)?.closingIssues[0] ?? null });
-      if (report.reviewed >= this.config.merge.maxReviewsPerRun || report.updated + report.merged >= this.config.merge.maxActionsPerRun) break;
       let f;
       let phase = "GitHub-Zustand lesen";
       try {
@@ -74390,11 +74401,11 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         }
         if (f.state === "open" && !f.draft) {
           const required2 = [.../* @__PURE__ */ new Set([...this.config.merge.requiredChecks, ...f.nativeRequiredChecks])];
-          const failed = f.checks.filter((c) => required2.includes(c.name) && failedCheck(c.state));
-          if (failed.length) {
+          const failed2 = f.checks.filter((c) => required2.includes(c.name) && failedCheck(c.state));
+          if (failed2.length) {
             phase = "Fehlgeschlagene Pflichtpr\xFCfung wiederholen";
             if (this.api.rerunFailed && await this.api.rerunFailed(number5, f.head, required2)) {
-              this.note(number5, "checks", `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} wird einmal wiederholt.`);
+              this.note(number5, "checks", `Pflichtpr\xFCfung ${failed2.map((c) => c.name).join(", ")} wird einmal wiederholt.`);
               await this.explain(f, "Eine Pflichtpr\xFCfung ist fehlgeschlagen und wird einmal wiederholt, falls die Ursache die Ausf\xFChrungsumgebung war (z. B. Netzwerk bei der Installation).");
               continue;
             }
@@ -74415,9 +74426,9 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
             });
             continue;
           }
-          if (failed.length) {
-            this.note(number5, "checks-failed", `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} ist fehlgeschlagen.`);
-            await this.explain(f, `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} ist fehlgeschlagen; kein Review und kein Merge f\xFCr diesen Stand.`);
+          if (failed2.length) {
+            this.note(number5, "checks-failed", `Pflichtpr\xFCfung ${failed2.map((c) => c.name).join(", ")} ist fehlgeschlagen.`);
+            await this.explain(f, `Pflichtpr\xFCfung ${failed2.map((c) => c.name).join(", ")} ist fehlgeschlagen; kein Review und kein Merge f\xFCr diesen Stand.`);
             continue;
           }
           if (f.unresolvedThreads.length && canRework) {
@@ -74437,8 +74448,8 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
           if (pending.length && !actionRequired) {
             const waitKey = `merge-checks-wait:${hash2({ head: f.head })}`;
             const since = this.events(f).find((e) => e.key === waitKey)?.at;
-            const waited = since ? Date.now() - Date.parse(since) : 0;
-            if (waited > pendingChecksLimitMs) {
+            const waited2 = since ? Date.now() - Date.parse(since) : 0;
+            if (waited2 > pendingChecksLimitMs) {
               phase = "\xDCbergabe wegen wartender Pr\xFCfungen";
               const why = `Die Pr\xFCfung ${pending.join(", ")} l\xE4uft seit mehr als ${Math.round(pendingChecksLimitMs / 36e5)} Stunden oder fehlt weiterhin.`;
               if (owner && !adopted) {
@@ -74547,6 +74558,11 @@ Gepr\xFCfter Head: \`${f.head}\`.`
         });
         let planned;
         const plan = () => planned ??= load2().then((input2) => reviewParts(input2, maxContextBytes, maxParts));
+        if (!cached2 && report.reviewed >= this.config.merge.maxReviewsPerRun) {
+          this.waitedForBudget.add(number5);
+          this.note(number5, "waiting", "KI-Review folgt im n\xE4chsten Durchlauf (Review-Kontingent dieses Durchlaufs ausgesch\xF6pft).");
+          continue;
+        }
         let reviewNote = "", riskNote = "";
         const configuredAssessor = this.options.assessor;
         const assessor = configuredAssessor && { assess: async (i) => {
@@ -74782,6 +74798,11 @@ ${riskNote ? `${riskNote}
           await this.explain(live2, gate);
           continue;
         }
+        if (report.merged >= this.config.merge.maxActionsPerRun) {
+          this.waitedForBudget.add(number5);
+          this.note(number5, "waiting", "Merge folgt im n\xE4chsten Durchlauf gegen die neue Basis (Merge-Kontingent dieses Durchlaufs ausgesch\xF6pft).");
+          continue;
+        }
         await this.event(live2, `merge-intent:${reviewKey}`, { type: "merge_intent", prNumber: number5, head: f.head, base: f.base, reviewKey });
         phase = "GitHub-Merge";
         this.note(number5, "merging");
@@ -74831,9 +74852,12 @@ ${riskNote ? `${riskNote}
           });
           continue;
         }
-        if (f) await this.explain(f, `${phase} konnte nicht best\xE4tigt werden (${status}). ${detail} Kein ungepr\xFCfter Stand wird freigegeben; vorhandene Intents bleiben zur Wiederaufnahme erhalten.`).catch(() => {
+        const unknown2 = !reasons[message] && error62 instanceof Error && /^[A-Za-z]{1,40}$/.test(error62.name) ? ` Fehlerart: ${error62.name}.` : "";
+        if (f) await this.explain(f, `${phase} konnte nicht best\xE4tigt werden (${status}). ${detail}${unknown2} Kein ungepr\xFCfter Stand wird freigegeben; vorhandene Intents bleiben zur Wiederaufnahme erhalten.`).catch(() => {
         });
-        break;
+        this.failedLastPass.add(number5);
+        if (status === "403" || status === "429") break;
+        continue;
       }
     }
     return report;
