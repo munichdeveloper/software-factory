@@ -227,10 +227,10 @@ it('uses real structured Responses review with no tools, keeps untrusted code in
     expect(JSON.parse(body.input).untrustedChanges[0].path).toBe('file.txt');
     return new Response(JSON.stringify({ status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(x.review) }] }] }));
   });
-  expect(await new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).toEqual(x.review);
+  expect(await new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).toEqual({ ...x.review, needsFiles: [] });
   x.cfg.llm.provider = 'static'; await expect(new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).rejects.toThrow('real OpenAI');
   // An explicit OpenAI reviewer with deterministic planning; still never without a key.
-  x.cfg.merge.review.provider = 'openai'; expect(await new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).toEqual(x.review);
+  x.cfg.merge.review.provider = 'openai'; expect(await new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).toEqual({ ...x.review, needsFiles: [] });
   await expect(new OpenAIMergeReviewer('', x.cfg, fetcher).review(input)).rejects.toThrow('real OpenAI');
   x.cfg.llm.provider = 'openai'; fetcher.mockResolvedValue(new Response(JSON.stringify({ status: 'incomplete' })));
   await expect(new OpenAIMergeReviewer('fixture', x.cfg, fetcher).review(input)).rejects.toThrow('incomplete');
@@ -728,5 +728,39 @@ describe('held-back GitHub folder files (software-factory#320)', () => {
     const x = held(); x.f.comments = x.f.comments.filter(c => c.id !== 800); x.approve(); await x.run();
     expect(x.pushHeldBack).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
     expect(x.f.comments.at(-1)!.body).toContain('kein Kommentar der Factory');
+  });
+});
+
+describe('review asks for unchanged base files', () => {
+  const asking = (needsFiles: string[], decision: MergeReview['decision'] = 'defer') => ({ decision, reason: 'Funktion nicht sichtbar.', findings: [], needsFiles });
+  const withFiles = (x: ReturnType<typeof fixture>, refused: { path: string; reason: string }[] = []) => {
+    x.api.baseFiles = vi.fn(async (_f, paths: string[]) => ({ files: paths.filter(p => !refused.some(r => r.path === p)).map(path => ({ path, content: 'create function f();' })), refused }));
+  };
+  it('loads the files once and records the second review (merge)', async () => {
+    const x = fixture(); withFiles(x);
+    x.reviewer.review.mockResolvedValueOnce(asking(['supabase/migrations/a.sql']) as MergeReview).mockResolvedValueOnce({ decision: 'merge', reason: 'Funktion vorhanden.', findings: [] });
+    expect((await x.run()).merged).toBe(1);
+    expect(x.api.baseFiles).toHaveBeenCalledTimes(1); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
+    expect(x.reviewer.review.mock.calls[1]![0].baseFiles).toEqual([{ path: 'supabase/migrations/a.sql', content: 'create function f();' }]);
+    expect(x.reviewer.review.mock.calls[0]![0].baseFiles).toBeUndefined();
+  });
+  it('passes refused paths to the second round', async () => {
+    const x = fixture(); withFiles(x, [{ path: '../secret', reason: 'Pfad liegt außerhalb des Repositorys' }]);
+    x.reviewer.review.mockResolvedValueOnce(asking(['../secret']) as MergeReview).mockResolvedValueOnce({ decision: 'merge', reason: 'ok', findings: [] });
+    await x.run();
+    const second = x.reviewer.review.mock.calls[1]![0];
+    expect(second.baseFiles).toEqual([]); expect(second.refusedFiles).toEqual([{ path: '../secret', reason: 'Pfad liegt außerhalb des Repositorys' }]);
+  });
+  it('asks no third time: a second request becomes a defer naming the missing paths', async () => {
+    const x = fixture(); withFiles(x);
+    x.reviewer.review.mockResolvedValue(asking(['a.sql', 'b.sql'], 'merge') as MergeReview);
+    expect((await x.run()).merged).toBe(0);
+    expect(x.reviewer.review).toHaveBeenCalledTimes(2); expect(x.api.merge).not.toHaveBeenCalled();
+    expect(x.f.comments.map(c => c.body).join('\n')).toContain('a.sql, b.sql');
+  });
+  it('does not load files next to a blocking finding', async () => {
+    const x = fixture(); withFiles(x);
+    x.reviewer.review.mockResolvedValue({ ...asking(['a.sql'], 'request_changes'), findings: [{ path: 'file.txt', severity: 'blocking', explanation: 'Fehler' }] } as MergeReview);
+    await x.run(); expect(x.api.baseFiles).not.toHaveBeenCalled(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
   });
 });

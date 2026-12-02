@@ -144,15 +144,7 @@ export class GitHubMergePort implements MergePort {
     const { data: comparison } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${facts.base}...${facts.head}`, per_page: 1 });
     const files = comparison.files ?? [];
     if (!files.length || files.length > maxFiles) throw new Error('Change set exceeds review file limit');
-    const read = async (path: string, ref: string, optional = false): Promise<string> => {
-      try {
-        const { data } = await this.api.repos.getContent({ ...this.target, path, ref });
-        if (!('content' in data) || data.encoding !== 'base64' || data.size > maxBytes) throw Object.assign(new Error('File cannot be reviewed completely'), { path });
-        const bytes = Buffer.from(data.content, 'base64');
-        if (bytes.includes(0)) throw Object.assign(new Error('Binary file cannot be reviewed'), { path });
-        return bytes.toString('utf8');
-      } catch (error) { if (optional && error instanceof Error && 'status' in error && error.status === 404) return ''; throw error; }
-    };
+    const read = this.reader(maxBytes);
     const instructions = await read('AGENTS.md', facts.base, true);
     const changes: ReviewInput['changes'] = [];
     // Generated outputs are named by the validation plan of the base commit; a PR cannot declare its own files generated.
@@ -183,6 +175,41 @@ export class GitHubMergePort implements MergePort {
       if (Buffer.byteLength(JSON.stringify({ facts: { ...facts, comments: [] }, instructions, changes })) > maxBytes) throw new Error('Review context exceeds limit; no truncated approval');
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
+  }
+  /** Reads one complete text file of a commit; refuses oversize, non-file and binary content. */
+  private reader(maxBytes: number) {
+    return async (path: string, ref: string, optional = false): Promise<string> => {
+      try {
+        const { data } = await this.api.repos.getContent({ ...this.target, path, ref });
+        if (!('content' in data) || data.encoding !== 'base64' || data.size > maxBytes) throw Object.assign(new Error('File cannot be reviewed completely'), { path });
+        const bytes = Buffer.from(data.content, 'base64');
+        if (bytes.includes(0)) throw Object.assign(new Error('Binary file cannot be reviewed'), { path });
+        return bytes.toString('utf8');
+      } catch (error) { if (optional && error instanceof Error && 'status' in error && error.status === 404) return ''; throw error; }
+    };
+  }
+  async baseFiles(facts: MergeFacts, paths: string[], maxBytes: number) {
+    const read = this.reader(maxBytes);
+    const files: { path: string; content: string }[] = []; const refused: { path: string; reason: string }[] = [];
+    const generated = await this.generatedEntries(facts.base, read);
+    let total = 0;
+    for (const raw of [...new Set(paths)].slice(0, 10)) {
+      const path = raw.trim();
+      const parts = path.split('/');
+      if (!path || path.startsWith('/') || path.includes('\\') || path.includes('\0') || parts.some(p => p === '..' || p === '.' || p === '') || /^[a-z]:/i.test(path) || path === '.git' || path.startsWith('.git/')) {
+        refused.push({ path: raw, reason: 'Pfad liegt außerhalb des Repositorys' }); continue; }
+      if (isLockfile(path) || generated.some(e => e.paths.some(p => path === p || path.startsWith(`${p}/`)))) { refused.push({ path: raw, reason: 'generierte Datei' }); continue; }
+      try {
+        const content = await read(path, facts.base);
+        total += Buffer.byteLength(content);
+        if (total > maxBytes) { refused.push({ path: raw, reason: 'Größenlimit überschritten' }); continue; }
+        files.push({ path, content });
+      } catch (error) {
+        const status = error && typeof error === 'object' && 'status' in error ? error.status : null;
+        refused.push({ path: raw, reason: status === 404 ? 'nicht in der Basis vorhanden' : 'nicht vollständig lesbar (zu groß, Verzeichnis oder binär)' });
+      }
+    }
+    return { files, refused };
   }
   /** The `generated` entries with `regenerate: true` of the base commit's validation plan; none when it is missing or invalid. */
   private async generatedEntries(base: string, read: (path: string, ref: string, optional?: boolean) => Promise<string>) {

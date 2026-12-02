@@ -328,3 +328,18 @@ it.each([undefined, 'not json', '{"version":2}'])('keeps full loading without a 
   const x = fixture({ files: bundleFiles, basePlan });
   await expect(x.api.context(await x.api.facts(52), 60, 250000)).rejects.toThrow(/cannot be reviewed completely|incomplete/);
 });
+
+it('loads requested base files, refusing paths outside the repository, generated paths and missing files', async () => {
+  const b64 = (t: string) => Buffer.from(t).toString('base64');
+  const { fetcher, calls } = routes({
+    '/contents/.github/software-factory.validation.json': () => ({ type: 'file', encoding: 'base64', size: plan.length, content: b64(plan) }),
+    '/contents/supabase/fn.sql': () => ({ type: 'file', encoding: 'base64', size: 2, content: b64('ok') }),
+    '/contents/nothing.ts': () => new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } })
+  });
+  const port = new GitHubMergePort('owner/target', 'token', 'C', 'sf:automerge', fetcher);
+  const facts = { head, base } as Parameters<typeof port.baseFiles>[0];
+  const result = await port.baseFiles(facts, ['supabase/fn.sql', '../secret', '/etc/passwd', 'a/../b', 'bundle/x.cjs', 'package-lock.json', 'nothing.ts'], 250000);
+  expect(result.files).toEqual([{ path: 'supabase/fn.sql', content: 'ok' }]);
+  expect(result.refused.map(r => r.path)).toEqual(['../secret', '/etc/passwd', 'a/../b', 'bundle/x.cjs', 'package-lock.json', 'nothing.ts']);
+  expect(calls.some(c => c.path.includes('secret') || c.path.includes('passwd') || c.path.includes('bundle'))).toBe(false);
+});

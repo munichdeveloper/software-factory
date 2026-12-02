@@ -16,10 +16,13 @@ export type MergeReview = z.infer<typeof mergeReviewSchema>;
  */
 const findingLocation = { line: z.number().int().min(1).max(1000000).nullable(), excerpt: z.string().max(300).nullable() };
 /** What the model returns: the journaled review plus the location of every finding (all keys required for strict output). */
-export const reviewOutputSchema = z.strictObject({ ...mergeReviewSchema.shape,
+export const maxNeedsFiles = 10;
+/** `needsFiles`: unchanged base files the review wants to read before it decides (empty: none). Absent counts as empty. */
+const needsFiles = z.array(z.string().min(1).max(300)).max(maxNeedsFiles);
+export const reviewOutputSchema = z.strictObject({ ...mergeReviewSchema.shape, needsFiles: needsFiles.default([]),
   findings: z.array(z.strictObject({ ...mergeReviewSchema.shape.findings.element.shape, ...findingLocation })).max(15) });
 /** A review with or without locations: what a reviewer may return and what the merge manager reads. */
-export const locatedReviewSchema = z.strictObject({ ...mergeReviewSchema.shape,
+export const locatedReviewSchema = z.strictObject({ ...mergeReviewSchema.shape, needsFiles: needsFiles.optional(),
   findings: z.array(z.strictObject({ ...mergeReviewSchema.shape.findings.element.shape,
     line: findingLocation.line.optional(), excerpt: findingLocation.excerpt.optional() })).max(15) });
 export type LocatedReview = z.infer<typeof locatedReviewSchema>;
@@ -52,6 +55,8 @@ export interface ReviewInput { facts: MergeFacts; trustedScope: string; trustedI
   changes: ReviewChange[];
   /** Trusted note from the broker about the validation the PR text describes (a repaired blocked run, issue #188). */
   validationNote?: string;
+  /** Unchanged files of the base commit the review asked for (second round only), and the requested paths that were refused. */
+  baseFiles?: { path: string; content: string }[]; refusedFiles?: { path: string; reason: string }[];
   /** Set when a large change set is reviewed in parts: which part this is and the pull request's other changed files. */
   part?: { index: number; total: number; otherFiles: { path: string; status: string; lines: number; patch?: string }[] } }
 export interface MergeReviewer { review(input: ReviewInput): Promise<MergeReview | LocatedReview> }
@@ -64,6 +69,8 @@ export interface MergePort {
   candidates(): Promise<number[]>;
   facts(number: number): Promise<MergeFacts>;
   context(facts: MergeFacts, maxFiles: number, maxBytes: number): Promise<ReviewInput>;
+  /** Loads unchanged files of the base commit for a second review round; refuses paths outside the repository or ignored by the context rules. */
+  baseFiles?(facts: MergeFacts, paths: string[], maxBytes: number): Promise<{ files: { path: string; content: string }[]; refused: { path: string; reason: string }[] }>;
   comment(number: number, body: string): Promise<void>;
   /** Merges the base into the branch while its head is `head`; throws MERGE_CONFLICT when the two conflict. */
   update(number: number, head: string): Promise<string>;

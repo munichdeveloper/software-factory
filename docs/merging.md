@@ -181,6 +181,21 @@ person approves with `/harness approve <id>` (the id also binds the assessment)
 or, with `aboveThreshold: block`, merges by hand. `critical` is never merged
 automatically. With `merge_pr: approval` the class is only shown.
 
+### Unchanged base files (extra review round)
+
+The review sees the diff and the changed files only, not the unchanged files of
+the base commit. When the change relies on such code (a database function and
+its migration, a helper, a type), the review may name up to 10 repository paths
+in the optional `needsFiles` field instead of deferring for missing evidence.
+If it returns paths and no blocking finding, the merge manager loads those files
+from the base commit (same size limits and generated-file rules as the review
+context; a path outside the repository, a generated file, a lockfile, a missing
+or oversize file is refused and reported to the model as refused) and runs the
+review once more with them added. This happens at most once per head (per
+review part). The second review's decision is the one recorded; if it still
+asks for files, the request is treated as `defer` and the reason lists the
+missing paths.
+
 ### Overruling a deferral
 
 When the AI review for the current head ends with `defer` and has no `blocking`

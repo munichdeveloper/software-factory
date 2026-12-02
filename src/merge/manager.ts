@@ -670,9 +670,26 @@ export class MergeManager {
           this.note(number, 'review', parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
           const reviews: LocatedReview[] = [];
           for (const part of parts) {
-            const reviewed = await this.reviewer.review(part);
+            let reviewed = await this.reviewer.review(part);
             reviewNote = routeNoteDe(routeOutcome(reviewed));
-            const parsed = locatedReviewSchema.parse(reviewed); reviews.push(parsed);
+            let parsed = locatedReviewSchema.parse(reviewed);
+            // The review asks for unchanged base files: one extra round per head (and part) with them added, never a third.
+            if (parsed.needsFiles?.length && !parsed.findings.some(x => x.severity === 'blocking') && parsed.decision !== 'request_changes' && this.api.baseFiles) {
+              phase = 'Dateien der Basis nachladen';
+              const loaded = await this.api.baseFiles(current, parsed.needsFiles, maxContextBytes);
+              this.note(number, 'review', 'KI-Review mit nachgeladenen Dateien der Basis.');
+              reviewed = await this.reviewer.review({ ...part, baseFiles: loaded.files, refusedFiles: loaded.refused });
+              reviewNote = routeNoteDe(routeOutcome(reviewed));
+              parsed = locatedReviewSchema.parse(reviewed);
+              if (parsed.needsFiles?.length) {
+                const missing = parsed.needsFiles.join(', ');
+                parsed = { ...parsed, decision: parsed.decision === 'request_changes' ? 'request_changes' : 'defer',
+                  reason: `${parsed.reason}\n\nDas Review verlangt weiterhin Dateien, die nicht ausreichen oder fehlen: ${missing}`.slice(0, 3000) };
+              }
+            } else if (parsed.needsFiles?.length && parsed.decision === 'merge') {
+              parsed = { ...parsed, decision: 'defer', reason: `${parsed.reason}\n\nFehlende Dateien: ${parsed.needsFiles.join(', ')}`.slice(0, 3000) };
+            }
+            reviews.push(parsed);
             // A part that does not approve decides for the whole pull request; the remaining parts are not reviewed.
             if (rejects(parsed)) break;
           }
