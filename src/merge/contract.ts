@@ -119,6 +119,8 @@ export interface MergePort {
    * '' where it knows neither); null when `head` does not contain `from`.
    */
   pushedSince?(from: string, head: string): Promise<string[] | null>;
+  /** Login of the account that pushed `head` to `branch` (repository activity); null where it is not recorded. */
+  pusherOf?(branch: string, head: string): Promise<string | null>;
   /**
    * Adds (`on`) or removes the `sf:needs-human` label of a pull request or of its task (display and filter only; never
    * read as authorization).

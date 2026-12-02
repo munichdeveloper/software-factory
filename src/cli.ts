@@ -44,7 +44,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     // workers.coding.agents: the first agent whose provider still has credit runs; the Harness gets a plain request.
     // credential names the secret the Harness gets: the API key, or the Claude subscription's OAuth token.
     let credential = 'api-key';
-    if (request.fallbacks) {
+    if (request.fallbacks || request.probe) {
       const chosen = await selectAgent(request, providerProbe(process.env));
       await writeFile(values.output ?? 'coding-agent.json', JSON.stringify(chosen.selection));
       const label = (a: { worker: string; credential?: string }) => `${a.worker}${a.credential === 'subscription' ? ' subscription' : ''}`;

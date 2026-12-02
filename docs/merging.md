@@ -40,6 +40,13 @@ function, a migration, a module) looked absent, and the review deferred although
   of a hand-over shows the cause too.
 - Loaded files are untrusted data like the diff. No new configuration key: the behaviour applies to every new review.
 
+## One complete first review
+
+The first review of a pull request checks the whole diff against the task's acceptance criteria, item by item, and
+lists every blocking finding in that one review; a criterion that is not met is a finding of its own. The next review
+of a rework only checks the fixes and regressions, so findings left out of the first review would cost extra rework
+rounds.
+
 ## The review on GitHub (pull request review with inline comments)
 
 Every fresh AI review is also published as a GitHub pull request review of the reviewed head, so findings show up at
@@ -202,6 +209,18 @@ not wait for them and does not review it:
   `sf:needs-human` hand it over to a person; with
   `notifications.slack.events.handover_required` that is announced on Slack. Commits a
   person with write access pushes to resolve it are adopted.
+
+Later commits on a Factory pull request (after the published, validated commit) are adopted
+when every commit author has write access or is in `manager.trustedActors`. Where an author
+does not qualify (a Claude session commits as `Claude <noreply@anthropic.com>`, which GitHub
+maps to the unrelated account `claude`), the **pusher** of the head decides: if that account
+has write access (or is in `manager.trustedActors`), the commits are adopted whatever the
+author identity. The pusher is read from the repository activity
+(`GET /repos/{owner}/{repo}/activity`, `ref` = the branch, `activity_type=push`, the push whose
+`after` is the head); this costs at most one extra request per adopted head and only when the
+authors alone do not qualify. If neither qualifies, the message names the pusher and the
+authors. The adopted head goes through checks, validation and review and stays in the monitor
+queue under its task.
 
 A failed update caused by a conflict no longer ends the merge pass for the other pull
 requests.

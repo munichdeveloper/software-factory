@@ -232,6 +232,9 @@ it('uses real structured Responses review with no tools, keeps untrusted code in
   const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
     const body = JSON.parse(String(init!.body)); expect(body.tools).toBeUndefined(); expect(body.store).toBe(false);
     expect(body.text.format.strict).toBe(true); expect(body.instructions).toContain('not just green CI');
+    expect(body.instructions).toContain('check the WHOLE diff against the task\'s acceptance criteria');
+    expect(body.instructions).toContain('list EVERY blocking finding in this one review');
+    expect(body.instructions).toContain('item by item');
     expect(JSON.parse(body.input).untrustedChanges[0].path).toBe('file.txt');
     return new Response(JSON.stringify({ status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(modelOutput(x.review)) }] }] }));
   });
@@ -297,6 +300,20 @@ it('validates and reviews a blocked run again once people with write access repa
   const y = temporal('blocked'); y.f.head = 'f'.repeat(40); Object.assign(y.api, { pushedSince: vi.fn(async () => ['stranger']) });
   await y.owned(); y.f.draft = false; await y.owned();
   expect(y.api.merge).not.toHaveBeenCalled(); expect(y.reviewer.review).not.toHaveBeenCalled();
+});
+it('adopts later commits by an author without write access when the pusher has write access', async () => {
+  const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
+  const pusherOf = vi.fn(async () => 'maintainer'); Object.assign(x.api, { pushedSince: vi.fn(async () => ['claude']), pusherOf });
+  expect((await x.owned()).merged).toBe(1);
+  expect(pusherOf).toHaveBeenCalledTimes(1); expect(pusherOf).toHaveBeenCalledWith(x.f.headBranch, 'f'.repeat(40));
+  expect(x.api.dispatch).toHaveBeenCalledWith('test.yml', x.f.headBranch);
+  expect(x.api.merge).toHaveBeenCalledWith(52, 'f'.repeat(40), 'squash');
+});
+it('refuses later commits when neither authors nor pusher have write access and names both', async () => {
+  const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
+  Object.assign(x.api, { pushedSince: vi.fn(async () => ['claude']), pusherOf: vi.fn(async () => 'stranger') });
+  await x.owned(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.reviewer.review).not.toHaveBeenCalled();
+  const body = x.f.comments.at(-1)!.body; expect(body).toContain('claude'); expect(body).toContain('gepusht von stranger');
 });
 it('does not merge a Factory pull request whose head was changed by someone else', async () => {
   const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
