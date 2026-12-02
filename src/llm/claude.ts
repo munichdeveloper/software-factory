@@ -26,7 +26,13 @@ export const claudeEffort = (effort: string | null | undefined): ClaudeEffort | 
 
 /** A failed Claude call with a fixed code only; the provider's own text never leaves this module. */
 export class ClaudeError extends Error {
-  constructor(readonly code: string, readonly status?: number) { super(`Claude ${code}`); }
+  /** account subscription: the answer came from the Claude subscription (Claude Code); resetAt: when its usage window ends, where named. */
+  readonly account?: 'subscription'; readonly resetAt?: string | null;
+  constructor(readonly code: string, readonly status?: number, details: { account?: 'subscription'; resetAt?: string | null } = {}) {
+    super(`Claude ${code}`);
+    if (details.account) this.account = details.account;
+    if (details.resetAt !== undefined) this.resetAt = details.resetAt;
+  }
 }
 export function claudeCode(error: unknown): string {
   if (error instanceof ClaudeError) return error.code;

@@ -18,6 +18,8 @@ import type { MergeObserver } from '../runtime/merge.js';
 import { dependencies } from '../state/lifecycle.js';
 import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
 import { isGitHubFolderPath } from '../workers/coding.js';
+import { exhaustionOf, type Exhaustion } from '../llm/exhaustion.js';
+import { reviewPausedText } from '../runtime/provider-hold.js';
 import { approvalIdentifier, checkRunName, checkRunView, type CheckApprovals, type MergeCheckRuns } from './check-run.js';
 
 const safe = (s: string) => s.replaceAll('@', '@\u200b').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -73,6 +75,9 @@ const checksReview = (red: MergeFacts['checks']): MergeReview => {
 const threadsReview = (threads: string[]): MergeReview => ({ decision: 'request_changes',
   reason: clip(`Es gibt ${threads.length} ungelöste Review-Diskussion(en) am PR. Arbeite jeden Kommentar im Code ein und pushe einen neuen Commit; die Factory löst Diskussionen nicht selbst auf.`, 3000),
   findings: threads.slice(0, 15).map((t, i) => ({ path: `Review-Diskussion ${i + 1}`, severity: 'blocking' as const, explanation: clip(t, 2000) })) });
+/** Red check names of a base commit, read once per repository and base sha (shared by the passes of this process). */
+const baseRedCache = new Map<string, Promise<Set<string>>>();
+const baseChanged = 'Basis hat sich geändert; Branch wird aktualisiert und neu geprüft';
 const behind = (f: MergeFacts, config: Config) => config.merge.protection === 'factory' ? !!f.behindBy : f.mergeState === 'BEHIND';
 export interface MergeOptions {
   /** Only pull requests the Factory published for its own tasks; no adoption by label (an issue-scoped broker). */
@@ -85,6 +90,17 @@ export interface MergeOptions {
   checkRuns?: MergeCheckRuns;
   /** The approvals the check-run buttons stand for (issue #246); without it the check run has no button. */
   approvals?: CheckApprovals;
+  /** The provider hold of review and risk calls (SF #393), kept across passes; without it every pass asks the chain. */
+  reviewHold?: ReviewHoldPort;
+}
+/** The broker's review hold (runtime/provider-hold.ts) for one repository. */
+export interface ReviewHoldPort {
+  /** True while every review account is used up: no review or risk call (a due probe runs inside). */
+  held(): Promise<boolean>;
+  /** The reviewer or risk chain answered only with exhaustion. */
+  exhausted(accounts: Exhaustion[]): Promise<void>;
+  /** A review or risk call succeeded. */
+  succeeded(): Promise<void>;
 }
 /** A pull request the Factory published for a task, with the outcome it was published with. */
 interface Ownership { task: Snapshot['issues'][number]; status: string; publishedHead: string | null }
@@ -125,6 +141,24 @@ export class MergeManager {
     await this.event(f, key, { type: 'merge_check_approval', prNumber: f.number, head: f.head, approvalId: pending.approvalId, approver: click.login, deliveryId: click.deliveryId },
       `**Freigegeben von @${click.login} über den GitHub-Check.** Die Freigabe gilt nur für diesen Head, diese Basis und dieses Review.`);
     return { applied: true };
+  }
+  /** Names of the checks that are red (failure) on the base commit; one read per base sha. An unreadable base counts as green. */
+  private baseRed(base: string): Promise<Set<string>> {
+    const id = `${this.api.repository.toLowerCase()}@${base}`;
+    let known = baseRedCache.get(id);
+    if (!known) {
+      known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then(list => new Set(list.filter(c => c.state === 'failure').map(c => c.name)), () => { baseRedCache.delete(id); return new Set<string>(); });
+      baseRedCache.set(id, known);
+      if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value!);
+    }
+    return known;
+  }
+  /** Whether the Factory handed this head over because of red or pending checks (not for review, conflict or risk). */
+  private handedOverForChecks(f: MergeFacts, red: MergeFacts['checks']): boolean {
+    const repository = this.api.repository.toLowerCase();
+    const keys = [`merge-handover:merge-checks-wait:${hash({ head: f.head })}`];
+    if (red.length) keys.push(`merge-handover:${hash({ protocol: 'sf-merge-checks-rework-v1', repository, head: f.head, checks: red.map(c => `${c.name}:${c.state}`).sort() })}`);
+    return this.events(f).some(e => keys.includes(e.key));
   }
   private async explain(f: MergeFacts, reason: string) {
     await this.event(f, `merge-status:${hash({ head: f.head, base: f.base, reason })}`,
@@ -476,6 +510,11 @@ export class MergeManager {
     this.waitedForBudget = new Set(); this.failedLastPass = new Set();
     const ordered = [...candidates.filter(n => waited.has(n) && !failed.has(n)), ...candidates.filter(n => !waited.has(n) && !failed.has(n)),
       ...candidates.filter(n => failed.has(n))];
+    // Every review account answered that it is used up (SF #393): no further review or risk call in this pass. Pull
+    // requests that need one wait with their order kept; everything else (checks, updates, cached verdicts) goes on.
+    let paused = false;
+    const hold = this.options.reviewHold;
+    const pause = (number: number) => { paused = true; this.waitedForBudget.add(number); this.note(number, 'waiting', `${reviewPausedText}.`); };
     for (const number of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number, issueNumber: snapshot.prs.find(p => p.number === number)?.closingIssues[0] ?? null });
       let f: MergeFacts | undefined;
@@ -560,6 +599,30 @@ export class MergeManager {
         if (f.state === 'open' && !f.draft) {
           const required = [...new Set([...this.config.merge.requiredChecks, ...f.nativeRequiredChecks])];
           const failed = f.checks.filter(c => required.includes(c.name) && failedCheck(c.state));
+          // A red or pending required check of a branch behind its base may be fixed on the base already: update first (once per
+          // head and base), and treat the check as a defect of the change only if the updated head is still red.
+          const checksOpen = failed.length > 0 || required.some(name => !f!.checks.some(c => c.name === name && passingStates.has(c.state)));
+          const updateKey = `branch-update:${hash({ head: f.head, base: f.base })}`;
+          if (checksOpen && f.sameRepository && !blockedLabel(f) && this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length &&
+            !['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(f.reviewDecision ?? '') && !this.events(f).some(e => e.key === updateKey)) {
+            phase = 'Branch-Aktualisierung bei roter Prüfung';
+            // A hand-over only because of checks ends with the new base; any other cause stays with the person.
+            if (f.labels.includes(needsHumanLabel) && this.handedOverForChecks(f, f.checks.filter(c => failedCheck(c.state)))) await this.needsHuman(f, false);
+            this.note(number, 'branch-update', baseChanged);
+            if (await this.updateBranch(f, snapshot, ownership, adopted, `${baseChanged}. Pflichtprüfungen, Validierung und KI-Review folgen für den neuen Stand.`)) report.updated++;
+            continue;
+          }
+          // A required check that is red on the base as well is no defect of this change: wait for the base to be fixed.
+          if (failed.length && this.api.baseChecks) {
+            const onBase = await this.baseRed(f.base);
+            const same = failed.filter(c => onBase.has(c.name));
+            if (same.length === failed.length) {
+              phase = 'Basis ebenfalls rot';
+              const names = same.map(c => c.name).join(', ');
+              this.note(number, 'checks', `Basis ist ebenfalls rot (Prüfung ${names}); wartet auf Korrektur der Basis`);
+              await this.explain(f, `Basis ist ebenfalls rot (Prüfung ${names}); wartet auf Korrektur der Basis. Kein Rework und keine Übergabe, bis sich die Basis ändert.`); continue;
+            }
+          }
           if (failed.length) {
             phase = 'Fehlgeschlagene Pflichtprüfung wiederholen';
             // At most once per workflow run (only first attempts are re-run): a failure of the re-run stands.
@@ -680,14 +743,19 @@ export class MergeManager {
           return files ? parts.map(p => ({ ...p, repositoryFiles: files })) : parts; });
         // Which model did the work, when the model router was asked (router.review, router.risk); shown, never journaled.
         // The review budget of this pass is used up: the pull request is reviewed first in the next pass (#381).
+        if ((!cached || riskKey && !cachedRisk) && (paused || await hold?.held().catch(() => false))) { pause(number); continue; }
         if (!cached && report.reviewed >= this.config.merge.maxReviewsPerRun) {
           this.waitedForBudget.add(number);
           this.note(number, 'waiting', 'KI-Review folgt im nächsten Durchlauf (Review-Kontingent dieses Durchlaufs ausgeschöpft).'); continue;
         }
         let reviewNote = '', riskNote = '';
         const configuredAssessor = this.options.assessor;
+        // Whether a call of this pull request reached a working account, and the accounts its risk chain found used up.
+        const calls = { answered: false, riskExhausted: null as Exhaustion[] | null };
         const assessor: RiskAssessor | undefined = configuredAssessor && { assess: async i => {
-          const assessed = await configuredAssessor.assess({ ...i, pullRequest: number }); riskNote = routeNoteDe(routeOutcome(assessed)); return assessed; } };
+          try {
+            const assessed = await configuredAssessor.assess({ ...i, pullRequest: number }); riskNote = routeNoteDe(routeOutcome(assessed)); calls.answered = true; return assessed;
+          } catch (error) { calls.riskExhausted = exhaustionOf(error) ?? calls.riskExhausted; throw error; } } };
         // Review and risk assessment are independent and run in parallel; the assessment never rejects (failures are critical).
         // The fresh review with the locations of its findings (only for the GitHub review's inline comments).
         let located: LocatedReview | undefined;
@@ -728,6 +796,7 @@ export class MergeManager {
           const result = mergeReviewSchema.parse(plainReview(located));
           // Router evaluation: the verdict on what the (routed) coding model wrote, once per fresh review.
           recordLlmVerdict('review', result.decision, rejects(result));
+          calls.answered = true;
           return result;
         })();
         const assessing: Promise<RiskRecord | null> = !riskKey ? Promise.resolve(null) : cachedRisk?.data.type === 'merge_risk' ? Promise.resolve(cachedRisk.data.risk)
@@ -749,6 +818,9 @@ export class MergeManager {
             .catch((error: unknown) => console.warn(JSON.stringify({ event: 'merge-review-publish-failed', repository: this.api.repository, pullRequest: number,
               status: error && typeof error === 'object' && 'status' in error ? error.status : null, message: error instanceof Error ? error.message.slice(0, 300) : 'unknown' })));
         }
+        // The risk chain answered only with exhaustion: its assessment is not journaled, and the pass makes no further calls.
+        if (calls.riskExhausted) { await hold?.exhausted(calls.riskExhausted).catch(() => {}); pause(number); continue; }
+        if (calls.answered) await hold?.succeeded().catch(() => {});
         this.note(number, 'review', null, riskRecord && riskRecord.source !== 'error' ? riskRecord.class : null);
         if (riskKey && riskRecord) {
           // A failed assessment is not journaled, so the next pass assesses again; until then it counts as critical.
@@ -881,6 +953,10 @@ export class MergeManager {
         phase = 'Workflows nach Merge';
         await this.postMerge(live, sha);
       } catch (error) {
+        // The reviewer chain answered only with exhaustion (SF #393): not this pull request's failure. It waits for the
+        // review with its order kept, and the pass makes no further review call.
+        const exhausted = exhaustionOf(error);
+        if (exhausted) { await hold?.exhausted(exhausted).catch(() => {}); pause(number); continue; }
         const status = error instanceof Error && 'status' in error && error.status !== undefined ? String(error.status)
           : error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'unavailable';
         report.errors.push(`PR #${number}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);

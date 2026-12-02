@@ -64981,6 +64981,236 @@ function openaiTokens(body) {
   return { input: Math.max(0, usage.input_tokens - cached2), output: usage.output_tokens, cacheRead: cached2, cacheWrite: 0 };
 }
 
+// src/llm/claude.ts
+var ClaudeError = class extends Error {
+  constructor(code, status, details = {}) {
+    super(`Claude ${code}`);
+    this.code = code;
+    this.status = status;
+    if (details.account) this.account = details.account;
+    if (details.resetAt !== void 0) this.resetAt = details.resetAt;
+  }
+  code;
+  status;
+  /** account subscription: the answer came from the Claude subscription (Claude Code); resetAt: when its usage window ends, where named. */
+  account;
+  resetAt;
+};
+
+// src/runtime/agent-selection.ts
+init_sdk();
+var import_node_child_process = require("node:child_process");
+var import_promises = require("node:fs/promises");
+var import_node_os = require("node:os");
+var import_node_path = require("node:path");
+
+// src/runtime/coding-contract.ts
+var worker = external_exports.enum(["codex", "claude"]);
+var model = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
+var effort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
+var agentValid = (r) => (r.worker === "claude" || r.effort !== "max") && r.worker === "claude" === /^claude-/.test(r.model);
+var credential = external_exports.literal("subscription").optional();
+var codingFallbackSchema = external_exports.strictObject({ worker, model, effort, credential }).refine(agentValid).refine((r) => !r.credential || r.worker === "claude");
+var codingExecutionSchema = external_exports.strictObject({
+  contractVersion: external_exports.literal("3.0"),
+  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
+  worker,
+  task: external_exports.strictObject({
+    id: external_exports.string().min(1).max(200),
+    version: external_exports.string().regex(/^[a-f0-9]{64}$/),
+    description: external_exports.string().min(1).max(2e4),
+    acceptanceCriteria: external_exports.string().min(1).array().min(1).max(20),
+    contextReferences: external_exports.string().max(1e3).array().max(30)
+  }),
+  baseSha: external_exports.string().regex(/^[a-f0-9]{40}$/),
+  allowedActions: external_exports.tuple([external_exports.literal("edit_workspace"), external_exports.literal("run_commands")]),
+  model,
+  effort,
+  limits: external_exports.strictObject({
+    timeoutMinutes: external_exports.number().int().min(1).max(30),
+    maxFiles: external_exports.literal(100),
+    maxPatchBytes: external_exports.literal(5e6),
+    /** Spend cap of the attempt (harness: Claude Code --max-budget-usd); absent for executions dispatched before caps existed. */
+    maxCostUsd: external_exports.number().positive().max(1e3).optional()
+  }),
+  /**
+   * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
+   * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
+   */
+  fallbacks: codingFallbackSchema.array().min(1).max(2).optional(),
+  /** Broker to executor only: probe the credit of the agent although no fallback follows (the daily cap removed the subscription). Absent for executions dispatched before. */
+  probe: external_exports.literal(true).optional()
+}).refine((r) => r.worker === "claude" || r.effort !== "max", { path: ["effort"] }).refine((r) => r.worker === "claude" === /^claude-/.test(r.model), { path: ["model"] });
+
+// src/runtime/agent-selection.ts
+var agentSchema = external_exports.strictObject({
+  worker: external_exports.enum(["codex", "claude"]),
+  model: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/),
+  effort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]),
+  /** subscription: Claude Code with the Claude subscription's OAuth token instead of the API key. */
+  credential: external_exports.literal("subscription").optional()
+});
+var agentSelectionSchema = external_exports.strictObject({
+  version: external_exports.literal(1),
+  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
+  selected: agentSchema.nullable(),
+  skipped: external_exports.strictObject({
+    ...agentSchema.shape,
+    reason: external_exports.enum(["exhausted", "missing-key", "rejected"]),
+    /** When an exhausted account works again, where its answer named it (the subscription's usage window, SF #393). */
+    resetAt: external_exports.iso.datetime().optional()
+  }).array().max(3)
+});
+async function selectAgent(input2, probe) {
+  const { fallbacks, ...plain } = input2;
+  delete plain.probe;
+  const candidates = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...fallbacks ?? []];
+  const skipped = [];
+  for (const candidate of candidates) {
+    const answer = await probe(candidate), outcome = typeof answer === "string" ? answer : answer.outcome;
+    const resetAt = typeof answer === "string" || outcome !== "exhausted" ? void 0 : answer.resetAt;
+    if (outcome === "available") {
+      const request2 = codingExecutionSchema.parse({ ...plain, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
+      return { request: request2, selection: { version: 1, executionId: plain.executionId, selected: candidate, skipped } };
+    }
+    skipped.push({ ...candidate, reason: outcome, ...resetAt ? { resetAt } : {} });
+  }
+  return { request: null, selection: { version: 1, executionId: plain.executionId, selected: null, skipped } };
+}
+var probeText = "Reply with OK.";
+var probeTimeout = 2e4;
+async function probeClaude(key, model2, client) {
+  if (!key) return "missing-key";
+  const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0, timeout: probeTimeout });
+  try {
+    await anthropic.messages.create({ model: model2, max_tokens: 16, messages: [{ role: "user", content: probeText }] });
+    return "available";
+  } catch (error62) {
+    if (anthropicExhausted(error62)) return "exhausted";
+    if (error62 instanceof Anthropic.AuthenticationError || error62 instanceof Anthropic.PermissionDeniedError) return "rejected";
+    return "available";
+  }
+}
+var anthropicExhaustedText = /credit balance|reached your specified API usage limits/i;
+function anthropicExhausted(error62) {
+  if (error62 instanceof Anthropic.EnforcedSpendLimitReachedError) return true;
+  if (error62 instanceof Anthropic.RateLimitError) return /enforced_spend_limit_reached/.test(JSON.stringify(error62.error ?? null));
+  if (error62 instanceof Anthropic.BadRequestError) return anthropicExhaustedText.test(error62.message);
+  return error62 instanceof Anthropic.APIError && error62.status === 402;
+}
+var openaiExhausted = (status, code, message = "") => status === 429 && (/insufficient_quota/.test(code) || /Quota exceeded/i.test(message));
+function subscriptionResetAt(text) {
+  const match = /usage limit reached\|([0-9]{9,11})\b/i.exec(text);
+  if (!match) return null;
+  const at = Number(match[1]) * 1e3;
+  return Number.isFinite(at) ? new Date(at).toISOString() : null;
+}
+async function probeCodex(key, model2, fetcher = fetch) {
+  if (!key) return "missing-key";
+  let response;
+  try {
+    response = await fetcher("https://api.openai.com/v1/responses", {
+      method: "POST",
+      signal: AbortSignal.timeout(probeTimeout),
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: model2, input: probeText, max_output_tokens: 16, store: false })
+    });
+  } catch {
+    return "available";
+  }
+  if (response.ok) return "available";
+  if (response.status === 401 || response.status === 403) return "rejected";
+  let code = "", message = "";
+  try {
+    const body = await response.json();
+    code = `${String(body.error?.code ?? "")} ${String(body.error?.type ?? "")}`;
+    message = String(body.error?.message ?? "");
+  } catch {
+  }
+  return openaiExhausted(response.status, code, message) ? "exhausted" : "available";
+}
+var runCommand = (command, args, env, timeoutMs) => new Promise((resolve5) => {
+  const child = (0, import_node_child_process.execFile)(command, args, { env, timeout: timeoutMs, maxBuffer: 1 << 20 }, (error62, stdout) => {
+    resolve5({ code: error62 ? typeof error62.code === "number" ? error62.code : 1 : 0, stdout: String(stdout) });
+  });
+  child.stdin?.end();
+});
+async function probeClaudeSubscription(token, model2, version2, run = runCommand) {
+  if (!token) return "missing-key";
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version2)) return "available";
+  const home = await (0, import_promises.mkdtemp)((0, import_node_path.join)((0, import_node_os.tmpdir)(), "sf-claude-probe-"));
+  try {
+    const result = await run("npx", [
+      "--yes",
+      `@anthropic-ai/claude-code@${version2}`,
+      "--print",
+      "--model",
+      model2,
+      "--max-turns",
+      "1",
+      "--output-format",
+      "json",
+      "--strict-mcp-config",
+      probeText
+    ], {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: home,
+      CLAUDE_CODE_OAUTH_TOKEN: token,
+      CLAUDE_CODE_MAX_RETRIES: "0",
+      DISABLE_AUTOUPDATER: "1",
+      DISABLE_TELEMETRY: "1",
+      DISABLE_ERROR_REPORTING: "1",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      ...process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {},
+      ...process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}
+    }, 18e4);
+    let status = null, text = null;
+    try {
+      ({ api_error_status: status, result: text } = JSON.parse(result.stdout.trim().split("\n").pop() ?? ""));
+    } catch {
+      return "available";
+    }
+    if (status === 429) {
+      const resetAt = typeof text === "string" ? subscriptionResetAt(text) : null;
+      return resetAt ? { outcome: "exhausted", resetAt } : "exhausted";
+    }
+    if (status === 401 || status === 403) return "rejected";
+    return "available";
+  } finally {
+    await (0, import_promises.rm)(home, { recursive: true, force: true });
+  }
+}
+function providerProbe(env) {
+  return (agent) => agent.credential === "subscription" ? probeClaudeSubscription(env.CLAUDE_CODE_OAUTH_TOKEN, agent.model, env.CLAUDE_CODE_VERSION ?? "") : agent.worker === "claude" ? probeClaude(env.ANTHROPIC_API_KEY, agent.model) : probeCodex(env.OPENAI_API_KEY, agent.model);
+}
+
+// src/llm/exhaustion.ts
+var ProvidersExhausted = class extends Error {
+  constructor(accounts) {
+    super("PROVIDERS_EXHAUSTED");
+    this.accounts = accounts;
+    this.name = "ProvidersExhausted";
+  }
+  accounts;
+};
+function exhaustionOf(error62) {
+  if (error62 instanceof ProvidersExhausted) return error62.accounts;
+  if (error62 instanceof ClaudeError) return error62.account === "subscription" && error62.status === 429 ? [{ account: "subscription", resetAt: error62.resetAt ?? null }] : null;
+  if (anthropicExhausted(error62)) return [{ account: "anthropic", resetAt: null }];
+  if (error62 instanceof Error && "provider" in error62 && error62.provider === "openai" && "exhausted" in error62 && error62.exhausted === true) return [{ account: "openai", resetAt: null }];
+  return null;
+}
+async function openaiFailure(response, message) {
+  let code = "", text = "";
+  try {
+    const body = await response.json();
+    code = `${String(body.error?.code ?? "")} ${String(body.error?.type ?? "")}`;
+    text = String(body.error?.message ?? "");
+  } catch {
+  }
+  return Object.assign(new Error(message), { status: response.status, provider: "openai", exhausted: openaiExhausted(response.status, code, text) });
+}
+
 // src/merge/workflow-risk.ts
 var import_node_util = require("node:util");
 var import_yaml = __toESM(require_dist(), 1);
@@ -65332,7 +65562,7 @@ var OpenAIRiskAssessor = class {
         text: { format: { type: "json_schema", name: "merge_risk", strict: true, schema: external_exports.toJSONSchema(riskAssessmentSchema) } }
       })
     });
-    if (!response.ok) throw Object.assign(new Error("Risk assessment provider unavailable"), { status: response.status });
+    if (!response.ok) throw await openaiFailure(response, "Risk assessment provider unavailable");
     const body = await response.json();
     recordLlmCall("openai", assessor.model, assessor.reasoningEffort, openaiTokens(body), body.status === "completed" ? "success" : "failed");
     if (body.status !== "completed") throw new Error("Risk assessment incomplete or refused");
@@ -70364,6 +70594,7 @@ function evaluate(action, ctx) {
 var admissionRejectedSummary = "Runtime admission rejected before start";
 var infrastructureFailureCode = "EXECUTOR_INFRASTRUCTURE_FAILURE";
 var infrastructureFailureSummary = "The coding run failed before the agent started";
+var providerExhaustedCode = "PROVIDER_EXHAUSTED";
 var freeInfrastructureFailures = 3;
 var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
@@ -70431,6 +70662,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
         result,
         active,
         ...!rejected && result?.status === "failed" && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {},
+        ...!rejected && result?.status === "failed" && result.error === providerExhaustedCode ? { exhausted: true } : {},
         ...rejected ? { rejected, ...rejection?.data.type === "admission_rejected" ? { rejectedPolicy: rejection.data.policyHash } : {} } : {},
         orphaned: active && !!runtime && (issue2.state === "closed" || input2.taskVersion !== version2),
         ambiguous: !runtime && !run && !result && elapsed > config2.execution.dispatchGraceMinutes * 6e4,
@@ -70444,7 +70676,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     });
     const real = currentExecutions.filter((e) => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
-    const attemptsUsed = real.filter((e) => !e.infrastructure).length;
+    const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted).length;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
     const refused = currentExecutions.filter((e) => e.rejected && (!latest || e.attempt > latest.attempt));
     const lastRefused = refused.at(-1);
@@ -70492,7 +70724,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
     const rescue = config2.execution.rescue, coding = config2.workers.coding;
     const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode);
+    const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
     const baseLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
     const counted = real.filter((e) => !e.infrastructure);
@@ -70821,7 +71053,9 @@ var validationPlanSchema = external_exports.strictObject({
 var validationCheckSchema = external_exports.strictObject({
   name: external_exports.enum(["install", "test", "build", "browser-install", "browser", "compose-config", "docker-start", "docker-smoke", "docker-stop", "database-start", "database-stop", "generated", "source-integrity"]),
   status: external_exports.enum(["passed", "failed", "skipped"]),
-  exitCode: external_exports.number().int().min(-1).max(255).nullable()
+  exitCode: external_exports.number().int().min(-1).max(255).nullable(),
+  /** The last lines of a failed check's output, secrets masked. */
+  output: external_exports.string().max(3e3).optional()
 });
 var validationReportSchema = external_exports.strictObject({
   version: external_exports.literal(1),
@@ -70989,6 +71223,8 @@ var observationSchema = external_exports.strictObject({
     status: external_exports.enum(["passed", "failed", "unsupported", "invalid"]),
     reason: external_exports.string().regex(/^[A-Z_]{1,40}$/),
     failed: external_exports.strictObject({ name: external_exports.string().regex(/^[a-z-]{1,30}$/), exitCode: external_exports.number().int().nullable() }).array().max(10),
+    /** The last lines of the failed checks' output, secrets masked, so the cause is readable without the artifacts. */
+    outputs: external_exports.strictObject({ name: external_exports.string().regex(/^[a-z-]{1,30}$/), output: external_exports.string().max(3e3) }).array().max(10).optional(),
     runId: external_exports.number().int().positive().safe()
   }).optional(),
   /**
@@ -71000,12 +71236,15 @@ var observationSchema = external_exports.strictObject({
   usage: usageRecordSchema.optional()
 });
 var RuntimeAdmissionRejected = class extends Error {
-  constructor(code) {
+  /** detail: the Factory's own explanation, where the code alone does not say enough (the provider hold's accounts). */
+  constructor(code, detail) {
     super(code);
     this.code = code;
+    this.detail = detail;
     this.name = "RuntimeAdmissionRejected";
   }
   code;
+  detail;
 };
 var admissionCode = (error62) => error62 instanceof Error && /^[A-Z][A-Z_]+$/.test(error62.message) ? error62.message : null;
 
@@ -71913,7 +72152,7 @@ var validationReasons = {
   VALIDATION_SETUP_FAILED: "the validation environment could not be set up",
   SOURCE_CHANGED: "the checks modified the source files",
   CHECKS_COMPLETED: "all checks completed",
-  TEST_INFRASTRUCTURE_FAILED: "the test infrastructure the validation plan requests (services.postgres) did not start; no rework is started, fix the validation plan or runner and retry"
+  TEST_INFRASTRUCTURE_FAILED: "the test infrastructure did not work (the services.postgres database did not start, or the browser setup (`browser-install`) or launch failed); no rework is started, fix the validation plan or runner and retry"
 };
 function blocked(task, repository, readyIsGrant, config2) {
   const result = task.latest.result, validation = task.latest.runtime?.validation;
@@ -71927,6 +72166,7 @@ function blocked(task, repository, readyIsGrant, config2) {
     const failed = validation?.failed.map((c) => `\`${c.name}\`${c.exitCode === null ? "" : ` (exit code ${c.exitCode})`}`) ?? [];
     state.push(`**Blocked because the independent validation ${verdict === "failed" ? "failed" : `ended as \`${verdict}\``}**${validation ? `: ${validationReasons[validation.reason] ?? validation.reason}` : ""}.`);
     if (failed.length) state.push(`Failed checks: ${failed.join(", ")}.`);
+    for (const entry of validation?.outputs?.slice(0, 3) ?? []) state.push("", `Last output of \`${entry.name}\` (unverified program output):`, ...entry.output.split("\n").slice(-40).map((line) => `> ${quoted(line)}`.trimEnd()));
     if (validation) state.push(
       `Validation run: https://github.com/${repository}/actions/runs/${validation.runId}`,
       // The job log only carries the verdict; the output of each check is uploaded as a separate artifact of that run.
@@ -71983,6 +72223,9 @@ function statusView(task, config2, context2) {
     stage = "awaiting-subscription-approval";
     state = [`**Wartet auf Freigabe f\xFCr einen Lauf \xFCber das Claude-Abo-Tageslimit**${runs === null ? "" : ` (${runs} von ${max} L\xE4ufen in 24 Stunden)`}. Es wurde kein Versuch verbraucht.`];
     needs = `Eine Person mit Schreibrecht gibt genau diesen einen Lauf frei: Button im SF Monitor oder dieser Kommentar am Issue: \`${subscriptionApprovalLine(subscriptionApprovalId(context2.repository, task.issue.number, task.version, task.subscriptionApproval.executionId))}\``;
+  } else if (rejection === "PROVIDER_HOLD") {
+    state = [`**${context2.providerHold ?? "Alle konfigurierten Konten ersch\xF6pft"}.** Die Factory startet keinen Lauf, bis ein Konto wieder antwortet; es wird kein Versuch verbraucht.`];
+    needs = "Nichts; die Factory fragt die Konten h\xF6chstens alle 15 Minuten mit einer kleinen Anfrage ab und startet die Aufgabe in ihrer Reihenfolge von selbst, sobald ein Konto wieder antwortet. Guthaben oder Kontingent aufzuladen beschleunigt das.";
   } else if (rejection) {
     const ready = rejection.startsWith("READY_");
     const previous = result && ["failed", "cancelled"].includes(result.status) ? `The last run ${result.status === "cancelled" ? "was cancelled" : "failed"} (attempt ${task.attemptsUsed} of ${task.attemptLimit}). ` : "";
@@ -72275,6 +72518,7 @@ var Manager = class {
           readyIsGrant: !!snapshot2.readyIsGrant,
           rejection: this.rejections.find((r) => r.issueNumber === task.issue.number)?.code,
           hold: this.holds.get(task.issue.number),
+          providerHold: this.rejections.find((r) => r.issueNumber === task.issue.number)?.detail,
           queued: report.decisions.some((d) => d.action.issueNumber === task.issue.number && d.decision.reason === "Maximum parallel workers reached")
         });
         if (awaitsGrant && task.issue.state === "open") this.grantWaits.push({
@@ -72404,13 +72648,13 @@ ${marker2}`;
         const release = !rework && task.subscriptionApproval?.approved && this.config.execution.engine === "temporal" ? task.subscriptionApproval : void 0;
         const previous = rework ? (task.reworkFrom ?? task.latest).input.executionId : release ? release.executionId : retry ? task.latest.input.executionId : void 0;
         const rescue = !!previous && !!task.rescueDue;
-        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode));
+        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         if (this.config.execution.engine === "temporal" && this.options.workerRuntime?.preflight) {
           try {
-            await this.options.workerRuntime.preflight(live2.number, previous);
+            await this.options.workerRuntime.preflight(live2.number, previous, { escalate, released: !!release });
           } catch (error62) {
             if (!(error62 instanceof RuntimeAdmissionRejected)) throw error62;
-            this.rejections.push({ issueNumber: live2.number, code: error62.code, recorded: false });
+            this.rejections.push({ issueNumber: live2.number, code: error62.code, recorded: false, ...error62.detail ? { detail: error62.detail } : {} });
             return false;
           }
         }
@@ -72649,7 +72893,7 @@ ${marker2}`;
     await this.publishStatus(report);
     for (const r of this.rejections) {
       report.blockers.push(`#${r.issueNumber}: runtime admission rejected (${r.code}); ${r.recorded ? "the execution was closed as cancelled" : "no execution was created"}`);
-      report.nextSteps.push(r.code.startsWith("READY_") ? `#${r.issueNumber}: an authorized human must apply harness:ready, then run the manager again` : `#${r.issueNumber}: resolve ${r.code} in the runtime registry or task, then run the manager again`);
+      report.nextSteps.push(r.code.startsWith("READY_") ? `#${r.issueNumber}: an authorized human must apply harness:ready, then run the manager again` : r.code === "PROVIDER_HOLD" ? `#${r.issueNumber}: waits until a configured provider account works again; the Factory resumes on its own` : `#${r.issueNumber}: resolve ${r.code} in the runtime registry or task, then run the manager again`);
     }
     if (this.config.notifications.slack.enabled && !this.config.execution.dryRun && this.config.autonomy.profile !== "advisory") {
       try {
@@ -72710,8 +72954,8 @@ function summary(report) {
 }
 
 // src/workers/harness-client.ts
-var import_node_child_process = require("node:child_process");
-var import_node_path = require("node:path");
+var import_node_child_process2 = require("node:child_process");
+var import_node_path2 = require("node:path");
 var import__ = __toESM(require__(), 1);
 
 // src/workers/contracts/request.schema.json
@@ -72901,7 +73145,7 @@ var validateResult = ajv.compile(result_schema_default);
 var HarnessProcessClient = class {
   constructor(entrypoint) {
     this.entrypoint = entrypoint;
-    if (!(0, import_node_path.isAbsolute)(entrypoint)) throw new Error("HARNESS_ENTRYPOINT must be an absolute path to the pinned Harness CLI");
+    if (!(0, import_node_path2.isAbsolute)(entrypoint)) throw new Error("HARNESS_ENTRYPOINT must be an absolute path to the pinned Harness CLI");
   }
   entrypoint;
   async execute(value) {
@@ -72926,7 +73170,7 @@ var HarnessProcessClient = class {
     const raw = await new Promise((resolve5, reject) => {
       const env = {};
       for (const key of ["SystemRoot", "WINDIR", "TEMP", "TMP"]) if (process.env[key]) env[key] = process.env[key];
-      const child = (0, import_node_child_process.spawn)(process.execPath, [this.entrypoint, "run"], { env, windowsHide: true, shell: false });
+      const child = (0, import_node_child_process2.spawn)(process.execPath, [this.entrypoint, "run"], { env, windowsHide: true, shell: false });
       let output2 = "", exceeded = false;
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
@@ -73583,6 +73827,14 @@ var GitHubMergePort = class {
     if (!pr.draft) return;
     await this.api.graphql("mutation($id:ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { isDraft } } }", { id: pr.node_id });
   }
+  /** The checks of a base commit, read like those of a head (check runs, else the Actions jobs). */
+  async baseChecks(base) {
+    const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: "latest", per_page: 100 }).then((list2) => list2.map((c) => ({ name: c.name, state: c.status === "completed" ? c.conclusion ?? "unknown" : c.status }))).catch(async (error62) => {
+      if (!forbidden(error62)) throw error62;
+      return (await this.actionJobs(base)).map(({ name, state }) => ({ name, state }));
+    });
+    return runs;
+  }
   async rerunFailed(number5, head, checks) {
     const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, event: "pull_request", per_page: 100 });
     let count2 = 0;
@@ -73749,7 +74001,7 @@ var OpenAIMergeReviewer = class {
         text: { format: { type: "json_schema", name: "merge_review", strict: true, schema: external_exports.toJSONSchema(reviewOutputSchema) } }
       })
     });
-    if (!response.ok) throw Object.assign(new Error("Merge review provider unavailable"), { status: response.status });
+    if (!response.ok) throw await openaiFailure(response, "Merge review provider unavailable");
     const body = await response.json();
     recordLlmCall("openai", this.config.merge.review.model, this.config.merge.review.reasoningEffort, openaiTokens(body), body.status === "completed" ? "success" : "failed");
     if (body.status !== "completed") throw new Error("Merge review incomplete or refused");
@@ -73848,6 +74100,10 @@ function combineReviews(reviews, total) {
   return { decision, reason, findings };
 }
 
+// src/runtime/provider-hold.ts
+var holdProbeIntervalMs = 15 * 6e4;
+var reviewPausedText = "KI-Review pausiert: alle Review-Konten ersch\xF6pft";
+
 // src/merge/check-run.ts
 var checkRunName = "Software Factory / Merge";
 var views = {
@@ -73935,6 +74191,8 @@ var threadsReview = (threads) => ({
   reason: clip3(`Es gibt ${threads.length} ungel\xF6ste Review-Diskussion(en) am PR. Arbeite jeden Kommentar im Code ein und pushe einen neuen Commit; die Factory l\xF6st Diskussionen nicht selbst auf.`, 3e3),
   findings: threads.slice(0, 15).map((t, i) => ({ path: `Review-Diskussion ${i + 1}`, severity: "blocking", explanation: clip3(t, 2e3) }))
 });
+var baseRedCache = /* @__PURE__ */ new Map();
+var baseChanged = "Basis hat sich ge\xE4ndert; Branch wird aktualisiert und neu gepr\xFCft";
 var behind = (f, config2) => config2.merge.protection === "factory" ? !!f.behindBy : f.mergeState === "BEHIND";
 var passingStates = /* @__PURE__ */ new Set(["success", "neutral", "skipped"]);
 var permanentContextErrors = /* @__PURE__ */ new Set([
@@ -73996,6 +74254,27 @@ ${safe2(text)}`) : Buffer.alloc(0);
       `**Freigegeben von @${click.login} \xFCber den GitHub-Check.** Die Freigabe gilt nur f\xFCr diesen Head, diese Basis und dieses Review.`
     );
     return { applied: true };
+  }
+  /** Names of the checks that are red (failure) on the base commit; one read per base sha. An unreadable base counts as green. */
+  baseRed(base) {
+    const id = `${this.api.repository.toLowerCase()}@${base}`;
+    let known = baseRedCache.get(id);
+    if (!known) {
+      known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then((list2) => new Set(list2.filter((c) => c.state === "failure").map((c) => c.name)), () => {
+        baseRedCache.delete(id);
+        return /* @__PURE__ */ new Set();
+      });
+      baseRedCache.set(id, known);
+      if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value);
+    }
+    return known;
+  }
+  /** Whether the Factory handed this head over because of red or pending checks (not for review, conflict or risk). */
+  handedOverForChecks(f, red) {
+    const repository = this.api.repository.toLowerCase();
+    const keys = [`merge-handover:merge-checks-wait:${hash2({ head: f.head })}`];
+    if (red.length) keys.push(`merge-handover:${hash2({ protocol: "sf-merge-checks-rework-v1", repository, head: f.head, checks: red.map((c) => `${c.name}:${c.state}`).sort() })}`);
+    return this.events(f).some((e) => keys.includes(e.key));
   }
   async explain(f, reason) {
     await this.event(
@@ -74423,6 +74702,13 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
       ...candidates.filter((n) => !waited.has(n) && !failed.has(n)),
       ...candidates.filter((n) => failed.has(n))
     ];
+    let paused = false;
+    const hold = this.options.reviewHold;
+    const pause = (number5) => {
+      paused = true;
+      this.waitedForBudget.add(number5);
+      this.note(number5, "waiting", `${reviewPausedText}.`);
+    };
     for (const number5 of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number5, issueNumber: snapshot2.prs.find((p) => p.number === number5)?.closingIssues[0] ?? null });
       let f;
@@ -74513,6 +74799,26 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         if (f.state === "open" && !f.draft) {
           const required2 = [.../* @__PURE__ */ new Set([...this.config.merge.requiredChecks, ...f.nativeRequiredChecks])];
           const failed2 = f.checks.filter((c) => required2.includes(c.name) && failedCheck(c.state));
+          const checksOpen = failed2.length > 0 || required2.some((name) => !f.checks.some((c) => c.name === name && passingStates.has(c.state)));
+          const updateKey = `branch-update:${hash2({ head: f.head, base: f.base })}`;
+          if (checksOpen && f.sameRepository && !blockedLabel(f) && this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length && !["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(f.reviewDecision ?? "") && !this.events(f).some((e) => e.key === updateKey)) {
+            phase = "Branch-Aktualisierung bei roter Pr\xFCfung";
+            if (f.labels.includes(needsHumanLabel) && this.handedOverForChecks(f, f.checks.filter((c) => failedCheck(c.state)))) await this.needsHuman(f, false);
+            this.note(number5, "branch-update", baseChanged);
+            if (await this.updateBranch(f, snapshot2, ownership, adopted, `${baseChanged}. Pflichtpr\xFCfungen, Validierung und KI-Review folgen f\xFCr den neuen Stand.`)) report.updated++;
+            continue;
+          }
+          if (failed2.length && this.api.baseChecks) {
+            const onBase = await this.baseRed(f.base);
+            const same = failed2.filter((c) => onBase.has(c.name));
+            if (same.length === failed2.length) {
+              phase = "Basis ebenfalls rot";
+              const names = same.map((c) => c.name).join(", ");
+              this.note(number5, "checks", `Basis ist ebenfalls rot (Pr\xFCfung ${names}); wartet auf Korrektur der Basis`);
+              await this.explain(f, `Basis ist ebenfalls rot (Pr\xFCfung ${names}); wartet auf Korrektur der Basis. Kein Rework und keine \xDCbergabe, bis sich die Basis \xE4ndert.`);
+              continue;
+            }
+          }
           if (failed2.length) {
             phase = "Fehlgeschlagene Pflichtpr\xFCfung wiederholen";
             if (this.api.rerunFailed && await this.api.rerunFailed(number5, f.head, required2)) {
@@ -74664,6 +74970,10 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           const files2 = this.api.repositoryFiles ? await this.api.repositoryFiles(current.head).then((l) => repositoryFileList(l.paths, l.truncated), () => void 0) : void 0;
           return files2 ? parts.map((p) => ({ ...p, repositoryFiles: files2 })) : parts;
         });
+        if ((!cached2 || riskKey && !cachedRisk) && (paused || await hold?.held().catch(() => false))) {
+          pause(number5);
+          continue;
+        }
         if (!cached2 && report.reviewed >= this.config.merge.maxReviewsPerRun) {
           this.waitedForBudget.add(number5);
           this.note(number5, "waiting", "KI-Review folgt im n\xE4chsten Durchlauf (Review-Kontingent dieses Durchlaufs ausgesch\xF6pft).");
@@ -74671,10 +74981,17 @@ Gepr\xFCfter Head: \`${f.head}\`.`
         }
         let reviewNote = "", riskNote = "";
         const configuredAssessor = this.options.assessor;
+        const calls = { answered: false, riskExhausted: null };
         const assessor = configuredAssessor && { assess: async (i) => {
-          const assessed2 = await configuredAssessor.assess({ ...i, pullRequest: number5 });
-          riskNote = routeNoteDe(routeOutcome(assessed2));
-          return assessed2;
+          try {
+            const assessed2 = await configuredAssessor.assess({ ...i, pullRequest: number5 });
+            riskNote = routeNoteDe(routeOutcome(assessed2));
+            calls.answered = true;
+            return assessed2;
+          } catch (error62) {
+            calls.riskExhausted = exhaustionOf(error62) ?? calls.riskExhausted;
+            throw error62;
+          }
         } };
         let located;
         let deferCause;
@@ -74710,6 +75027,7 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           located = parts.length > 1 ? locatedReviewSchema.parse(combineReviews(reviews, parts.length)) : reviews[0];
           const result = mergeReviewSchema.parse(plainReview(located));
           recordLlmVerdict("review", result.decision, rejects(result));
+          calls.answered = true;
           return result;
         })();
         const assessing = !riskKey ? Promise.resolve(null) : cachedRisk?.data.type === "merge_risk" ? Promise.resolve(cachedRisk.data.risk) : load2().then(
@@ -74748,6 +75066,14 @@ ${review.decision === "defer" && deferCause ? `Grund der Zur\xFCckstellung: ${de
             message: error62 instanceof Error ? error62.message.slice(0, 300) : "unknown"
           })));
         }
+        if (calls.riskExhausted) {
+          await hold?.exhausted(calls.riskExhausted).catch(() => {
+          });
+          pause(number5);
+          continue;
+        }
+        if (calls.answered) await hold?.succeeded().catch(() => {
+        });
         this.note(number5, "review", null, riskRecord && riskRecord.source !== "error" ? riskRecord.class : null);
         if (riskKey && riskRecord) {
           if (riskRecord.source === "error") await this.explain(f, describeRisk(riskRecord, risk));
@@ -74951,6 +75277,13 @@ ${riskNote ? `${riskNote}
         phase = "Workflows nach Merge";
         await this.postMerge(live2, sha6);
       } catch (error62) {
+        const exhausted = exhaustionOf(error62);
+        if (exhausted) {
+          await hold?.exhausted(exhausted).catch(() => {
+          });
+          pause(number5);
+          continue;
+        }
         const status = error62 instanceof Error && "status" in error62 && error62.status !== void 0 ? String(error62.status) : error62 instanceof Error && "code" in error62 && typeof error62.code === "string" ? error62.code : "unavailable";
         report.errors.push(`PR #${number5}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
         this.note(number5, "error", `${phase} konnte nicht best\xE4tigt werden (${status}).`);
@@ -75040,8 +75373,8 @@ var GitHubDeployPort = class {
 };
 
 // src/deploy/index.ts
-var import_node_child_process3 = require("node:child_process");
-var import_promises2 = require("node:fs/promises");
+var import_node_child_process4 = require("node:child_process");
+var import_promises3 = require("node:fs/promises");
 var import_node_stream = require("node:stream");
 
 // src/deploy/remote.ts
@@ -75163,14 +75496,14 @@ function remoteValue(output2, key) {
 }
 
 // src/deploy/transport.ts
-var import_node_child_process2 = require("node:child_process");
-var import_promises = require("node:fs/promises");
-var import_node_os = require("node:os");
-var import_node_path2 = require("node:path");
+var import_node_child_process3 = require("node:child_process");
+var import_promises2 = require("node:fs/promises");
+var import_node_os2 = require("node:os");
+var import_node_path3 = require("node:path");
 var limit2 = (text) => text.length > 2e4 ? text.slice(-2e4) : text;
 function runProcess(command, args, stdin, timeoutMs = 6e5, env) {
   return new Promise((resolve5, reject) => {
-    const child = (0, import_node_child_process2.spawn)(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ?? process.env });
+    const child = (0, import_node_child_process3.spawn)(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ?? process.env });
     let stdout = "", stderr = "";
     child.stdout.on("data", (chunk) => {
       stdout = limit2(stdout + chunk);
@@ -75210,11 +75543,11 @@ var SshTransport = class {
   files;
   prepare() {
     this.files ??= (async () => {
-      const dir = await (0, import_promises.mkdtemp)((0, import_node_path2.join)((0, import_node_os.tmpdir)(), "sf-deploy-"));
-      await (0, import_promises.chmod)(dir, 448);
-      const key = (0, import_node_path2.join)(dir, "id"), hosts = (0, import_node_path2.join)(dir, "known_hosts");
-      await (0, import_promises.writeFile)(key, this.target.privateKey.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
-      await (0, import_promises.writeFile)(hosts, this.target.knownHosts.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
+      const dir = await (0, import_promises2.mkdtemp)((0, import_node_path3.join)((0, import_node_os2.tmpdir)(), "sf-deploy-"));
+      await (0, import_promises2.chmod)(dir, 448);
+      const key = (0, import_node_path3.join)(dir, "id"), hosts = (0, import_node_path3.join)(dir, "known_hosts");
+      await (0, import_promises2.writeFile)(key, this.target.privateKey.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
+      await (0, import_promises2.writeFile)(hosts, this.target.knownHosts.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
       return { dir, key, hosts };
     })();
     return this.files;
@@ -75249,10 +75582,10 @@ var SshTransport = class {
       "--",
       this.target.host,
       bashCommand(script, args)
-    ], stdin, timeoutMs, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? (0, import_node_os.tmpdir)() });
+    ], stdin, timeoutMs, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? (0, import_node_os2.tmpdir)() });
   }
   async close() {
-    if (this.files) await (0, import_promises.rm)((await this.files).dir, { recursive: true, force: true });
+    if (this.files) await (0, import_promises2.rm)((await this.files).dir, { recursive: true, force: true });
   }
 };
 
@@ -75262,7 +75595,7 @@ async function readEvent(env = process.env) {
   let payload = {};
   if (env.GITHUB_EVENT_PATH) {
     try {
-      payload = JSON.parse(await (0, import_promises2.readFile)(env.GITHUB_EVENT_PATH, "utf8"));
+      payload = JSON.parse(await (0, import_promises3.readFile)(env.GITHUB_EVENT_PATH, "utf8"));
     } catch {
       payload = {};
     }
@@ -75328,7 +75661,7 @@ function renderDeployEnvironment(environment) {
 `).join("");
 }
 function archive(sourceDir) {
-  const child = (0, import_node_child_process3.spawn)("git", ["-C", sourceDir, "archive", "--format=tar", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
+  const child = (0, import_node_child_process4.spawn)("git", ["-C", sourceDir, "archive", "--format=tar", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
   const stream2 = new import_node_stream.PassThrough({ highWaterMark: 1 << 20 });
   child.stdout.pipe(stream2);
   const done = new Promise((resolve5) => {
@@ -75523,171 +75856,6 @@ var RuntimeHttpClient = class {
   }
 };
 
-// src/runtime/coding-contract.ts
-var worker = external_exports.enum(["codex", "claude"]);
-var model = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
-var effort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
-var agentValid = (r) => (r.worker === "claude" || r.effort !== "max") && r.worker === "claude" === /^claude-/.test(r.model);
-var credential = external_exports.literal("subscription").optional();
-var codingFallbackSchema = external_exports.strictObject({ worker, model, effort, credential }).refine(agentValid).refine((r) => !r.credential || r.worker === "claude");
-var codingExecutionSchema = external_exports.strictObject({
-  contractVersion: external_exports.literal("3.0"),
-  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
-  worker,
-  task: external_exports.strictObject({
-    id: external_exports.string().min(1).max(200),
-    version: external_exports.string().regex(/^[a-f0-9]{64}$/),
-    description: external_exports.string().min(1).max(2e4),
-    acceptanceCriteria: external_exports.string().min(1).array().min(1).max(20),
-    contextReferences: external_exports.string().max(1e3).array().max(30)
-  }),
-  baseSha: external_exports.string().regex(/^[a-f0-9]{40}$/),
-  allowedActions: external_exports.tuple([external_exports.literal("edit_workspace"), external_exports.literal("run_commands")]),
-  model,
-  effort,
-  limits: external_exports.strictObject({
-    timeoutMinutes: external_exports.number().int().min(1).max(30),
-    maxFiles: external_exports.literal(100),
-    maxPatchBytes: external_exports.literal(5e6),
-    /** Spend cap of the attempt (harness: Claude Code --max-budget-usd); absent for executions dispatched before caps existed. */
-    maxCostUsd: external_exports.number().positive().max(1e3).optional()
-  }),
-  /**
-   * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
-   * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
-   */
-  fallbacks: codingFallbackSchema.array().min(1).max(2).optional(),
-  /** Broker to executor only: probe the credit of the agent although no fallback follows (the daily cap removed the subscription). Absent for executions dispatched before. */
-  probe: external_exports.literal(true).optional()
-}).refine((r) => r.worker === "claude" || r.effort !== "max", { path: ["effort"] }).refine((r) => r.worker === "claude" === /^claude-/.test(r.model), { path: ["model"] });
-
-// src/runtime/agent-selection.ts
-init_sdk();
-var import_node_child_process4 = require("node:child_process");
-var import_promises3 = require("node:fs/promises");
-var import_node_os2 = require("node:os");
-var import_node_path3 = require("node:path");
-var agentSchema = external_exports.strictObject({
-  worker: external_exports.enum(["codex", "claude"]),
-  model: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/),
-  effort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]),
-  /** subscription: Claude Code with the Claude subscription's OAuth token instead of the API key. */
-  credential: external_exports.literal("subscription").optional()
-});
-var agentSelectionSchema = external_exports.strictObject({
-  version: external_exports.literal(1),
-  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
-  selected: agentSchema.nullable(),
-  skipped: external_exports.strictObject({ ...agentSchema.shape, reason: external_exports.enum(["exhausted", "missing-key", "rejected"]) }).array().max(3)
-});
-async function selectAgent(input2, probe) {
-  const { fallbacks, ...plain } = input2;
-  delete plain.probe;
-  const candidates = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...fallbacks ?? []];
-  const skipped = [];
-  for (const candidate of candidates) {
-    const outcome = await probe(candidate);
-    if (outcome === "available") {
-      const request2 = codingExecutionSchema.parse({ ...plain, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
-      return { request: request2, selection: { version: 1, executionId: plain.executionId, selected: candidate, skipped } };
-    }
-    skipped.push({ ...candidate, reason: outcome });
-  }
-  return { request: null, selection: { version: 1, executionId: plain.executionId, selected: null, skipped } };
-}
-var probeText = "Reply with OK.";
-var probeTimeout = 2e4;
-async function probeClaude(key, model2, client) {
-  if (!key) return "missing-key";
-  const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0, timeout: probeTimeout });
-  try {
-    await anthropic.messages.create({ model: model2, max_tokens: 16, messages: [{ role: "user", content: probeText }] });
-    return "available";
-  } catch (error62) {
-    if (error62 instanceof Anthropic.EnforcedSpendLimitReachedError) return "exhausted";
-    if (error62 instanceof Anthropic.RateLimitError) return /enforced_spend_limit_reached/.test(JSON.stringify(error62.error ?? null)) ? "exhausted" : "available";
-    if (error62 instanceof Anthropic.AuthenticationError || error62 instanceof Anthropic.PermissionDeniedError) return "rejected";
-    if (error62 instanceof Anthropic.BadRequestError) return /credit balance|reached your specified API usage limits/i.test(error62.message) ? "exhausted" : "available";
-    if (error62 instanceof Anthropic.APIConnectionError) return "available";
-    if (error62 instanceof Anthropic.APIError && error62.status === 402) return "exhausted";
-    return "available";
-  }
-}
-async function probeCodex(key, model2, fetcher = fetch) {
-  if (!key) return "missing-key";
-  let response;
-  try {
-    response = await fetcher("https://api.openai.com/v1/responses", {
-      method: "POST",
-      signal: AbortSignal.timeout(probeTimeout),
-      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
-      body: JSON.stringify({ model: model2, input: probeText, max_output_tokens: 16, store: false })
-    });
-  } catch {
-    return "available";
-  }
-  if (response.ok) return "available";
-  if (response.status === 401 || response.status === 403) return "rejected";
-  let code = "";
-  try {
-    const body = await response.json();
-    code = `${String(body.error?.code ?? "")} ${String(body.error?.type ?? "")}`;
-  } catch {
-  }
-  return response.status === 429 && /insufficient_quota/.test(code) ? "exhausted" : "available";
-}
-var runCommand = (command, args, env, timeoutMs) => new Promise((resolve5) => {
-  const child = (0, import_node_child_process4.execFile)(command, args, { env, timeout: timeoutMs, maxBuffer: 1 << 20 }, (error62, stdout) => {
-    resolve5({ code: error62 ? typeof error62.code === "number" ? error62.code : 1 : 0, stdout: String(stdout) });
-  });
-  child.stdin?.end();
-});
-async function probeClaudeSubscription(token, model2, version2, run = runCommand) {
-  if (!token) return "missing-key";
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version2)) return "available";
-  const home = await (0, import_promises3.mkdtemp)((0, import_node_path3.join)((0, import_node_os2.tmpdir)(), "sf-claude-probe-"));
-  try {
-    const result = await run("npx", [
-      "--yes",
-      `@anthropic-ai/claude-code@${version2}`,
-      "--print",
-      "--model",
-      model2,
-      "--max-turns",
-      "1",
-      "--output-format",
-      "json",
-      "--strict-mcp-config",
-      probeText
-    ], {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      HOME: home,
-      CLAUDE_CODE_OAUTH_TOKEN: token,
-      CLAUDE_CODE_MAX_RETRIES: "0",
-      DISABLE_AUTOUPDATER: "1",
-      DISABLE_TELEMETRY: "1",
-      DISABLE_ERROR_REPORTING: "1",
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      ...process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {},
-      ...process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}
-    }, 18e4);
-    let status = null;
-    try {
-      status = JSON.parse(result.stdout.trim().split("\n").pop() ?? "").api_error_status;
-    } catch {
-      return "available";
-    }
-    if (status === 429) return "exhausted";
-    if (status === 401 || status === 403) return "rejected";
-    return "available";
-  } finally {
-    await (0, import_promises3.rm)(home, { recursive: true, force: true });
-  }
-}
-function providerProbe(env) {
-  return (agent) => agent.credential === "subscription" ? probeClaudeSubscription(env.CLAUDE_CODE_OAUTH_TOKEN, agent.model, env.CLAUDE_CODE_VERSION ?? "") : agent.worker === "claude" ? probeClaude(env.ANTHROPIC_API_KEY, agent.model) : probeCodex(env.OPENAI_API_KEY, agent.model);
-}
-
 // src/runtime/validation.ts
 var import_promises4 = require("node:fs/promises");
 var import_node_path4 = require("node:path");
@@ -75740,6 +75908,17 @@ function hostedWritable(target) {
     }
   };
 }
+var excerptLines = 40;
+var excerptChars = 3e3;
+function outputExcerpt(text, secrets = []) {
+  const escape2 = String.fromCharCode(27), printable = (c) => c === "\n" || c === "	" || c >= " " && c !== String.fromCharCode(127);
+  let plain = [...text.replace(new RegExp(`${escape2}\\[[0-9;?]*[ -/]*[@-~]`, "g"), "").replace(/\r\n?/g, "\n")].filter(printable).join("");
+  for (const secret of secrets) if (secret.length >= 4) plain = plain.split(secret).join("***");
+  plain = plain.replace(/\b(Bearer\s+)\S+/gi, "$1***").replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, "***").replace(/((?:token|secret|password|passwd|api[_-]?key)\w*\s*[=:]\s*)\S+/gi, "$1***");
+  return plain.split("\n").map((line) => line.trimEnd()).join("\n").trim().split("\n").slice(-excerptLines).join("\n").slice(-excerptChars);
+}
+var launchFailure = /Failed to launch|executable doesn't exist|browserType\.launch/i;
+var absolutePath = /^\/[^\n\0]+$/;
 async function fingerprint(root, paths) {
   const entries = [];
   for (const path4 of [...new Set(paths)].sort()) {
@@ -75848,9 +76027,17 @@ async function runCodingValidation(options) {
   const started = Date.now(), budget = plan.timeoutMinutes * 60;
   const check2 = async (name, args, limit3 = 300) => {
     const remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit3, remaining), environment).catch(() => -1) : -1;
-    report.checks.push({ name, status: exitCode === 0 ? "passed" : "failed", exitCode });
+    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit3, remaining), environment, capture(name)).catch(() => -1) : -1;
+    record2(name, exitCode);
     return exitCode === 0;
+  };
+  const outputs = /* @__PURE__ */ new Map();
+  const capture = (name) => (text) => {
+    outputs.set(name, (outputs.get(name) ?? "") + text);
+  };
+  const record2 = (name, exitCode, passed = exitCode === 0) => {
+    const output2 = passed ? "" : outputExcerpt(outputs.get(name) ?? "", Object.values(plan.environment));
+    report.checks.push({ name, status: passed ? "passed" : "failed", exitCode, ...output2 ? { output: output2 } : {} });
   };
   const environment = { ...plan.environment, CI: "true", COMPOSE_PROJECT_NAME: `${plan.composeProjectPrefix}-${options.workflowRunId}` };
   let paths = [], before = "", docker = false, database = "";
@@ -75884,10 +76071,10 @@ async function runCodingValidation(options) {
         database = `${plan.composeProjectPrefix}-${options.workflowRunId}-postgres`;
         const exitCode = await startDatabase(database, plan.services.postgres, environment, (args, limit3) => {
           const remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-          return remaining > 0 ? command("database-start", args, Math.min(limit3, remaining), environment).catch(() => -1) : Promise.resolve(-1);
+          return remaining > 0 ? command("database-start", args, Math.min(limit3, remaining), environment, capture("database-start")).catch(() => -1) : Promise.resolve(-1);
         });
         databaseReady = exitCode === 0;
-        report.checks.push({ name: "database-start", status: databaseReady ? "passed" : "failed", exitCode });
+        record2("database-start", exitCode);
         if (!databaseReady) report.reason = "TEST_INFRASTRUCTURE_FAILED";
       }
       const installed = databaseReady && await check2("install", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
@@ -75896,12 +76083,24 @@ async function runCodingValidation(options) {
         const built = await check2("build", ["npm", "run", "build"]);
         if (packageFile.scripts["test:e2e"]) {
           if (built) {
-            try {
-              await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "node_modules/playwright/cli.js"));
-              await check2("browser-install", ["node", "node_modules/playwright/cli.js", "install", "chromium"], 180);
-            } catch {
+            const playwright = await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "node_modules/playwright/cli.js")).then(() => true, () => false);
+            const browserReady = !playwright || await check2("browser-install", ["node", "node_modules/playwright/cli.js", "install", "chromium"], 180);
+            if (!browserReady) {
+              report.checks.push({ name: "browser", status: "skipped", exitCode: null });
+              report.reason = "TEST_INFRASTRUCTURE_FAILED";
+            } else {
+              if (playwright && !plan.environment.CHROMIUM_PATH) {
+                const seconds = Math.min(60, Math.floor(budget - (Date.now() - started) / 1e3));
+                let printed = "";
+                const resolved = seconds > 0 ? await command("browser-path", ["node", "-e", "process.stdout.write(require('playwright').chromium.executablePath())"], seconds, environment, (text) => {
+                  printed = text;
+                }).catch(() => -1) : -1;
+                const path4 = printed.trim().split("\n").at(-1)?.trim() ?? "";
+                if (resolved === 0 && absolutePath.test(path4)) Object.assign(environment, { CHROMIUM_PATH: path4 });
+              }
+              const browserPassed = await check2("browser", ["npm", "run", "test:e2e"]);
+              if (!browserPassed && launchFailure.test(outputs.get("browser") ?? "")) report.reason = "TEST_INFRASTRUCTURE_FAILED";
             }
-            await check2("browser", ["npm", "run", "test:e2e"]);
           } else report.checks.push({ name: "browser", status: "skipped", exitCode: null });
         } else report.checks.push({ name: "browser", status: "skipped", exitCode: null });
         if (plan.profile === "npm-docker") {
@@ -75918,7 +76117,7 @@ async function runCodingValidation(options) {
       let ok = true;
       for (const entry of plan.generated) {
         const was = await snapshot(root, entry.paths), remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-        const exitCode = remaining > 0 ? await command("generated", entry.command.split(" "), Math.min(600, remaining), environment).catch(() => -1) : -1;
+        const exitCode = remaining > 0 ? await command("generated", entry.command.split(" "), Math.min(600, remaining), environment, capture("generated")).catch(() => -1) : -1;
         const now = await snapshot(root, entry.paths), changed2 = [.../* @__PURE__ */ new Set([...was.keys(), ...now.keys()])].filter((path4) => {
           const a = was.get(path4), b = now.get(path4);
           return !a || !b || !a.data.equals(b.data) || a.mode !== b.mode;
@@ -75932,7 +76131,8 @@ async function runCodingValidation(options) {
         if (exitCode !== 0) messages.push(`generated command \`${entry.command}\` failed with exit code ${exitCode}`);
         if (exitCode !== 0 || changed2.length) ok = false;
       }
-      report.checks.push({ name: "generated", status: ok ? "passed" : "failed", exitCode: ok ? 0 : 1 });
+      if (!ok) outputs.set("generated", (outputs.get("generated") ?? "") + messages.join("\n") + "\n");
+      record2("generated", ok ? 0 : 1);
       if (!ok) await options.note?.("generated", messages.join("\n") + "\n").catch(() => void 0);
     }
   } catch {
@@ -75940,12 +76140,12 @@ async function runCodingValidation(options) {
     report.reason = "UNSUPPORTED_PROJECT";
   } finally {
     if (database) {
-      const exitCode = await command("database-stop", ["docker", "rm", "--force", "--volumes", database], 60, environment).catch(() => -1);
-      report.checks.push({ name: "database-stop", status: exitCode === 0 ? "passed" : "failed", exitCode });
+      const exitCode = await command("database-stop", ["docker", "rm", "--force", "--volumes", database], 60, environment, capture("database-stop")).catch(() => -1);
+      record2("database-stop", exitCode);
     }
     if (docker) {
-      const exitCode = await command("docker-stop", ["docker", "compose", "--file", "compose.yaml", "--project-name", environment.COMPOSE_PROJECT_NAME, "down", "--volumes", "--remove-orphans"], 60, environment).catch(() => -1);
-      report.checks.push({ name: "docker-stop", status: exitCode === 0 ? "passed" : "failed", exitCode });
+      const exitCode = await command("docker-stop", ["docker", "compose", "--file", "compose.yaml", "--project-name", environment.COMPOSE_PROJECT_NAME, "down", "--volumes", "--remove-orphans"], 60, environment, capture("docker-stop")).catch(() => -1);
+      record2("docker-stop", exitCode);
     }
     if (before) {
       try {
@@ -75953,63 +76153,72 @@ async function runCodingValidation(options) {
       } catch {
         report.workspaceUnchanged = false;
       }
-      report.checks.push({ name: "source-integrity", status: report.workspaceUnchanged ? "passed" : "failed", exitCode: report.workspaceUnchanged ? 0 : 1 });
+      record2("source-integrity", report.workspaceUnchanged ? 0 : 1);
       if (!report.workspaceUnchanged) {
         report.status = "failed";
         report.reason = "SOURCE_CHANGED";
       }
     }
   }
+  if (report.reason === "TEST_INFRASTRUCTURE_FAILED" && report.checks.some((c) => c.status === "failed" && !["browser-install", "browser", "database-start", "database-stop", "source-integrity"].includes(c.name))) report.reason = "CHECK_FAILED";
   if (report.status === "failed" && report.workspaceUnchanged && report.checks.length && report.checks.every((c) => c.status !== "failed")) {
     report.status = "passed";
     report.reason = "CHECKS_COMPLETED";
   }
   return validationReportSchema.parse(report);
 }
+function spawnCaptured(file2, args, options) {
+  return new Promise((resolveResult) => {
+    const child = (0, import_node_child_process5.spawn)(file2, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+    let text = "", tail = "", size = 0, done = false;
+    const finish = (code) => {
+      if (!done) {
+        done = true;
+        resolveResult({ code, text, tail: size > 64e3 ? tail : text });
+      }
+    };
+    const consume = (chunk) => {
+      if (size < 64e3) text += chunk.subarray(0, 64e3 - size).toString();
+      size += chunk.length;
+      tail = (tail + chunk.toString()).slice(-16e3);
+    };
+    child.stdout.on("data", consume);
+    child.stderr.on("data", consume);
+    child.once("error", () => finish(-1));
+    child.once("close", (code) => finish(code ?? -1));
+  });
+}
 function runnerDockerHost(env = process.env) {
   return /^tcp:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(env.DOCKER_HOST ?? "") ? env.DOCKER_HOST : void 0;
 }
 function hostedValidationCommand(target, logs) {
-  return async (name, args, seconds, values) => {
+  return async (name, args, seconds, values, capture) => {
     await (0, import_promises4.mkdir)(logs, { recursive: true });
     const docker = runnerDockerHost();
     const tool = (value) => value && /^\/[\w./-]+$/.test(value) && !value.includes("..") ? value : void 0;
     const java = tool(process.env.JAVA_HOME), maven = tool(process.env.SF_MAVEN_HOME);
     const path4 = [java && `${java}/bin`, maven && `${maven}/bin`, (0, import_node_path4.dirname)(process.execPath), "/usr/local/bin", "/usr/bin", "/bin"].filter(Boolean).join(":");
-    return new Promise((resolveExit) => {
-      const child = (0, import_node_child_process5.spawn)(
-        "sudo",
-        [
-          "-n",
-          "-u",
-          "sf-validator",
-          "--",
-          "env",
-          "-i",
-          "HOME=/home/sf-validator",
-          `PATH=${path4}`,
-          ...java ? [`JAVA_HOME=${java}`] : [],
-          ...Object.entries(values).map(([key, value]) => `${key}=${value}`),
-          ...docker ? [`DOCKER_HOST=${docker}`] : [],
-          "timeout",
-          "--kill-after=5s",
-          `${seconds}s`,
-          ...args
-        ],
-        { cwd: target, env: { PATH: process.env.PATH, LANG: "C.UTF-8" }, stdio: ["ignore", "pipe", "pipe"] }
-      );
-      let text = "", size = 0;
-      const consume = (chunk) => {
-        if (size < 64e3) text += chunk.subarray(0, 64e3 - size).toString();
-        size += chunk.length;
-      };
-      child.stdout.on("data", consume);
-      child.stderr.on("data", consume);
-      child.once("error", () => resolveExit(-1));
-      child.once("exit", (code) => {
-        void (0, import_promises4.writeFile)((0, import_node_path4.join)(logs, `${name}.log`), text).finally(() => resolveExit(code ?? -1));
-      });
-    });
+    const argv = [
+      "-n",
+      "-u",
+      "sf-validator",
+      "--",
+      "env",
+      "-i",
+      "HOME=/home/sf-validator",
+      `PATH=${path4}`,
+      ...java ? [`JAVA_HOME=${java}`] : [],
+      ...Object.entries(values).map(([key, value]) => `${key}=${value}`),
+      ...docker ? [`DOCKER_HOST=${docker}`] : [],
+      "timeout",
+      "--kill-after=5s",
+      `${seconds}s`,
+      ...args
+    ];
+    const result = await spawnCaptured("sudo", argv, { cwd: target, env: { PATH: process.env.PATH, LANG: "C.UTF-8" } });
+    await (0, import_promises4.appendFile)((0, import_node_path4.join)(logs, `${name}.log`), result.text).catch(() => void 0);
+    capture?.(result.tail);
+    return result.code;
   };
 }
 
