@@ -4,13 +4,15 @@ import type { Snapshot } from '../types.js';
 import type { RunReport } from '../manager/report.js';
 import { reconstruct, type Task } from '../state/reconstruct.js';
 import { dependencies } from '../state/lifecycle.js';
+import { queueEntries, type QueueEntry } from './queue.js';
+import type { MergeProgress } from './merge.js';
 
 /**
  * What the broker's sanity check reports. Every finding names a fixed kind, at most an issue number and a detail built
  * from fixed codes and numbers only: never issue text, worker summaries or external error messages.
  */
 export const findingKinds = ['run_stuck', 'approval_waiting', 'run_orphaned', 'dispatch_unresolved', 'retries_exhausted',
-  'repeated_failure', 'blocked_without_pr', 'dependency_cycle', 'status_stalled', 'reconcile_failing'] as const;
+  'repeated_failure', 'blocked_without_pr', 'dependency_cycle', 'status_stalled', 'reconcile_failing', 'no_progress'] as const;
 export type FindingKind = typeof findingKinds[number];
 export interface Finding { key: string; kind: FindingKind; issueNumber: number | null; detail: string }
 
@@ -79,10 +81,28 @@ export function dependencyCycles(tasks: Task[]): number[][] {
   return [...cycles.values()];
 }
 
+/** What the broker knows beyond the snapshot: the last refusals and holds of the reconciliation and the merge pass's steps. */
+export interface ProgressContext { rejections?: ReadonlyMap<number, string>; holds?: ReadonlyMap<number, string>; merges?: ReadonlyMap<number, MergeProgress> }
+/** A task or pull request with an open no_progress finding: since when nothing moved, and the Factory's own reason. */
+export interface Stalled { since: string; reason: string }
+export interface StalledView { tasks: ReadonlyMap<number, Stalled>; pullRequests: ReadonlyMap<number, Stalled> }
+const noStalled = (): StalledView => ({ tasks: new Map(), pullRequests: new Map() });
+/** The last state of one task or pull request and since when it has not changed. */
+interface Clock { fingerprint: string; since: number }
+/** Waits for a person on purpose, by stage: the action (in the Factory's German) that ends the wait. */
+const personActions: Partial<Record<QueueEntry['stage'], string>> = {
+  'awaiting-grant': 'harness:ready setzen', 'awaiting-approval': 'Lauf im SF Manager freigeben oder abbrechen',
+  'awaiting-subscription-approval': 'Abo-Freigabe im SF Monitor oder per Kommentar am Issue', 'awaiting-pr': 'PR prüfen und mergen',
+  failed: 'Aufgabentext überarbeiten',
+};
+const stepActions: Record<string, string> = { 'approval-required': 'Freigabe am PR (/harness approve)', handover: 'PR prüfen und mergen (sf:needs-human)' };
+/** Factory block reasons are the Factory's own templates; keep them to harmless characters and a short length anyway. */
+const plain = (value: string) => value.replace(/[^\w .,:#()/;'-]/g, '').slice(0, 160);
+
 interface Target { repositoryId: number; repository: string }
 /** A run of passes with the same outcome: how many, and when the first of them was seen. */
 interface Streak { passes: number; since: number }
-interface History { stalled: Map<number, { status: string } & Streak>; failures: Streak; lastFailure: string | null; errorPasses: Streak; cleanPasses: Streak }
+interface History { clocks: Map<string, Clock>; noProgress: StalledView; stalled: Map<number, { status: string } & Streak>; failures: Streak; lastFailure: string | null; errorPasses: Streak; cleanPasses: Streak }
 const none = (): Streak => ({ passes: 0, since: 0 });
 const extend = (streak: Streak, now: number): Streak => streak.passes ? { passes: streak.passes + 1, since: streak.since } : { passes: 1, since: now };
 /**
@@ -134,11 +154,11 @@ export class SanityMonitor {
   constructor(private store: SanityStore, private now: () => Date = () => new Date(), private alerts?: SanityAlertSink) {}
   private state(repositoryId: number): History {
     let history = this.history.get(repositoryId);
-    if (!history) this.history.set(repositoryId, history = { stalled: new Map(), failures: none(), lastFailure: null, errorPasses: none(), cleanPasses: none() });
+    if (!history) this.history.set(repositoryId, history = { clocks: new Map(), noProgress: noStalled(), stalled: new Map(), failures: none(), lastFailure: null, errorPasses: none(), cleanPasses: none() });
     return history;
   }
   /** After a reconciliation that completed (possibly with errors). Never throws. */
-  async observed(target: Target, config: Config, snapshot: Snapshot | undefined, report: RunReport): Promise<void> {
+  async observed(target: Target, config: Config, snapshot: Snapshot | undefined, report: RunReport, context: ProgressContext = {}): Promise<void> {
     const { repositoryId } = target;
     await this.guard(repositoryId, async () => {
       const settings = monitoringSettings(config);
@@ -147,6 +167,7 @@ export class SanityMonitor {
       const now = this.now(), history = this.state(repositoryId);
       const tasks = reconstruct(snapshot, config, now);
       const found = inspect(tasks, config, settings, now);
+      found.push(...this.noProgress(target, config, snapshot, report, context, settings, history, now));
       // A label that differs from the derived status over many passes: the Manager cannot apply it (denied, failing, deadlocked).
       const stalled = new Map<number, { status: string } & Streak>(), at = now.getTime();
       for (const task of tasks.filter(t => t.issue.state === 'open' && t.status !== t.desiredStatus)) {
@@ -164,6 +185,69 @@ export class SanityMonitor {
       }
       await this.record(target, found, this.decided(history, settings, at) ? findingKinds : findingKinds.filter(k => k !== 'reconcile_failing'), now);
     });
+  }
+  /** The tasks and pull requests with an open no_progress finding, for the queue view. */
+  stalled(repositoryId: number): StalledView { return this.history.get(repositoryId)?.noProgress ?? noStalled(); }
+  /**
+   * Anything that has not moved for `noProgressMinutes`: the clock of a task or pull request starts over whenever its
+   * fingerprint (stage, status label, latest attempt and phase, pull request heads, merge step) changes. Clocks live in
+   * memory, so a restart starts them over and opens nothing in its first pass. Contradictions are reported at once.
+   */
+  private noProgress({ repository }: Target, config: Config, snapshot: Snapshot, report: RunReport, context: ProgressContext, settings: MonitoringSettings,
+    history: History, now: Date): Finding[] {
+    const at = now.getTime(), limit = settings.noProgressMinutes * 60000, merges = context.merges ?? new Map<number, MergeProgress>();
+    const entries = queueEntries(snapshot, config, report, repository, context.rejections, now, merges, context.holds).filter(e => e.stage !== 'closed');
+    const labels = new Map(snapshot.issues.map(i => [i.number, i.labels.filter(l => l.startsWith('harness:')).sort().join(',')]));
+    const head = (n: number) => snapshot.prs.find(p => p.number === n)?.headSha ?? '';
+    const prNumber = (url: string) => Number(url.split('/').pop());
+    const openPrs = snapshot.prs.filter(p => p.state === 'open' && !p.merged && merges.has(p.number) && merges.get(p.number)!.step !== 'merged');
+    const clocks = new Map<string, Clock>();
+    const clock = (key: string, fingerprint: string): Clock => {
+      const before = history.clocks.get(key), next = before?.fingerprint === fingerprint ? before : { fingerprint, since: at };
+      clocks.set(key, next); return next;
+    };
+    const tracked = new Set(openPrs.map(p => p.number));
+    const taskClocks = new Map(entries.map(e => {
+      const last = e.runs.at(-1);
+      return [e.issueNumber, clock(`t:${e.issueNumber}`, JSON.stringify([e.stage, labels.get(e.issueNumber), e.runs.length, last?.executionId, last?.phase, last?.outcome, last?.validation,
+        e.pullRequests.map(u => [prNumber(u), head(prNumber(u))]), e.merge?.step]))] as const;
+    }));
+    const prClocks = new Map(openPrs.map(p => [p.number, clock(`p:${p.number}`, JSON.stringify([p.headSha ?? '', merges.get(p.number)!.step]))] as const));
+    history.clocks = clocks;
+    const waited = (c: Clock) => Math.floor((at - c.since) / 60000);
+    const started = new Set(report.decisions.filter(d => d.executed && ['start_worker', 'retry_worker'].includes(d.action.kind)).map(d => d.action.issueNumber));
+    const slotWaits = new Set(report.decisions.filter(d => d.decision.reason === 'Maximum parallel workers reached').map(d => d.action.issueNumber));
+    const stale = (e: QueueEntry) => at - taskClocks.get(e.issueNumber)!.since >= limit;
+    const found: Finding[] = [], stalled = { tasks: new Map<number, Stalled>(), pullRequests: new Map<number, Stalled>() };
+    for (const e of entries) {
+      const c = taskClocks.get(e.issueNumber)!, n = e.issueNumber, reason = e.reason ? plain(e.reason) : null;
+      const label = `Task #${n}, stage ${e.stage}${reason ? `, reason ${reason}` : ''}`;
+      // A failed attempt that nothing starts again: the status comment says the Factory retries on its own (#355).
+      if (e.stage === 'retry' && !e.run && !e.retryAt && !started.has(n) && !slotWaits.has(n)) {
+        const detail = `${label}: the Factory announces a retry, but no retry is scheduled and no run is active (${waited(c)} min since the last change)`;
+        found.push(finding('no_progress', n, detail, 'contradiction')); stalled.tasks.set(n, { since: new Date(c.since).toISOString(), reason: 'RETRY_NOT_SCHEDULED' });
+        continue;
+      }
+      if (!stale(e)) continue;
+      const action = personActions[e.stage] ?? (e.stage === 'blocked' && !e.reason?.startsWith('Unresolved dependencies') ? 'Blockade klären (Label harness:blocked entfernen oder Aufgabentext überarbeiten)' : null);
+      if (e.stage === 'queued' && e.waitsForSlot && entries.some(o => o !== e && ['running', 'starting'].includes(o.stage) && !stale(o))) continue;
+      if (e.stage === 'blocked' && e.reason?.startsWith('Unresolved dependencies')) {
+        const stuck = e.dependsOn.some(d => { const o = entries.find(x => x.issueNumber === d); return o && stale(o) && !personActions[o.stage]; });
+        if (!stuck) continue;
+      }
+      // The pull request's own clock reports a waiting pull request.
+      if (e.stage === 'awaiting-pr' && e.pullRequests.some(u => tracked.has(prNumber(u)))) continue;
+      found.push(finding('no_progress', n, `${label}: no progress for ${waited(c)} min${action ? `; waiting for a person: ${action}` : ''}`));
+      stalled.tasks.set(n, { since: new Date(c.since).toISOString(), reason: reason ?? e.stage });
+    }
+    for (const p of openPrs) {
+      const c = prClocks.get(p.number)!, step = merges.get(p.number)!.step, action = stepActions[step];
+      if (at - c.since < limit) continue;
+      found.push(finding('no_progress', p.number, `Pull request #${p.number}, stage pull-request, reason ${step}: no progress for ${waited(c)} min${action ? `; waiting for a person: ${action}` : ''}`, 'pr'));
+      stalled.pullRequests.set(p.number, { since: new Date(c.since).toISOString(), reason: step });
+    }
+    history.noProgress = stalled;
+    return found;
   }
   /** After a reconciliation that failed with a fixed code (BUSY and disabled repositories are not failures). Never throws. */
   async failed(target: Target, reason: string): Promise<void> {

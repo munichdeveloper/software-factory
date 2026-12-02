@@ -4,12 +4,12 @@ const labels: Record<FindingKind, string> = {
   run_stuck: 'Lauf hängt', approval_waiting: 'Lauf wartet lange auf Freigabe', run_orphaned: 'Verwaister Lauf',
   dispatch_unresolved: 'Start eines Laufs unbestätigt', retries_exhausted: 'Retries ausgeschöpft', repeated_failure: 'Endlos-Retry',
   blocked_without_pr: 'Blockiert ohne PR', dependency_cycle: 'Deadlock: Abhängigkeitszyklus', status_stalled: 'Status stellt sich nicht ein',
-  reconcile_failing: 'Abgleich scheitert wiederholt',
+  reconcile_failing: 'Abgleich scheitert wiederholt', no_progress: 'Kein Fortschritt',
 };
 
 /** The text of one sanity message: what opened and what resolved in one reconciliation of one repository. */
 export function sanityText(repository: string, opened: Finding[], resolved: Finding[]): string {
-  const line = (f: Finding) => `• ${labels[f.kind]}${f.issueNumber === null ? '' : ` – https://github.com/${repository}/issues/${f.issueNumber}`}`;
+  const line = (f: Finding) => `• ${labels[f.kind]}${f.issueNumber === null ? '' : ` – https://github.com/${repository}/${f.key.endsWith(':pr') ? 'pull' : 'issues'}/${f.issueNumber}`}`;
   return [`SF Sanity-Check: ${repository}`,
     ...(opened.length ? ['Neue Probleme:', ...opened.slice(0, 20).flatMap(f => [line(f), `  ${f.detail}`])] : []),
     ...(opened.length > 20 ? [`… und ${opened.length - 20} weitere`] : []),

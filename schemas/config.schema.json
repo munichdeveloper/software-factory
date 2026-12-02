@@ -1294,6 +1294,12 @@
           "minimum": 2,
           "maximum": 200
         },
+        "noProgressMinutes": {
+          "default": 120,
+          "type": "integer",
+          "minimum": 15,
+          "maximum": 2880
+        },
         "slack": {
           "default": true,
           "type": "boolean"

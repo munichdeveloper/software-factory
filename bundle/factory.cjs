@@ -65410,6 +65410,8 @@ var monitoringSchema = external_exports.strictObject({
   repeatedFailures: bounded(2, 20, 3),
   /** Consecutive reconciliations a task's label may differ from its derived status, or a reconciliation may fail, before it is reported. */
   stalledPasses: bounded(2, 200, 10),
+  /** A task or pull request without any progress for this many minutes is reported (no_progress); the runtime uses 120 where it is absent. */
+  noProgressMinutes: bounded(15, 2880, 120),
   /** Posts new and resolved findings to Slack with the broker's bot, in `channel` or else the notifications channel where notifications are enabled. */
   slack: external_exports.boolean().default(true),
   channel: slackChannel.nullable().default(null)
