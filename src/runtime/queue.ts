@@ -3,7 +3,7 @@ import type { RunReport } from '../manager/report.js';
 import { statusView, type QueueStage } from '../manager/status.js';
 import { subscriptionApprovalCode, subscriptionApprovalId, subscriptionApprovalLine } from '../state/subscription-approval.js';
 import { reconstruct, type Task } from '../state/reconstruct.js';
-import { dependencies, priorityLabels } from '../state/lifecycle.js';
+import { priorityLabels } from '../state/lifecycle.js';
 import type { Snapshot, Status } from '../types.js';
 import type { Execution } from '../state/reconstruct.js';
 import { reworkOf, retryOf } from './coding-context.js';
@@ -159,7 +159,7 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     since: startedAt ?? (stage === 'closed' ? merged?.mergedAt ?? task.issue.updatedAt : stage === 'queued' || stage === 'awaiting-grant' ? task.issue.readyAt ?? task.issue.updatedAt : task.latest?.at ?? task.issue.updatedAt),
     run: active && startedAt ? { executionId: active.input.executionId, phase: active.runtime?.phase ?? null, startedAt } : null,
     reason, retryAt: stage === 'refused' && task.refusal?.waiting ? task.refusal.until : null, waitsForSlot: stage === 'queued' && waitsForSlot,
-    dependsOn: dependencies(task.issue.body),
+    dependsOn: task.dependsOn,
     pullRequests, runs: runs(task), merge: tracked, mergedAt: merged?.mergedAt ?? null,
     ...(stage === 'awaiting-subscription-approval' && task.subscriptionApproval ? { subscriptionApproval: (() => {
       const id = subscriptionApprovalId(repository, task.issue.number, task.version, task.subscriptionApproval.executionId);

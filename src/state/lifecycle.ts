@@ -1,5 +1,6 @@
 import type { Issue, Status } from '../types.js';
 import { statuses } from '../types.js';
+import { issueMeta } from './meta.js';
 
 export const managedLabel = 'harness:managed';
 export const lifecycleLabels = statuses.map(s => `harness:${s}`);
@@ -24,6 +25,10 @@ export function withStatus(issue: Issue, to: Status): string[] {
 export function dependencies(body: string): number[] {
   const lines = body.match(/^Depends on:\s*.+$/gim) ?? [];
   return [...new Set(lines.flatMap(line => [...line.matchAll(/#(\d+)/g)].map(m => Number(m[1]))))];
+}
+/** The dependencies a task names itself: its `Depends on:` lines and, as a fallback, its `sf:meta` block. */
+export function declaredDependencies(issue: Pick<Issue, 'body' | 'contentEdits' | 'managedAt' | 'createdAt'>): number[] {
+  return [...new Set([...dependencies(issue.body), ...issueMeta(issue).meta.dependsOn ?? []])];
 }
 export function acceptanceCriteria(body: string): string[] {
   const section = body.match(/^#{1,3}\s+(?:Acceptance criteria|Akzeptanzkriterien|Abnahmekriterien)\s*\r?\n([\s\S]*?)(?=^#{1,3}\s|$(?![\s\S]))/im)?.[1] ?? '';

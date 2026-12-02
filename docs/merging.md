@@ -99,8 +99,8 @@ merge:
   updateBranch: true
   requiredChecks: [test-backend, test-frontend, test-docker]
   validationWorkflow: test.yml # Started after a branch update only when it declares workflow_dispatch.
-  maxReviewsPerRun: 2
-  maxActionsPerRun: 1
+  maxReviewsPerRun: 2 # Fresh AI reviews per pass.
+  maxActionsPerRun: 1 # Merges per pass; branch updates are not limited.
   review:
     model: gpt-6.1-sol
     reasoningEffort: high
@@ -112,15 +112,29 @@ merge:
   postMergeWorkflows: [] # Explicit workflow_dispatch hooks, e.g. docker-publish.yml.
 ```
 
+Every pass reads every candidate pull request (#381). Branch updates, re-runs of failed
+checks, hand-overs and status notes are not limited, so one pull request can never hold the
+others back. Only fresh AI reviews (`maxReviewsPerRun`) and merges (`maxActionsPerRun`) are
+limited: a merge moves the base, so further merges wait for the next pass, which checks them
+against the new base. A pull request left for lack of review or merge budget is handled first
+in the next pass.
+
+When a step of one pull request fails (review provider timeout, invalid model answer, GitHub
+error), the pass notes it on that pull request and goes on with the next candidate (#391); the
+failed one is handled last in the next pass. Only a rate limit or exhausted quota (HTTP 403 or
+429) ends the pass early. For an error without a known reason the status names the error class
+(`TimeoutError`, `SyntaxError`, `ZodError` ...), never its message.
+
 Generated files are not loaded as full content. The merge reads the validation plan
 (`.github/software-factory.validation.json`) from the **base** commit, never the head,
 so a PR cannot declare its own files generated. A changed file under the `paths` of a
-`generated` entry with `regenerate: true` (e.g. `bundle` via `npm run bundle`) enters the
+`generated` entry with `regenerate: true` (e.g. `bundle` via `npm run bundle`) or `summarize: true` (a check-only
+entry whose paths hold generated output, e.g. `npx drizzle-kit generate` with paths `drizzle/meta`) enters the
 review with `contentScope: "generated"`: only path, status, changed line count and the
 generating command, no content and no patch. Such a file never fails with "File cannot be
 reviewed completely" and does not count towards `maxContextBytes`. The reviewer judges the
 source change; the regeneration check stays a required check, so check gating is unchanged.
-Without a valid plan, or for entries without `regenerate: true`, files are loaded in full as before.
+Without a valid plan, or for entries with neither `regenerate: true` nor `summarize: true` (a lint over `src`, say), files are loaded in full as before.
 
 A change set whose full review context exceeds `maxContextBytes` is reviewed in
 parts (issue #189). Each part stays under the limit and carries `AGENTS.md`, the
