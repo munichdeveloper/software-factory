@@ -56,9 +56,24 @@ describe('manager integration with simulated GitHub responses', () => {
     await run(); expect(github.dispatches).toBe(2); expect(github.state.issues[0]!.labels).toContain('harness:failed');
   });
   it('8: cancels timed out runs before a retry can begin', async () => {
-    const { github, run } = setup(); github.state.issues.push(issue()); await run();
-    await run(new StaticPlanner(), new Date(clock.getTime() + 31 * 60000));
+    const { github, cfg, run } = setup(); github.state.issues.push(issue()); await run();
+    await run(new StaticPlanner(), new Date(clock.getTime() + 41 * 60000)); expect(github.mutations).not.toContain('cancel:1');
+    await run(new StaticPlanner(), new Date(clock.getTime() + 81 * 60000));
     expect(github.mutations).toContain('cancel:1'); expect(github.dispatches).toBe(1);
+    // The cancelled run's result names the limit (30 + 40 + 10) and the phase it was in: its job was running, so coding.
+    const result = reconstruct(github.state, cfg, new Date(clock.getTime() + 81 * 60000))[0]!.executions[0]!.result;
+    expect(result).toMatchObject({ status: 'cancelled', error: 'EXECUTION_TIMEOUT', summary: 'Cancelled: exceeded the overall execution limit of 80 min after 81 min; phase at cancel time: coding' });
+  });
+  it('8b: does not cancel a timed out run that completed between the snapshot and the cancellation', async () => {
+    const { github, cfg, run } = setup(); github.state.issues.push(issue()); await run();
+    // The run ends exactly after the Manager decided to cancel it: only the check right before cancelRun sees that.
+    const decided = () => (github.state.comments.get(1) ?? []).some(c => { const d = decodeEvent(c, cfg.manager.trustedActors)?.data;
+      return d?.type === 'decision' && d.outcome === 'allow' && JSON.parse(d.action).kind === 'cancel_worker'; });
+    const runs = github.runs.bind(github);
+    github.runs = async () => { if (decided()) Object.assign(github.state.runs[0]!, { status: 'completed', conclusion: 'success' }); return runs(); };
+    await run(new StaticPlanner(), new Date(clock.getTime() + 81 * 60000));
+    expect(decided()).toBe(true); expect(github.mutations).not.toContain('cancel:1');
+    expect((github.state.comments.get(1) ?? []).some(c => decodeEvent(c, cfg.manager.trustedActors)?.data.type === 'timeout_cancelled')).toBe(false);
   });
   it('10: deduplicates follow-ups by stable semantic key across runs', async () => {
     const { github, run } = setup(); github.state.issues.push(issue()); await finishedAttempt(github, 1, 'blocked');

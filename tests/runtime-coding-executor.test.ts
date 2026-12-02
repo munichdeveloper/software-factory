@@ -1,7 +1,7 @@
 import { Octokit } from '@octokit/rest';
 import { zipSync, strToU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
-import { ActionsCodingExecutor, type SubscriptionGate, decodeCodingArchive, executorWrapper, legacyValidationGuidance, storedSelection, validationGuidance } from '../src/runtime/coding-executor.js';
+import { ActionsCodingExecutor, executorStage, type SubscriptionGate, decodeCodingArchive, executorWrapper, legacyValidationGuidance, storedSelection, validationGuidance } from '../src/runtime/coding-executor.js';
 import type { AgentSelection } from '../src/runtime/agent-selection.js';
 import { smallPullRequestGuidance, testSecretGuidance } from '../src/workers/coding.js';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
@@ -469,4 +469,33 @@ it('adds the survey of related work to a first attempt once and never to a rewor
   await r.poll();
   expect(r.requests[0]!.task.contextReferences.some(e => e.startsWith('sf-context reconcile'))).toBe(false);
   expect(survey).toHaveBeenCalledTimes(1);
+});
+
+it('tells the stage of an unfinished executor run from its jobs', () => {
+  const job = (name: string, status: string) => ({ name, status });
+  expect(executorStage([])).toBe('dispatch wait');
+  expect(executorStage([job('code / validate', 'completed'), job('code / code', 'queued')])).toBe('dispatch wait');
+  expect(executorStage([job('code / validate', 'completed'), job('code / code', 'in_progress')])).toBe('coding');
+  expect(executorStage([job('code / code', 'completed'), job('code / independent-validation / verify', 'queued')])).toBe('validation');
+  expect(executorStage([job('code / code', 'completed'), job('code / independent-validation / verify', 'in_progress')])).toBe('validation');
+  expect(executorStage([job('code / code', 'completed'), job('code / independent-validation / verify', 'completed')])).toBe('collect');
+});
+it('reads the stage of the correlated executor run: not there yet, in validation, completed, ambiguous', async () => {
+  let runs: unknown[] = [], jobs: unknown[] = [];
+  const fetcher: typeof fetch = async input => {
+    const path = new URL(String(input)).pathname.replace('/repos/owner/target', '');
+    const data = path.endsWith('/runs') ? { total_count: runs.length, workflow_runs: runs } : path === '/actions/runs/12/jobs' ? { total_count: jobs.length, jobs } : null;
+    if (!data) throw new Error(`Unexpected executor API ${path}`);
+    const response = Response.json(data); Object.defineProperty(response, 'url', { value: String(input) }); return response;
+  };
+  const api = new Octokit({ auth: 'test-only', request: { fetch: fetcher }, log: { debug() {}, info() {}, warn() {}, error() {} } });
+  const executor = new ActionsCodingExecutor(api, () => new Effects(), vi.fn(async () => {}), ['factory[bot]']), binding = hash(snapshot);
+  expect(await executor.stage(snapshot, binding)).toBe('dispatch wait');
+  const run = { id: 12, display_title: `SF Temporal ${snapshot.admission.input.executionId} ${binding}`, status: 'in_progress', conclusion: null };
+  runs = [run]; jobs = [{ name: 'code / code', status: 'completed' }, { name: 'code / independent-validation / verify', status: 'in_progress' }];
+  expect(await executor.stage(snapshot, binding)).toBe('validation');
+  runs = [{ ...run, status: 'completed', conclusion: 'success' }];
+  expect(await executor.stage(snapshot, binding)).toBe('collect');
+  runs = [run, run];
+  expect(await executor.stage(snapshot, binding)).toBeNull();
 });
