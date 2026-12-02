@@ -73421,6 +73421,20 @@ var GitHubMergePort = class {
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
   }
+  async changesSince(from, to) {
+    try {
+      const { data } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${from}...${to}`, per_page: 100 });
+      let budget = 6e4;
+      return (data.files ?? []).slice(0, 100).map((file2) => {
+        const patch = (file2.patch ?? "(kein Diff verf\xFCgbar)").slice(0, Math.max(0, Math.min(budget, 2e4)));
+        budget -= patch.length;
+        return { path: file2.filename, status: file2.status, patch };
+      });
+    } catch (error62) {
+      if (error62 && typeof error62 === "object" && "status" in error62 && (error62.status === 404 || error62.status === 422)) return null;
+      throw error62;
+    }
+  }
   /** The `generated` entries with `regenerate: true` or `summarize: true` of the base commit's validation plan; none when it is missing or invalid. */
   async generatedEntries(base, read) {
     let text;
@@ -73615,7 +73629,8 @@ Decide whether these exact head/base commits can be merged. Find concrete correc
 Choose request_changes for concrete blocking code problems; defer only for insufficient evidence (stub-only tests, facts outside the diff, spec deviations a person must decide) or an action_required workflow, never for pending or failed checks or unresolved review threads; update_branch only if code is acceptable, the only prerequisite is updating a BEHIND branch (with protection "factory": facts.behindBy > 0) and rerunning CI; merge only when code is acceptable and all evidence is sufficient. Any blocking finding prohibits merge/update_branch. Whether a human approves the merge is decided solely by the Factory's risk gate after your review. Critical paths, risk class or "needs human approval" are never a reason to defer; with sound code and sufficient evidence the decision is merge. Human/branch gates remain authoritative for real GitHub gates (e.g. "Approve workflows to run"). Approval is never automatic merely because tests pass.
 A large pull request may be reviewed in parts (reviewPart present): you review part reviewPart.index of reviewPart.total. untrustedChanges holds the full content of this part's files only; reviewPart.otherFiles lists every other changed file of the same head (with its patch where it fit), and the other parts are reviewed separately with the same rules. Judge this part's files completely, use the other files to check cross-file effects, and do not reject merely because other files' full content is absent here. A change with contentScope "excerpt" contains every changed line with wide surrounding context instead of the whole file. A change with contentScope "lockfile" is a generated npm lockfile: its patch lists the packages it adds, changes and removes (version, and the host of any package resolved outside registry.npmjs.org), its content is omitted, and CI installs the exact file with npm ci. Check that the packages fit the package.json change and treat packages resolved outside registry.npmjs.org or unexplained additions as findings. A change with contentScope "generated" is a file the repository regenerates from its sources (its patch names the generating command and the number of changed lines); its content and diff are omitted, and CI regenerates it and fails when the committed output differs from the build of the sources. Judge the source change and do not reject because the generated content is absent.
 Complete first review: check the WHOLE diff against the task's acceptance criteria (as far as the pull request text and facts state them) and list EVERY blocking finding in this one review, because the next review of a rework only checks the fixes and regressions, so a finding left out now is not found later. Check the acceptance criteria item by item; a criterion that is not met is a blocking finding that names the criterion.
-A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.`;
+A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.
+If untrustedChanges are accompanied by untrustedRework, this is the review of a rework attempt: untrustedRework.earlierFindings are the findings of the earlier review of this task (at head untrustedRework.reviewedHead) and untrustedRework.changesSince is the diff from that head to the current head. Check whether the earlier blocking findings are fixed and whether the change since then broke something; do not start a new round of findings on code the rework did not touch. In such a review a finding is "blocking" only if (a) an earlier blocking finding is not fixed, or (b) the change since the earlier reviewed head (changesSince) introduces the problem. Every other new problem, including one in code that changesSince does not touch, is reported with severity "warning". Start the explanation of a warning that describes a concrete defect (not a mere preference) with "Folgeaufgabe:". If changesSince is null, (b) cannot be established and only (a) can make a finding blocking. Without untrustedRework this is a first review and none of this applies.`;
 function reviewInput(input2, config2) {
   const { comments: _comments, labels: labels2, ...rest } = input2.facts;
   void _comments;
@@ -73632,6 +73647,7 @@ function reviewInput(input2, config2) {
       requireStrictUpToDate: true,
       protection: config2.merge.protection
     },
+    ...input2.rework ? { untrustedRework: { reviewedHead: input2.rework.reviewedHead, earlierFindings: input2.rework.findings, changesSince: input2.rework.changesSince } } : {},
     untrustedFacts: facts,
     untrustedSourceTask: input2.sourceTask ?? null,
     untrustedChanges: input2.changes,
@@ -73802,6 +73818,14 @@ var factsKey = (f) => ({
   nativeRequiredChecks: [...f.nativeRequiredChecks].sort(),
   checks: [...f.checks].sort((a, b) => `${a.name}:${a.state}`.localeCompare(`${b.name}:${b.state}`))
 });
+var followUps = (review, rework) => {
+  const items = rework ? review.findings.filter((x) => x.severity === "warning" && x.explanation.startsWith("Folgeaufgabe:")) : [];
+  return items.length ? `### Folgeaufgaben (nicht blockierend)
+
+${items.map((x) => `- ${safe2(x.path)} \u2013 ${safe2(x.explanation.replace(/^Folgeaufgabe:\s*/, ""))}`).join("\n")}
+
+` : "";
+};
 var requiredPassing = /* @__PURE__ */ new Set(["success", "skipped"]);
 function mergeGate(f, config2) {
   if (f.state !== "open" || f.draft || !f.sameRepository) return "PR ist geschlossen, ein Entwurf oder stammt aus einem anderen Repository/Zielbranch.";
@@ -74506,10 +74530,16 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         const sourceTask = owner ? { number: owner.number, title: owner.title, body: owner.body } : null;
         const { risk: _risk, ...mergePolicy } = this.config.merge;
         void _risk;
+        const earlierRequest = owner ? (snapshot2.comments.get(owner.number) ?? []).flatMap((c) => {
+          const e = decodeEvent(c, this.config.manager.trustedActors)?.data;
+          return e?.type === "merge_changes_requested" && e.prNumber === number5 && e.head !== f.head && e.cause !== "conflict" ? [e] : [];
+        }).at(-1) : void 0;
+        const reworkKey = earlierRequest ? { rework: { head: earlierRequest.head, findings: earlierRequest.review.findings } } : {};
         const reviewKey = hash2({
           protocol: "sf-merge-review-v1",
           repository: this.api.repository.toLowerCase(),
           sourceTask,
+          ...reworkKey,
           facts: factsKey(f),
           merge: mergePolicy,
           policy: policyVersion(this.config)
@@ -74519,6 +74549,7 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
           protocol: "sf-merge-verdict-v1",
           repository: this.api.repository.toLowerCase(),
           sourceTask,
+          ...reworkKey,
           head: f.head,
           checks: factsKey(f).checks,
           labels: factsKey(f).labels,
@@ -74567,8 +74598,13 @@ Gepr\xFCfter Head: \`${f.head}\`.`
         let context2;
         const current = f;
         const { maxFiles, maxContextBytes } = this.config.merge.review, maxParts = this.config.merge.review.maxParts ?? defaultMaxParts;
-        const load2 = () => context2 ??= this.api.context(current, maxFiles, maxContextBytes * maxParts).then((input2) => {
+        const load2 = () => context2 ??= this.api.context(current, maxFiles, maxContextBytes * maxParts).then(async (input2) => {
           if (sourceTask) input2.sourceTask = sourceTask;
+          if (earlierRequest) input2.rework = {
+            reviewedHead: earlierRequest.head,
+            findings: earlierRequest.review.findings,
+            changesSince: this.api.changesSince ? await this.api.changesSince(earlierRequest.head, current.head) : null
+          };
           if (revalidated) input2.validationNote = `The Factory run that published this pull request was blocked by its independent validation at commit ${revalidated}. The pull request text still describes that commit. People with write access pushed fixes since; the current head was validated again and is judged by its current checks.`;
           return input2;
         });
@@ -74623,7 +74659,7 @@ ${review.reason}
 
 ${review.findings.map((x) => `- ${x.severity}: ${x.path} \u2013 ${x.explanation}`).join("\n")}
 
-${reviewNote ? `${reviewNote}
+${followUps(review, earlierRequest)}${reviewNote ? `${reviewNote}
 
 ` : ""}Head: \`${f.head}\`; Basis: \`${f.base}\`.`
         );
@@ -74831,7 +74867,9 @@ ${riskNote ? `${riskNote}
           live2,
           `merge-completed:${f.head}`,
           { type: "merge_completed", prNumber: number5, head: f.head, mergeSha: sha6 },
-          `**Gemergt.** Die KI hat den gepr\xFCften Commit freigegeben; GitHub hat den Merge best\xE4tigt: \`${sha6}\`.`
+          `**Gemergt.** Die KI hat den gepr\xFCften Commit freigegeben; GitHub hat den Merge best\xE4tigt: \`${sha6}\`.${followUps(review, earlierRequest) ? `
+
+${followUps(review, earlierRequest).trimEnd()}` : ""}`
         );
         if (stackOrigin !== null) {
           phase = "Stack-Teil abschlie\xDFen";
