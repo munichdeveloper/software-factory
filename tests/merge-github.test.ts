@@ -320,6 +320,26 @@ it('loads files outside the regenerated paths in full', async () => {
   const context = await x.api.context(await x.api.facts(52), 60, 250000);
   expect(context.changes[0]).toMatchObject({ content: 'new', patch: '-old\n+new' }); expect(context.changes[0]!.contentScope).toBeUndefined();
 });
+const driz = JSON.stringify({ version: 1, generated: [{ command: 'npx drizzle-kit generate', paths: ['drizzle/meta'], summarize: true }, { command: 'npm run lint', paths: ['src'] }] });
+const drizFiles = [{ filename: 'src/a.ts', status: 'modified', changes: 2, patch: '-old\n+new' },
+  { filename: 'drizzle/meta/0001_snapshot.json', status: 'added', changes: 2600, patch: undefined }];
+it('summarizes the paths of a check-only entry with summarize: true', async () => {
+  const x = fixture({ files: drizFiles, basePlan: driz });
+  const context = await x.api.context(await x.api.facts(52), 60, 250000);
+  expect(context.changes[0]).toMatchObject({ content: 'new', patch: '-old\n+new' });
+  expect(context.changes[1]).toMatchObject({ content: null, contentScope: 'generated' });
+  expect(context.changes[1]!.patch).toContain('npx drizzle-kit generate'); expect(context.changes[1]!.patch).toContain('2600');
+  expect(context.changes[1]!.patch).toContain('schlägt fehl'); expect(context.changes[1]!.patch).not.toContain('neu');
+});
+it('reviews a check-only entry without summarize in full', async () => {
+  const x = fixture({ files: [drizFiles[0]!], basePlan: JSON.stringify({ version: 1, generated: [{ command: 'npm run lint', paths: ['src'] }] }) });
+  const context = await x.api.context(await x.api.facts(52), 60, 250000);
+  expect(context.changes[0]).toMatchObject({ content: 'new' }); expect(context.changes[0]!.contentScope).toBeUndefined();
+});
+it('ignores a summarize flag added by the pull request head', async () => {
+  const x = fixture({ files: drizFiles, headPlan: driz });
+  await expect(x.api.context(await x.api.facts(52), 60, 250000)).rejects.toThrow(/cannot be reviewed completely|incomplete/);
+});
 it('reads the plan from the base commit, not the head', async () => {
   const x = fixture({ files: bundleFiles, headPlan: plan });
   await expect(x.api.context(await x.api.facts(52), 60, 250000)).rejects.toThrow(/cannot be reviewed completely|incomplete/);

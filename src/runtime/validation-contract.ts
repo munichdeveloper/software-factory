@@ -12,7 +12,12 @@ const generatedEntry = z.strictObject({
    * the changes inside `paths` into the same change (SF #281). No default: plans without it keep their hash.
    */
   regenerate: z.literal(true).optional(),
-}).refine(e => !e.regenerate || !e.paths.some(isProtectedRegeneratedPath), 'Regenerated paths may not name protected files (.github, agent instructions, CODEOWNERS)');
+  /**
+   * Marks the paths of a check-only entry as generated output for the merge review (summarised, not shown in full);
+   * CI still runs the command and fails when the committed files differ. No default: plans without it keep their hash.
+   */
+  summarize: z.boolean().optional(),
+}).refine(e => !(e.regenerate || e.summarize) || !e.paths.some(isProtectedRegeneratedPath), 'Regenerated or summarized paths may not name protected files (.github, agent instructions, CODEOWNERS)');
 const environmentKey = z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/).refine(k => !reserved.test(k), 'Reserved validation environment key');
 /** A disposable, empty Postgres for the tests. Absent by default, so plans without it keep their hash. */
 const postgresService = z.strictObject({ version: z.number().int().min(12).max(18), env: environmentKey });

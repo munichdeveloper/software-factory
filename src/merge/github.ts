@@ -161,7 +161,9 @@ export class GitHubMergePort implements MergePort {
     for (const file of files) {
       const entry = generated.find(e => e.paths.some(p => file.filename === p || file.filename.startsWith(`${p}/`)));
       if (entry) {
-        const summary = `Generierte Datei (${file.status}, ${file.changes} geänderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand.`;
+        const how = entry.regenerate ? 'CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand.'
+          : 'CI führt den Befehl aus und schlägt fehl, wenn die eingecheckten Dateien davon abweichen.';
+        const summary = `Generierte Datei (${file.status}, ${file.changes} geänderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. ${how}`;
         changes.push({ path: file.filename, status: file.status, patch: summary, content: null, contentScope: 'generated' });
         continue;
       }
@@ -209,14 +211,14 @@ export class GitHubMergePort implements MergePort {
     }
     return result;
   }
-  /** The `generated` entries with `regenerate: true` of the base commit's validation plan; none when it is missing or invalid. */
+  /** The `generated` entries with `regenerate: true` or `summarize: true` of the base commit's validation plan; none when it is missing or invalid. */
   private async generatedEntries(base: string, read: (path: string, ref: string, optional?: boolean) => Promise<string>) {
     let text: string;
     try { text = await read('.github/software-factory.validation.json', base, true); }
     catch (error) { if (error && typeof error === 'object' && 'status' in error) throw error; return []; }
     try {
       const plan = validationPlanSchema.safeParse(JSON.parse(text));
-      return plan.success ? (plan.data.generated ?? []).filter(e => e.regenerate) : [];
+      return plan.success ? (plan.data.generated ?? []).filter(e => e.regenerate || e.summarize) : [];
     } catch { return []; }
   }
   async stackPullRequest(origin: number, title: string, body: string) {

@@ -70705,8 +70705,13 @@ var generatedEntry = external_exports.strictObject({
    * The coding job reruns the command after the agent, with network and the locked dependencies installed, and adopts
    * the changes inside `paths` into the same change (SF #281). No default: plans without it keep their hash.
    */
-  regenerate: external_exports.literal(true).optional()
-}).refine((e) => !e.regenerate || !e.paths.some(isProtectedRegeneratedPath), "Regenerated paths may not name protected files (.github, agent instructions, CODEOWNERS)");
+  regenerate: external_exports.literal(true).optional(),
+  /**
+   * Marks the paths of a check-only entry as generated output for the merge review (summarised, not shown in full);
+   * CI still runs the command and fails when the committed files differ. No default: plans without it keep their hash.
+   */
+  summarize: external_exports.boolean().optional()
+}).refine((e) => !(e.regenerate || e.summarize) || !e.paths.some(isProtectedRegeneratedPath), "Regenerated or summarized paths may not name protected files (.github, agent instructions, CODEOWNERS)");
 var environmentKey = external_exports.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/).refine((k) => !reserved.test(k), "Reserved validation environment key");
 var postgresService = external_exports.strictObject({ version: external_exports.number().int().min(12).max(18), env: environmentKey });
 var validationPlanSchema = external_exports.strictObject({
@@ -73286,7 +73291,8 @@ var GitHubMergePort = class {
     for (const file2 of files2) {
       const entry = generated.find((e) => e.paths.some((p) => file2.filename === p || file2.filename.startsWith(`${p}/`)));
       if (entry) {
-        const summary2 = `Generierte Datei (${file2.status}, ${file2.changes} ge\xE4nderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand.`;
+        const how = entry.regenerate ? "CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand." : "CI f\xFChrt den Befehl aus und schl\xE4gt fehl, wenn die eingecheckten Dateien davon abweichen.";
+        const summary2 = `Generierte Datei (${file2.status}, ${file2.changes} ge\xE4nderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. ${how}`;
         changes.push({ path: file2.filename, status: file2.status, patch: summary2, content: null, contentScope: "generated" });
         continue;
       }
@@ -73348,7 +73354,7 @@ var GitHubMergePort = class {
     }
     return result;
   }
-  /** The `generated` entries with `regenerate: true` of the base commit's validation plan; none when it is missing or invalid. */
+  /** The `generated` entries with `regenerate: true` or `summarize: true` of the base commit's validation plan; none when it is missing or invalid. */
   async generatedEntries(base, read) {
     let text;
     try {
@@ -73359,7 +73365,7 @@ var GitHubMergePort = class {
     }
     try {
       const plan = validationPlanSchema.safeParse(JSON.parse(text));
-      return plan.success ? (plan.data.generated ?? []).filter((e) => e.regenerate) : [];
+      return plan.success ? (plan.data.generated ?? []).filter((e) => e.regenerate || e.summarize) : [];
     } catch {
       return [];
     }
