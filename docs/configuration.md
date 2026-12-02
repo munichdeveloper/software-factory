@@ -463,3 +463,7 @@ A check-only `generated` entry (without `regenerate`) can set `"summarize": true
 ```json
 { "generated": [{ "command": "npx drizzle-kit generate", "paths": ["drizzle/meta"], "summarize": true }] }
 ```
+
+### Browser tests (`test:e2e`)
+
+When the project has Playwright, the hosted validation installs Chromium (`browser-install`), asks the project's own `playwright` package for its executable path and runs the `browser` check with `CHROMIUM_PATH` set to it, unless the validation plan's `environment` sets `CHROMIUM_PATH` itself. A failed `browser-install` skips `browser`, and a `browser` check whose output shows that the browser could not be launched (`Failed to launch`, `executable doesn't exist`) is not a defect of the change either: both end as `TEST_INFRASTRUCTURE_FAILED` (when no other check failed), start no rework and name the browser setup in the issue status comment. For every failed check the report keeps the last 40 lines of its output (secrets masked); they appear in the status comment and are passed to the next attempt, so the cause is readable without the validation artifacts.

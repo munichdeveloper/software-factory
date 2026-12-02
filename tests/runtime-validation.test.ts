@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, basename, resolve, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
-import { materializeCodingArtifact, runCodingValidation, runnerDockerHost } from '../src/runtime/validation.js';
+import { materializeCodingArtifact, runCodingValidation, runnerDockerHost, spawnCaptured } from '../src/runtime/validation.js';
 import { bindValidation, defaultValidationPlan, validationPlanSchema } from '../src/runtime/validation-contract.js';
 import type { CodingArtifact } from '../src/workers/coding.js';
 import { reportFor } from './validation-fixtures.js';
@@ -157,4 +157,54 @@ it('reports a database that does not start as its own check, runs nothing else a
   expect(report.status).toBe('failed'); expect(report.reason).toBe('TEST_INFRASTRUCTURE_FAILED');
   expect(report.checks.map(c => `${c.name}:${c.status}`)).toEqual(['database-start:failed', 'database-stop:passed', 'source-integrity:passed']);
   expect(report.checks.some(c => ['test', 'browser'].includes(c.name))).toBe(false);
+});
+async function browserFixture() {
+  const f = await fixture(); await writeFile(join(f.root, 'package.json'), JSON.stringify({ scripts: { test: 'node test.mjs', build: 'node build.mjs', 'test:e2e': 'playwright test' } }));
+  await mkdir(join(f.root, 'node_modules/playwright'), { recursive: true }); await writeFile(join(f.root, 'node_modules/playwright/cli.js'), '');
+  f.git('add', '-f', '.'); f.git('commit', '-qm', 'browser'); f.artifact.baseSha = f.git('rev-parse', 'HEAD'); f.request.baseSha = f.artifact.baseSha;
+  await materializeCodingArtifact(f.root, f.artifact, f.request); return f;
+}
+const browserCommand = (options: { installExit?: number; browserExit?: number; browserOutput?: string; path?: string; seen?: Record<string, string | undefined> } = {}) =>
+  async (name: string, _args: string[], _s: number, env: Record<string, string>, capture?: (text: string) => void) => {
+    if (options.seen && name === 'browser') options.seen.CHROMIUM_PATH = env.CHROMIUM_PATH;
+    if (name === 'browser-path') { capture?.(`${options.path ?? '/opt/browsers/chrome linux/chrome'}\n`); return 0; }
+    if (name === 'browser-install') return options.installExit ?? 0;
+    if (name === 'browser') { capture?.(options.browserOutput ?? ''); return options.browserExit ?? 0; }
+    return 0;
+  };
+it('hands the path of the installed Chromium to the browser check, accepting spaces', async () => {
+  const f = await browserFixture(), seen: Record<string, string | undefined> = {};
+  const report = await runCodingValidation({ target: f.root, artifact: f.artifact, plan: defaultValidationPlan(), workflowRunId: 31, hosted: true, command: browserCommand({ seen }) });
+  expect(seen.CHROMIUM_PATH).toBe('/opt/browsers/chrome linux/chrome'); expect(report.status).toBe('passed');
+});
+it('lets a CHROMIUM_PATH of the plan win over the installed browser', async () => {
+  const f = await browserFixture(), seen: Record<string, string | undefined> = {};
+  await runCodingValidation({ target: f.root, artifact: f.artifact, plan: validationPlanSchema.parse({ environment: { CHROMIUM_PATH: '/usr/bin/chromium' } }), workflowRunId: 32, hosted: true, command: browserCommand({ seen }) });
+  expect(seen.CHROMIUM_PATH).toBe('/usr/bin/chromium');
+});
+it('ends as a test-infrastructure failure without running the browser check when browser-install fails', async () => {
+  const f = await browserFixture(), commands: string[] = [], run = browserCommand({ installExit: 1 });
+  const report = await runCodingValidation({ target: f.root, artifact: f.artifact, plan: defaultValidationPlan(), workflowRunId: 33, hosted: true, command: (name, ...rest) => { commands.push(name); return run(name, ...rest); } });
+  expect(commands).not.toContain('browser'); expect(report.checks.find(c => c.name === 'browser')).toMatchObject({ status: 'skipped', exitCode: null });
+  expect(report.status).toBe('failed'); expect(report.reason).toBe('TEST_INFRASTRUCTURE_FAILED');
+});
+it('classifies a browser that cannot be launched as test infrastructure, but a failing e2e test as a failed check', async () => {
+  const f = await browserFixture();
+  const launch = await runCodingValidation({ target: f.root, artifact: f.artifact, plan: defaultValidationPlan(), workflowRunId: 34, hosted: true,
+    command: browserCommand({ browserExit: 1, browserOutput: "browserType.launch: Failed to launch chromium because executable doesn't exist at /usr/bin/chromium\n" }) });
+  expect(launch.reason).toBe('TEST_INFRASTRUCTURE_FAILED');
+  const ordinary = await runCodingValidation({ target: f.root, artifact: f.artifact, plan: defaultValidationPlan(), workflowRunId: 35, hosted: true,
+    command: browserCommand({ browserExit: 1, browserOutput: '1 failed\n  expected 2 received 3\n' }) });
+  expect(ordinary.status).toBe('failed'); expect(ordinary.reason).toBe('CHECK_FAILED');
+});
+it('keeps the last 40 lines of a failed check with secrets masked, and none for passed checks', async () => {
+  const f = await fixture(), plan = validationPlanSchema.parse({ environment: { SERVICE_TOKEN: 'not-a-real-token-value' } }); await materializeCodingArtifact(f.root, f.artifact, f.request);
+  const report = await runCodingValidation({ target: f.root, artifact: f.artifact, plan, workflowRunId: 36, hosted: false,
+    command: async (name, _a, _s, _e, capture) => { capture?.(Array.from({ length: 100 }, (_, i) => `line ${i + 1}`).join('\n') + '\nfailed with not-a-real-token-value\n'); return name === 'test' ? 1 : 0; } });
+  const test = report.checks.find(c => c.name === 'test')!, lines = test.output!.split('\n');
+  expect(lines).toHaveLength(40); expect(lines.at(-1)).toBe('failed with ***'); expect(lines[0]).toBe('line 62'); expect(report.checks.find(c => c.name === 'install')?.output).toBeUndefined();
+});
+it('captures output that arrives after the process exited', async () => {
+  const result = await spawnCaptured('sh', ['-c', `node -e "setTimeout(() => console.log('late launch error'), 300)" & exit 3`], { cwd: tmpdir(), env: { PATH: process.env.PATH } });
+  expect(result.code).toBe(3); expect(result.tail).toContain('late launch error');
 });
