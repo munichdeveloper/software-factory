@@ -327,7 +327,9 @@ A positive AI decision is necessary but insufficient. Immediately before merging
 SF re-reads the PR and requires unchanged head/base, current enrollment, resolved
 discussions, no changes-requested or required-review state, native `CLEAN` status,
 strict effective GitHub PR/status-check rules, and success of every configured and
-native required check on the exact head. Other pending/failed checks also block.
+native required check on the exact head (a required job its workflow skipped on purpose,
+for example path-based CI, counts as passed, as on GitHub; missing, pending or neutral
+does not). Other pending/failed checks also block.
 No truncated/binary/missing source context receives an approval. Effective rulesets
 must enforce strict up-to-date required checks; classic-only protection is currently
 insufficient for this verifier. SF never weakens repository rules or uses bypass flags.

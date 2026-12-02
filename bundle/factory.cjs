@@ -73647,6 +73647,7 @@ var factsKey = (f) => ({
   nativeRequiredChecks: [...f.nativeRequiredChecks].sort(),
   checks: [...f.checks].sort((a, b) => `${a.name}:${a.state}`.localeCompare(`${b.name}:${b.state}`))
 });
+var requiredPassing = /* @__PURE__ */ new Set(["success", "skipped"]);
 function mergeGate(f, config2) {
   if (f.state !== "open" || f.draft || !f.sameRepository) return "PR ist geschlossen, ein Entwurf oder stammt aus einem anderen Repository/Zielbranch.";
   if (f.labels.includes("sf:blocked") || f.labels.includes("harness:blocked")) return "PR wurde ausdr\xFCcklich blockiert.";
@@ -73659,7 +73660,7 @@ function mergeGate(f, config2) {
   if (f.mergeState !== "CLEAN") return `GitHub meldet ${f.mergeState}; kein Merge bei veraltetem, blockiertem oder unklarem Stand.`;
   for (const name of /* @__PURE__ */ new Set([...config2.merge.requiredChecks, ...f.nativeRequiredChecks])) {
     const checks = f.checks.filter((c) => c.name === name);
-    if (!checks.length || checks.some((c) => c.state !== "success")) return `Pr\xFCfung ${name} fehlt, l\xE4uft noch oder ist nicht erfolgreich.`;
+    if (!checks.length || checks.some((c) => !requiredPassing.has(c.state))) return `Pr\xFCfung ${name} fehlt, l\xE4uft noch oder ist nicht erfolgreich.`;
   }
   if (f.checks.some((c) => !["success", "neutral", "skipped"].includes(c.state))) return "Mindestens eine weitere Pr\xFCfung ist offen oder fehlgeschlagen.";
   return null;
