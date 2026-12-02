@@ -108,12 +108,13 @@ merge:
 Generated files are not loaded as full content. The merge reads the validation plan
 (`.github/software-factory.validation.json`) from the **base** commit, never the head,
 so a PR cannot declare its own files generated. A changed file under the `paths` of a
-`generated` entry with `regenerate: true` (e.g. `bundle` via `npm run bundle`) enters the
+`generated` entry with `regenerate: true` (e.g. `bundle` via `npm run bundle`) or `summarize: true` (a check-only
+entry whose paths hold generated output, e.g. `npx drizzle-kit generate` with paths `drizzle/meta`) enters the
 review with `contentScope: "generated"`: only path, status, changed line count and the
 generating command, no content and no patch. Such a file never fails with "File cannot be
 reviewed completely" and does not count towards `maxContextBytes`. The reviewer judges the
 source change; the regeneration check stays a required check, so check gating is unchanged.
-Without a valid plan, or for entries without `regenerate: true`, files are loaded in full as before.
+Without a valid plan, or for entries with neither `regenerate: true` nor `summarize: true` (a lint over `src`, say), files are loaded in full as before.
 
 A change set whose full review context exceeds `maxContextBytes` is reviewed in
 parts (issue #189). Each part stays under the limit and carries `AGENTS.md`, the
