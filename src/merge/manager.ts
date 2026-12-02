@@ -6,10 +6,11 @@ import { hash, taskVersion } from '../state/identity.js';
 import type { GitHubPort } from '../github/port.js';
 import { permission, policyVersion } from '../policies/engine.js';
 import { stackBranch, stackBranchOrigin, stackComplete, stackOf } from '../state/stack.js';
-import { locatedReviewSchema, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
+import { locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
 import { pullRequestReview } from './review-comments.js';
 import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
+import { safeRepoPath } from './base-files.js';
 import { combineReviews, contextLimitError, defaultMaxParts, partsLimitError, reviewParts } from './parts.js';
 import { recordLlmVerdict, setLlmSubject, withLlmContext } from '../llm/analytics.js';
 import { reconstruct } from '../state/reconstruct.js';
@@ -668,15 +669,51 @@ export class MergeManager {
           const parts = await plan();
           phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : 'KI-Review';
           this.note(number, 'review', parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
-          const reviews: LocatedReview[] = [];
-          for (const part of parts) {
-            const reviewed = await this.reviewer.review(part);
-            reviewNote = routeNoteDe(routeOutcome(reviewed));
-            const parsed = locatedReviewSchema.parse(reviewed); reviews.push(parsed);
-            // A part that does not approve decides for the whole pull request; the remaining parts are not reviewed.
-            if (rejects(parsed)) break;
+          // Reviews every part; a part that does not approve decides for the whole pull request (the rest is not reviewed).
+          // A part that only asks for unchanged base files (needsFiles, no blocking finding) does not stop the others.
+          const asksOnly = (r: LocatedReview) => !!r.needsFiles?.length && r.decision !== 'request_changes' && !r.findings.some(x => x.severity === 'blocking');
+          const runParts = async (list: ReviewInput[]) => {
+            const reviews: LocatedReview[] = []; const wanted: string[] = [];
+            for (const part of list) {
+              const reviewed = await this.reviewer.review(part);
+              reviewNote = routeNoteDe(routeOutcome(reviewed));
+              const parsed = locatedReviewSchema.parse(reviewed); reviews.push(parsed);
+              if (asksOnly(parsed)) { wanted.push(...parsed.needsFiles!); continue; }
+              if (rejects(parsed)) break;
+            }
+            return { reviews, wanted: [...new Set(wanted)].slice(0, maxNeedsFiles) };
+          };
+          const combine = (reviews: LocatedReview[], total: number) => total > 1 ? locatedReviewSchema.parse(combineReviews(reviews, total)) : reviews[0]!;
+          let round = await runParts(parts); let total = parts.length;
+          const blockedElsewhere = round.reviews.some(r => !asksOnly(r) && rejects(r));
+          if (round.wanted.length && !blockedElsewhere) {
+            // One extra round per head: the requested unchanged base files are loaded and the review runs once more.
+            phase = 'Angeforderte Basisdateien laden';
+            const base = await load();
+            const asked = round.wanted;
+            const shown = new Set(base.changes.map(c => c.path));
+            const loaded = (await (this.api.baseFiles?.(current, asked.filter(p => safeRepoPath(p) !== null && !shown.has(safeRepoPath(p)!)), maxContextBytes / 2) ?? Promise.resolve([])));
+            const baseFiles: NonNullable<ReviewInput['baseFiles']> = asked.map(p => {
+              const safe = safeRepoPath(p);
+              if (!safe) return { path: p, content: null, refused: 'Pfad liegt außerhalb des Repositorys' };
+              if (shown.has(safe)) return { path: safe, content: null, refused: 'Datei ist Teil der Änderung und dort enthalten' };
+              return loaded.find(x => x.path === safe) ?? { path: safe, content: null, refused: 'nicht verfügbar' };
+            });
+            let second: typeof parts | undefined;
+            try { second = reviewParts({ ...base, baseFiles }, maxContextBytes, maxParts); } catch { second = undefined; }
+            const again = second ? await runParts(second) : { reviews: [], wanted: [] };
+            if (second && again.reviews.length) { round = again; total = second.length; }
+            const missing = (second ? again.wanted : asked);
+            if (!second || (again.wanted.length && !again.reviews.some(r => !asksOnly(r) && rejects(r)))) {
+              // Still asking (or no room for the files): a deferral that names the missing paths.
+              const reason = `KI-Review braucht weitere Dateien der Basis, die nicht bereitgestellt werden konnten: ${missing.join(', ')}. Eine zweite Runde pro Head ist bereits verbraucht.`.slice(0, 3000);
+              located = { decision: 'defer', reason, findings: [] };
+              const result = mergeReviewSchema.parse(plainReview(located));
+              recordLlmVerdict('review', result.decision, true);
+              return result;
+            }
           }
-          located = parts.length > 1 ? locatedReviewSchema.parse(combineReviews(reviews, parts.length)) : reviews[0]!;
+          located = combine(round.reviews, total);
           // The journal keeps the review without locations, readable by every release.
           const result = mergeReviewSchema.parse(plainReview(located));
           // Router evaluation: the verdict on what the (routed) coding model wrote, once per fresh review.
