@@ -25,7 +25,9 @@ export function dependencies(body: string): number[] {
   const lines = body.match(/^Depends on:\s*.+$/gim) ?? [];
   return [...new Set(lines.flatMap(line => [...line.matchAll(/#(\d+)/g)].map(m => Number(m[1]))))];
 }
-export function acceptanceCriteria(body: string): string[] {
+/** Every acceptance criterion of the task text, uncapped (the request limits are checked against this list). */
+export function acceptanceCriteriaItems(body: string): string[] {
   const section = body.match(/^#{1,3}\s+(?:Acceptance criteria|Akzeptanzkriterien|Abnahmekriterien)\s*\r?\n([\s\S]*?)(?=^#{1,3}\s|$(?![\s\S]))/im)?.[1] ?? '';
-  return section.split(/\r?\n/).map(l => l.replace(/^\s*[-*]\s*(?:\[[ x]\]\s*)?/i, '').trim()).filter(Boolean).slice(0, 20);
+  return section.split(/\r?\n/).map(l => l.replace(/^\s*[-*]\s*(?:\[[ x]\]\s*)?/i, '').trim()).filter(Boolean);
 }
+export const acceptanceCriteria = (body: string): string[] => acceptanceCriteriaItems(body).slice(0, 20);

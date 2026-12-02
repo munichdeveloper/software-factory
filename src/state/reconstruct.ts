@@ -3,7 +3,8 @@ import type { Issue, Snapshot, Status, WorkflowRun } from '../types.js';
 import type { WorkerInput, WorkerResult } from '../workers/contract.js';
 import { decodeEvent, type BlockCause, type HarnessEvent } from './events.js';
 import { currentAutomaticBlock } from './blocks.js';
-import { acceptanceCriteria, dependencies, issueStatus } from './lifecycle.js';
+import { acceptanceCriteria, acceptanceCriteriaItems, dependencies, issueStatus } from './lifecycle.js';
+import { requestLimitBlockSuffix, requestLimitViolation } from '../runtime/coding-contract.js';
 import { taskVersion } from './identity.js';
 import { protectedPathBlockReason } from './protected-paths.js';
 import { splitComplete, splitPartsOf, waitsForPart } from './size-split.js';
@@ -26,6 +27,18 @@ export const dependenciesFailureSummary = 'Installing the locked npm dependencie
  * lockfile, say) must still reach the retry limit instead of retrying without end.
  */
 export const freeInfrastructureFailures = 3;
+/**
+ * The harness rejected the coding request (or its artifact) itself (`Coding request or artifact rejected:` in the run):
+ * a deterministic rejection that no retry repairs. The task is blocked with that text until its text changes.
+ */
+export const harnessRejectedCode = 'HARNESS_REQUEST_REJECTED';
+export const harnessRejectedSummary = 'The coding harness rejected the request or its artifact';
+/** The block reason of a task whose latest attempt the harness rejected, quoting the rejection inertly. */
+export function harnessRejectedBlockReason(summary: string): string {
+  const text = summary.startsWith(`${harnessRejectedSummary}: `) ? summary.slice(harnessRejectedSummary.length + 2) : summary;
+  const inert = [...text].filter(c => c >= ' ' && c !== '`' && c !== String.fromCharCode(127)).join('').trim().slice(0, 300);
+  return `Der Coding-Harness hat die Anfrage abgelehnt (\`${inert || 'ohne Angabe'}\`). ${requestLimitBlockSuffix}`;
+}
 export const admissionBackoffMinutes = (refusals: number) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 /** Refusal codes whose cause the runtime can check again on its own (issue #188 step 3). */
 export const clearableRefusals = ['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'UNKNOWN_WORKER_DEPLOYMENT_VERSION'];
@@ -169,6 +182,10 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const subscriptionApproval: SubscriptionHold | undefined = heldLast ? { executionId: heldLast.input.executionId, runs: usage?.runs ?? null, max: usage?.max ?? null,
       approved: !!approvedEvent, ...(approvedEvent?.data.type === 'subscription_approved' ? { approver: approvedEvent.data.approver } : {}) } : undefined;
     const criteria = acceptanceCriteria(issue.body);
+    // The text goes to the harness as it is; beyond its request limits it would be rejected on every attempt.
+    const requestLimits = issue.state === 'open' ? requestLimitViolation({ description: issue.body, acceptanceCriteria: acceptanceCriteriaItems(issue.body) }) : undefined;
+    // The harness rejected this very text anyway: no retry repairs that, a revised text (a new version) starts again.
+    const rejectedRequest = issue.state === 'open' && latest?.result?.error === harnessRejectedCode ? harnessRejectedBlockReason(latest.result.summary) : undefined;
     const deps = dependencies(issue.body);
     const unresolved = deps.filter(n => snapshot.dependencyStates.get(n) !== true);
     const automaticBlock = currentAutomaticBlock(issue, events, config.manager.trustedActors);
@@ -179,10 +196,12 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const blockReason = unresolved.length ? `Unresolved dependencies: ${unresolved.map(n => `#${n}`).join(', ')}`
       : !criteria.length ? 'Missing Acceptance criteria section'
       : protectedPaths ? protectedPaths
+      : requestLimits ? requestLimits
+      : rejectedRequest ? rejectedRequest
       : explicitBlock ? 'Issue explicitly marked blocked; clear the blocked label to resume'
       : semanticBlock ? 'Planner marked task blocked; revise the task or clear the blocked label' : undefined;
     const automaticBlockCause: BlockCause | undefined = executions.some(e => e.ambiguous) ? 'dispatch'
-      : unresolved.length ? 'dependencies' : !criteria.length || protectedPaths ? 'specification'
+      : unresolved.length ? 'dependencies' : !criteria.length || protectedPaths || requestLimits || rejectedRequest ? 'specification'
       : semanticBlock ? 'planner' : latest?.result?.status === 'blocked' ? 'worker' : undefined;
     const linked = snapshot.prs.filter(p => p.closingIssues.includes(issue.number) || p.referencedIssues.includes(issue.number));
     const hasOpenPR = linked.some(p => p.state === 'open');

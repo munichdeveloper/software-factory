@@ -65361,7 +65361,7 @@ function describeRisk(record2, risk) {
     ai: `Grund: KI-Bewertung \`${record2.aiClass ?? record2.class}\`${record2.matchedAreas.length ? `; ber\xFChrte Bereiche: ${record2.matchedAreas.join(", ")}` : ""}.`,
     error: "Grund: Die Risikobewertung ist fehlgeschlagen. Ohne Bewertung gilt jeder PR als critical, unabh\xE4ngig von seiner Gr\xF6\xDFe."
   }[record2.source];
-  const limits = `Grenzen: bis ${risk.maxLowRiskLines} Zeilen low, bis ${risk.maxMediumRiskLines} Zeilen und ${risk.maxMediumRiskFiles ?? defaultMaxMediumRiskFiles} Dateien medium, dar\xFCber high`;
+  const limits2 = `Grenzen: bis ${risk.maxLowRiskLines} Zeilen low, bis ${risk.maxMediumRiskLines} Zeilen und ${risk.maxMediumRiskFiles ?? defaultMaxMediumRiskFiles} Dateien medium, dar\xFCber high`;
   const content = record2.source === "ai" ? contentFloor(record2.factors) : "low";
   const raised = sizeRaisedClass(record2, risk);
   const contentLine = record2.source === "ai" && content === record2.class && riskRank(content) > riskRank(record2.aiClass ?? "low") ? `
@@ -65369,7 +65369,7 @@ function describeRisk(record2, risk) {
   const hits = record2.source === "builtin" || record2.source === "error" ? [] : record2.ruleHits ?? [];
   const ruleLine = hits.length ? `
 - Feste Regel: ${[...new Set(hits.map((h) => ruleNames[h.rule]))].join(", ")} (${hits.slice(0, 5).map((h) => h.path).join(", ")}); das ist unabh\xE4ngig von KI-Bewertung und Bereichen mindestens \`${ruleFloorClass}\`.` : "";
-  const sizeLine = `Umfang: ${record2.lines} ge\xE4nderte Zeilen${record2.files === void 0 ? "" : ` in ${files2} ${files2 === 1 ? "Datei" : "Dateien"}`}. Allein nach Gr\xF6\xDFe w\xE4re das \`${size}\` (${limits}); ` + (raised ? `die Gr\xF6\xDFe hat die Klasse auf \`${size}\` angehoben.` : "die Gr\xF6\xDFe hat die Klasse nicht bestimmt.");
+  const sizeLine = `Umfang: ${record2.lines} ge\xE4nderte Zeilen${record2.files === void 0 ? "" : ` in ${files2} ${files2 === 1 ? "Datei" : "Dateien"}`}. Allein nach Gr\xF6\xDFe w\xE4re das \`${size}\` (${limits2}); ` + (raised ? `die Gr\xF6\xDFe hat die Klasse auf \`${size}\` angehoben.` : "die Gr\xF6\xDFe hat die Klasse nicht bestimmt.");
   const split = record2.source === "builtin" && record2.split ? `
 
 **Abspalten:** Der PR ist nur wegen dieser Dateien \`critical\`; sie geh\xF6ren in einen eigenen PR: ${record2.split.paths.map((p) => `\`${p}\``).join(", ")}. Der Rest-PR (${record2.split.restFiles} ${record2.split.restFiles === 1 ? "Datei" : "Dateien"}) soll \`Depends on: #<neuer PR>\` tragen. Ohne diese Dateien h\xE4tte der Rest nach denselben Regeln die Klasse \`${record2.split.restClass}\`.` : "";
@@ -70066,10 +70066,71 @@ function dependencies(body) {
   const lines = body.match(/^Depends on:\s*.+$/gim) ?? [];
   return [...new Set(lines.flatMap((line) => [...line.matchAll(/#(\d+)/g)].map((m) => Number(m[1]))))];
 }
-function acceptanceCriteria(body) {
+function acceptanceCriteriaItems(body) {
   const section = body.match(/^#{1,3}\s+(?:Acceptance criteria|Akzeptanzkriterien|Abnahmekriterien)\s*\r?\n([\s\S]*?)(?=^#{1,3}\s|$(?![\s\S]))/im)?.[1] ?? "";
-  return section.split(/\r?\n/).map((l) => l.replace(/^\s*[-*]\s*(?:\[[ x]\]\s*)?/i, "").trim()).filter(Boolean).slice(0, 20);
+  return section.split(/\r?\n/).map((l) => l.replace(/^\s*[-*]\s*(?:\[[ x]\]\s*)?/i, "").trim()).filter(Boolean);
 }
+var acceptanceCriteria = (body) => acceptanceCriteriaItems(body).slice(0, 20);
+
+// src/runtime/coding-contract.ts
+var harnessRequestLimits = {
+  descriptionChars: 2e4,
+  acceptanceCriteria: 20,
+  acceptanceCriterionChars: 1e3,
+  contextReferences: 30,
+  contextReferenceChars: 1e3
+};
+var limits = harnessRequestLimits;
+var requestLimitBlockSuffix = "Bitte k\xFCrzen oder aufteilen";
+function requestLimitViolation(task) {
+  const found = [];
+  if (task.description.length > limits.descriptionChars) found.push(`Die Aufgabenbeschreibung ist ${task.description.length} Zeichen lang (h\xF6chstens ${limits.descriptionChars})`);
+  if (task.acceptanceCriteria.length > limits.acceptanceCriteria) found.push(`Die Aufgabe hat ${task.acceptanceCriteria.length} Akzeptanzkriterien (h\xF6chstens ${limits.acceptanceCriteria})`);
+  task.acceptanceCriteria.forEach((c, i) => {
+    if (c.length > limits.acceptanceCriterionChars) found.push(`Akzeptanzkriterium ${i + 1} ist ${c.length} Zeichen lang (h\xF6chstens ${limits.acceptanceCriterionChars})`);
+  });
+  const refs = task.contextReferences ?? [];
+  if (refs.length > limits.contextReferences) found.push(`Die Aufgabe hat ${refs.length} Kontextverweise (h\xF6chstens ${limits.contextReferences})`);
+  refs.forEach((r, i) => {
+    if (r.length > limits.contextReferenceChars) found.push(`Kontextverweis ${i + 1} ist ${r.length} Zeichen lang (h\xF6chstens ${limits.contextReferenceChars})`);
+  });
+  if (!found.length) return void 0;
+  return `${found.slice(0, 3).join("; ")}${found.length > 3 ? ` (und ${found.length - 3} weitere)` : ""}. ${requestLimitBlockSuffix}`;
+}
+var worker = external_exports.enum(["codex", "claude"]);
+var model = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
+var effort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
+var agentValid = (r) => (r.worker === "claude" || r.effort !== "max") && r.worker === "claude" === /^claude-/.test(r.model);
+var credential = external_exports.literal("subscription").optional();
+var codingFallbackSchema = external_exports.strictObject({ worker, model, effort, credential }).refine(agentValid).refine((r) => !r.credential || r.worker === "claude");
+var codingExecutionSchema = external_exports.strictObject({
+  contractVersion: external_exports.literal("3.0"),
+  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
+  worker,
+  task: external_exports.strictObject({
+    id: external_exports.string().min(1).max(200),
+    version: external_exports.string().regex(/^[a-f0-9]{64}$/),
+    description: external_exports.string().min(1).max(limits.descriptionChars),
+    acceptanceCriteria: external_exports.string().min(1).max(limits.acceptanceCriterionChars).array().min(1).max(limits.acceptanceCriteria),
+    contextReferences: external_exports.string().max(limits.contextReferenceChars).array().max(limits.contextReferences)
+  }),
+  baseSha: external_exports.string().regex(/^[a-f0-9]{40}$/),
+  allowedActions: external_exports.tuple([external_exports.literal("edit_workspace"), external_exports.literal("run_commands")]),
+  model,
+  effort,
+  limits: external_exports.strictObject({
+    timeoutMinutes: external_exports.number().int().min(1).max(30),
+    maxFiles: external_exports.literal(100),
+    maxPatchBytes: external_exports.literal(5e6),
+    /** Spend cap of the attempt (harness: Claude Code --max-budget-usd); absent for executions dispatched before caps existed. */
+    maxCostUsd: external_exports.number().positive().max(1e3).optional()
+  }),
+  /**
+   * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
+   * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
+   */
+  fallbacks: codingFallbackSchema.array().min(1).max(2).optional()
+}).refine((r) => r.worker === "claude" || r.effort !== "max", { path: ["effort"] }).refine((r) => r.worker === "claude" === /^claude-/.test(r.model), { path: ["model"] });
 
 // src/state/identity.ts
 var import_node_crypto = require("node:crypto");
@@ -70294,6 +70355,13 @@ var admissionRejectedSummary = "Runtime admission rejected before start";
 var infrastructureFailureCode = "EXECUTOR_INFRASTRUCTURE_FAILURE";
 var infrastructureFailureSummary = "The coding run failed before the agent started";
 var freeInfrastructureFailures = 3;
+var harnessRejectedCode = "HARNESS_REQUEST_REJECTED";
+var harnessRejectedSummary = "The coding harness rejected the request or its artifact";
+function harnessRejectedBlockReason(summary2) {
+  const text = summary2.startsWith(`${harnessRejectedSummary}: `) ? summary2.slice(harnessRejectedSummary.length + 2) : summary2;
+  const inert = [...text].filter((c) => c >= " " && c !== "`" && c !== String.fromCharCode(127)).join("").trim().slice(0, 300);
+  return `Der Coding-Harness hat die Anfrage abgelehnt (\`${inert || "ohne Angabe"}\`). ${requestLimitBlockSuffix}`;
+}
 var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
@@ -70392,14 +70460,16 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       ...approvedEvent?.data.type === "subscription_approved" ? { approver: approvedEvent.data.approver } : {}
     } : void 0;
     const criteria = acceptanceCriteria(issue2.body);
+    const requestLimits = issue2.state === "open" ? requestLimitViolation({ description: issue2.body, acceptanceCriteria: acceptanceCriteriaItems(issue2.body) }) : void 0;
+    const rejectedRequest = issue2.state === "open" && latest?.result?.error === harnessRejectedCode ? harnessRejectedBlockReason(latest.result.summary) : void 0;
     const deps = dependencies(issue2.body);
     const unresolved = deps.filter((n) => snapshot2.dependencyStates.get(n) !== true);
     const automaticBlock = currentAutomaticBlock(issue2, events, config2.manager.trustedActors);
     const explicitBlock = issue2.labels.includes("harness:blocked") && !automaticBlock;
     const semanticBlock = automaticBlock?.cause === "planner" && automaticBlock.taskVersion === version2;
     const protectedPaths = issue2.state === "open" ? protectedPathBlockReason(issue2.title, issue2.body) : void 0;
-    const blockReason = unresolved.length ? `Unresolved dependencies: ${unresolved.map((n) => `#${n}`).join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
-    const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolved.length ? "dependencies" : !criteria.length || protectedPaths ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
+    const blockReason = unresolved.length ? `Unresolved dependencies: ${unresolved.map((n) => `#${n}`).join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : requestLimits ? requestLimits : rejectedRequest ? rejectedRequest : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
+    const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolved.length ? "dependencies" : !criteria.length || protectedPaths || requestLimits || rejectedRequest ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
     const linked = snapshot2.prs.filter((p) => p.closingIssues.includes(issue2.number) || p.referencedIssues.includes(issue2.number));
     const hasOpenPR = linked.some((p) => p.state === "open");
     const hasClosingMerge = linked.some((p) => p.merged && p.closingIssues.includes(issue2.number) && (!issue2.reopenedAt || !!p.mergedAt && p.mergedAt > issue2.reopenedAt));
@@ -71820,7 +71890,7 @@ function statusView(task, config2, context2) {
   } else if (task.blockReason && !(result?.status === "blocked" && task.automaticBlockCause === "worker")) {
     state = [`**Blocked: ${task.blockReason}.**`];
     stage = "blocked";
-    needs = task.blockReason.startsWith("Unresolved dependencies") ? "Close the issues this task depends on, or remove them from its `Depends on:` line." : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
+    needs = task.blockReason.startsWith("Unresolved dependencies") ? "Close the issues this task depends on, or remove them from its `Depends on:` line." : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.blockReason.endsWith(requestLimitBlockSuffix) ? `Shorten the task text or split it into smaller tasks: the coding request allows at most ${harnessRequestLimits.acceptanceCriteria} acceptance criteria of at most ${harnessRequestLimits.acceptanceCriterionChars} characters each and a description of at most ${harnessRequestLimits.descriptionChars} characters. The edited text is a new task version and starts again${context2.readyIsGrant ? " once `harness:ready` is applied" : " on its own"}.` : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
   } else if (task.subscriptionApproval && !task.subscriptionApproval.approved && !rejection) {
     const { runs, max } = task.subscriptionApproval;
     stage = "awaiting-subscription-approval";
@@ -75221,42 +75291,6 @@ var RuntimeHttpClient = class {
     await this.request(`runs/${executionId2}/cancel`, {});
   }
 };
-
-// src/runtime/coding-contract.ts
-var worker = external_exports.enum(["codex", "claude"]);
-var model = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
-var effort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
-var agentValid = (r) => (r.worker === "claude" || r.effort !== "max") && r.worker === "claude" === /^claude-/.test(r.model);
-var credential = external_exports.literal("subscription").optional();
-var codingFallbackSchema = external_exports.strictObject({ worker, model, effort, credential }).refine(agentValid).refine((r) => !r.credential || r.worker === "claude");
-var codingExecutionSchema = external_exports.strictObject({
-  contractVersion: external_exports.literal("3.0"),
-  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
-  worker,
-  task: external_exports.strictObject({
-    id: external_exports.string().min(1).max(200),
-    version: external_exports.string().regex(/^[a-f0-9]{64}$/),
-    description: external_exports.string().min(1).max(2e4),
-    acceptanceCriteria: external_exports.string().min(1).array().min(1).max(20),
-    contextReferences: external_exports.string().max(1e3).array().max(30)
-  }),
-  baseSha: external_exports.string().regex(/^[a-f0-9]{40}$/),
-  allowedActions: external_exports.tuple([external_exports.literal("edit_workspace"), external_exports.literal("run_commands")]),
-  model,
-  effort,
-  limits: external_exports.strictObject({
-    timeoutMinutes: external_exports.number().int().min(1).max(30),
-    maxFiles: external_exports.literal(100),
-    maxPatchBytes: external_exports.literal(5e6),
-    /** Spend cap of the attempt (harness: Claude Code --max-budget-usd); absent for executions dispatched before caps existed. */
-    maxCostUsd: external_exports.number().positive().max(1e3).optional()
-  }),
-  /**
-   * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
-   * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
-   */
-  fallbacks: codingFallbackSchema.array().min(1).max(2).optional()
-}).refine((r) => r.worker === "claude" || r.effort !== "max", { path: ["effort"] }).refine((r) => r.worker === "claude" === /^claude-/.test(r.model), { path: ["model"] });
 
 // src/runtime/agent-selection.ts
 init_sdk();

@@ -1,7 +1,7 @@
 import type { Octokit } from '@octokit/rest';
 import { unzipSync } from 'fflate';
 import { z } from 'zod';
-import { codingExecutionSchema } from './coding-contract.js';
+import { codingExecutionSchema, fitContextReferences } from './coding-contract.js';
 import { agentSelectionSchema, type AgentSelection } from './agent-selection.js';
 import { codingArtifactSchema, scopeGuidance, testSecretGuidance, validateChanges, type CodingArtifact } from '../workers/coding.js';
 import { attemptAgents, type CodingAgent, type Config } from '../config/index.js';
@@ -69,8 +69,10 @@ export interface CodingExecutionPort {
    * `dependencies`: it failed installing the workspace's locked npm dependencies (see failedDependencies).
    * `subscriptionApproval`: no agent could run, the API agents reported used-up credit and the subscription was left out
    * only because its daily cap is reached: the task is held for a person's approval of one run beyond the cap (SF #330).
+   * `rejected`: the harness rejected the request or its artifact (the text after `Coding request or artifact rejected:`);
+   * deterministic, so it is no infrastructure failure and no retry repairs it.
    */
-  poll(snapshot: RunSnapshot, binding: string, config: Config): Promise<{ artifact: CodingArtifact; validation?: ValidationReport } | { failed: true; beforeAgent?: boolean; dependencies?: boolean; subscriptionApproval?: { runs: number; max: number; approvalId: string } } | null>;
+  poll(snapshot: RunSnapshot, binding: string, config: Config): Promise<{ artifact: CodingArtifact; validation?: ValidationReport } | { failed: true; beforeAgent?: boolean; dependencies?: boolean; rejected?: string; subscriptionApproval?: { runs: number; max: number; approvalId: string } } | null>;
   cancel(snapshot: RunSnapshot, binding: string): Promise<void>;
 }
 /** Actions supplies disposable compute only. Temporal/broker retain dispatch, gate and publication authority. */
@@ -121,6 +123,19 @@ export async function failedBeforeAgent(jobs: Job[], log: () => Promise<string |
   return failure >= 0 && codex > failure;
 }
 
+/** What the harness writes when it refuses a request or artifact against its contract (dev-agent-harness). */
+export const harnessRejectionMarker = 'Coding request or artifact rejected:';
+const ansi = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, 'g');
+/**
+ * The harness's rejection in a code job log, as one inert line of at most 500 characters (ANSI colours, log timestamps
+ * and backticks removed), or null when the log holds none.
+ */
+export function harnessRejection(log: string): string | null {
+  const line = log.split('\n').find(l => l.includes(harnessRejectionMarker));
+  if (line === undefined) return null;
+  const text = line.slice(line.indexOf(harnessRejectionMarker) + harnessRejectionMarker.length).replace(ansi, '');
+  return [...text].filter(c => c >= ' ' && c !== '`' && c !== String.fromCharCode(127)).join('').trim().slice(0, 500) || 'no details';
+}
 /** What the router reads of a task: its description and acceptance criteria, untrusted text it only classifies. */
 export const codingRouterState = (input: { description: string; acceptanceCriteria: string[] }) =>
   `Software task (untrusted text, only to be classified):\n${input.description}\n\nAcceptance criteria:\n${input.acceptanceCriteria.map(c => `- ${c}`).join('\n')}`;
@@ -164,17 +179,21 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     return bytes;
   }
   /** A failure to inspect the run is no evidence: the run then counts as an attempt. */
-  private async beforeAgent(target: { owner: string; repo: string }, runId: number): Promise<boolean | 'dependencies'> {
+  private async beforeAgent(target: { owner: string; repo: string }, runId: number): Promise<boolean | 'dependencies' | { rejected: string }> {
     try {
       const jobs = (await this.api.actions.listJobsForWorkflowRun({ ...target, run_id: runId, filter: 'latest', per_page: 100 })).data.jobs as Job[];
       if (failedDependencies(jobs)) return 'dependencies';
-      return await failedBeforeAgent(jobs, async () => {
+      const read: { log: string | null } = { log: null };
+      const before = await failedBeforeAgent(jobs, async () => {
         const code = jobs.find(j => j.conclusion === 'failure');
         if (!code || !('id' in code)) return null;
         const response = await this.api.actions.downloadJobLogsForWorkflowRun({ ...target, job_id: (code as Job & { id: number }).id });
         const text = typeof response.data === 'string' ? response.data : String(response.data);
-        return text.length > 5000000 ? null : text;
+        return read.log = text.length > 5000000 ? null : text;
       });
+      // The harness refused the request against its contract (letterflow#101): a retry would be refused the same way.
+      const rejected = read.log === null ? null : harnessRejection(read.log);
+      return rejected ? { rejected } : before;
     } catch { return false; }
   }
   /**
@@ -315,7 +334,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         // An execution whose executor ref exists was dispatched before its context was resolved; its request stays as sent.
         try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { entries: [] }; }
         catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
-        return { entries: await this.context(snapshot, target, snapshot.baseRef ?? metadata.default_branch, coding.loopback) };
+        return { entries: fitContextReferences(await this.context(snapshot, target, snapshot.baseRef ?? metadata.default_branch, coding.loopback)) };
       } });
     // The survey of related work (SF #255), once per execution and stored like the context above. Only a first attempt
     // gets one: a rework continues its branch with the review's or the checks' findings. It never fails the run.
@@ -325,7 +344,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         if (reworkOf(input)) return { entries: [] };
         try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { entries: [] }; }
         catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
-        return { entries: (await this.reconciler!.survey(snapshot.repository, target, input)).entries.slice(0, 8) };
+        return { entries: fitContextReferences((await this.reconciler!.survey(snapshot.repository, target, input)).entries.slice(0, 8)) };
       } }) : { entries: [] };
     const room = Math.max(0, 30 - input.contextReferences.length - extra.entries.length);
     // The model router (router.coding) picks the agent of a non-escalated attempt among its candidates, once per
@@ -377,7 +396,8 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       } })).usd;
     const request = codingExecutionSchema.parse({ contractVersion: '3.0', executionId: input.executionId, worker: first!.agent,
       task: { id: `github:${snapshot.repository}#${input.issueNumber}`, version: input.taskVersion, description,
-        acceptanceCriteria: input.acceptanceCriteria, contextReferences: [...input.contextReferences, ...extra.entries, ...survey.entries.slice(0, room)] }, baseSha: snapshot.baseSha,
+        // Whatever the broker added (survey, retry hints, overlap notes) stays within the harness limits (letterflow#101).
+        acceptanceCriteria: input.acceptanceCriteria, contextReferences: fitContextReferences([...input.contextReferences, ...extra.entries, ...survey.entries.slice(0, room)]) }, baseSha: snapshot.baseSha,
       allowedActions: ['edit_workspace', 'run_commands'], model: first!.model, effort: first!.reasoningEffort,
       limits: { timeoutMinutes: input.limits.timeoutMinutes, maxFiles: 100, maxPatchBytes: 5000000, ...(budget === null ? {} : { maxCostUsd: budget }) },
       ...(others.length ? { fallbacks: others.map(a => ({ worker: a.agent, model: a.model, effort: a.reasoningEffort, ...(a.credential ? { credential: a.credential } : {}) })) } : {}) });
@@ -420,7 +440,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         return { failed: true as const, subscriptionApproval: { ...capped, approvalId } };
       }
       const cause = noAgent || await this.beforeAgent(target, run.id);
-      return { failed: true as const, ...(cause === 'dependencies' ? { dependencies: true } : cause ? { beforeAgent: true } : {}) };
+      return { failed: true as const, ...(typeof cause === 'object' ? { rejected: cause.rejected } : cause === 'dependencies' ? { dependencies: true } : cause ? { beforeAgent: true } : {}) };
     }
     const matches = artifacts.filter(a => a.name === `coding-result-${input.executionId}`);
     if (matches.length !== 1 || matches[0]!.expired || matches[0]!.size_in_bytes > 8000000) throw new Error('INVALID_EXECUTOR_ARTIFACT');

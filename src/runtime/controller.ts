@@ -15,7 +15,7 @@ import type { ReadyApproval } from './contract.js';
 import { bindValidation, type ValidationPlan, type ValidationReport } from './validation-contract.js';
 import { retryOf, reworkOf } from './coding-context.js';
 import { subscriptionApprovalCode, subscriptionApprovalSummary } from '../state/subscription-approval.js';
-import { dependenciesFailureCode, dependenciesFailureSummary, infrastructureFailureCode, infrastructureFailureSummary } from '../state/reconstruct.js';
+import { dependenciesFailureCode, dependenciesFailureSummary, harnessRejectedCode, harnessRejectedSummary, infrastructureFailureCode, infrastructureFailureSummary } from '../state/reconstruct.js';
 import { blockedOnProtectedPath } from '../state/protected-paths.js';
 import { stackBranch, stackBranchOrigin, stackOf } from '../state/stack.js';
 
@@ -381,6 +381,10 @@ export class RuntimeController implements WorkerRuntimePort {
     if (!outcome) return null;
     if ('failed' in outcome && outcome.subscriptionApproval) return workerResultSchema.parse({ contractVersion: '1.0', executionId: id, issueNumber: snapshot.admission.input.issueNumber,
       status: 'failed', summary: subscriptionApprovalSummary(outcome.subscriptionApproval.runs, outcome.subscriptionApproval.max), error: subscriptionApprovalCode, artifacts: [], proposedActions: [] });
+    // The harness refused the request itself (letterflow#101): not an infrastructure failure to retry, but a block with
+    // its text until the task text changes; reconstruct turns it into the task's block reason.
+    if ('failed' in outcome && outcome.rejected) return workerResultSchema.parse({ contractVersion: '1.0', executionId: id, issueNumber: snapshot.admission.input.issueNumber,
+      status: 'blocked', summary: `${harnessRejectedSummary}: ${outcome.rejected}`.slice(0, 2000), error: harnessRejectedCode, artifacts: [], proposedActions: [] });
     if ('failed' in outcome) return workerResultSchema.parse({ contractVersion: '1.0', executionId: id, issueNumber: snapshot.admission.input.issueNumber,
       status: 'failed', summary: outcome.dependencies ? dependenciesFailureSummary : outcome.beforeAgent ? infrastructureFailureSummary : 'Isolated coding executor failed',
       error: outcome.dependencies ? dependenciesFailureCode : outcome.beforeAgent ? infrastructureFailureCode : 'Inspect the scoped executor run', artifacts: [], proposedActions: [] });
