@@ -9,3 +9,4 @@ coverage/
 # Remote runner pool: host-local settings written by setup.sh
 operations/runner-pool/.env
 operations/runner-pool/pool-token
+operations/runner-pool/compose.slots.yaml

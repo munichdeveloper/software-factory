@@ -69,6 +69,9 @@ host key, runs `docker compose up --build --wait`, verifies health, switches the
 release and rolls back on failure. Disabled by default; install the wrapper with
 `--deploy` (optionally `--no-manager` for deployment only).
 
+Which credentials and settings live where (Factory runs vs. the deployed application, GitHub vs. host)
+is summarised in [security: where credentials live](docs/security.md#where-credentials-live).
+
 ## Coding worker
 
 Since 0.27.0 coding runs only in the Temporal runtime: install it through the SF Manager ("Mit Temporal
