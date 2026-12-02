@@ -375,11 +375,24 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
         return { usd: coding.maxCostUsd ?? defaultCodingBudgetUsd };
       } })).usd;
+    // Probe the one agent the cap left (see below), decided once and stored like the budget: an execution dispatched
+    // before probes existed keeps its request without one, so a later poll does not change the dispatched payload.
+    const probe = (await effects.perform({ key: 'coding-probe', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
+      validate: z.strictObject({ probe: z.boolean() }).parse, reconcile: async () => null,
+      apply: async () => {
+        if (others.length || !capped) return { probe: false };
+        try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { probe: false }; }
+        catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
+        return { probe: true };
+      } })).probe;
     const request = codingExecutionSchema.parse({ contractVersion: '3.0', executionId: input.executionId, worker: first!.agent,
       task: { id: `github:${snapshot.repository}#${input.issueNumber}`, version: input.taskVersion, description,
         acceptanceCriteria: input.acceptanceCriteria, contextReferences: [...input.contextReferences, ...extra.entries, ...survey.entries.slice(0, room)] }, baseSha: snapshot.baseSha,
       allowedActions: ['edit_workspace', 'run_commands'], model: first!.model, effort: first!.reasoningEffort,
       limits: { timeoutMinutes: input.limits.timeoutMinutes, maxFiles: 100, maxPatchBytes: 5000000, ...(budget === null ? {} : { maxCostUsd: budget }) },
+      // The cap removed the subscription and nothing is left behind the first agent: still probe its credit, so an empty
+      // balance holds for the subscription approval instead of failing.
+      ...(probe ? { probe: true } : {}),
       ...(others.length ? { fallbacks: others.map(a => ({ worker: a.agent, model: a.model, effort: a.reasoningEffort, ...(a.credential ? { credential: a.credential } : {}) })) } : {}) });
     const serialized = JSON.stringify(request); if (Buffer.byteLength(serialized) > 60000) throw new Error('EXECUTOR_REQUEST_LIMIT');
     const ref = `sf-temporal-executor/${input.executionId}`, name = `SF Temporal ${input.executionId} ${binding}`;
@@ -407,8 +420,8 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       throw error;
     }
     if (!run || run.status !== 'completed') return null;
-    const artifacts = run.conclusion === 'success' || request.fallbacks || this.onUsage ? await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: run.id, per_page: 100 }) : [];
-    const selection = request.fallbacks ? await this.selection(snapshot, binding, target, artifacts) : null;
+    const artifacts = run.conclusion === 'success' || request.fallbacks || request.probe || this.onUsage ? await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: run.id, per_page: 100 }) : [];
+    const selection = request.fallbacks || request.probe ? await this.selection(snapshot, binding, target, artifacts) : null;
     await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api');
     if (run.conclusion !== 'success') {
       // No agent could run because every provider reported used-up credit: nothing started, so no attempt is spent.
