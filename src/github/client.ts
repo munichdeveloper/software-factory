@@ -4,7 +4,8 @@ import { type BlockLabelEvent, type Comment, type ContentEdit, type Issue, type 
 import { authorizeManagedLabel, readyApprovalOf } from '../runtime/ready-approval.js';
 import { followupOrigin } from '../state/reconstruct.js';
 import type { ReadyApproval } from '../runtime/contract.js';
-import { allLabels, dependencies, managedLabel } from '../state/lifecycle.js';
+import { allLabels, declaredDependencies, managedLabel } from '../state/lifecycle.js';
+import { parseMeta } from '../state/meta.js';
 import { encodeEvent, type HarnessEvent } from '../state/events.js';
 
 type RawIssue = { number: number; title: string; body?: string | null; state: string; labels: (string | { name?: string })[]; updated_at: string; created_at?: string; user?: { type?: string } | null };
@@ -12,7 +13,7 @@ const normalizeIssue = (i: RawIssue): Issue => ({ number: i.number, title: i.tit
   state: i.state === 'closed' ? 'closed' : 'open', labels: i.labels.map(l => typeof l === 'string' ? l : l.name ?? ''), updatedAt: i.updated_at,
   createdAt: i.created_at, authorType: i.user?.type });
 type PRNode = { number: number; state: string; merged: boolean; mergedAt: string | null; body: string; title?: string;
-  headRefName?: string; headRefOid?: string; mergedBy?: { login: string; __typename: string } | null;
+  headRefName?: string; headRefOid?: string; headRepository?: { nameWithOwner: string } | null; author?: { login: string } | null; editor?: { login: string } | null; lastEditedAt?: string | null; mergedBy?: { login: string; __typename: string } | null;
   closingIssuesReferences: { nodes: { number: number; repository: { nameWithOwner: string } }[]; pageInfo: { hasNextPage: boolean } } };
 
 const settledAfterMs = 48 * 60 * 60 * 1000;
@@ -123,12 +124,15 @@ export class GitHubClient implements GitHubPort {
   private async pullRequests(): Promise<PullRequest[]> {
     const result: PullRequest[] = [];
     let cursor: string | null = null;
+    // Write access per account, asked once per pass (not per page).
+    const writers = new Map<string, Promise<boolean>>();
+    const writer = (login: string) => { if (!writers.has(login)) writers.set(login, this.canApprove(login)); return writers.get(login)!; };
     do {
       const data: { repository: { pullRequests: { nodes: PRNode[]; pageInfo: { hasNextPage: boolean; endCursor: string } } } } = await this.api.graphql(`
         query($owner:String!, $repo:String!, $cursor:String) {
           repository(owner:$owner, name:$repo) {
             pullRequests(first:50, after:$cursor, orderBy:{field:UPDATED_AT,direction:DESC}) {
-              nodes { number state merged mergedAt body title headRefName headRefOid mergedBy { login __typename } closingIssuesReferences(first:100) {
+              nodes { number state merged mergedAt body title headRefName headRefOid headRepository { nameWithOwner } author { login } editor { login } lastEditedAt mergedBy { login __typename } closingIssuesReferences(first:100) {
                 nodes { number repository { nameWithOwner } } pageInfo { hasNextPage }
               }} pageInfo { hasNextPage endCursor }
             }
@@ -136,17 +140,64 @@ export class GitHubClient implements GitHubPort {
         }`, { ...this.target, cursor });
       const connection = data.repository.pullRequests;
       for (const pr of connection.nodes) {
+        // The block names a task only in text written by an account with write access and, if edited since, last edited
+        // by an account with write access too (the author or another maintainer).
+        const block = parseMeta(pr.body ?? '');
+        const hasBlock = block.problems.length > 0 || block.meta.task !== undefined;
+        // Unedited is proven by an empty lastEditedAt; an edited description whose editor GitHub no longer resolves is
+        // not trusted (fail closed).
+        const editor = pr.editor?.login, edited = !!pr.lastEditedAt;
+        const trusted = hasBlock && !!pr.author?.login && await writer(pr.author.login)
+          && (!edited || (!!editor && (editor === pr.author.login || await writer(editor))));
         if (pr.closingIssuesReferences.pageInfo.hasNextPage) throw new Error(`PR #${pr.number} has over 100 closing links; refusing incomplete reconciliation`);
         result.push({ number: pr.number, state: pr.state === 'OPEN' ? 'open' : 'closed', merged: pr.merged, mergedAt: pr.mergedAt ?? undefined,
-          title: pr.title, headRefName: pr.headRefName, headSha: pr.headRefOid, mergedBy: pr.mergedBy ? {
+          title: pr.title, headRefName: pr.headRefName, headSha: pr.headRefOid,
+          ...(pr.headRepository?.nameWithOwner.toLowerCase() === this.repository.toLowerCase() ? {} : { foreignHead: true }), mergedBy: pr.mergedBy ? {
             login: pr.mergedBy.__typename === 'Bot' && !pr.mergedBy.login.endsWith('[bot]') ? `${pr.mergedBy.login}[bot]` : pr.mergedBy.login,
             type: pr.mergedBy.__typename } : undefined,
           closingIssues: pr.closingIssuesReferences.nodes.filter(i => i.repository.nameWithOwner.toLowerCase() === this.repository.toLowerCase()).map(i => i.number),
-          referencedIssues: [...pr.body.matchAll(/(?<![\w/])#(\d+)\b/g)].map(m => Number(m[1])) });
+          // Prose mentions are context only; they never link (software-factory#324).
+          referencedIssues: [...pr.body.matchAll(/(?<![\w/])#(\d+)\b/g)].map(m => Number(m[1])),
+          ...(trusted && block.meta.task !== undefined ? { metaTask: block.meta.task } : {}),
+          ...(trusted && block.problems.length ? { metaProblems: block.problems } : {}) });
       }
       cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
     } while (cursor);
     return result;
+  }
+  /**
+   * GitHub's native "blocked by" relations of every open managed task, and the state of each blocker. One GraphQL request
+   * per 100 open managed tasks and pass (no request per issue); the blockers' states come with it, so they need no
+   * further request either.
+   */
+  private async nativeDependencies(): Promise<{ blockers: Map<number, number[]>; closed: Map<number, boolean>; external: Map<number, string[]> }> {
+    const blockers = new Map<number, number[]>(), closed = new Map<number, boolean>(), external = new Map<number, string[]>();
+    let cursor: string | null = null;
+    do {
+      const data: { repository?: { issues?: { nodes: { number: number; blockedBy?: { nodes: { number: number; state: string; repository: { nameWithOwner: string } }[]; pageInfo: { hasNextPage: boolean } } }[];
+        pageInfo: { hasNextPage: boolean; endCursor: string } } } } = await this.api.graphql(`
+        query($owner:String!, $repo:String!, $cursor:String, $labels:[String!]) {
+          repository(owner:$owner, name:$repo) {
+            issues(first:100, after:$cursor, states:OPEN, labels:$labels) {
+              nodes { number blockedBy(first:50) { nodes { number state repository { nameWithOwner } } pageInfo { hasNextPage } } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }`, { ...this.target, cursor, labels: [managedLabel] });
+      const connection = data.repository?.issues;
+      if (!connection) break;
+      for (const issue of connection.nodes) {
+        if (issue.blockedBy?.pageInfo.hasNextPage) throw new Error(`Issue #${issue.number} has over 50 blockers; refusing incomplete reconciliation`);
+        const own = (issue.blockedBy?.nodes ?? []).filter(b => b.repository.nameWithOwner.toLowerCase() === this.repository.toLowerCase());
+        if (own.length) blockers.set(issue.number, own.map(b => b.number));
+        for (const b of own) closed.set(b.number, b.state !== 'OPEN');
+        // A blocker in another repository holds the task as long as it is open (fail closed, named with its repository).
+        const foreign = (issue.blockedBy?.nodes ?? []).filter(b => b.repository.nameWithOwner.toLowerCase() !== this.repository.toLowerCase() && b.state === 'OPEN');
+        if (foreign.length) external.set(issue.number, foreign.map(b => `${b.repository.nameWithOwner}#${b.number}`));
+      }
+      cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
+    } while (cursor);
+    return { blockers, closed, external };
   }
   async snapshot(workflow: string | null): Promise<Snapshot> {
     const [{ data: repo }, rows, prs, runs] = await Promise.all([
@@ -169,11 +220,15 @@ export class GitHubClient implements GitHubPort {
     const comments = new Map<number, Comment[]>(issues.map(i => [i.number, []]));
     for (const issue of current) comments.set(issue.number, await this.comments(issue.number));
     const dependencyStates = new Map<number, boolean>();
-    for (const n of new Set(issues.flatMap(i => dependencies(i.body)))) {
+    const native = await this.nativeDependencies();
+    for (const [n, isClosed] of native.closed) dependencyStates.set(n, isClosed);
+    for (const n of new Set(issues.flatMap(i => declaredDependencies(i)))) {
+      if (dependencyStates.has(n)) continue;
       try { dependencyStates.set(n, (await this.getIssue(n)).state === 'closed'); }
       catch { dependencyStates.set(n, false); }
     }
-    return { issues, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates };
+    return { issues, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates, nativeDependencies: native.blockers,
+      ...(native.external.size ? { externalBlockers: native.external } : {}) };
   }
   async writeEvent(issue: number, event: HarnessEvent): Promise<void> {
     await this.api.issues.createComment({ ...this.target, issue_number: issue, body: encodeEvent(event) });

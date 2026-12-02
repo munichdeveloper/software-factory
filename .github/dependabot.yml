@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # Reports new versions and security updates for the SHA-pinned third-party actions.
+  # The Factory's own self-references are pinned by the release process, not by Dependabot.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: munichdeveloper/software-factory
+      - dependency-name: munichdeveloper/software-factory/*
+    groups:
+      actions:
+        patterns: ['*']

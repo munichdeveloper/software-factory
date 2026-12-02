@@ -116,11 +116,11 @@ export class ClaudePlanner implements Planner {
 }
 /** Asks the planners in order; the first plan wins. When all fail, the last failure is reported. */
 export class FallbackPlanner implements Planner {
-  constructor(private primary: Planner, private secondary: Planner) {}
+  constructor(private primary: Planner, private secondary: Planner, private to: 'openai' | 'subscription' = 'openai') {}
   async plan(tasks: Task[], config: Config): Promise<Plan> {
     try { return await this.primary.plan(tasks, config); }
     catch (error) {
-      console.warn(JSON.stringify({ event: 'factory-llm-fallback', role: 'planner', from: 'claude', to: 'openai', code: planningCode(error) }));
+      console.warn(JSON.stringify({ event: 'factory-llm-fallback', role: 'planner', from: this.to === 'openai' ? 'claude' : 'chain', to: this.to, code: planningCode(error) }));
       return this.secondary.plan(tasks, config);
     }
   }

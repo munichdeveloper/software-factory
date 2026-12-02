@@ -1,5 +1,6 @@
 import type { Issue } from '../types.js';
 import { sizeSplitPart } from './size-split.js';
+import { issueMeta } from './meta.js';
 
 /**
  * Stacks (Johannes, 2026-11-29): the parts of a split task reach the default branch only together. Single parts on
@@ -13,6 +14,7 @@ import { sizeSplitPart } from './size-split.js';
  *
  * Members of a stack:
  * - every part of a size split (SF #315) the Factory created: the stack of its origin;
+ * - a task whose text carries the `sf:meta` block with `stack: { origin: 60, part: 2, of: 3 }` (src/state/meta.ts);
  * - a task a person split by hand, with a line `Stack: #<origin> (<part>/<parts>)` in its text, for example
  *   `Stack: #60 (2/3)`. The managed label (set by people with write access or the Factory) is what makes it a task at all.
  *
@@ -31,12 +33,16 @@ export function stackBranchOrigin(branch: string): number | null {
 }
 
 /** The stack `issue` belongs to, or null. Only Factory-created size split parts and managed tasks with a `Stack:` line count. */
-export function stackOf(issue: Pick<Issue, 'body' | 'labels' | 'authorType' | 'number'>): StackMember | null {
+export function stackOf(issue: Pick<Issue, 'body' | 'labels' | 'authorType' | 'number' | 'contentEdits' | 'managedAt' | 'createdAt'>): StackMember | null {
   if (!issue.labels.includes('harness:managed')) return null;
   const split = sizeSplitPart(issue.body);
   if (split && issue.authorType === 'Bot' && issue.body.includes('<!-- harness:followup:')) return { origin: split.origin, part: split.part, of: split.of };
   const m = issue.body.match(stackLine);
-  if (!m) return null;
+  if (!m) {
+    // Fallback: the `sf:meta` block (software-factory#324). The position i/n has no GitHub field.
+    const block = issueMeta(issue).meta.stack;
+    return block && block.origin !== issue.number ? block : null;
+  }
   const origin = Number(m[1]);
   if (!origin || origin === issue.number) return null;
   const part = m[2] ? Number(m[2]) : null, of = m[3] ? Number(m[3]) : null;
