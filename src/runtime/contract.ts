@@ -48,6 +48,8 @@ export const observationSchema = z.strictObject({
   /** For a blocked result: what the independent validation found, from the broker's own bound report. */
   validation: z.strictObject({ status: z.enum(['passed', 'failed', 'unsupported', 'invalid']), reason: z.string().regex(/^[A-Z_]{1,40}$/),
     failed: z.strictObject({ name: z.string().regex(/^[a-z-]{1,30}$/), exitCode: z.number().int().nullable() }).array().max(10),
+    /** The last lines of the failed checks' output, secrets masked, so the cause is readable without the artifacts. */
+    outputs: z.strictObject({ name: z.string().regex(/^[a-z-]{1,30}$/), output: z.string().max(3000) }).array().max(10).optional(),
     runId: z.number().int().positive().safe() }).optional(),
   /**
    * The model router's decision for this coding execution (router.coding), for the status comment. Broker-internal: the

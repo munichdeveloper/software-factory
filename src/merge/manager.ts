@@ -74,6 +74,9 @@ const checksReview = (red: MergeFacts['checks']): MergeReview => {
 const threadsReview = (threads: string[]): MergeReview => ({ decision: 'request_changes',
   reason: clip(`Es gibt ${threads.length} ungelöste Review-Diskussion(en) am PR. Arbeite jeden Kommentar im Code ein und pushe einen neuen Commit; die Factory löst Diskussionen nicht selbst auf.`, 3000),
   findings: threads.slice(0, 15).map((t, i) => ({ path: `Review-Diskussion ${i + 1}`, severity: 'blocking' as const, explanation: clip(t, 2000) })) });
+/** Red check names of a base commit, read once per repository and base sha (shared by the passes of this process). */
+const baseRedCache = new Map<string, Promise<Set<string>>>();
+const baseChanged = 'Basis hat sich geändert; Branch wird aktualisiert und neu geprüft';
 const behind = (f: MergeFacts, config: Config) => config.merge.protection === 'factory' ? !!f.behindBy : f.mergeState === 'BEHIND';
 export interface MergeOptions {
   /** Only pull requests the Factory published for its own tasks; no adoption by label (an issue-scoped broker). */
@@ -137,6 +140,24 @@ export class MergeManager {
     await this.event(f, key, { type: 'merge_check_approval', prNumber: f.number, head: f.head, approvalId: pending.approvalId, approver: click.login, deliveryId: click.deliveryId },
       `**Freigegeben von @${click.login} über den GitHub-Check.** Die Freigabe gilt nur für diesen Head, diese Basis und dieses Review.`);
     return { applied: true };
+  }
+  /** Names of the checks that are red (failure) on the base commit; one read per base sha. An unreadable base counts as green. */
+  private baseRed(base: string): Promise<Set<string>> {
+    const id = `${this.api.repository.toLowerCase()}@${base}`;
+    let known = baseRedCache.get(id);
+    if (!known) {
+      known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then(list => new Set(list.filter(c => c.state === 'failure').map(c => c.name)), () => { baseRedCache.delete(id); return new Set<string>(); });
+      baseRedCache.set(id, known);
+      if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value!);
+    }
+    return known;
+  }
+  /** Whether the Factory handed this head over because of red or pending checks (not for review, conflict or risk). */
+  private handedOverForChecks(f: MergeFacts, red: MergeFacts['checks']): boolean {
+    const repository = this.api.repository.toLowerCase();
+    const keys = [`merge-handover:merge-checks-wait:${hash({ head: f.head })}`];
+    if (red.length) keys.push(`merge-handover:${hash({ protocol: 'sf-merge-checks-rework-v1', repository, head: f.head, checks: red.map(c => `${c.name}:${c.state}`).sort() })}`);
+    return this.events(f).some(e => keys.includes(e.key));
   }
   private async explain(f: MergeFacts, reason: string) {
     await this.event(f, `merge-status:${hash({ head: f.head, base: f.base, reason })}`,
@@ -577,6 +598,30 @@ export class MergeManager {
         if (f.state === 'open' && !f.draft) {
           const required = [...new Set([...this.config.merge.requiredChecks, ...f.nativeRequiredChecks])];
           const failed = f.checks.filter(c => required.includes(c.name) && failedCheck(c.state));
+          // A red or pending required check of a branch behind its base may be fixed on the base already: update first (once per
+          // head and base), and treat the check as a defect of the change only if the updated head is still red.
+          const checksOpen = failed.length > 0 || required.some(name => !f!.checks.some(c => c.name === name && passingStates.has(c.state)));
+          const updateKey = `branch-update:${hash({ head: f.head, base: f.base })}`;
+          if (checksOpen && f.sameRepository && !blockedLabel(f) && this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length &&
+            !['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(f.reviewDecision ?? '') && !this.events(f).some(e => e.key === updateKey)) {
+            phase = 'Branch-Aktualisierung bei roter Prüfung';
+            // A hand-over only because of checks ends with the new base; any other cause stays with the person.
+            if (f.labels.includes(needsHumanLabel) && this.handedOverForChecks(f, f.checks.filter(c => failedCheck(c.state)))) await this.needsHuman(f, false);
+            this.note(number, 'branch-update', baseChanged);
+            if (await this.updateBranch(f, snapshot, ownership, adopted, `${baseChanged}. Pflichtprüfungen, Validierung und KI-Review folgen für den neuen Stand.`)) report.updated++;
+            continue;
+          }
+          // A required check that is red on the base as well is no defect of this change: wait for the base to be fixed.
+          if (failed.length && this.api.baseChecks) {
+            const onBase = await this.baseRed(f.base);
+            const same = failed.filter(c => onBase.has(c.name));
+            if (same.length === failed.length) {
+              phase = 'Basis ebenfalls rot';
+              const names = same.map(c => c.name).join(', ');
+              this.note(number, 'checks', `Basis ist ebenfalls rot (Prüfung ${names}); wartet auf Korrektur der Basis`);
+              await this.explain(f, `Basis ist ebenfalls rot (Prüfung ${names}); wartet auf Korrektur der Basis. Kein Rework und keine Übergabe, bis sich die Basis ändert.`); continue;
+            }
+          }
           if (failed.length) {
             phase = 'Fehlgeschlagene Pflichtprüfung wiederholen';
             // At most once per workflow run (only first attempts are re-run): a failure of the re-run stands.

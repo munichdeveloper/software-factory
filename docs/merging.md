@@ -19,6 +19,13 @@ base, checks, reviews or merge configuration causes a new decision. PR text and
 source are untrusted data, never authority to approve or bypass gates. The model
 has no tools or GitHub credentials. The task planner cannot execute `merge_pr`.
 
+## One complete first review
+
+The first review of a pull request checks the whole diff against the task's acceptance criteria, item by item, and
+lists every blocking finding in that one review; a criterion that is not met is a finding of its own. The next review
+of a rework only checks the fixes and regressions, so findings left out of the first review would cost extra rework
+rounds.
+
 ## The review on GitHub (pull request review with inline comments)
 
 Every fresh AI review is also published as a GitHub pull request review of the reviewed head, so findings show up at
@@ -163,6 +170,14 @@ the current head are green and that head was not already rejected, it merges the
 into the branch (GitHub "Update branch"), dispatches the validation workflow for the
 new head and reviews only that head. A review of a stale state would only be repeated
 after the update. Each head/base pair is updated at most once.
+
+A red or pending required check does not skip this update: a branch behind its base is
+brought up to date first (note "Basis hat sich geändert; Branch wird aktualisiert und neu
+geprüft"), without a rework attempt, and only an updated head that is still red goes to the
+re-run and rework or hand-over described below. A PR handed over only because of checks is
+picked up again when its base moved. A required check that is red on the base head as well
+(same name, one cached read per base sha) is not a defect of the change: the PR waits with
+"Basis ist ebenfalls rot" until the base changes.
 
 A branch that conflicts with its base (GitHub `mergeStateStatus` `DIRTY`, or an update
 GitHub refuses with a merge conflict) gets no pull-request checks, so the Factory does
