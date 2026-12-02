@@ -70100,12 +70100,16 @@ var mergeReviewSchema = external_exports.strictObject({
   })).max(15)
 });
 var findingLocation = { line: external_exports.number().int().min(1).max(1e6).nullable(), excerpt: external_exports.string().max(300).nullable() };
+var maxNeedsFiles = 10;
 var reviewOutputSchema = external_exports.strictObject({
   ...mergeReviewSchema.shape,
+  /** Up to 10 repository paths of unchanged base files the review needs to read before it can decide (empty: none). */
+  needsFiles: external_exports.array(external_exports.string().min(1).max(500)).max(maxNeedsFiles).default([]),
   findings: external_exports.array(external_exports.strictObject({ ...mergeReviewSchema.shape.findings.element.shape, ...findingLocation })).max(15)
 });
 var locatedReviewSchema = external_exports.strictObject({
   ...mergeReviewSchema.shape,
+  needsFiles: external_exports.array(external_exports.string().min(1).max(500)).max(maxNeedsFiles).optional(),
   findings: external_exports.array(external_exports.strictObject({
     ...mergeReviewSchema.shape.findings.element.shape,
     line: findingLocation.line.optional(),
@@ -73402,6 +73406,14 @@ _${consequence(finding.severity)}_` });
   return { body: clip(body, 6e4), fallbackBody: clip(fallbackBody, 6e4), comments };
 }
 
+// src/merge/base-files.ts
+function safeRepoPath(raw) {
+  if (!raw || raw.length > 500 || /[\0\\]/.test(raw) || raw.startsWith("/") || /^[a-zA-Z]:/.test(raw)) return null;
+  const parts = raw.split("/").filter((p) => p !== ".");
+  if (!parts.length || parts.some((p) => p === "" || p === ".." || p.toLowerCase() === ".git")) return null;
+  return parts.join("/");
+}
+
 // src/merge/lockfile.ts
 var lockfileNames = ["package-lock.json", "npm-shrinkwrap.json"];
 var isLockfile = (path4) => lockfileNames.includes(path4.split("/").at(-1));
@@ -73667,6 +73679,62 @@ var GitHubMergePort = class {
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
   }
+  /** Unchanged files of the base commit a review asked for: same size, binary and generated-file rules as `context`. */
+  async baseFiles(facts, paths, maxBytes) {
+    const noRead = (path4, ref) => this.api.repos.getContent({ ...this.target, path: path4, ref });
+    const out = [];
+    const read = async (path4, ref, optional2 = false) => {
+      const { data } = await noRead(path4, ref).catch((error62) => {
+        if (optional2 && error62 instanceof Error && "status" in error62 && error62.status === 404) return { data: null };
+        throw error62;
+      });
+      if (!data) return "";
+      if (!("content" in data) || data.encoding !== "base64") throw new Error("not a file");
+      return Buffer.from(data.content, "base64").toString("utf8");
+    };
+    const generated = await this.generatedEntries(facts.base, read);
+    let used = 0;
+    for (const raw of [...new Set(paths)]) {
+      const path4 = safeRepoPath(raw);
+      if (!path4) {
+        out.push({ path: raw, content: null, refused: "Pfad liegt au\xDFerhalb des Repositorys" });
+        continue;
+      }
+      if (generated.some((e) => e.paths.some((p) => path4 === p || path4.startsWith(`${p}/`)))) {
+        out.push({ path: path4, content: null, refused: "generierte Datei" });
+        continue;
+      }
+      if (isLockfile(path4)) {
+        out.push({ path: path4, content: null, refused: "generierte Lockfile" });
+        continue;
+      }
+      try {
+        const { data } = await noRead(path4, facts.base);
+        if (Array.isArray(data) || !("content" in data) || data.encoding !== "base64") {
+          out.push({ path: path4, content: null, refused: "keine Datei" });
+          continue;
+        }
+        if (data.size > maxBytes - used) {
+          out.push({ path: path4, content: null, refused: "zu gro\xDF f\xFCr den Review-Kontext" });
+          continue;
+        }
+        const bytes = Buffer.from(data.content, "base64");
+        if (bytes.includes(0)) {
+          out.push({ path: path4, content: null, refused: "Bin\xE4rdatei" });
+          continue;
+        }
+        used += bytes.length;
+        out.push({ path: path4, content: bytes.toString("utf8") });
+      } catch (error62) {
+        if (error62 instanceof Error && "status" in error62 && error62.status === 404) {
+          out.push({ path: path4, content: null, refused: "existiert in der Basis nicht" });
+          continue;
+        }
+        throw error62;
+      }
+    }
+    return out;
+  }
   /** The `generated` entries with `regenerate: true` or `summarize: true` of the base commit's validation plan; none when it is missing or invalid. */
   async generatedEntries(base, read) {
     let text;
@@ -73869,7 +73937,9 @@ Decide whether these exact head/base commits can be merged. Find concrete correc
 Choose request_changes for concrete blocking code problems; defer only for insufficient evidence (stub-only tests, facts outside the diff, spec deviations a person must decide) or an action_required workflow, never for pending or failed checks or unresolved review threads; update_branch only if code is acceptable, the only prerequisite is updating a BEHIND branch (with protection "factory": facts.behindBy > 0) and rerunning CI; merge only when code is acceptable and all evidence is sufficient. Any blocking finding prohibits merge/update_branch. Whether a human approves the merge is decided solely by the Factory's risk gate after your review. Critical paths, risk class or "needs human approval" are never a reason to defer; with sound code and sufficient evidence the decision is merge. Human/branch gates remain authoritative for real GitHub gates (e.g. "Approve workflows to run"). Approval is never automatic merely because tests pass.
 A large pull request may be reviewed in parts (reviewPart present): you review part reviewPart.index of reviewPart.total. untrustedChanges holds the full content of this part's files only; reviewPart.otherFiles lists every other changed file of the same head (with its patch where it fit), and the other parts are reviewed separately with the same rules. Judge this part's files completely, use the other files to check cross-file effects, and do not reject merely because other files' full content is absent here. A change with contentScope "excerpt" contains every changed line with wide surrounding context instead of the whole file. A change with contentScope "lockfile" is a generated npm lockfile: its patch lists the packages it adds, changes and removes (version, and the host of any package resolved outside registry.npmjs.org), its content is omitted, and CI installs the exact file with npm ci. Check that the packages fit the package.json change and treat packages resolved outside registry.npmjs.org or unexplained additions as findings. A change with contentScope "generated" is a file the repository regenerates from its sources (its patch names the generating command and the number of changed lines); its content and diff are omitted, and CI regenerates it and fails when the committed output differs from the build of the sources. Judge the source change and do not reject because the generated content is absent.
 Complete first review: check the WHOLE diff against the task's acceptance criteria (as far as the pull request text and facts state them) and list EVERY blocking finding in this one review, because the next review of a rework only checks the fixes and regressions, so a finding left out now is not found later. Check the acceptance criteria item by item; a criterion that is not met is a blocking finding that names the criterion.
-A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.`;
+A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.
+Unchanged files of the base commit are not shown by default: you see the diff and the changed files only. When code the change relies on (a function, migration, test, type or configuration) is not in the change set, do not defer or request changes for missing evidence at once. List the repository paths you need in needsFiles (at most 10, exact paths relative to the repository root, no globs) and set decision to defer without blocking findings; the Factory then loads those files from the base commit and asks you once more with them in untrustedBaseFiles (an entry with "refused" could not be shown, its reason is given). Ask only for files you really need and only once: a second request is treated as a deferral. Use an empty needsFiles when you need nothing.`;
+var withoutEmptyNeeds = ({ needsFiles, ...rest }) => needsFiles.length ? { ...rest, needsFiles } : rest;
 function reviewInput(input2, config2) {
   const { comments: _comments, labels: labels2, ...rest } = input2.facts;
   void _comments;
@@ -73889,6 +73959,7 @@ function reviewInput(input2, config2) {
     untrustedFacts: facts,
     untrustedSourceTask: input2.sourceTask ?? null,
     untrustedChanges: input2.changes,
+    ...input2.baseFiles ? { untrustedBaseFiles: input2.baseFiles } : {},
     ...input2.part ? { reviewPart: input2.part } : {}
   });
 }
@@ -73923,7 +73994,7 @@ var OpenAIMergeReviewer = class {
     if (body.status !== "completed") throw new Error("Merge review incomplete or refused");
     const text = body.output?.flatMap((o) => o.content ?? []).filter((c) => c.type === "output_text").map((c) => c.text ?? "").join("") ?? "";
     if (text.length > 5e4) throw new Error("Merge review output too large");
-    return reviewOutputSchema.parse(JSON.parse(text));
+    return withoutEmptyNeeds(reviewOutputSchema.parse(JSON.parse(text)));
   }
 };
 
@@ -74912,15 +74983,60 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           const parts = await plan();
           phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : "KI-Review";
           this.note(number5, "review", parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
-          const reviews = [];
-          for (const part of parts) {
-            const reviewed = await this.reviewer.review(part);
-            reviewNote = routeNoteDe(routeOutcome(reviewed));
-            const parsed = locatedReviewSchema.parse(reviewed);
-            reviews.push(parsed);
-            if (rejects(parsed)) break;
+          const asksOnly = (r) => !!r.needsFiles?.length && r.decision !== "request_changes" && !r.findings.some((x) => x.severity === "blocking");
+          const runParts = async (list2) => {
+            const reviews = [];
+            const wanted = [];
+            for (const part of list2) {
+              const reviewed = await this.reviewer.review(part);
+              reviewNote = routeNoteDe(routeOutcome(reviewed));
+              const parsed = locatedReviewSchema.parse(reviewed);
+              reviews.push(parsed);
+              if (asksOnly(parsed)) {
+                wanted.push(...parsed.needsFiles);
+                continue;
+              }
+              if (rejects(parsed)) break;
+            }
+            return { reviews, wanted: [...new Set(wanted)].slice(0, maxNeedsFiles) };
+          };
+          const combine = (reviews, total2) => total2 > 1 ? locatedReviewSchema.parse(combineReviews(reviews, total2)) : reviews[0];
+          let round = await runParts(parts);
+          let total = parts.length;
+          const blockedElsewhere = round.reviews.some((r) => !asksOnly(r) && rejects(r));
+          if (round.wanted.length && !blockedElsewhere) {
+            phase = "Angeforderte Basisdateien laden";
+            const base = await load2();
+            const asked = round.wanted;
+            const shown = new Set(base.changes.map((c) => c.path));
+            const loaded = await (this.api.baseFiles?.(current, asked.filter((p) => safeRepoPath(p) !== null && !shown.has(safeRepoPath(p))), maxContextBytes / 2) ?? Promise.resolve([]));
+            const baseFiles = asked.map((p) => {
+              const safe3 = safeRepoPath(p);
+              if (!safe3) return { path: p, content: null, refused: "Pfad liegt au\xDFerhalb des Repositorys" };
+              if (shown.has(safe3)) return { path: safe3, content: null, refused: "Datei ist Teil der \xC4nderung und dort enthalten" };
+              return loaded.find((x) => x.path === safe3) ?? { path: safe3, content: null, refused: "nicht verf\xFCgbar" };
+            });
+            let second;
+            try {
+              second = reviewParts({ ...base, baseFiles }, maxContextBytes, maxParts);
+            } catch {
+              second = void 0;
+            }
+            const again = second ? await runParts(second) : { reviews: [], wanted: [] };
+            if (second && again.reviews.length) {
+              round = again;
+              total = second.length;
+            }
+            const missing = second ? again.wanted : asked;
+            if (!second || again.wanted.length && !again.reviews.some((r) => !asksOnly(r) && rejects(r))) {
+              const reason = `KI-Review braucht weitere Dateien der Basis, die nicht bereitgestellt werden konnten: ${missing.join(", ")}. Eine zweite Runde pro Head ist bereits verbraucht.`.slice(0, 3e3);
+              located = { decision: "defer", reason, findings: [] };
+              const result2 = mergeReviewSchema.parse(plainReview(located));
+              recordLlmVerdict("review", result2.decision, true);
+              return result2;
+            }
           }
-          located = parts.length > 1 ? locatedReviewSchema.parse(combineReviews(reviews, parts.length)) : reviews[0];
+          located = combine(round.reviews, total);
           const result = mergeReviewSchema.parse(plainReview(located));
           recordLlmVerdict("review", result.decision, rejects(result));
           calls.answered = true;
