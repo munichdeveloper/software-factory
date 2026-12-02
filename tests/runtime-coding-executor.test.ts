@@ -284,21 +284,29 @@ describe('a capped run whose list is only the API agent and the subscription', (
     f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents: list } as typeof f.cfg.workers.coding;
     return f;
   };
+  // A fixture without a finished run, so the executor dispatches and the request can be read.
+  const dispatching = (allowed: boolean, list: unknown[] = agents) => {
+    const f = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, { allowed: async () => allowed, usage: async () => ({ runs: 12, max: 12 }) });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents: list } as typeof f.cfg.workers.coding;
+    return f;
+  };
   it('asks the executor to probe the remaining agent and holds for approval when its balance is empty', async () => {
+    const d = dispatching(false); await d.poll();
+    expect(d.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5', probe: true });
+    expect(d.requests[0]).not.toHaveProperty('fallbacks');
     const requested: unknown[] = [];
     const f = setup(false, { version: 1, executionId: id, selected: null, skipped: [{ ...api, reason: 'exhausted' }] }, agents, requested);
     expect(await f.poll()).toEqual({ failed: true, subscriptionApproval: { runs: 12, max: 12, approvalId } });
-    expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5', probe: true });
-    expect(f.requests[0]).not.toHaveProperty('fallbacks');
     expect(requested).toHaveLength(1);
   });
   it('runs the API agent when it has credit, so nothing is held', async () => {
     const requested: unknown[] = [], f = setup(false, { version: 1, executionId: id, selected: api, skipped: [] }, agents, requested);
     expect(await f.poll()).not.toHaveProperty('subscriptionApproval');
-    expect(f.requests[0]).toMatchObject({ probe: true }); expect(requested).toEqual([]);
+    expect(requested).toEqual([]);
   });
   it('sends no probe below the cap or for an uncapped single agent', async () => {
-    const below = setup(true, null); await below.poll(); expect(below.requests[0]).not.toHaveProperty('probe');
+    const below = dispatching(true); await below.poll();
+    expect(below.requests[0]).not.toHaveProperty('probe'); expect(below.requests[0]).toHaveProperty('fallbacks');
     const single = fixture(); await single.poll(); expect(single.requests[0]).not.toHaveProperty('probe');
   });
 });

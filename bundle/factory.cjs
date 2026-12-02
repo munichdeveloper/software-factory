@@ -75280,7 +75280,8 @@ var agentSelectionSchema = external_exports.strictObject({
   skipped: external_exports.strictObject({ ...agentSchema.shape, reason: external_exports.enum(["exhausted", "missing-key", "rejected"]) }).array().max(3)
 });
 async function selectAgent(input2, probe) {
-  const { fallbacks, probe: _probe, ...plain } = input2;
+  const { fallbacks, ...plain } = input2;
+  delete plain.probe;
   const candidates = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...fallbacks ?? []];
   const skipped = [];
   for (const candidate of candidates) {

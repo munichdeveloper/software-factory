@@ -29,7 +29,8 @@ export type AgentSelection = z.infer<typeof agentSelectionSchema>;
  * agent's credential is not part of the request: the executor hands the Harness the matching secret instead.
  */
 export async function selectAgent(input: CodingExecutionRequest, probe: Probe): Promise<{ request: CodingExecutionRequest | null; selection: AgentSelection }> {
-  const { fallbacks, probe: _probe, ...plain } = input;
+  const { fallbacks, ...plain } = input;
+  delete plain.probe; // a broker hint only; the Harness gets a plain request
   const candidates: CodingFallback[] = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...(fallbacks ?? [])];
   const skipped: AgentSelection['skipped'] = [];
   for (const candidate of candidates) {
