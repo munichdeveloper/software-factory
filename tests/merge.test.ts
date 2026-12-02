@@ -9,6 +9,8 @@ import { reconstruct } from '../src/state/reconstruct.js';
 import { OpenAIMergeReviewer } from '../src/merge/reviewer.js';
 import { deliverNotifications } from '../src/notifications/slack.js';
 import { ModelRouter, routedCall, Routing } from '../src/llm/router.js';
+import { ProvidersExhausted } from '../src/llm/exhaustion.js';
+import { ProviderHolds } from '../src/runtime/provider-hold.js';
 
 function fixture(decision: MergeReview['decision'] = 'merge') {
   const cfg = config(); cfg.merge.enabled = true; cfg.autonomy.overrides.merge_pr = 'allow'; cfg.llm.provider = 'openai';
@@ -867,6 +869,21 @@ describe('merge pass budget (#381)', () => {
     x.prs.set(33, { ...structuredClone(x.prs.get(31)!), number: 33, state: 'open', mergeSha: null, head: '3'.repeat(40), comments: [] });
     await manager.run(structuredClone(x.snapshot));
     expect(x.reviewer.review.mock.calls.map(c => c[0].facts.number)).toEqual([33, 30]);
+  });
+  it('makes no further review call in the pass when every review account is used up, and keeps the order (#393)', async () => {
+    const x = several([50, 51, 52]); x.cfg.merge.maxReviewsPerRun = 5; x.cfg.merge.maxActionsPerRun = 5;
+    x.reviewer.review.mockRejectedValue(new ProvidersExhausted([{ account: 'anthropic', resetAt: null }, { account: 'openai', resetAt: null }]));
+    const target = { repositoryId: 42, repository: 'owner/target' }, holds = new ProviderHolds();
+    const reviewHold = { held: () => holds.reviewHeld(target), exhausted: (a: ConstructorParameters<typeof ProvidersExhausted>[0]) => holds.reviewExhausted(target, a),
+      succeeded: () => holds.reviewSucceeded(target) };
+    const observed: [number, string, string | null | undefined][] = [];
+    const report = await x.run({ reviewHold, observe: (n, step, detail) => observed.push([n, step, detail]) });
+    expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(report.errors).toEqual([]);
+    expect(observed.filter(([, step]) => step === 'waiting' || step === 'error')).toEqual([50, 51, 52].map(n => [n, 'waiting', 'KI-Review pausiert: alle Review-Konten erschöpft.']));
+    expect(x.api.merge).not.toHaveBeenCalled();
+    expect(holds.view(42)).toEqual([expect.objectContaining({ purpose: 'review', accounts: ['Anthropic API', 'OpenAI'] })]);
+    // While the hold lasts, the next pass makes no review call either.
+    await x.run({ reviewHold }); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
   });
   it('ends the pass on a rate limit (#391)', async () => {
     const x = several([40, 41]); x.cfg.merge.maxReviewsPerRun = 5;
