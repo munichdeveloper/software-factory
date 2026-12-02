@@ -30,6 +30,7 @@ export type AgentSelection = z.infer<typeof agentSelectionSchema>;
  */
 export async function selectAgent(input: CodingExecutionRequest, probe: Probe): Promise<{ request: CodingExecutionRequest | null; selection: AgentSelection }> {
   const { fallbacks, ...plain } = input;
+  delete plain.probe; // a broker hint only; the Harness gets a plain request
   const candidates: CodingFallback[] = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...(fallbacks ?? [])];
   const skipped: AgentSelection['skipped'] = [];
   for (const candidate of candidates) {

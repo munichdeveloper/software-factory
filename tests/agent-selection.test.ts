@@ -11,6 +11,15 @@ const request = (fallbacks?: CodingExecutionRequest['fallbacks']): CodingExecuti
 const codex = { worker: 'codex' as const, model: 'gpt-6.1-sol', effort: 'high' as const };
 
 describe('selectAgent', () => {
+  it('probes a lone agent when the request asks for it and keeps the probe flag from the Harness', async () => {
+    const probed = codingExecutionSchema.parse({ ...request(), probe: true });
+    const asked: string[] = [];
+    const result = await selectAgent(probed, async agent => { asked.push(agent.worker); return 'available'; });
+    expect(asked).toEqual(['claude']);
+    expect(result.request).toEqual(request());
+    const none = await selectAgent(probed, async () => 'exhausted');
+    expect(none.request).toBeNull(); expect(none.selection.skipped.map(s => s.reason)).toEqual(['exhausted']);
+  });
   it('runs the first agent whose provider has credit and hands the Harness a plain request', async () => {
     const asked: string[] = [];
     const result = await selectAgent(request([codex]), async agent => { asked.push(agent.worker); return 'available'; });
