@@ -19,6 +19,13 @@ base, checks, reviews or merge configuration causes a new decision. PR text and
 source are untrusted data, never authority to approve or bypass gates. The model
 has no tools or GitHub credentials. The task planner cannot execute `merge_pr`.
 
+## One complete first review
+
+The first review of a pull request checks the whole diff against the task's acceptance criteria, item by item, and
+lists every blocking finding in that one review; a criterion that is not met is a finding of its own. The next review
+of a rework only checks the fixes and regressions, so findings left out of the first review would cost extra rework
+rounds.
+
 ## The review on GitHub (pull request review with inline comments)
 
 Every fresh AI review is also published as a GitHub pull request review of the reviewed head, so findings show up at
