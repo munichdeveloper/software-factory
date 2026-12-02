@@ -73524,6 +73524,10 @@ var GitHubMergePort = class {
     if (status !== "ahead") return null;
     return commits.map((c) => c.author?.login ?? c.committer?.login ?? "");
   }
+  async pusherOf(branch, head) {
+    const { data } = await this.api.request("GET /repos/{owner}/{repo}/activity", { ...this.target, ref: `refs/heads/${branch}`, activity_type: "push", per_page: 30 });
+    return data.find((a) => a.after === head)?.actor?.login ?? null;
+  }
   async pushHeldBack(facts, data, approver) {
     const api = this.workflowsApi;
     if (!api) throw new Error("HELD_BACK_NO_WORKFLOWS_TOKEN");
@@ -74043,9 +74047,15 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     const unique = [...new Set(authors)];
     const trusted = await Promise.all(unique.map((a) => !!a && (this.config.manager.trustedActors.includes(a) || this.api.canApprove(a))));
     const outsiders = unique.filter((_, i) => !trusted[i]).map((a) => a || "unbekannt");
-    if (outsiders.length) return `${refused} Nachtr\xE4gliche Commits ohne Schreibrecht im Repository: ${outsiders.join(", ")}.`;
+    let who = unique.join(", ");
+    if (outsiders.length) {
+      const pusher = await this.api.pusherOf?.(f.headBranch, f.head).catch(() => null) ?? null;
+      if (!pusher || !(this.config.manager.trustedActors.includes(pusher) || await this.api.canApprove(pusher)))
+        return `${refused} Nachtr\xE4gliche Commits ohne Schreibrecht im Repository: ${outsiders.join(", ")} (gepusht von ${pusher ?? "unbekannt"}).`;
+      who = `${pusher} (Autoren: ${unique.map((a) => a || "unbekannt").join(", ")})`;
+    }
     await this.dispatch(f, this.config.merge.validationWorkflow, f.headBranch, f.head);
-    await this.explain(f, `Nachtr\xE4gliche Commits von ${unique.join(", ")} (Schreibrecht im Repository) werden \xFCbernommen: der neue Head durchl\xE4uft Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
+    await this.explain(f, `Nachtr\xE4gliche Commits von ${who} (Schreibrecht im Repository) werden \xFCbernommen: der neue Head durchl\xE4uft Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
     return null;
   }
   /**
