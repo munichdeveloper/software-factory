@@ -84,13 +84,13 @@ export function statusComment(task: Task, config: Config, context: StatusContext
  * The status comment together with whether the task waits for nothing but a person's `harness:ready` grant. That flag
  * is the same fact the comment states, so a notice about the wait (software-factory#127) can never contradict it.
  */
-export function statusView(task: Task, config: Config, context: StatusContext): { body: string; awaitsGrant: boolean; stage: QueueStage } {
+export function statusView(task: Task, config: Config, context: StatusContext): { body: string; awaitsGrant: boolean; stage: QueueStage; reason?: string } {
   const running = task.executions.find(e => e.active && e.runtime?.status === 'running' && e.runtime.phase !== 'awaiting-approval') ?? task.executions.find(e => e.active && e.run);
   const waiting = task.executions.some(e => e.active && e.runtime?.phase === 'awaiting-approval');
   const result = task.latest?.result;
   const prLinks = (result?.artifacts ?? []).filter(a => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
   const grant = 'An authorized person applies the label `harness:ready`. Nothing else is missing; the run starts on the next reconciliation.';
-  let state: string[], needs = 'Nothing.', awaitsGrant = false, stage: QueueStage = 'queued';
+  let state: string[], needs = 'Nothing.', awaitsGrant = false, stage: QueueStage = 'queued', reason: string | undefined;
   // A refusal of this reconciliation, or one recorded earlier that still holds.
   const rejection = context.rejection ?? (task.refusal?.waiting ? task.refusal.code : undefined);
   if (task.issue.state === 'closed') { state = ['The task is closed.']; stage = 'closed'; }
@@ -155,6 +155,17 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
       : `The last run ${result.status === 'cancelled' ? 'was cancelled' : 'failed'}${code} (attempt ${task.attemptsUsed} of ${task.attemptLimit}).`];
     needs = left ? 'Nothing; the Factory retries on its own.' : 'The retry limit is reached. Revise the task text to start over.';
     stage = left ? 'retry' : 'failed';
+    if (task.reworkReview) {
+      // The pull request of an earlier attempt waits for a rework: it is proposed again from that attempt.
+      stage = 'retry';
+      state.push('', `The pull request of an earlier attempt is still open and waits for a rework (${task.reworkCause === 'conflict' ? 'merge conflict with the base' : 'review findings'}). A further attempt starts on its own and continues that pull request.`);
+      needs = 'Nothing; the Factory reworks that pull request on its own.';
+    } else if (left && task.hasOpenPR && !task.reworkable) {
+      // A plain retry never starts while a pull request of the task is open, and no rework applies.
+      stage = 'failed'; reason = 'RETRY_BLOCKED_BY_OPEN_PR';
+      state.push('', '**No automatic retry:** a pull request of this task is open, and no rework applies to it (`RETRY_BLOCKED_BY_OPEN_PR`).');
+      needs = 'Merge or close the open pull request of this task, then the Factory retries on its own; or revise the task text to start over.';
+    }
   } else if (task.hasOpenPR) { stage = 'awaiting-pr'; state = ['A pull request for this task is open.']; needs = 'Review and merge the pull request.'; }
   else if (context.readyIsGrant && !task.issue.labels.includes('harness:ready')) { state = ['Ready to run. **Waiting only for the grant.**']; needs = grant; awaitsGrant = true; stage = 'awaiting-grant'; }
   else if (context.hold && !context.queued) {
@@ -173,7 +184,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   const extra: string[] = [];
   if (task.issue.state === 'open' && task.dependsOn.length) extra.push('', `**Dependencies** (\`Depends on:\` line, \`sf:meta\` block and GitHub "blocked by", combined): ${task.dependsOn.map(n => `#${n}`).join(', ')}.`);
   if (task.issue.state === 'open' && task.metaProblems.length) extra.push('', ...task.metaProblems.map(p => `**Ignored metadata:** ${p}.`));
-  return { awaitsGrant, stage, body: [statusMarker, `**Software Factory** · \`${task.desiredStatus}\``, '', ...state, ...model, ...extra, '', `**Needed from you:** ${needs}`,
+  return { awaitsGrant, stage, reason, body: [statusMarker, `**Software Factory** · \`${task.desiredStatus}\``, '', ...state, ...model, ...extra, '', `**Needed from you:** ${needs}`,
     ...(prLinks.length ? ['', `**Pull request:** ${prLinks.join(', ')}`] : []),
     '', '_Kept up to date by the Factory. Editing or deleting this comment changes nothing._'].join('\n') };
 }

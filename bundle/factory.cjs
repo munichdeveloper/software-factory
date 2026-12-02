@@ -70478,9 +70478,12 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const hasClosingMerge = linked.some((p) => p.merged && p.closingIssues.includes(issue2.number) && (!issue2.reopenedAt || !!p.mergedAt && p.mergedAt > issue2.reopenedAt));
     const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`));
     const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
+    const failedLatest = !!latest?.result && ["failed", "cancelled"].includes(latest.result.status) && !latest.infrastructure && latest.result.error !== infrastructureFailureCode;
+    const publisher = failedLatest && hasOpenPR ? executions.filter((e) => e !== latest && e.input.taskVersion === version2 && !e.rejected && e.result?.status === "success" && linked.some((p) => p.state === "open" && ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`) && events.some((ev) => ev.data.type === "merge_changes_requested" && ev.data.executionId === e.input.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
     const source = latest ?? carried;
     const failedValidation = source?.runtime?.validation;
-    const requestedBy = source?.result?.status === "success" && hasOpenPR ? events.flatMap((e) => e.data.type === "merge_changes_requested" && e.data.executionId === source.input.executionId ? [e.data] : []).at(-1) : void 0;
+    const requestedFor = source?.result?.status === "success" ? source : publisher;
+    const requestedBy = requestedFor && hasOpenPR ? events.flatMap((e) => e.data.type === "merge_changes_requested" && e.data.executionId === requestedFor.input.executionId ? [e.data] : []).at(-1) : void 0;
     const requested = requestedBy?.review;
     const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
     const rescue = config2.execution.rescue, coding = config2.workers.coding;
@@ -70500,8 +70503,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
     const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && attemptsUsed < attemptLimit;
-    const reworkReview = reworkable && source?.result?.status === "success" ? requested : void 0;
-    const reworkFrom = reworkable && !latest ? carried : void 0;
+    const reworkReview = reworkable && (source?.result?.status === "success" || publisher) ? requested : void 0;
+    const reworkFrom = reworkable ? !latest ? carried : publisher : void 0;
     let desiredStatus = issueStatus(issue2) ?? "backlog";
     if (issue2.state === "closed") desiredStatus = "done";
     else if (explicitBlock) desiredStatus = "blocked";
@@ -71952,7 +71955,7 @@ function statusView(task, config2, context2) {
   const result = task.latest?.result;
   const prLinks = (result?.artifacts ?? []).filter((a) => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
   const grant = "An authorized person applies the label `harness:ready`. Nothing else is missing; the run starts on the next reconciliation.";
-  let state, needs = "Nothing.", awaitsGrant = false, stage = "queued";
+  let state, needs = "Nothing.", awaitsGrant = false, stage = "queued", reason;
   const rejection = context2.rejection ?? (task.refusal?.waiting ? task.refusal.code : void 0);
   if (task.issue.state === "closed") {
     state = ["The task is closed."];
@@ -72017,6 +72020,16 @@ function statusView(task, config2, context2) {
     state = [task.latest.infrastructure ? `The last run failed before the agent started${code}, while setting up the runner or workspace. Nothing of the task ran, so this costs no attempt (${task.attemptsUsed} of ${config2.execution.maxRetries + 1} used).` : `The last run ${result.status === "cancelled" ? "was cancelled" : "failed"}${code} (attempt ${task.attemptsUsed} of ${task.attemptLimit}).`];
     needs = left ? "Nothing; the Factory retries on its own." : "The retry limit is reached. Revise the task text to start over.";
     stage = left ? "retry" : "failed";
+    if (task.reworkReview) {
+      stage = "retry";
+      state.push("", `The pull request of an earlier attempt is still open and waits for a rework (${task.reworkCause === "conflict" ? "merge conflict with the base" : "review findings"}). A further attempt starts on its own and continues that pull request.`);
+      needs = "Nothing; the Factory reworks that pull request on its own.";
+    } else if (left && task.hasOpenPR && !task.reworkable) {
+      stage = "failed";
+      reason = "RETRY_BLOCKED_BY_OPEN_PR";
+      state.push("", "**No automatic retry:** a pull request of this task is open, and no rework applies to it (`RETRY_BLOCKED_BY_OPEN_PR`).");
+      needs = "Merge or close the open pull request of this task, then the Factory retries on its own; or revise the task text to start over.";
+    }
   } else if (task.hasOpenPR) {
     stage = "awaiting-pr";
     state = ["A pull request for this task is open."];
@@ -72038,7 +72051,7 @@ function statusView(task, config2, context2) {
   const extra = [];
   if (task.issue.state === "open" && task.dependsOn.length) extra.push("", `**Dependencies** (\`Depends on:\` line, \`sf:meta\` block and GitHub "blocked by", combined): ${task.dependsOn.map((n) => `#${n}`).join(", ")}.`);
   if (task.issue.state === "open" && task.metaProblems.length) extra.push("", ...task.metaProblems.map((p) => `**Ignored metadata:** ${p}.`));
-  return { awaitsGrant, stage, body: [
+  return { awaitsGrant, stage, reason, body: [
     statusMarker,
     `**Software Factory** \xB7 \`${task.desiredStatus}\``,
     "",

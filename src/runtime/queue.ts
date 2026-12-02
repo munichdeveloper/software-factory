@@ -135,17 +135,23 @@ function runs(task: Task): QueueRun[] {
 
 function entry(task: Task, config: Config, snapshot: Snapshot, repository: string, rejection: string | undefined, waitsForSlot: boolean,
   merges: ReadonlyMap<number, MergeProgress>, hold?: string): QueueEntry {
-  const { stage } = statusView(task, config, { repository, readyIsGrant: !!snapshot.readyIsGrant, rejection, queued: waitsForSlot, hold });
+  const { stage, reason: viewReason } = statusView(task, config, { repository, readyIsGrant: !!snapshot.readyIsGrant, rejection, queued: waitsForSlot, hold });
   const active = task.executions.find(e => e.active), result = task.latest?.result;
   const label = task.issue.labels.find(l => priorityLabels.includes(l));
   const startedAt = active ? active.runtime?.createdAt ?? active.run?.createdAt ?? active.at : null;
-  const pullRequests = (result?.artifacts ?? []).filter(a => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
+  const fromResult = (result?.artifacts ?? []).filter(a => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
+  // Every open pull request on the task's own branches (sf/issue-<n>/<executionId>, any attempt), also after an attempt
+  // that failed without artifacts.
+  const ownOpen = snapshot.prs.filter(p => p.state === 'open' && !p.foreignHead && task.executions.some(e => p.headRefName === `sf/issue-${task.issue.number}/${e.input.executionId}`))
+    .filter(p => !fromResult.some(u => pullNumber(u) === p.number)).sort((a, b) => a.number - b.number)
+    .map(p => `https://github.com/${repository}/pull/${p.number}`);
+  const pullRequests = [...fromResult, ...ownOpen];
   // The pull request of the latest attempt, else a merged one that closes the task (a person may have merged it).
   const prs = snapshot.prs.filter(p => pullRequests.some(u => pullNumber(u) === p.number) || (p.merged && p.closingIssues.includes(task.issue.number)));
   const merged = prs.filter(p => p.merged && p.mergedAt).sort((a, b) => (b.mergedAt ?? '').localeCompare(a.mergedAt ?? ''))[0];
   const tracked = [...pullRequests.map(pullNumber), ...prs.map(p => p.number)].flatMap(n => merges.get(n) ?? [])
     .sort((a, b) => b.at.localeCompare(a.at))[0] ?? null;
-  const reason = stage === 'blocked' && task.blockReason ? task.blockReason
+  const reason = viewReason && stage === 'failed' ? viewReason : stage === 'blocked' && task.blockReason ? task.blockReason
     : stage === 'refused' || stage === 'awaiting-grant' ? fixedCode(rejection ?? (task.refusal?.waiting ? task.refusal.code : null))
     : ['retry', 'failed', 'blocked'].includes(stage) ? fixedCode(task.latest?.runtime?.validation?.reason) ?? fixedCode(result?.error) ?? (result ? result.status.toUpperCase() : null)
     // A startable task the last reconciliation did not start, and why (software-factory#313).

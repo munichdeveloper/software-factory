@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { queueEntries } from '../src/runtime/queue.js';
 import { World, bot, type Tick, type WorldOptions } from './scenario-world.js';
 import type { NotificationSink } from '../src/notifications/slack.js';
 
@@ -525,6 +526,42 @@ describe('the broker merges validated pull requests', () => {
     await w.mergePass(); await w.mergePass();
     expect(w.factoryMerges.map(m => m.pr)).toEqual([prs(w)[1]!.number]);
     await w.tick(); await healthy(w);
+  });
+  it('proposes the rework again when the rework attempt failed while the pull request is open, and lists that pull request', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 2 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number;
+    await w.mergePass(); w.moveBase(); w.conflictingHeads.add(w.pulls.get(pr)!.head);
+    await w.mergePass(); await w.mergePass();
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    w.crash(second); await w.tick(); await w.tick(); await w.tick();
+    const intents = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []);
+    expect(intents).toHaveLength(3);
+    expect(intents.at(-1)!.input.contextReferences).toContain(`urn:sf-rework:${first}`);
+    const [entry] = queueEntries(await w.github.snapshot(), w.cfg, (await w.tick()).report!, w.github.repository, new Map(), w.now);
+    expect(entry!.pullRequests).toContain(`https://github.com/${w.github.repository}/pull/${pr}`);
+  });
+  it('names the open pull request as the reason when neither rework nor retry can start', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 2 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number;
+    await w.mergePass(); w.moveBase(); w.conflictingHeads.add(w.pulls.get(pr)!.head);
+    await w.mergePass(); await w.mergePass();
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    // Rework is switched off before the rework attempt fails: no rework applies any more, and a plain retry may not start
+    // while the pull request of the first attempt is open.
+    w.cfg.execution.rework = false;
+    w.crash(second); await w.tick(); await w.tick();
+    expect(w.events(1).flatMap(e => e.type === 'intent' ? [e] : [])).toHaveLength(2);
+    expect(w.statusComments(1)[0]).toContain('RETRY_BLOCKED_BY_OPEN_PR');
+    expect(w.statusComments(1)[0]).toContain('Merge or close the open pull request');
+    const [entry] = queueEntries(await w.github.snapshot(), w.cfg, (await w.tick()).report!, w.github.repository, new Map(), w.now);
+    expect(entry).toMatchObject({ stage: 'failed', reason: 'RETRY_BLOCKED_BY_OPEN_PR' });
+    expect(entry!.pullRequests).toEqual([`https://github.com/${w.github.repository}/pull/${pr}`]);
   });
   it('leaves a pull request the review asked to change to a person when rework is off, or its attempts are used up', async () => {
     for (const options of [{ merging: true }, { merging: true, rework: true, maxRetries: 0 }]) {
