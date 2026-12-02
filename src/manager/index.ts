@@ -5,7 +5,7 @@ import { actionSchema, planSchema, riskSplitKeyPrefix, riskSplitPartMarker, size
 import { sizeSplitPart } from '../state/size-split.js';
 import { actionId, executionId, hash, taskVersion } from '../state/identity.js';
 import { decodeEvent, type HarnessEvent } from '../state/events.js';
-import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailureCode, reconstruct, type Task } from '../state/reconstruct.js';
+import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailureCode, providerExhaustedCode, reconstruct, type Task } from '../state/reconstruct.js';
 import { lastBlockLabelEventId } from '../state/blocks.js';
 import { managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
 import { evaluate, policyVersion, type Budget } from '../policies/engine.js';
@@ -36,7 +36,7 @@ export function ownFields(action: Action): Action {
 export class Manager {
   private now: () => Date;
   /** Definite runtime admission rejections of the current run; reported as blockers, never as uncertain dispatches. */
-  private rejections: { issueNumber: number; code: string; recorded: boolean }[] = [];
+  private rejections: { issueNumber: number; code: string; recorded: boolean; detail?: string }[] = [];
   /** Open tasks whose status comment of this run says they wait for nothing but a person's grant. */
   private grantWaits: GrantWait[] = [];
   /** What this run saw before it acted. */
@@ -202,6 +202,7 @@ export class Manager {
         if (task.issue.state === 'closed' && !existing.length) continue;
         const { body, awaitsGrant } = statusView(task, this.config, { repository: this.github.repository, readyIsGrant: !!snapshot.readyIsGrant,
           rejection: this.rejections.find(r => r.issueNumber === task.issue.number)?.code, hold: this.holds.get(task.issue.number),
+          providerHold: this.rejections.find(r => r.issueNumber === task.issue.number)?.detail,
           queued: report.decisions.some(d => d.action.issueNumber === task.issue.number && d.decision.reason === 'Maximum parallel workers reached') });
         if (awaitsGrant && task.issue.state === 'open') this.grantWaits.push({ number: task.issue.number, title: task.issue.title,
           after: task.latest?.input.executionId });
@@ -320,13 +321,14 @@ export class Manager {
         const rescue = !!previous && !!task.rescueDue;
         const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== 'conflict' ||
           task.executions.some(e => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== 'success' &&
-            e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode));
+            e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         // A missing grant is known before anything durable exists: do not leave an intent that can never start.
         if (this.config.execution.engine === 'temporal' && this.options.workerRuntime?.preflight) {
-          try { await this.options.workerRuntime.preflight(live.number, previous); }
+          // escalate and release name the agents the start would use, for the provider hold (SF #393).
+          try { await this.options.workerRuntime.preflight(live.number, previous, { escalate, released: !!release }); }
           catch (error) {
             if (!(error instanceof RuntimeAdmissionRejected)) throw error;
-            this.rejections.push({ issueNumber: live.number, code: error.code, recorded: false }); return false;
+            this.rejections.push({ issueNumber: live.number, code: error.code, recorded: false, ...(error.detail ? { detail: error.detail } : {}) }); return false;
           }
         }
         // Intent first. If dispatch or subsequent writes fail, a future run observes this intent AND actual runs.
@@ -514,6 +516,7 @@ export class Manager {
       report.blockers.push(`#${r.issueNumber}: runtime admission rejected (${r.code}); ${r.recorded ? 'the execution was closed as cancelled' : 'no execution was created'}`);
       report.nextSteps.push(r.code.startsWith('READY_')
         ? `#${r.issueNumber}: an authorized human must apply harness:ready, then run the manager again`
+        : r.code === 'PROVIDER_HOLD' ? `#${r.issueNumber}: waits until a configured provider account works again; the Factory resumes on its own`
         : `#${r.issueNumber}: resolve ${r.code} in the runtime registry or task, then run the manager again`);
     }
     if (this.config.notifications.slack.enabled && !this.config.execution.dryRun && this.config.autonomy.profile !== 'advisory') {
