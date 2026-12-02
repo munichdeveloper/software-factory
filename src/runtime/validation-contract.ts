@@ -41,7 +41,9 @@ export const validationPlanSchema = z.strictObject({
 export type ValidationPlan = z.infer<typeof validationPlanSchema>;
 export const defaultValidationPlan = () => validationPlanSchema.parse({});
 export const validationCheckSchema = z.strictObject({ name: z.enum(['install', 'test', 'build', 'browser-install', 'browser', 'compose-config', 'docker-start', 'docker-smoke', 'docker-stop', 'database-start', 'database-stop', 'generated', 'source-integrity']),
-  status: z.enum(['passed', 'failed', 'skipped']), exitCode: z.number().int().min(-1).max(255).nullable() });
+  status: z.enum(['passed', 'failed', 'skipped']), exitCode: z.number().int().min(-1).max(255).nullable(),
+  /** The last lines of a failed check's output, secrets masked. */
+  output: z.string().max(3000).optional() });
 export const validationReportSchema = z.strictObject({
   version: z.literal(1), executionId: z.string().regex(/^[a-f0-9]{32}$/), taskId: z.string().max(200), taskVersion: digest, baseSha: sha,
   artifactHash: digest, planHash: digest, workflowRunId: z.number().int().positive().safe(), sourceRunId: z.number().int().positive().safe(), runAttempt: z.literal(1),
