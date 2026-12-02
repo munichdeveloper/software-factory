@@ -265,9 +265,17 @@ export class MergeManager {
     const unique = [...new Set(authors)];
     const trusted = await Promise.all(unique.map(a => !!a && (this.config.manager.trustedActors.includes(a) || this.api.canApprove(a))));
     const outsiders = unique.filter((_, i) => !trusted[i]).map(a => a || 'unbekannt');
-    if (outsiders.length) return `${refused} Nachträgliche Commits ohne Schreibrecht im Repository: ${outsiders.join(', ')}.`;
+    let who = unique.join(', ');
+    if (outsiders.length) {
+      // The author identity of a commit is free text (a Claude session commits as an unrelated public account); the account
+      // that pushed the head is what GitHub authenticated. One extra request, only when the authors do not qualify.
+      const pusher = await this.api.pusherOf?.(f.headBranch, f.head).catch(() => null) ?? null;
+      if (!pusher || !(this.config.manager.trustedActors.includes(pusher) || await this.api.canApprove(pusher)))
+        return `${refused} Nachträgliche Commits ohne Schreibrecht im Repository: ${outsiders.join(', ')} (gepusht von ${pusher ?? 'unbekannt'}).`;
+      who = `${pusher} (Autoren: ${unique.map(a => a || 'unbekannt').join(', ')})`;
+    }
     await this.dispatch(f, this.config.merge.validationWorkflow, f.headBranch, f.head);
-    await this.explain(f, `Nachträgliche Commits von ${unique.join(', ')} (Schreibrecht im Repository) werden übernommen: der neue Head durchläuft Pflichtprüfungen, Validierung und ein neues KI-Review.`);
+    await this.explain(f, `Nachträgliche Commits von ${who} (Schreibrecht im Repository) werden übernommen: der neue Head durchläuft Pflichtprüfungen, Validierung und ein neues KI-Review.`);
     return null;
   }
   /**

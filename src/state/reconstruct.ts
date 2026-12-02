@@ -82,6 +82,10 @@ export interface Task {
   reworkFrom?: Execution;
   /** Real attempts this task version may use: maxRetries + 1, plus a rescue attempt while one is due or used (issue #188 step 7). */
   attemptLimit: number;
+  /** Blocking findings of the merge review of each attempt of this task version that got one, oldest first (the trace of the progress). */
+  progress?: number[];
+  /** The attempt limit includes extra attempts granted because the reviews converge (3 → 2 → 1 blocking findings). */
+  progressExtra?: number;
   /** The next attempt is the rescue attempt: it runs on retryAgents and names rescueMarker. */
   rescueDue?: boolean;
   /** Why the merge side asked for that rework: review findings, or a conflict of the branch with the base. */
@@ -105,6 +109,10 @@ export const followupOrigin = (body: string): number | null =>
   body.includes('<!-- harness:followup:') ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 /** Context reference of a rescue attempt (issue #188 step 7). */
 export const rescueMarker = 'urn:sf-rescue';
+/** Extra rework attempts per task version beyond maxRetries while the merge reviews measurably converge (docs/configuration.md). */
+export const maxProgressAttempts = 2;
+const blockingOf = (review: MergeReview) => review.findings.filter(f => f.severity === 'blocking');
+const findingKey = (f: { path: string; explanation: string }) => `${f.path}\n${f.explanation}`;
 export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()): Task[] {
   // Rescue attempts of the whole repository within the last 24 hours (execution.rescue.maxPerDay).
   const dayAgo = now.getTime() - 24 * 3600 * 1000;
@@ -223,7 +231,22 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const agentOwned = !!source?.result && (repairable || source.result.status === 'failed' && source.result.error !== infrastructureFailureCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config.execution.engine === 'temporal' && !!coding && coding.enabled && !!coding.retryAgents &&
       agentOwned && attemptsUsed === config.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
-    const attemptLimit = config.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    const baseLimit = config.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    // Progress: the review of each attempt (the last one it got) and its blocking findings. Attempts converge when the
+    // latest review has fewer blocking findings than the one before it and repeats none of the earlier ones.
+    const counted = real.filter(e => !e.infrastructure);
+    const reviews = counted.flatMap(e => {
+      const r = events.flatMap(x => x.data.type === 'merge_changes_requested' && x.data.executionId === e.input.executionId && (x.data.cause ?? 'review') === 'review' ? [x.data.review] : []).at(-1);
+      return r ? [{ execution: e, blocking: blockingOf(r) }] : [];
+    });
+    const lastReview = reviews.at(-1), previousReview = reviews.at(-2);
+    const converging = !!requested && (requestedBy?.cause ?? 'review') === 'review' && !!lastReview && lastReview.execution === counted.at(-1) && !!previousReview &&
+      previousReview.execution === counted.at(-2) && lastReview.blocking.length < previousReview.blocking.length &&
+      !lastReview.blocking.some(f => reviews.slice(0, -1).some(r => r.blocking.some(g => findingKey(g) === findingKey(f))));
+    const extraUsed = Math.min(maxProgressAttempts, Math.max(0, attemptsUsed - baseLimit));
+    const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
+    const progressExtra = extraUsed + (extraDue ? 1 : 0);
+    const attemptLimit = baseLimit + progressExtra;
     const reworkable = config.execution.rework && issue.state === 'open' && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
       repairable && attemptsUsed < attemptLimit;
     const reworkReview = reworkable && source?.result?.status === 'success' ? requested : undefined;
@@ -259,6 +282,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const member = stackOf(issue);
     return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
+      ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
       ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
       blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
