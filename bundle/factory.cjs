@@ -72158,6 +72158,7 @@ var Manager = class {
           }
         }
         if (action.status === "ready" && snapshot2.readyIsGrant && !live2.labels.includes("harness:ready")) return journaled;
+        if (snapshot2.readyIsGrant && live2.labels.includes("harness:ready") && !task.issue.labels.includes("harness:ready")) return journaled;
         const labels2 = withStatus(live2, action.status);
         if ([...live2.labels].sort().join("\0") === [...labels2].sort().join("\0")) return journaled;
         if (action.status === "blocked" && !live2.labels.includes("harness:blocked")) {

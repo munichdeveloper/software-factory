@@ -243,6 +243,9 @@ export class Manager {
         }
         // Where the label is a person's grant, the Factory never applies it itself (software-factory#109).
         if (action.status === 'ready' && snapshot.readyIsGrant && !live.labels.includes('harness:ready')) return journaled;
+        // A grant applied after the snapshot was read (e.g. planner chose `backlog` without it) must not be
+        // dropped by withStatus on the live labels; write nothing and let the next reconciliation decide (#358).
+        if (snapshot.readyIsGrant && live.labels.includes('harness:ready') && !task.issue.labels.includes('harness:ready')) return journaled;
         const labels = withStatus(live, action.status!);
         if ([...live.labels].sort().join('\0') === [...labels].sort().join('\0')) return journaled;
         if (action.status === 'blocked' && !live.labels.includes('harness:blocked')) {

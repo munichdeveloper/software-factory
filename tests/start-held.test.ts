@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Manager } from '../src/manager/index.js';
-import { PlanningError, StaticPlanner, type Planner } from '../src/llm/provider.js';
+import { PlanningError, proposal, StaticPlanner, type Planner } from '../src/llm/provider.js';
 import { RuntimeAdmissionRejected, type RuntimeObservation, type WorkerRuntimePort } from '../src/runtime/contract.js';
 import { heldAlertAfterMs, RuntimeEvents, type RuntimeEvent } from '../src/runtime/events.js';
 import { queueEntries } from '../src/runtime/queue.js';
@@ -83,6 +83,18 @@ describe('a startable task that is not started', () => {
     spy.mockRestore();
     const second = f.manager(new Date(clock.getTime() + 60000)); await second.run();
     expect(f.start).toHaveBeenCalledOnce(); expect(second.lastHolds.size).toBe(0);
+  });
+});
+
+describe('a grant applied while a reconciliation runs', () => {
+  it('is not removed by a transition planned from a snapshot without it', async () => {
+    const f = fixture({ plan: async tasks => ({ version: 1, actions: [proposal(tasks[0]!, 'transition', 'to backlog', { status: 'backlog' })] }) });
+    f.github.state.issues[0]!.labels = ['harness:managed'];
+    const getIssue = f.github.getIssue.bind(f.github);
+    vi.spyOn(f.github, 'getIssue').mockImplementation(async n => { const i = await getIssue(n); return { ...i, labels: [...i.labels, 'harness:ready'] }; });
+    const update = vi.spyOn(f.github, 'updateIssue');
+    await f.manager().run();
+    expect(update).not.toHaveBeenCalled();
   });
 });
 
