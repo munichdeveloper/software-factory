@@ -842,7 +842,8 @@ export class MergeManager {
         phase = 'Workflows nach Merge';
         await this.postMerge(live, sha);
       } catch (error) {
-        const status = error instanceof Error && 'status' in error ? String(error.status) : 'unavailable';
+        const status = error instanceof Error && 'status' in error && error.status !== undefined ? String(error.status)
+          : error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'unavailable';
         report.errors.push(`PR #${number}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
         this.note(number, 'error', `${phase} konnte nicht bestätigt werden (${status}).`);
         const reasons: Record<string, string> = {

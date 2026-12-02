@@ -146,6 +146,12 @@ it('skips the validation dispatch for a workflow without workflow_dispatch after
   expect(x.api.dispatch).not.toHaveBeenCalled(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
   expect(x.api.merge).toHaveBeenCalledWith(52, 'c'.repeat(40), 'squash');
 });
+it('names the provider error code when a review error carries no HTTP status (issue #415)', async () => {
+  const x = fixture(); x.f.checks = x.cfg.merge.requiredChecks.map(name => ({ name, state: 'success' }));
+  vi.mocked(x.reviewer.review).mockRejectedValue(Object.assign(new Error('Claude CLAUDE_CODE_FAILED'), { code: 'CLAUDE_CODE_FAILED', status: undefined }));
+  const report = await x.run(); expect(x.api.merge).not.toHaveBeenCalled();
+  expect(report.errors).toEqual(['PR #52: review/update/merge not confirmed (CLAUDE_CODE_FAILED); no unreviewed merge performed']);
+});
 it('names the dispatch phase when the validation dispatch after a branch update fails anyway (issue #195)', async () => {
   const x = fixture(); x.f.mergeState = 'BEHIND';
   vi.mocked(x.api.dispatch).mockRejectedValue(Object.assign(new Error('Unprocessable'), { status: 422 }));

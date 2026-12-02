@@ -361,7 +361,8 @@ The parts of a split task reach the default branch, and with it production, only
 part alone is an unfinished feature.
 
 - **Members.** Every part of a [size split](#size-split), and every managed task a person split by hand with a line
-  `Stack: #<origin> (<part>/<parts>)` in its text, for example `Stack: #60 (2/3)`. The count is optional but keeps the
+  `Stack: #<origin> (<part>/<parts>)` in its text, for example `Stack: #60 (2/3)` (or the `stack` key of the
+  [metadata block](#links-between-tasks-and-pull-requests)). The count is optional but keeps the
   stack from being proposed before every part exists. Risk splits (risk isolation, SF #210) are no stacks: their
   routine part is only split off when it is releasable on its own, and merges and deploys alone.
 - **Building.** A part runs on the stack branch `sf/stack-<origin>` (created from the default branch for the first
@@ -387,6 +388,50 @@ asked when something changed, not on every reconciliation. Each decision is logg
 `planner`) and reported to the router's Slack channel like other routing decisions.
 
 
+## Links between tasks and pull requests
+
+Links come from explicit metadata only, never from mentions in prose (software-factory#324). A pull request that
+merely writes `#72` in its description does not belong to task 72: it neither moves the task to `awaiting-pr` nor
+removes its ready grant. GitHub's own relation fields are authoritative; a small metadata block is the fallback.
+
+- **Pull request to task.** A pull request belongs to a task when (1) it is the Factory's own pull request for the
+  task (branch `sf/issue-<n>/…` in this repository; the same name in a fork links nothing), (2) GitHub lists the task under the pull request's closing references (the
+  "Development" link, set by `Closes #<n>` / `Fixes #<n>` or by hand in the sidebar), or (3) its description carries
+  the metadata block with `task: <n>`. The `#<n>` mentions in a description are read for the reconcile survey as plain
+  context only.
+- **Dependencies.** GitHub's native "blocked by" relations of a task are read as its dependencies. The
+  `Depends on: #12, #13` line and the block's `depends-on` keep working; all sources are merged, block the task until
+  every named issue is closed, and are listed together on the task's status comment. A native blocker in another
+  repository holds the task as well while it is open (named `owner/repo#n` in the block reason; a `harness:ready`
+  grant is kept while it waits); a closed one is ignored.
+- **Stack membership.** The position i/n has no GitHub field: it stays in the `Stack: #<origin> (<part>/<parts>)`
+  line or in the block's `stack` key.
+- **The metadata block.** One block per text:
+
+  ```
+  <!-- sf:meta
+  task: 72
+  depends-on: [70, 68]
+  stack: { origin: 60, part: 2, of: 2 }
+  -->
+  ```
+
+  `task` is read in pull request descriptions, `depends-on` and `stack` in task text (`stack` is `origin` alone, or
+  `origin`, `part` and `of` together). Parsing is strict: the opening line `<!-- sf:meta` stands alone, each key sits on
+  its own line, numbers are plain digits. A second block, a malformed value or a malformed line makes the whole block
+  ignored; an unknown key is ignored. A malformed line is named by its line number within the block, never by its
+  text. What was ignored is named on the status comment of the task (for pull requests, of
+  the task they are linked to by other means); nothing is guessed.
+- **Trust.** The block is honoured only in text written by an account with write access: for a pull request its
+  author must have write access, and so must its last editor if the description was edited (the author or another
+  maintainer; an edited description whose editor GitHub no longer resolves is not trusted); for a task the same rule as for the rest of the task text applies
+  (a change after the approval by an account without write access is not approved text). Native relations need
+  write (triage) access on GitHub itself.
+- **Request budget.** The native relations of all open managed tasks, with the state of each blocker, come from one
+  GraphQL request per 100 open managed tasks and reconciliation, not one request per issue. Blockers named only by a
+  `Depends on:` line or the block still cost one request per distinct issue, as before. The pull request's author is
+  and last editor are checked for write access only for a pull request that carries a block, once per account and pass.
+
 ## GitHub folder changes by coding runs
 
 There is no configuration key. A coding run may change files under `.github/` except the Factory files the SF Manager
@@ -411,3 +456,11 @@ Tests that need a database can request one in the validation plan (`.github/soft
 Without `services` nothing changes. With it, the hosted validation starts an empty `postgres:<version>` container before `install` and `test`, published on `127.0.0.1` only, with a fixed test user and database (`test`, no password, nothing secret), and passes the connection URL to every project command in the variable named by `env`. `env` follows the rules of `environment` (upper case, no reserved keys such as `DATABASE_URL`) and may not repeat an `environment` key. The container and its volumes are removed after the validation (`database-stop` check). Other services than Postgres are not supported.
 
 A database that does not start (or is not ready within a minute) is reported as its own check `database-start`, the report reason is `TEST_INFRASTRUCTURE_FAILED`, and `install`, `test` and `browser` do not run. This is not a failure of the change: no rework starts (`execution.rework` only reacts to `CHECK_FAILED`), and the issue is blocked with a hint to fix the validation plan or the runner.
+
+### Summarising generated output in the merge review (`summarize`)
+
+A check-only `generated` entry (without `regenerate`) can set `"summarize": true`: the merge review then shows files under its `paths` as a short summary instead of their full content, like regenerated entries, while CI keeps running the command and fails when the committed files differ. The plan of the base commit decides; a PR cannot mark its own files. Paths naming protected files are refused, as for `regenerate`. Example: a Drizzle migration's snapshot, while the SQL migration stays reviewed in full:
+
+```json
+{ "generated": [{ "command": "npx drizzle-kit generate", "paths": ["drizzle/meta"], "summarize": true }] }
+```
