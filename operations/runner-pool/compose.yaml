@@ -1,0 +1,71 @@
+# Remote runner pool of the Software Factory (software-factory#360) for a machine of its own, away from the runtime
+# host: a VM with Docker, outbound HTTPS only, no inbound ports and no route to private networks (see README.md).
+# Each slot is an ephemeral GitHub Actions runner and its own Docker daemon sharing one network namespace, exactly as
+# the local pool on the runtime host. The pool agent is the only service that holds the pool token; it fetches one-job
+# just-in-time configurations from the broker and writes them into the slot volumes. Started by setup.sh.
+# The slots themselves are in compose.slots.yaml, which setup.sh writes from SF_POOL_SLOTS and SF_POOL_NAME in .env
+# (slots.sh); this file holds the agent and the two templates every slot extends.
+name: sf-runner-pool
+services:
+  agent:
+    image: node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d
+    restart: unless-stopped
+    init: true
+    user: node
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [node, /agent/agent.mjs]
+    environment:
+      SF_POOL_BROKER_URL: ${SF_POOL_BROKER_URL:?set SF_POOL_BROKER_URL in .env}
+      SF_POOL_POLL_SECONDS: ${SF_POOL_POLL_SECONDS:-30}
+    secrets:
+      - source: pool_token
+        target: pool_token
+    # compose.slots.yaml adds one volume per slot at /slots/<slot name>.
+    volumes:
+      - ./agent.mjs:/agent/agent.mjs:ro
+    mem_limit: 128m
+    logging: { driver: json-file, options: { max-size: 10m, max-file: '3' } }
+  # Templates, started only through the slots that extend them (profile "template" is never enabled).
+  # Same limits as the local pool had: per slot 2 CPUs and 5 GB for the job and its containers together.
+  # The daemons are privileged and a job can take over its slot; the VM's firewall keeps that away from private networks.
+  runner-docker:
+    profiles: [template]
+    image: docker:29.9.3-dind@sha256:7bf70dcb85c822e3fa6f2d332143e474b99147b9d7b39102b0cfe8b04a7dd61b
+    restart: unless-stopped
+    privileged: true
+    environment: { DOCKER_TLS_CERTDIR: '' }
+    command: [dockerd, --host=tcp://127.0.0.1:2375, --host=unix:///var/run/docker.sock, --tls=false]
+    networks: [runners]
+    cpus: 2
+    mem_limit: 5g
+    pids_limit: 4096
+    logging: { driver: json-file, options: { max-size: 10m, max-file: '3' } }
+    healthcheck:
+      test: [CMD, docker, --host=tcp://127.0.0.1:2375, info]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+  runner:
+    profiles: [template]
+    build:
+      context: ../..
+      dockerfile: operations/runner/Dockerfile
+    image: sf-runner:pool
+    restart: unless-stopped
+    user: root
+    # As on the runtime host before #361: the Factory's coding job mounts and filters its coding account with sudo,
+    # which needs SYS_ADMIN, NET_ADMIN and no AppArmor profile.
+    cap_add: [SYS_ADMIN, NET_ADMIN]
+    security_opt: [apparmor:unconfined]
+    environment: { DOCKER_HOST: 'tcp://127.0.0.1:2375' }
+    tmpfs: ['/tmp:size=2g']
+    logging: { driver: json-file, options: { max-size: 10m, max-file: '3' } }
+secrets:
+  # Written by setup.sh, readable only by the agent's user (uid 1000).
+  pool_token:
+    file: ./pool-token
+networks:
+  runners: {}
