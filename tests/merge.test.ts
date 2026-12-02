@@ -190,6 +190,23 @@ it('hands a binary change over to a person instead of retrying the same head (ge
   vi.mocked(y.api.context).mockRejectedValue(Object.assign(new Error('Server Error'), { status: 502 }));
   await y.run(); expect(other).not.toHaveBeenCalled(); expect(y.f.comments.at(-1)!.body).toContain('(502)');
 });
+it('closes a pull request whose change is already on the base, and its task, instead of a file-limit handover', async () => {
+  const x = temporal(); const closePullRequest = vi.fn(async () => {}); const closeIssue = vi.fn(async () => {}); const needsHuman = vi.fn(async () => {});
+  Object.assign(x.api, { closePullRequest, closeIssue, needsHuman });
+  vi.mocked(x.api.context).mockRejectedValue(new Error('Change set is empty'));
+  x.f.draft = false; const report = await x.owned();
+  expect(closePullRequest).toHaveBeenCalledWith(52, expect.stringContaining(`\`${x.f.base}\``));
+  expect(closePullRequest).toHaveBeenCalledWith(52, expect.stringContaining('bereits auf der Basis'));
+  expect(closeIssue).toHaveBeenCalledWith(7, expect.stringContaining('bereits auf der Basis'));
+  expect(needsHuman).not.toHaveBeenCalledWith(52, true); expect(report.errors).toHaveLength(0); expect(x.api.merge).not.toHaveBeenCalled();
+  expect(x.f.comments.some(c => c.body.includes('Dateilimit'))).toBe(false);
+});
+it('still reports the file limit when more files than merge.review.maxFiles changed', async () => {
+  const x = fixture(); const closePullRequest = vi.fn(async () => {}); Object.assign(x.api, { closePullRequest, needsHuman: vi.fn(async () => {}) });
+  vi.mocked(x.api.context).mockRejectedValue(new Error('Change set exceeds review file limit'));
+  await x.run();
+  expect(closePullRequest).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('Dateilimit');
+});
 it('merges when GitHub reads UNSTABLE only because of the Factory\'s own check run (geschaeftsideen-web#57)', async () => {
   const x = fixture(); x.f.mergeState = 'UNSTABLE'; x.f.checks.push({ name: 'Software Factory / Merge', state: 'in_progress' });
   await x.run(); expect(x.api.merge).toHaveBeenCalled();
