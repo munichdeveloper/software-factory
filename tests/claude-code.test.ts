@@ -22,6 +22,8 @@ describe('Claude subscription through Claude Code', () => {
     expect(args).toEqual(expect.arrayContaining(['--print', '--model', 'claude-opus-5-5', '--output-format', 'json', '--tools', '', '--strict-mcp-config',
       '--setting-sources', '', '--no-session-persistence', '--effort', 'high']));
     expect(JSON.parse(args[args.indexOf('--json-schema') + 1]!)).toMatchObject({ type: 'object', required: ['ok'] });
+    // The CLI refuses a schema that names draft 2020-12 ("no schema with key or ref"); zod names it, so it is left out.
+    expect(JSON.parse(args[args.indexOf('--json-schema') + 1]!)).not.toHaveProperty('$schema');
     expect(args.join(' ')).not.toContain('sk-ant-oat');
     expect(options.stdin).toBe('{"x":1}');
     expect(options.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('sk-ant-oat-fixture'); expect(options.env.ANTHROPIC_API_KEY).toBeUndefined();
@@ -39,6 +41,27 @@ describe('Claude subscription through Claude Code', () => {
       .rejects.toMatchObject({ code: 'CLAUDE_INVALID_OUTPUT' });
     await expect(claudeCodeStructured(settings, async () => ({ code: 1, stdout: 'boom' }))(request)).rejects.toMatchObject({ code: 'CLAUDE_CODE_FAILED' });
     await expect(claudeCodeStructured(settings, async () => { throw new Error('ENOENT secret path'); })(request)).rejects.toMatchObject({ code: 'CLAUDE_CODE_UNAVAILABLE' });
+  });
+  it('logs why the CLI gave no answer, without the token', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(claudeCodeStructured(settings, async () => ({ code: 134, stdout: '', stderr: 'dlopen failed: /tmp/x.node: failed to map segment sk-ant-oat-fixture' }))(request))
+      .rejects.toMatchObject({ code: 'CLAUDE_CODE_FAILED' });
+    const logged = JSON.parse(String(warn.mock.calls.at(-1)![0]));
+    expect(logged).toMatchObject({ event: 'factory-claude-code-failed', stage: 'output', exitCode: 134 });
+    expect(logged.stderr).toContain('dlopen failed'); expect(JSON.stringify(logged)).not.toContain('sk-ant-oat');
+    await expect(claudeCodeStructured(settings, async () => line({ is_error: true, subtype: 'success', result: 'Not logged in · Please run /login' }))(request))
+      .rejects.toMatchObject({ code: 'CLAUDE_CODE_FAILED' });
+    expect(JSON.parse(String(warn.mock.calls.at(-1)![0]))).toMatchObject({ stage: 'result', message: 'Not logged in · Please run /login' });
+  });
+  it('runs in its own executable temporary directory when one is configured', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { mkdtemp } = await import('node:fs/promises'); const { tmpdir } = await import('node:os'); const { join } = await import('node:path');
+    const base = await mkdtemp(join(tmpdir(), 'sf-cc-test-'));
+    const run = vi.fn<ProcessRunner>(async () => line({ is_error: false, structured_output: { ok: true } }));
+    await claudeCodeStructured({ ...settings, tmp: base }, run)(request);
+    const options = run.mock.calls[0]![2];
+    expect(options.cwd.startsWith(base)).toBe(true); expect(options.env.TMPDIR).toBe(options.cwd);
+    expect(claudeCodeSettings({ CLAUDE_CODE_OAUTH_TOKEN: 't', CLAUDE_CODE_BIN: '/b', CLAUDE_CODE_TMP: '/run/cc' })).toEqual({ token: 't', bin: '/b', tmp: '/run/cc' });
   });
   it('is configured only with token and CLI', () => {
     expect(claudeCodeSettings({ CLAUDE_CODE_OAUTH_TOKEN: 't', CLAUDE_CODE_BIN: '/b' })).toEqual({ token: 't', bin: '/b' });
