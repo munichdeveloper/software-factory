@@ -69931,7 +69931,23 @@ var eventSchema = external_exports.strictObject({
       base: external_exports.string().length(40),
       approvalId: external_exports.string().regex(/^[a-f0-9]{64}$/),
       riskClass: riskClassSchema,
-      autoMergeUpTo: riskClassSchema
+      autoMergeUpTo: riskClassSchema,
+      // Set when an earlier approval of this pull request no longer counts: whose it was and why (Slack says so).
+      lapsed: external_exports.strictObject({ approver: external_exports.string().max(100), reason: external_exports.string().max(500) }).optional()
+    }),
+    // Written once when an approval is granted (or carried over to a new base): what the approval covers, so a later branch update
+    // of the base alone keeps it. `fingerprint` is the hash of the pull request's own diff against the merge base.
+    external_exports.strictObject({
+      type: external_exports.literal("merge_approval_granted"),
+      prNumber: external_exports.number().int().positive(),
+      head: external_exports.string().length(40),
+      base: external_exports.string().length(40),
+      approvalId: external_exports.string().regex(/^[a-f0-9]{64}$/),
+      approver: external_exports.string().max(100),
+      fingerprint: external_exports.string().length(64),
+      riskClass: riskClassSchema.nullable(),
+      task: external_exports.string().max(100).nullable(),
+      carriedFrom: external_exports.string().regex(/^[a-f0-9]{64}$/).optional()
     }),
     // Written once when a person with approval rights overrules a `defer` of the merge review with `/harness approve <id>`.
     external_exports.strictObject({
@@ -71659,7 +71675,7 @@ Decision: ${intent.actionId}
         url: `https://github.com/${github.repository}/pull/${pr.number}`,
         repository: github.repository,
         approvalId: e.data.approvalId,
-        detail: `Risiko ${e.data.riskClass} liegt \xFCber der Schwelle ${e.data.autoMergeUpTo}. Freigabe im PR: /harness approve ${e.data.approvalId}` + riskText(comments, e.data.head, e.data.base)
+        detail: `Risiko ${e.data.riskClass} liegt \xFCber der Schwelle ${e.data.autoMergeUpTo}. ${e.data.lapsed ? `Die Freigabe von @${e.data.lapsed.approver} gilt nicht mehr, weil ${e.data.lapsed.reason}. ` : ""}Freigabe im PR: /harness approve ${e.data.approvalId}` + riskText(comments, e.data.head, e.data.base)
       });
     }
   }
@@ -73808,7 +73824,7 @@ ${safe2(`Das unabh\xE4ngige KI-Review von #${f.number} verlangt \xC4nderungen. $
 
 ### Software Factory \u2013 Freigabe n\xF6tig
 
-${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche Freigabe: Risiko ${data.riskClass} liegt \xFCber der Schwelle ${data.autoMergeUpTo} f\xFCr automatisches Mergen. Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}
+${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche Freigabe: ${data.lapsed ? `Die Freigabe von @${data.lapsed.approver} gilt nicht mehr, weil ${data.lapsed.reason}. ` : ""}Risiko ${data.riskClass} liegt \xFCber der Schwelle ${data.autoMergeUpTo} f\xFCr automatisches Mergen. Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}
 
 \`/harness approve ${data.approvalId}\``);
     await this.api.comment(task.number, journal + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal) - 4)).toString("utf8"));
@@ -74579,12 +74595,40 @@ ${riskNote ? `${riskNote}
         }
         if (permission(this.config, "merge_pr") === "approval" || riskGate || heldGate) {
           const approvalId = approvalFor();
-          const approved = !!heldPushed && f.head === heldPushed.head || !!await approverIn(live2.comments);
+          const held_ = !!heldPushed && f.head === heldPushed.head;
+          let approver = held_ ? null : await approverIn(live2.comments);
+          let approved = held_ || !!approver;
+          let lapsed;
+          if (!held_ && !heldGate) {
+            const fingerprint2 = hash2((await load2()).changes.map((c) => [c.path, c.status, c.patch]).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+            const grantClass = riskRecord && riskRecord.source !== "error" ? riskRecord.class : null;
+            const taskNow = liveOwner ? taskVersion(liveOwner) : null;
+            const grantData = { prNumber: number4, head: f.head, base: f.base, approvalId, fingerprint: fingerprint2, riskClass: grantClass, task: taskNow };
+            if (approver) await this.event(live2, `merge-approval-granted:${approvalId}`, { type: "merge_approval_granted", ...grantData, approver });
+            else {
+              const earlier = this.events(live2).flatMap((e) => e.data.type === "merge_approval_granted" ? [e.data] : []).at(-1);
+              if (earlier && earlier.approvalId !== approvalId) {
+                const who = await this.approverOf(live2.comments, earlier.approvalId);
+                const reason = !who ? "die Freigabe widerrufen wurde oder die Person nicht mehr freigeben darf" : earlier.head === f.head ? "Review oder Risikobewertung f\xFCr denselben Head haben sich ge\xE4ndert" : earlier.fingerprint !== fingerprint2 ? "die eigene \xC4nderung des PR (Diff gegen die Basis) sich ge\xE4ndert hat" : earlier.task !== taskNow ? "die Aufgabe \xFCberarbeitet wurde" : earlier.riskClass !== null && (grantClass === null || riskRank(grantClass) > riskRank(earlier.riskClass)) ? `das Risiko von ${earlier.riskClass} auf ${grantClass ?? "unbekannt"} gestiegen ist` : null;
+                if (reason === null) {
+                  approver = who;
+                  approved = true;
+                  await this.event(
+                    live2,
+                    `merge-approval-granted:${approvalId}`,
+                    { type: "merge_approval_granted", ...grantData, approver: who, riskClass: earlier.riskClass, carriedFrom: earlier.approvalId },
+                    `Freigabe von @${who} gilt weiter: eigene \xC4nderung unver\xE4ndert, nur Basis aktualisiert.`
+                  );
+                } else lapsed = { approver: earlier.approver, reason };
+              }
+            }
+          }
           if (!approved) {
+            const lapseText = lapsed ? `Die Freigabe von @${lapsed.approver} gilt nicht mehr, weil ${lapsed.reason}. ` : "";
             this.note(
               number4,
               "approval-required",
-              `${riskGate ? `Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe n\xF6tig.` : "Menschliche Freigabe n\xF6tig."} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`,
+              `${lapseText}${riskGate ? `Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe n\xF6tig.` : "Menschliche Freigabe n\xF6tig."} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`,
               null,
               riskRecord?.class !== "critical" ? { id: approvalId, overrule: false } : void 0
             );
@@ -74595,7 +74639,8 @@ ${riskNote ? `${riskNote}
               base: f.base,
               approvalId,
               riskClass: riskRecord.class,
-              autoMergeUpTo: risk.autoMergeUpTo
+              autoMergeUpTo: risk.autoMergeUpTo,
+              ...lapsed ? { lapsed } : {}
             });
             phase = "\xDCbergabe-Label setzen";
             await this.needsHuman(live2, true, liveOwner);
@@ -74606,9 +74651,10 @@ ${riskNote ? `${riskNote}
               base: f.base,
               approvalId,
               riskClass: riskRecord.class,
-              autoMergeUpTo: risk.autoMergeUpTo
+              autoMergeUpTo: risk.autoMergeUpTo,
+              ...lapsed ? { lapsed } : {}
             });
-            await this.explain(live2, `${riskGate ? `Risiko ${riskRecord.class} liegt \xFCber der Schwelle ${risk.autoMergeUpTo}. ` : ""}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`);
+            await this.explain(live2, `${lapseText}${riskGate ? `Risiko ${riskRecord.class} liegt \xFCber der Schwelle ${risk.autoMergeUpTo}. ` : ""}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`);
             continue;
           }
         }

@@ -289,6 +289,43 @@ describe('readable verdict', () => {
   });
 });
 
+describe('approval that carries over a base update (#378)', () => {
+  const plain = (x: ReturnType<typeof fixture>) => x.f.comments.map(c => c.body.replaceAll('\u200b', '')).join('\n');
+  const setup = async (files = [change('src/service.ts')], cls: RiskAssessment['class'] = 'high') => {
+    const x = fixture(files, cls); await x.run(); x.approve(); await x.run(); expect(x.api.merge).toHaveBeenCalledTimes(1);
+    x.f.state = 'open'; x.f.mergeSha = null; x.f.mergeActorType = null; (x.api.merge as ReturnType<typeof vi.fn>).mockClear(); return x;
+  };
+  it('merges after a base update with the same own diff, without a new approval', async () => {
+    const x = await setup(); x.f.head = 'c'.repeat(40); x.f.base = 'e'.repeat(40);
+    await x.run();
+    expect(x.api.merge).toHaveBeenCalledWith(52, 'c'.repeat(40), 'squash');
+    expect(plain(x)).toContain('Freigabe von @maintainer gilt weiter: eigene Änderung unverändert, nur Basis aktualisiert.');
+    const grants = x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).filter(d => d?.type === 'merge_approval_granted');
+    expect(grants).toHaveLength(2); expect(grants[1]).toMatchObject({ approver: 'maintainer', riskClass: 'high' });
+  });
+  it('needs a new approval, with the reason, after a commit that changes the own diff', async () => {
+    const files = [change('src/service.ts')]; const x = await setup(files);
+    files[0] = change('src/service.ts', 4); x.f.head = 'c'.repeat(40);
+    await x.run();
+    expect(x.api.merge).not.toHaveBeenCalled();
+    expect(plain(x)).toContain('Die Freigabe von @maintainer gilt nicht mehr, weil die eigene Änderung des PR');
+    const request = x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).filter(d => d?.type === 'merge_approval_required').at(-1);
+    expect(request).toMatchObject({ lapsed: { approver: 'maintainer' } });
+  });
+  it('needs a new approval after a base update that raises the risk class', async () => {
+    const x = await setup(); x.f.head = 'c'.repeat(40); x.f.base = 'e'.repeat(40); x.assessment.class = 'critical';
+    await x.run();
+    expect(x.api.merge).not.toHaveBeenCalled();
+    expect(plain(x)).toContain('gilt nicht mehr, weil das Risiko von high auf critical gestiegen ist');
+  });
+  it('does not carry over a revoked approval', async () => {
+    const x = await setup(); const id = x.f.comments.find(c => c.body.includes('/harness approve'))!.body.match(/harness approve ([a-f0-9]{64})/)![1];
+    x.f.comments.push({ id: 3000, author: 'maintainer', body: `/harness revoke ${id}`, createdAt: clock.toISOString() });
+    x.f.head = 'c'.repeat(40); x.f.base = 'e'.repeat(40); await x.run();
+    expect(x.api.merge).not.toHaveBeenCalled();
+  });
+});
+
 describe('overruling a deferred review', () => {
   const merged = (x: ReturnType<typeof fixture>) => (x.api.merge as ReturnType<typeof vi.fn>).mock.calls.length;
   const idOf = (x: ReturnType<typeof fixture>) => [...x.f.comments].reverse().find(c => c.body.includes('/harness approve'))?.body.match(/\/harness approve ([a-f0-9]{64})/)?.[1];
