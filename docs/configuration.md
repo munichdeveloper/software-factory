@@ -169,8 +169,9 @@ a token that no longer works; either way the next agent is tried. The harness ha
 proxy (dev-agent-harness#16); the worker sees a placeholder, and GitHub masks the secret in logs.
 
 The subscription shares its limits with the owner's own Claude use, so the broker takes at most
-`FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY` runs on it in any 24 hours across all repositories (deploy variable, default
-12 since 2026-11-30; finished runs count). At the cap the entry is left out of new requests and Slack hears it once a day. With
+`FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY` runs on it in any 24 hours across all repositories (deploy variable: a number,
+or `unlimited`; unset or empty means `unlimited` since 2026-12-02, before that the default was 12; finished runs count).
+Unlimited leaves only the subscription's own 5-hour and weekly limits, which the credit check sees. At the cap the entry is left out of new requests and Slack hears it once a day. With
 `FACTORY_CREDIT_ALERT_CHANNEL` every run the subscription takes over is announced. Its usage is stored with
 `billing = subscription`: `cost_usd` is Claude Code's list-price estimate, left out of the daily spend threshold and
 listed separately in the daily report. Check the subscription's terms before using it for unattended runs.

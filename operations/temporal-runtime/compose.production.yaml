@@ -122,7 +122,8 @@ services:
       - '${SFM_CONFIG_DIR:-/home/deploy/sfm-runtime}/registry.json:/run/factory/registry.json:ro'
     tmpfs: [/tmp]
     network_mode: service:runtime-net
-    mem_limit: 1g
+    # 1g plus room for one Claude Code process of the subscription fallback (llm/claude-code.ts) next to the Node heap.
+    mem_limit: 1536m
     depends_on:
       runtime-net: { condition: service_started }
       runtime-db: { condition: service_healthy }
