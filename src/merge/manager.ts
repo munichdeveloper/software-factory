@@ -6,10 +6,11 @@ import { hash, taskVersion } from '../state/identity.js';
 import type { GitHubPort } from '../github/port.js';
 import { permission, policyVersion } from '../policies/engine.js';
 import { stackBranch, stackBranchOrigin, stackComplete, stackOf } from '../state/stack.js';
-import { locatedReviewSchema, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
+import { locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
 import { pullRequestReview } from './review-comments.js';
 import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, riskRank, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
+import { safeRepoPath } from './base-files.js';
 import { combineReviews, contextLimitError, defaultMaxParts, partsLimitError, reviewParts } from './parts.js';
 import { recordLlmVerdict, setLlmSubject, withLlmContext } from '../llm/analytics.js';
 import { reconstruct } from '../state/reconstruct.js';
@@ -17,6 +18,8 @@ import type { MergeObserver } from '../runtime/merge.js';
 import { dependencies } from '../state/lifecycle.js';
 import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
 import { isGitHubFolderPath } from '../workers/coding.js';
+import { exhaustionOf, type Exhaustion } from '../llm/exhaustion.js';
+import { reviewPausedText } from '../runtime/provider-hold.js';
 import { approvalIdentifier, checkRunName, checkRunView, type CheckApprovals, type MergeCheckRuns } from './check-run.js';
 
 const safe = (s: string) => s.replaceAll('@', '@\u200b').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -87,6 +90,17 @@ export interface MergeOptions {
   checkRuns?: MergeCheckRuns;
   /** The approvals the check-run buttons stand for (issue #246); without it the check run has no button. */
   approvals?: CheckApprovals;
+  /** The provider hold of review and risk calls (SF #393), kept across passes; without it every pass asks the chain. */
+  reviewHold?: ReviewHoldPort;
+}
+/** The broker's review hold (runtime/provider-hold.ts) for one repository. */
+export interface ReviewHoldPort {
+  /** True while every review account is used up: no review or risk call (a due probe runs inside). */
+  held(): Promise<boolean>;
+  /** The reviewer or risk chain answered only with exhaustion. */
+  exhausted(accounts: Exhaustion[]): Promise<void>;
+  /** A review or risk call succeeded. */
+  succeeded(): Promise<void>;
 }
 /** A pull request the Factory published for a task, with the outcome it was published with. */
 interface Ownership { task: Snapshot['issues'][number]; status: string; publishedHead: string | null }
@@ -505,6 +519,11 @@ export class MergeManager {
     this.waitedForBudget = new Set(); this.failedLastPass = new Set();
     const ordered = [...candidates.filter(n => waited.has(n) && !failed.has(n)), ...candidates.filter(n => !waited.has(n) && !failed.has(n)),
       ...candidates.filter(n => failed.has(n))];
+    // Every review account answered that it is used up (SF #393): no further review or risk call in this pass. Pull
+    // requests that need one wait with their order kept; everything else (checks, updates, cached verdicts) goes on.
+    let paused = false;
+    const hold = this.options.reviewHold;
+    const pause = (number: number) => { paused = true; this.waitedForBudget.add(number); this.note(number, 'waiting', `${reviewPausedText}.`); };
     for (const number of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number, issueNumber: snapshot.prs.find(p => p.number === number)?.closingIssues[0] ?? null });
       let f: MergeFacts | undefined;
@@ -728,14 +747,19 @@ export class MergeManager {
         const plan = () => planned ??= load().then(input => reviewParts(input, maxContextBytes, maxParts));
         // Which model did the work, when the model router was asked (router.review, router.risk); shown, never journaled.
         // The review budget of this pass is used up: the pull request is reviewed first in the next pass (#381).
+        if ((!cached || riskKey && !cachedRisk) && (paused || await hold?.held().catch(() => false))) { pause(number); continue; }
         if (!cached && report.reviewed >= this.config.merge.maxReviewsPerRun) {
           this.waitedForBudget.add(number);
           this.note(number, 'waiting', 'KI-Review folgt im nächsten Durchlauf (Review-Kontingent dieses Durchlaufs ausgeschöpft).'); continue;
         }
         let reviewNote = '', riskNote = '';
         const configuredAssessor = this.options.assessor;
+        // Whether a call of this pull request reached a working account, and the accounts its risk chain found used up.
+        const calls = { answered: false, riskExhausted: null as Exhaustion[] | null };
         const assessor: RiskAssessor | undefined = configuredAssessor && { assess: async i => {
-          const assessed = await configuredAssessor.assess({ ...i, pullRequest: number }); riskNote = routeNoteDe(routeOutcome(assessed)); return assessed; } };
+          try {
+            const assessed = await configuredAssessor.assess({ ...i, pullRequest: number }); riskNote = routeNoteDe(routeOutcome(assessed)); calls.answered = true; return assessed;
+          } catch (error) { calls.riskExhausted = exhaustionOf(error) ?? calls.riskExhausted; throw error; } } };
         // Review and risk assessment are independent and run in parallel; the assessment never rejects (failures are critical).
         // The fresh review with the locations of its findings (only for the GitHub review's inline comments).
         let located: LocatedReview | undefined;
@@ -745,19 +769,56 @@ export class MergeManager {
           const parts = await plan();
           phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : 'KI-Review';
           this.note(number, 'review', parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
-          const reviews: LocatedReview[] = [];
-          for (const part of parts) {
-            const reviewed = await this.reviewer.review(part);
-            reviewNote = routeNoteDe(routeOutcome(reviewed));
-            const parsed = locatedReviewSchema.parse(reviewed); reviews.push(parsed);
-            // A part that does not approve decides for the whole pull request; the remaining parts are not reviewed.
-            if (rejects(parsed)) break;
+          // Reviews every part; a part that does not approve decides for the whole pull request (the rest is not reviewed).
+          // A part that only asks for unchanged base files (needsFiles, no blocking finding) does not stop the others.
+          const asksOnly = (r: LocatedReview) => !!r.needsFiles?.length && r.decision !== 'request_changes' && !r.findings.some(x => x.severity === 'blocking');
+          const runParts = async (list: ReviewInput[]) => {
+            const reviews: LocatedReview[] = []; const wanted: string[] = [];
+            for (const part of list) {
+              const reviewed = await this.reviewer.review(part);
+              reviewNote = routeNoteDe(routeOutcome(reviewed));
+              const parsed = locatedReviewSchema.parse(reviewed); reviews.push(parsed);
+              if (asksOnly(parsed)) { wanted.push(...parsed.needsFiles!); continue; }
+              if (rejects(parsed)) break;
+            }
+            return { reviews, wanted: [...new Set(wanted)].slice(0, maxNeedsFiles) };
+          };
+          const combine = (reviews: LocatedReview[], total: number) => total > 1 ? locatedReviewSchema.parse(combineReviews(reviews, total)) : reviews[0]!;
+          let round = await runParts(parts); let total = parts.length;
+          const blockedElsewhere = round.reviews.some(r => !asksOnly(r) && rejects(r));
+          if (round.wanted.length && !blockedElsewhere) {
+            // One extra round per head: the requested unchanged base files are loaded and the review runs once more.
+            phase = 'Angeforderte Basisdateien laden';
+            const base = await load();
+            const asked = round.wanted;
+            const shown = new Set(base.changes.map(c => c.path));
+            const loaded = (await (this.api.baseFiles?.(current, asked.filter(p => safeRepoPath(p) !== null && !shown.has(safeRepoPath(p)!)), maxContextBytes / 2) ?? Promise.resolve([])));
+            const baseFiles: NonNullable<ReviewInput['baseFiles']> = asked.map(p => {
+              const safe = safeRepoPath(p);
+              if (!safe) return { path: p, content: null, refused: 'Pfad liegt außerhalb des Repositorys' };
+              if (shown.has(safe)) return { path: safe, content: null, refused: 'Datei ist Teil der Änderung und dort enthalten' };
+              return loaded.find(x => x.path === safe) ?? { path: safe, content: null, refused: 'nicht verfügbar' };
+            });
+            let second: typeof parts | undefined;
+            try { second = reviewParts({ ...base, baseFiles }, maxContextBytes, maxParts); } catch { second = undefined; }
+            const again = second ? await runParts(second) : { reviews: [], wanted: [] };
+            if (second && again.reviews.length) { round = again; total = second.length; }
+            const missing = (second ? again.wanted : asked);
+            if (!second || (again.wanted.length && !again.reviews.some(r => !asksOnly(r) && rejects(r)))) {
+              // Still asking (or no room for the files): a deferral that names the missing paths.
+              const reason = `KI-Review braucht weitere Dateien der Basis, die nicht bereitgestellt werden konnten: ${missing.join(', ')}. Eine zweite Runde pro Head ist bereits verbraucht.`.slice(0, 3000);
+              located = { decision: 'defer', reason, findings: [] };
+              const result = mergeReviewSchema.parse(plainReview(located));
+              recordLlmVerdict('review', result.decision, true);
+              return result;
+            }
           }
-          located = parts.length > 1 ? locatedReviewSchema.parse(combineReviews(reviews, parts.length)) : reviews[0]!;
+          located = combine(round.reviews, total);
           // The journal keeps the review without locations, readable by every release.
           const result = mergeReviewSchema.parse(plainReview(located));
           // Router evaluation: the verdict on what the (routed) coding model wrote, once per fresh review.
           recordLlmVerdict('review', result.decision, rejects(result));
+          calls.answered = true;
           return result;
         })();
         const assessing: Promise<RiskRecord | null> = !riskKey ? Promise.resolve(null) : cachedRisk?.data.type === 'merge_risk' ? Promise.resolve(cachedRisk.data.risk)
@@ -779,6 +840,9 @@ export class MergeManager {
             .catch((error: unknown) => console.warn(JSON.stringify({ event: 'merge-review-publish-failed', repository: this.api.repository, pullRequest: number,
               status: error && typeof error === 'object' && 'status' in error ? error.status : null, message: error instanceof Error ? error.message.slice(0, 300) : 'unknown' })));
         }
+        // The risk chain answered only with exhaustion: its assessment is not journaled, and the pass makes no further calls.
+        if (calls.riskExhausted) { await hold?.exhausted(calls.riskExhausted).catch(() => {}); pause(number); continue; }
+        if (calls.answered) await hold?.succeeded().catch(() => {});
         this.note(number, 'review', null, riskRecord && riskRecord.source !== 'error' ? riskRecord.class : null);
         if (riskKey && riskRecord) {
           // A failed assessment is not journaled, so the next pass assesses again; until then it counts as critical.
@@ -950,6 +1014,10 @@ export class MergeManager {
         phase = 'Workflows nach Merge';
         await this.postMerge(live, sha);
       } catch (error) {
+        // The reviewer chain answered only with exhaustion (SF #393): not this pull request's failure. It waits for the
+        // review with its order kept, and the pass makes no further review call.
+        const exhausted = exhaustionOf(error);
+        if (exhausted) { await hold?.exhausted(exhausted).catch(() => {}); pause(number); continue; }
         const status = error instanceof Error && 'status' in error && error.status !== undefined ? String(error.status)
           : error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'unavailable';
         report.errors.push(`PR #${number}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
