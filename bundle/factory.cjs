@@ -70362,6 +70362,10 @@ var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refus
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 var rescueMarker = "urn:sf-rescue";
+var maxProgressAttempts = 2;
+var blockingOf = (review) => review.findings.filter((f) => f.severity === "blocking");
+var findingKey = (f) => `${f.path}
+${f.explanation}`;
 function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
   const dayAgo = now.getTime() - 24 * 3600 * 1e3;
   const rescuesToday = [...snapshot2.comments.values()].reduce((n, comments) => n + comments.filter((c) => {
@@ -70483,7 +70487,18 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
     const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
-    const attemptLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    const baseLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    const counted = real.filter((e) => !e.infrastructure);
+    const reviews = counted.flatMap((e) => {
+      const r = events.flatMap((x) => x.data.type === "merge_changes_requested" && x.data.executionId === e.input.executionId && (x.data.cause ?? "review") === "review" ? [x.data.review] : []).at(-1);
+      return r ? [{ execution: e, blocking: blockingOf(r) }] : [];
+    });
+    const lastReview = reviews.at(-1), previousReview = reviews.at(-2);
+    const converging = !!requested && (requestedBy?.cause ?? "review") === "review" && !!lastReview && lastReview.execution === counted.at(-1) && !!previousReview && previousReview.execution === counted.at(-2) && lastReview.blocking.length < previousReview.blocking.length && !lastReview.blocking.some((f) => reviews.slice(0, -1).some((r) => r.blocking.some((g) => findingKey(g) === findingKey(f))));
+    const extraUsed = Math.min(maxProgressAttempts, Math.max(0, attemptsUsed - baseLimit));
+    const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
+    const progressExtra = extraUsed + (extraDue ? 1 : 0);
+    const attemptLimit = baseLimit + progressExtra;
     const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && attemptsUsed < attemptLimit;
     const reworkReview = reworkable && source?.result?.status === "success" ? requested : void 0;
     const reworkFrom = reworkable && !latest ? carried : void 0;
@@ -70519,6 +70534,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       nextAttempt,
       attemptLimit,
       ...rescueAvailable ? { rescueDue: true } : {},
+      ...reviews.length > 1 ? { progress: reviews.map((r) => r.blocking.length) } : {},
+      ...progressExtra ? { progressExtra } : {},
       ...refusal ? { refusal } : {},
       ...subscriptionApproval ? { subscriptionApproval } : {},
       openFollowups,
@@ -71975,8 +71992,9 @@ function statusView(task, config2, context2) {
     state = [
       conflict ? "Implemented and independently validated, but the pull request branch conflicts with the current base." : "Implemented and independently validated, but the independent merge review asked for changes.",
       "",
-      `Attempt ${task.attemptsUsed} of ${config2.execution.maxRetries + 1}. A further attempt starts on its own; it continues these changes ${conflict ? "on the current base and resolves the conflicts" : "and receives the review findings"}.`
+      `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes ${conflict ? "on the current base and resolves the conflicts" : "and receives the review findings"}.`
     ];
+    if (task.progress && task.progressExtra) state.push("", `Zus\xE4tzlicher Versuch, weil die Reviews konvergieren. Fortschritt: ${task.progress.join(" \u2192 ")} blockierende Funde.`);
     needs = conflict ? "Nothing; the Factory resolves the merge conflicts on its own." : "Nothing; the Factory reworks the review findings on its own.";
   } else if (result?.status === "success") {
     stage = "awaiting-pr";
