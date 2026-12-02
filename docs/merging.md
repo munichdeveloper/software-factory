@@ -181,6 +181,14 @@ into the branch (GitHub "Update branch"), dispatches the validation workflow for
 new head and reviews only that head. A review of a stale state would only be repeated
 after the update. Each head/base pair is updated at most once.
 
+A red or pending required check does not skip this update: a branch behind its base is
+brought up to date first (note "Basis hat sich geändert; Branch wird aktualisiert und neu
+geprüft"), without a rework attempt, and only an updated head that is still red goes to the
+re-run and rework or hand-over described below. A PR handed over only because of checks is
+picked up again when its base moved. A required check that is red on the base head as well
+(same name, one cached read per base sha) is not a defect of the change: the PR waits with
+"Basis ist ebenfalls rot" until the base changes.
+
 A branch that conflicts with its base (GitHub `mergeStateStatus` `DIRTY`, or an update
 GitHub refuses with a merge conflict) gets no pull-request checks, so the Factory does
 not wait for them and does not review it:

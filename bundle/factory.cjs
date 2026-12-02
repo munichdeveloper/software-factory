@@ -70814,7 +70814,9 @@ var validationPlanSchema = external_exports.strictObject({
 var validationCheckSchema = external_exports.strictObject({
   name: external_exports.enum(["install", "test", "build", "browser-install", "browser", "compose-config", "docker-start", "docker-smoke", "docker-stop", "database-start", "database-stop", "generated", "source-integrity"]),
   status: external_exports.enum(["passed", "failed", "skipped"]),
-  exitCode: external_exports.number().int().min(-1).max(255).nullable()
+  exitCode: external_exports.number().int().min(-1).max(255).nullable(),
+  /** The last lines of a failed check's output, secrets masked. */
+  output: external_exports.string().max(3e3).optional()
 });
 var validationReportSchema = external_exports.strictObject({
   version: external_exports.literal(1),
@@ -70982,6 +70984,8 @@ var observationSchema = external_exports.strictObject({
     status: external_exports.enum(["passed", "failed", "unsupported", "invalid"]),
     reason: external_exports.string().regex(/^[A-Z_]{1,40}$/),
     failed: external_exports.strictObject({ name: external_exports.string().regex(/^[a-z-]{1,30}$/), exitCode: external_exports.number().int().nullable() }).array().max(10),
+    /** The last lines of the failed checks' output, secrets masked, so the cause is readable without the artifacts. */
+    outputs: external_exports.strictObject({ name: external_exports.string().regex(/^[a-z-]{1,30}$/), output: external_exports.string().max(3e3) }).array().max(10).optional(),
     runId: external_exports.number().int().positive().safe()
   }).optional(),
   /**
@@ -71906,7 +71910,7 @@ var validationReasons = {
   VALIDATION_SETUP_FAILED: "the validation environment could not be set up",
   SOURCE_CHANGED: "the checks modified the source files",
   CHECKS_COMPLETED: "all checks completed",
-  TEST_INFRASTRUCTURE_FAILED: "the test infrastructure the validation plan requests (services.postgres) did not start; no rework is started, fix the validation plan or runner and retry"
+  TEST_INFRASTRUCTURE_FAILED: "the test infrastructure did not work (the services.postgres database did not start, or the browser setup (`browser-install`) or launch failed); no rework is started, fix the validation plan or runner and retry"
 };
 function blocked(task, repository, readyIsGrant, config2) {
   const result = task.latest.result, validation = task.latest.runtime?.validation;
@@ -71920,6 +71924,7 @@ function blocked(task, repository, readyIsGrant, config2) {
     const failed = validation?.failed.map((c) => `\`${c.name}\`${c.exitCode === null ? "" : ` (exit code ${c.exitCode})`}`) ?? [];
     state.push(`**Blocked because the independent validation ${verdict === "failed" ? "failed" : `ended as \`${verdict}\``}**${validation ? `: ${validationReasons[validation.reason] ?? validation.reason}` : ""}.`);
     if (failed.length) state.push(`Failed checks: ${failed.join(", ")}.`);
+    for (const entry of validation?.outputs?.slice(0, 3) ?? []) state.push("", `Last output of \`${entry.name}\` (unverified program output):`, ...entry.output.split("\n").slice(-40).map((line) => `> ${quoted(line)}`.trimEnd()));
     if (validation) state.push(
       `Validation run: https://github.com/${repository}/actions/runs/${validation.runId}`,
       // The job log only carries the verdict; the output of each check is uploaded as a separate artifact of that run.
@@ -73514,6 +73519,14 @@ var GitHubMergePort = class {
     if (!pr.draft) return;
     await this.api.graphql("mutation($id:ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { isDraft } } }", { id: pr.node_id });
   }
+  /** The checks of a base commit, read like those of a head (check runs, else the Actions jobs). */
+  async baseChecks(base) {
+    const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: "latest", per_page: 100 }).then((list2) => list2.map((c) => ({ name: c.name, state: c.status === "completed" ? c.conclusion ?? "unknown" : c.status }))).catch(async (error62) => {
+      if (!forbidden(error62)) throw error62;
+      return (await this.actionJobs(base)).map(({ name, state }) => ({ name, state }));
+    });
+    return runs;
+  }
   async rerunFailed(number5, head, checks) {
     const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, event: "pull_request", per_page: 100 });
     let count2 = 0;
@@ -73873,6 +73886,8 @@ var threadsReview = (threads) => ({
   reason: clip3(`Es gibt ${threads.length} ungel\xF6ste Review-Diskussion(en) am PR. Arbeite jeden Kommentar im Code ein und pushe einen neuen Commit; die Factory l\xF6st Diskussionen nicht selbst auf.`, 3e3),
   findings: threads.slice(0, 15).map((t, i) => ({ path: `Review-Diskussion ${i + 1}`, severity: "blocking", explanation: clip3(t, 2e3) }))
 });
+var baseRedCache = /* @__PURE__ */ new Map();
+var baseChanged = "Basis hat sich ge\xE4ndert; Branch wird aktualisiert und neu gepr\xFCft";
 var behind = (f, config2) => config2.merge.protection === "factory" ? !!f.behindBy : f.mergeState === "BEHIND";
 var passingStates = /* @__PURE__ */ new Set(["success", "neutral", "skipped"]);
 var permanentContextErrors = /* @__PURE__ */ new Set([
@@ -73934,6 +73949,27 @@ ${safe2(text)}`) : Buffer.alloc(0);
       `**Freigegeben von @${click.login} \xFCber den GitHub-Check.** Die Freigabe gilt nur f\xFCr diesen Head, diese Basis und dieses Review.`
     );
     return { applied: true };
+  }
+  /** Names of the checks that are red (failure) on the base commit; one read per base sha. An unreadable base counts as green. */
+  baseRed(base) {
+    const id = `${this.api.repository.toLowerCase()}@${base}`;
+    let known = baseRedCache.get(id);
+    if (!known) {
+      known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then((list2) => new Set(list2.filter((c) => c.state === "failure").map((c) => c.name)), () => {
+        baseRedCache.delete(id);
+        return /* @__PURE__ */ new Set();
+      });
+      baseRedCache.set(id, known);
+      if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value);
+    }
+    return known;
+  }
+  /** Whether the Factory handed this head over because of red or pending checks (not for review, conflict or risk). */
+  handedOverForChecks(f, red) {
+    const repository = this.api.repository.toLowerCase();
+    const keys = [`merge-handover:merge-checks-wait:${hash2({ head: f.head })}`];
+    if (red.length) keys.push(`merge-handover:${hash2({ protocol: "sf-merge-checks-rework-v1", repository, head: f.head, checks: red.map((c) => `${c.name}:${c.state}`).sort() })}`);
+    return this.events(f).some((e) => keys.includes(e.key));
   }
   async explain(f, reason) {
     await this.event(
@@ -74451,6 +74487,26 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         if (f.state === "open" && !f.draft) {
           const required2 = [.../* @__PURE__ */ new Set([...this.config.merge.requiredChecks, ...f.nativeRequiredChecks])];
           const failed2 = f.checks.filter((c) => required2.includes(c.name) && failedCheck(c.state));
+          const checksOpen = failed2.length > 0 || required2.some((name) => !f.checks.some((c) => c.name === name && passingStates.has(c.state)));
+          const updateKey = `branch-update:${hash2({ head: f.head, base: f.base })}`;
+          if (checksOpen && f.sameRepository && !blockedLabel(f) && this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length && !["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(f.reviewDecision ?? "") && !this.events(f).some((e) => e.key === updateKey)) {
+            phase = "Branch-Aktualisierung bei roter Pr\xFCfung";
+            if (f.labels.includes(needsHumanLabel) && this.handedOverForChecks(f, f.checks.filter((c) => failedCheck(c.state)))) await this.needsHuman(f, false);
+            this.note(number5, "branch-update", baseChanged);
+            if (await this.updateBranch(f, snapshot2, ownership, adopted, `${baseChanged}. Pflichtpr\xFCfungen, Validierung und KI-Review folgen f\xFCr den neuen Stand.`)) report.updated++;
+            continue;
+          }
+          if (failed2.length && this.api.baseChecks) {
+            const onBase = await this.baseRed(f.base);
+            const same = failed2.filter((c) => onBase.has(c.name));
+            if (same.length === failed2.length) {
+              phase = "Basis ebenfalls rot";
+              const names = same.map((c) => c.name).join(", ");
+              this.note(number5, "checks", `Basis ist ebenfalls rot (Pr\xFCfung ${names}); wartet auf Korrektur der Basis`);
+              await this.explain(f, `Basis ist ebenfalls rot (Pr\xFCfung ${names}); wartet auf Korrektur der Basis. Kein Rework und keine \xDCbergabe, bis sich die Basis \xE4ndert.`);
+              continue;
+            }
+          }
           if (failed2.length) {
             phase = "Fehlgeschlagene Pflichtpr\xFCfung wiederholen";
             if (this.api.rerunFailed && await this.api.rerunFailed(number5, f.head, required2)) {
@@ -75668,6 +75724,17 @@ function hostedWritable(target) {
     }
   };
 }
+var excerptLines = 40;
+var excerptChars = 3e3;
+function outputExcerpt(text, secrets = []) {
+  const escape2 = String.fromCharCode(27), printable = (c) => c === "\n" || c === "	" || c >= " " && c !== String.fromCharCode(127);
+  let plain = [...text.replace(new RegExp(`${escape2}\\[[0-9;?]*[ -/]*[@-~]`, "g"), "").replace(/\r\n?/g, "\n")].filter(printable).join("");
+  for (const secret of secrets) if (secret.length >= 4) plain = plain.split(secret).join("***");
+  plain = plain.replace(/\b(Bearer\s+)\S+/gi, "$1***").replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, "***").replace(/((?:token|secret|password|passwd|api[_-]?key)\w*\s*[=:]\s*)\S+/gi, "$1***");
+  return plain.split("\n").map((line) => line.trimEnd()).join("\n").trim().split("\n").slice(-excerptLines).join("\n").slice(-excerptChars);
+}
+var launchFailure = /Failed to launch|executable doesn't exist|browserType\.launch/i;
+var absolutePath = /^\/[^\n\0]+$/;
 async function fingerprint(root, paths) {
   const entries = [];
   for (const path4 of [...new Set(paths)].sort()) {
@@ -75776,9 +75843,17 @@ async function runCodingValidation(options) {
   const started = Date.now(), budget = plan.timeoutMinutes * 60;
   const check2 = async (name, args, limit3 = 300) => {
     const remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit3, remaining), environment).catch(() => -1) : -1;
-    report.checks.push({ name, status: exitCode === 0 ? "passed" : "failed", exitCode });
+    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit3, remaining), environment, capture(name)).catch(() => -1) : -1;
+    record2(name, exitCode);
     return exitCode === 0;
+  };
+  const outputs = /* @__PURE__ */ new Map();
+  const capture = (name) => (text) => {
+    outputs.set(name, (outputs.get(name) ?? "") + text);
+  };
+  const record2 = (name, exitCode, passed = exitCode === 0) => {
+    const output2 = passed ? "" : outputExcerpt(outputs.get(name) ?? "", Object.values(plan.environment));
+    report.checks.push({ name, status: passed ? "passed" : "failed", exitCode, ...output2 ? { output: output2 } : {} });
   };
   const environment = { ...plan.environment, CI: "true", COMPOSE_PROJECT_NAME: `${plan.composeProjectPrefix}-${options.workflowRunId}` };
   let paths = [], before = "", docker = false, database = "";
@@ -75812,10 +75887,10 @@ async function runCodingValidation(options) {
         database = `${plan.composeProjectPrefix}-${options.workflowRunId}-postgres`;
         const exitCode = await startDatabase(database, plan.services.postgres, environment, (args, limit3) => {
           const remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-          return remaining > 0 ? command("database-start", args, Math.min(limit3, remaining), environment).catch(() => -1) : Promise.resolve(-1);
+          return remaining > 0 ? command("database-start", args, Math.min(limit3, remaining), environment, capture("database-start")).catch(() => -1) : Promise.resolve(-1);
         });
         databaseReady = exitCode === 0;
-        report.checks.push({ name: "database-start", status: databaseReady ? "passed" : "failed", exitCode });
+        record2("database-start", exitCode);
         if (!databaseReady) report.reason = "TEST_INFRASTRUCTURE_FAILED";
       }
       const installed = databaseReady && await check2("install", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
@@ -75824,12 +75899,24 @@ async function runCodingValidation(options) {
         const built = await check2("build", ["npm", "run", "build"]);
         if (packageFile.scripts["test:e2e"]) {
           if (built) {
-            try {
-              await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "node_modules/playwright/cli.js"));
-              await check2("browser-install", ["node", "node_modules/playwright/cli.js", "install", "chromium"], 180);
-            } catch {
+            const playwright = await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "node_modules/playwright/cli.js")).then(() => true, () => false);
+            const browserReady = !playwright || await check2("browser-install", ["node", "node_modules/playwright/cli.js", "install", "chromium"], 180);
+            if (!browserReady) {
+              report.checks.push({ name: "browser", status: "skipped", exitCode: null });
+              report.reason = "TEST_INFRASTRUCTURE_FAILED";
+            } else {
+              if (playwright && !plan.environment.CHROMIUM_PATH) {
+                const seconds = Math.min(60, Math.floor(budget - (Date.now() - started) / 1e3));
+                let printed = "";
+                const resolved = seconds > 0 ? await command("browser-path", ["node", "-e", "process.stdout.write(require('playwright').chromium.executablePath())"], seconds, environment, (text) => {
+                  printed = text;
+                }).catch(() => -1) : -1;
+                const path4 = printed.trim().split("\n").at(-1)?.trim() ?? "";
+                if (resolved === 0 && absolutePath.test(path4)) Object.assign(environment, { CHROMIUM_PATH: path4 });
+              }
+              const browserPassed = await check2("browser", ["npm", "run", "test:e2e"]);
+              if (!browserPassed && launchFailure.test(outputs.get("browser") ?? "")) report.reason = "TEST_INFRASTRUCTURE_FAILED";
             }
-            await check2("browser", ["npm", "run", "test:e2e"]);
           } else report.checks.push({ name: "browser", status: "skipped", exitCode: null });
         } else report.checks.push({ name: "browser", status: "skipped", exitCode: null });
         if (plan.profile === "npm-docker") {
@@ -75846,7 +75933,7 @@ async function runCodingValidation(options) {
       let ok = true;
       for (const entry of plan.generated) {
         const was = await snapshot(root, entry.paths), remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-        const exitCode = remaining > 0 ? await command("generated", entry.command.split(" "), Math.min(600, remaining), environment).catch(() => -1) : -1;
+        const exitCode = remaining > 0 ? await command("generated", entry.command.split(" "), Math.min(600, remaining), environment, capture("generated")).catch(() => -1) : -1;
         const now = await snapshot(root, entry.paths), changed2 = [.../* @__PURE__ */ new Set([...was.keys(), ...now.keys()])].filter((path4) => {
           const a = was.get(path4), b = now.get(path4);
           return !a || !b || !a.data.equals(b.data) || a.mode !== b.mode;
@@ -75860,7 +75947,8 @@ async function runCodingValidation(options) {
         if (exitCode !== 0) messages.push(`generated command \`${entry.command}\` failed with exit code ${exitCode}`);
         if (exitCode !== 0 || changed2.length) ok = false;
       }
-      report.checks.push({ name: "generated", status: ok ? "passed" : "failed", exitCode: ok ? 0 : 1 });
+      if (!ok) outputs.set("generated", (outputs.get("generated") ?? "") + messages.join("\n") + "\n");
+      record2("generated", ok ? 0 : 1);
       if (!ok) await options.note?.("generated", messages.join("\n") + "\n").catch(() => void 0);
     }
   } catch {
@@ -75868,12 +75956,12 @@ async function runCodingValidation(options) {
     report.reason = "UNSUPPORTED_PROJECT";
   } finally {
     if (database) {
-      const exitCode = await command("database-stop", ["docker", "rm", "--force", "--volumes", database], 60, environment).catch(() => -1);
-      report.checks.push({ name: "database-stop", status: exitCode === 0 ? "passed" : "failed", exitCode });
+      const exitCode = await command("database-stop", ["docker", "rm", "--force", "--volumes", database], 60, environment, capture("database-stop")).catch(() => -1);
+      record2("database-stop", exitCode);
     }
     if (docker) {
-      const exitCode = await command("docker-stop", ["docker", "compose", "--file", "compose.yaml", "--project-name", environment.COMPOSE_PROJECT_NAME, "down", "--volumes", "--remove-orphans"], 60, environment).catch(() => -1);
-      report.checks.push({ name: "docker-stop", status: exitCode === 0 ? "passed" : "failed", exitCode });
+      const exitCode = await command("docker-stop", ["docker", "compose", "--file", "compose.yaml", "--project-name", environment.COMPOSE_PROJECT_NAME, "down", "--volumes", "--remove-orphans"], 60, environment, capture("docker-stop")).catch(() => -1);
+      record2("docker-stop", exitCode);
     }
     if (before) {
       try {
@@ -75881,63 +75969,72 @@ async function runCodingValidation(options) {
       } catch {
         report.workspaceUnchanged = false;
       }
-      report.checks.push({ name: "source-integrity", status: report.workspaceUnchanged ? "passed" : "failed", exitCode: report.workspaceUnchanged ? 0 : 1 });
+      record2("source-integrity", report.workspaceUnchanged ? 0 : 1);
       if (!report.workspaceUnchanged) {
         report.status = "failed";
         report.reason = "SOURCE_CHANGED";
       }
     }
   }
+  if (report.reason === "TEST_INFRASTRUCTURE_FAILED" && report.checks.some((c) => c.status === "failed" && !["browser-install", "browser", "database-start", "database-stop", "source-integrity"].includes(c.name))) report.reason = "CHECK_FAILED";
   if (report.status === "failed" && report.workspaceUnchanged && report.checks.length && report.checks.every((c) => c.status !== "failed")) {
     report.status = "passed";
     report.reason = "CHECKS_COMPLETED";
   }
   return validationReportSchema.parse(report);
 }
+function spawnCaptured(file2, args, options) {
+  return new Promise((resolveResult) => {
+    const child = (0, import_node_child_process5.spawn)(file2, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+    let text = "", tail = "", size = 0, done = false;
+    const finish = (code) => {
+      if (!done) {
+        done = true;
+        resolveResult({ code, text, tail: size > 64e3 ? tail : text });
+      }
+    };
+    const consume = (chunk) => {
+      if (size < 64e3) text += chunk.subarray(0, 64e3 - size).toString();
+      size += chunk.length;
+      tail = (tail + chunk.toString()).slice(-16e3);
+    };
+    child.stdout.on("data", consume);
+    child.stderr.on("data", consume);
+    child.once("error", () => finish(-1));
+    child.once("close", (code) => finish(code ?? -1));
+  });
+}
 function runnerDockerHost(env = process.env) {
   return /^tcp:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(env.DOCKER_HOST ?? "") ? env.DOCKER_HOST : void 0;
 }
 function hostedValidationCommand(target, logs) {
-  return async (name, args, seconds, values) => {
+  return async (name, args, seconds, values, capture) => {
     await (0, import_promises4.mkdir)(logs, { recursive: true });
     const docker = runnerDockerHost();
     const tool = (value) => value && /^\/[\w./-]+$/.test(value) && !value.includes("..") ? value : void 0;
     const java = tool(process.env.JAVA_HOME), maven = tool(process.env.SF_MAVEN_HOME);
     const path4 = [java && `${java}/bin`, maven && `${maven}/bin`, (0, import_node_path4.dirname)(process.execPath), "/usr/local/bin", "/usr/bin", "/bin"].filter(Boolean).join(":");
-    return new Promise((resolveExit) => {
-      const child = (0, import_node_child_process5.spawn)(
-        "sudo",
-        [
-          "-n",
-          "-u",
-          "sf-validator",
-          "--",
-          "env",
-          "-i",
-          "HOME=/home/sf-validator",
-          `PATH=${path4}`,
-          ...java ? [`JAVA_HOME=${java}`] : [],
-          ...Object.entries(values).map(([key, value]) => `${key}=${value}`),
-          ...docker ? [`DOCKER_HOST=${docker}`] : [],
-          "timeout",
-          "--kill-after=5s",
-          `${seconds}s`,
-          ...args
-        ],
-        { cwd: target, env: { PATH: process.env.PATH, LANG: "C.UTF-8" }, stdio: ["ignore", "pipe", "pipe"] }
-      );
-      let text = "", size = 0;
-      const consume = (chunk) => {
-        if (size < 64e3) text += chunk.subarray(0, 64e3 - size).toString();
-        size += chunk.length;
-      };
-      child.stdout.on("data", consume);
-      child.stderr.on("data", consume);
-      child.once("error", () => resolveExit(-1));
-      child.once("exit", (code) => {
-        void (0, import_promises4.writeFile)((0, import_node_path4.join)(logs, `${name}.log`), text).finally(() => resolveExit(code ?? -1));
-      });
-    });
+    const argv = [
+      "-n",
+      "-u",
+      "sf-validator",
+      "--",
+      "env",
+      "-i",
+      "HOME=/home/sf-validator",
+      `PATH=${path4}`,
+      ...java ? [`JAVA_HOME=${java}`] : [],
+      ...Object.entries(values).map(([key, value]) => `${key}=${value}`),
+      ...docker ? [`DOCKER_HOST=${docker}`] : [],
+      "timeout",
+      "--kill-after=5s",
+      `${seconds}s`,
+      ...args
+    ];
+    const result = await spawnCaptured("sudo", argv, { cwd: target, env: { PATH: process.env.PATH, LANG: "C.UTF-8" } });
+    await (0, import_promises4.appendFile)((0, import_node_path4.join)(logs, `${name}.log`), result.text).catch(() => void 0);
+    capture?.(result.tail);
+    return result.code;
   };
 }
 

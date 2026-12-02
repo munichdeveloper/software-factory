@@ -1,4 +1,4 @@
-import { readFile, writeFile, mkdir, lstat, realpath, unlink, chmod } from 'node:fs/promises';
+import { readFile, writeFile, appendFile, mkdir, lstat, realpath, unlink, chmod } from 'node:fs/promises';
 import { resolve, dirname, relative, isAbsolute, join } from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
@@ -41,7 +41,23 @@ export function hostedWritable(target: string): Writable {
     try { await work(); } finally { execFileSync('sudo', ['-n', 'chown', '-R', 'sf-validator:sf-validator', target]); }
   };
 }
-export type ValidationCommand = (name: string, args: string[], seconds: number, environment: Record<string, string>) => Promise<number>;
+/**
+ * Runs one command and resolves with its exit code. `capture` receives the command's complete output once it is finished
+ * (all pipes drained), so the validation can keep an excerpt of it in the report.
+ */
+export type ValidationCommand = (name: string, args: string[], seconds: number, environment: Record<string, string>, capture?: (text: string) => void) => Promise<number>;
+const excerptLines = 40, excerptChars = 3000;
+/** The last lines of a check's output, without terminal sequences and with secrets masked. */
+export function outputExcerpt(text: string, secrets: string[] = []): string {
+  const escape = String.fromCharCode(27), printable = (c: string) => c === '\n' || c === '\t' || c >= ' ' && c !== String.fromCharCode(127);
+  let plain = [...text.replace(new RegExp(`${escape}\\[[0-9;?]*[ -/]*[@-~]`, 'g'), '').replace(/\r\n?/g, '\n')].filter(printable).join('');
+  for (const secret of secrets) if (secret.length >= 4) plain = plain.split(secret).join('***');
+  plain = plain.replace(/\b(Bearer\s+)\S+/gi, '$1***').replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, '***')
+    .replace(/((?:token|secret|password|passwd|api[_-]?key)\w*\s*[=:]\s*)\S+/gi, '$1***');
+  return plain.split('\n').map(line => line.trimEnd()).join('\n').trim().split('\n').slice(-excerptLines).join('\n').slice(-excerptChars);
+}
+const launchFailure = /Failed to launch|executable doesn't exist|browserType\.launch/i;
+const absolutePath = /^\/[^\n\0]+$/;
 async function fingerprint(root: string, paths: string[]) {
   const entries = [];
   for (const path of [...new Set(paths)].sort()) {
@@ -106,8 +122,15 @@ export async function runCodingValidation(options: { target: string; artifact: C
   const started = Date.now(), budget = plan.timeoutMinutes * 60;
   const check = async (name: ValidationReport['checks'][number]['name'], args: string[], limit = 300) => {
     const remaining = Math.floor(budget - (Date.now() - started) / 1000);
-    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit, remaining), environment).catch(() => -1) : -1;
-    report.checks.push({ name, status: exitCode === 0 ? 'passed' : 'failed', exitCode }); return exitCode === 0;
+    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit, remaining), environment, capture(name)).catch(() => -1) : -1;
+    record(name, exitCode); return exitCode === 0;
+  };
+  // Output of every command, by check name (several commands of one check append), kept as an excerpt for failed checks only.
+  const outputs = new Map<string, string>();
+  const capture = (name: string) => (text: string) => { outputs.set(name, (outputs.get(name) ?? '') + text); };
+  const record = (name: ValidationReport['checks'][number]['name'], exitCode: number | null, passed = exitCode === 0) => {
+    const output = passed ? '' : outputExcerpt(outputs.get(name) ?? '', Object.values(plan.environment));
+    report.checks.push({ name, status: passed ? 'passed' : 'failed', exitCode, ...(output ? { output } : {}) });
   };
   const environment = { ...plan.environment, CI: 'true', COMPOSE_PROJECT_NAME: `${plan.composeProjectPrefix}-${options.workflowRunId}` };
   let paths: string[] = [], before = '', docker = false, database = '';
@@ -142,9 +165,9 @@ export async function runCodingValidation(options: { target: string; artifact: C
         database = `${plan.composeProjectPrefix}-${options.workflowRunId}-postgres`;
         const exitCode = await startDatabase(database, plan.services.postgres, environment, (args, limit) => {
           const remaining = Math.floor(budget - (Date.now() - started) / 1000);
-          return remaining > 0 ? command('database-start', args, Math.min(limit, remaining), environment).catch(() => -1) : Promise.resolve(-1);
+          return remaining > 0 ? command('database-start', args, Math.min(limit, remaining), environment, capture('database-start')).catch(() => -1) : Promise.resolve(-1);
         });
-        databaseReady = exitCode === 0; report.checks.push({ name: 'database-start', status: databaseReady ? 'passed' : 'failed', exitCode });
+        databaseReady = exitCode === 0; record('database-start', exitCode);
         if (!databaseReady) report.reason = 'TEST_INFRASTRUCTURE_FAILED';
       }
       const installed = databaseReady && await check('install', ['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund']);
@@ -153,8 +176,23 @@ export async function runCodingValidation(options: { target: string; artifact: C
         const built = await check('build', ['npm', 'run', 'build']);
         if (packageFile.scripts['test:e2e']) {
           if (built) {
-            try { await lstat(join(root, 'node_modules/playwright/cli.js')); await check('browser-install', ['node', 'node_modules/playwright/cli.js', 'install', 'chromium'], 180); } catch { /* Other browser runners prepare through their project script. */ }
-            await check('browser', ['npm', 'run', 'test:e2e']);
+            const playwright = await lstat(join(root, 'node_modules/playwright/cli.js')).then(() => true, () => false); // Other browser runners prepare through their project script.
+            const browserReady = !playwright || await check('browser-install', ['node', 'node_modules/playwright/cli.js', 'install', 'chromium'], 180);
+            if (!browserReady) {
+              // The browser could not be set up: that is the runner's problem, not the change's, and the tests cannot run.
+              report.checks.push({ name: 'browser', status: 'skipped', exitCode: null }); report.reason = 'TEST_INFRASTRUCTURE_FAILED';
+            } else {
+              // The project's own playwright package says where the browser it just installed is; projects that read CHROMIUM_PATH use it.
+              if (playwright && !plan.environment.CHROMIUM_PATH) {
+                const seconds = Math.min(60, Math.floor(budget - (Date.now() - started) / 1000));
+                let printed = '';
+                const resolved = seconds > 0 ? await command('browser-path', ['node', '-e', "process.stdout.write(require('playwright').chromium.executablePath())"], seconds, environment, text => { printed = text; }).catch(() => -1) : -1;
+                const path = printed.trim().split('\n').at(-1)?.trim() ?? '';
+                if (resolved === 0 && absolutePath.test(path)) Object.assign(environment, { CHROMIUM_PATH: path });
+              }
+              const browserPassed = await check('browser', ['npm', 'run', 'test:e2e']);
+              if (!browserPassed && launchFailure.test(outputs.get('browser') ?? '')) report.reason = 'TEST_INFRASTRUCTURE_FAILED';
+            }
           }
           else report.checks.push({ name: 'browser', status: 'skipped', exitCode: null });
         } else report.checks.push({ name: 'browser', status: 'skipped', exitCode: null });
@@ -171,7 +209,7 @@ export async function runCodingValidation(options: { target: string; artifact: C
       const messages: string[] = []; let ok = true;
       for (const entry of plan.generated) {
         const was = await snapshot(root, entry.paths), remaining = Math.floor(budget - (Date.now() - started) / 1000);
-        const exitCode = remaining > 0 ? await command('generated', entry.command.split(' '), Math.min(600, remaining), environment).catch(() => -1) : -1;
+        const exitCode = remaining > 0 ? await command('generated', entry.command.split(' '), Math.min(600, remaining), environment, capture('generated')).catch(() => -1) : -1;
         const now = await snapshot(root, entry.paths), changed = [...new Set([...was.keys(), ...now.keys()])].filter(path => {
           const a = was.get(path), b = now.get(path); return !a || !b || !a.data.equals(b.data) || a.mode !== b.mode; }).sort();
         if (changed.length) {
@@ -182,27 +220,45 @@ export async function runCodingValidation(options: { target: string; artifact: C
         if (exitCode !== 0) messages.push(`generated command \`${entry.command}\` failed with exit code ${exitCode}`);
         if (exitCode !== 0 || changed.length) ok = false;
       }
-      report.checks.push({ name: 'generated', status: ok ? 'passed' : 'failed', exitCode: ok ? 0 : 1 });
+      if (!ok) outputs.set('generated', (outputs.get('generated') ?? '') + messages.join('\n') + '\n');
+      record('generated', ok ? 0 : 1);
       if (!ok) await options.note?.('generated', messages.join('\n') + '\n').catch(() => undefined);
     }
   } catch { report.status = 'unsupported'; report.reason = 'UNSUPPORTED_PROJECT'; }
   finally {
     if (database) {
-      const exitCode = await command('database-stop', ['docker', 'rm', '--force', '--volumes', database], 60, environment).catch(() => -1);
-      report.checks.push({ name: 'database-stop', status: exitCode === 0 ? 'passed' : 'failed', exitCode });
+      const exitCode = await command('database-stop', ['docker', 'rm', '--force', '--volumes', database], 60, environment, capture('database-stop')).catch(() => -1);
+      record('database-stop', exitCode);
     }
     if (docker) {
-      const exitCode = await command('docker-stop', ['docker', 'compose', '--file', 'compose.yaml', '--project-name', environment.COMPOSE_PROJECT_NAME, 'down', '--volumes', '--remove-orphans'], 60, environment).catch(() => -1);
-      report.checks.push({ name: 'docker-stop', status: exitCode === 0 ? 'passed' : 'failed', exitCode });
+      const exitCode = await command('docker-stop', ['docker', 'compose', '--file', 'compose.yaml', '--project-name', environment.COMPOSE_PROJECT_NAME, 'down', '--volumes', '--remove-orphans'], 60, environment, capture('docker-stop')).catch(() => -1);
+      record('docker-stop', exitCode);
     }
     if (before) {
       try { report.workspaceUnchanged = await fingerprint(root, paths) === before; } catch { report.workspaceUnchanged = false; }
-      report.checks.push({ name: 'source-integrity', status: report.workspaceUnchanged ? 'passed' : 'failed', exitCode: report.workspaceUnchanged ? 0 : 1 });
+      record('source-integrity', report.workspaceUnchanged ? 0 : 1);
       if (!report.workspaceUnchanged) { report.status = 'failed'; report.reason = 'SOURCE_CHANGED'; }
     }
   }
+  // A browser or database that did not work is only the cause when nothing else failed: a failing change is still reworked.
+  if (report.reason === 'TEST_INFRASTRUCTURE_FAILED' && report.checks.some(c => c.status === 'failed' && !['browser-install', 'browser', 'database-start', 'database-stop', 'source-integrity'].includes(c.name))) report.reason = 'CHECK_FAILED';
   if (report.status === 'failed' && report.workspaceUnchanged && report.checks.length && report.checks.every(c => c.status !== 'failed')) { report.status = 'passed'; report.reason = 'CHECKS_COMPLETED'; }
   return validationReportSchema.parse(report);
+}
+/**
+ * Runs a child process and resolves when it has exited and every pipe is drained (`close`, not `exit`: output the child
+ * wrote last may still be unread at `exit`). `text` is the start of the output (log file), `tail` its end (excerpt).
+ */
+export function spawnCaptured(file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }): Promise<{ code: number; text: string; tail: string }> {
+  return new Promise(resolveResult => {
+    const child = spawn(file, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    let text = '', tail = '', size = 0, done = false;
+    const finish = (code: number) => { if (!done) { done = true; resolveResult({ code, text, tail: size > 64000 ? tail : text }); } };
+    const consume = (chunk: Buffer) => { if (size < 64000) text += chunk.subarray(0, 64000 - size).toString(); size += chunk.length; tail = (tail + chunk.toString()).slice(-16000); };
+    child.stdout.on('data', consume); child.stderr.on('data', consume);
+    child.once('error', () => finish(-1));
+    child.once('close', code => finish(code ?? -1));
+  });
 }
 // A slot of the Factory's runner pool has no Docker socket: its jobs reach the slot's daemon over loopback TCP, named
 // by the runner's DOCKER_HOST (docs/self-hosted-runners.md). The validation account starts with an empty environment,
@@ -212,22 +268,18 @@ export function runnerDockerHost(env: NodeJS.ProcessEnv = process.env): string |
   return /^tcp:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(env.DOCKER_HOST ?? '') ? env.DOCKER_HOST : undefined;
 }
 export function hostedValidationCommand(target: string, logs: string): ValidationCommand {
-  return async (name, args, seconds, values) => {
+  return async (name, args, seconds, values, capture) => {
     await mkdir(logs, { recursive: true });
     const docker = runnerDockerHost();
     // The JDK and Maven the validator job prepared (maven profile); absolute paths only, never from the plan.
     const tool = (value: string | undefined) => value && /^\/[\w./-]+$/.test(value) && !value.includes('..') ? value : undefined;
     const java = tool(process.env.JAVA_HOME), maven = tool(process.env.SF_MAVEN_HOME);
     const path = [java && `${java}/bin`, maven && `${maven}/bin`, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].filter(Boolean).join(':');
-    return new Promise<number>(resolveExit => {
-      const child = spawn('sudo', ['-n', '-u', 'sf-validator', '--', 'env', '-i', 'HOME=/home/sf-validator', `PATH=${path}`, ...(java ? [`JAVA_HOME=${java}`] : []),
-        ...Object.entries(values).map(([key, value]) => `${key}=${value}`), ...(docker ? [`DOCKER_HOST=${docker}`] : []), 'timeout', '--kill-after=5s', `${seconds}s`, ...args],
-      { cwd: target, env: { PATH: process.env.PATH, LANG: 'C.UTF-8' }, stdio: ['ignore', 'pipe', 'pipe'] });
-      let text = '', size = 0;
-      const consume = (chunk: Buffer) => { if (size < 64000) text += chunk.subarray(0, 64000 - size).toString(); size += chunk.length; };
-      child.stdout.on('data', consume); child.stderr.on('data', consume);
-      child.once('error', () => resolveExit(-1));
-      child.once('exit', code => { void writeFile(join(logs, `${name}.log`), text).finally(() => resolveExit(code ?? -1)); });
-    });
+    const argv = ['-n', '-u', 'sf-validator', '--', 'env', '-i', 'HOME=/home/sf-validator', `PATH=${path}`, ...(java ? [`JAVA_HOME=${java}`] : []),
+      ...Object.entries(values).map(([key, value]) => `${key}=${value}`), ...(docker ? [`DOCKER_HOST=${docker}`] : []), 'timeout', '--kill-after=5s', `${seconds}s`, ...args];
+    const result = await spawnCaptured('sudo', argv, { cwd: target, env: { PATH: process.env.PATH, LANG: 'C.UTF-8' } });
+    await appendFile(join(logs, `${name}.log`), result.text).catch(() => undefined);
+    capture?.(result.tail);
+    return result.code;
   };
 }

@@ -262,6 +262,13 @@ export class GitHubMergePort implements MergePort {
     if (!pr.draft) return;
     await this.api.graphql('mutation($id:ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { isDraft } } }', { id: pr.node_id });
   }
+  /** The checks of a base commit, read like those of a head (check runs, else the Actions jobs). */
+  async baseChecks(base: string) {
+    const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: 'latest', per_page: 100 })
+      .then(list => list.map(c => ({ name: c.name, state: c.status === 'completed' ? c.conclusion ?? 'unknown' : c.status })))
+      .catch(async (error: unknown) => { if (!forbidden(error)) throw error; return (await this.actionJobs(base)).map(({ name, state }) => ({ name, state })); });
+    return runs;
+  }
   async rerunFailed(number: number, head: string, checks: string[]) {
     const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, event: 'pull_request', per_page: 100 });
     let count = 0;
