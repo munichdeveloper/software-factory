@@ -134,3 +134,13 @@ export interface MergePort {
    */
   review?(number: number, head: string, body: string, comments: ReviewComment[], fallbackBody: string): Promise<void>;
 }
+
+/**
+ * What the merge pass saw that counts for the intervention log (runtime/incidents.ts): commits of other accounts on a Factory
+ * branch, the Factory's own hand-over, and the approvals a person gave. Facts only; the broker decides what they mean.
+ */
+export type MergeIntervention =
+  | { kind: 'foreign-commits'; pullRequest: number; head: string; authors: string[]; at: string }
+  | { kind: 'escalation'; pullRequest: number; at: string }
+  | { kind: 'needs-human-cleared'; pullRequest: number; issueNumber: number | null; at: string }
+  | { kind: 'approval'; pullRequest: number; key: string; approval: 'merge-approval' | 'monitor-approval'; at: string };

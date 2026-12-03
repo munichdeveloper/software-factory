@@ -29,6 +29,8 @@ import { RuntimeController, type RuntimeRepository } from './controller.js';
 import { startReconcileSchedule, type ReconcileSchedule } from './schedule.js';
 import { QueueBoard } from './queue.js';
 import { AnalyticsIssueSync } from './analytics.js';
+import { IncidentLog } from './incidents.js';
+import type { MergeIntervention } from '../merge/contract.js';
 import { GitHubOutcomeReader } from './outcomes.js';
 import { configurePrices, setLlmCallSink } from '../llm/analytics.js';
 import { SanityMonitor } from './sanity.js';
@@ -340,12 +342,12 @@ export async function main(args = process.argv.slice(2)) {
       const workflowsApi = item.githubInstallationId ? scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
         privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '', installationId: item.githubInstallationId, repositoryId: item.repositoryId,
         permissions: { contents: 'write', workflows: 'write' } }) : undefined;
-      const mergeManager = (config: Config, observe?: MergeObserver) => new MergeManager(
+      const mergeManager = (config: Config, observe?: MergeObserver, intervention?: (i: MergeIntervention) => void) => new MergeManager(
         new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi),
         config, reviewer(config), `temporal-merge:${item.repositoryId}`, github,
-        { ownedOnly: !!item.issueNumbers, assessor: assessor(config), ...(observe ? { observe } : {}), ...(checkRuns ? { checkRuns, approvals } : {}),
+        { ownedOnly: !!item.issueNumbers, assessor: assessor(config), ...(observe ? { observe } : {}), ...(intervention ? { intervention } : {}), ...(checkRuns ? { checkRuns, approvals } : {}),
           reviewHold: { held: () => providerHolds.reviewHeld(item), exhausted: accounts => providerHolds.reviewExhausted(item, accounts), succeeded: () => providerHolds.reviewSucceeded(item) } });
-      const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe) => mergeManager(config, observe).run(snapshot));
+      const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe, intervention) => mergeManager(config, observe, intervention).run(snapshot));
       if (checkRuns) merge.checkApproval = (config, click) => mergeManager(config).checkApproval(click);
       return { repository, controller, planner: config => config.llm.provider === 'static' ? deterministic : config.llm.provider === 'jev' ? jev : planner, merge,
         outcomes: new GitHubOutcomeReader(api, owner, repo) };
@@ -392,6 +394,8 @@ export async function main(args = process.argv.slice(2)) {
     queue.providerHolds = repositoryId => providerHolds.view(repositoryId);
     // Cost analytics (GET /v1/analytics, same token as the queue): issue titles and merges from each reconciliation.
     const analytics = new AnalyticsIssueSync(store);
+    // Intervention log (software-factory#437): measures how often a person has to step in; GET /v1/incidents and /v1/intervention-rate.
+    const incidents = new IncidentLog(store);
     // Runtime events (issue #188): failed validations, refused and resumed starts, failed runs, tasks that need a person.
     const events = new RuntimeEvents(store, undefined, process.env.SLACK_BOT_TOKEN ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined,
       new EventWebhooks(process.env.FACTORY_WEBHOOK_SECRET || undefined));
@@ -409,14 +413,14 @@ export async function main(args = process.argv.slice(2)) {
       if (remote) dispenser?.attach(remote);
       return { fallback, dispenser, runnerPool: token && remote ? { token, pool: remote } : undefined };
     })() : undefined;
-    const serverOptions = { monitor, queue, analytics, events, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
+    const serverOptions = { monitor, queue, analytics, events, incidents, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
       monitorToken: process.env.FACTORY_MONITOR_TOKEN ?? '', ...(notifications ? { notifications } : {}), ...(runnerFallback?.runnerPool ? { runnerPool: runnerFallback.runnerPool } : {}) };
     const port = z.coerce.number().int().min(1024).max(65535).parse(process.env.FACTORY_RUNTIME_PORT ?? '8095');
     const addresses = await listenAddresses(process.env.FACTORY_RUNTIME_LISTEN_ALIAS);
     // One server per address; they share the options, so a registration through either is served by both.
     const servers = addresses.map(() => runtimeServer(serverOptions));
     await Promise.all(servers.map((server, i) => new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(port, addresses[i], resolve); })));
-    const schedule = scheduled.current = startReconcileSchedule(bindings, { store, monitor, queue, analytics, events, ...(notifications ? { notifications } : {}) }, interval * 1000);
+    const schedule = scheduled.current = startReconcileSchedule(bindings, { store, monitor, queue, analytics, events, incidents, ...(notifications ? { notifications } : {}) }, interval * 1000);
     const stopSchedule = () => schedule.stop();
     // Own interval (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.
     const runnerInterval = z.coerce.number().int().min(60).max(3600).parse(process.env.FACTORY_RUNNER_INTERVAL_SECONDS ?? '180');

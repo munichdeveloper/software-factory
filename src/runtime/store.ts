@@ -12,6 +12,7 @@ import { tokensOf, type AnalyticsCall, type AnalyticsIssue, type AnalyticsVerdic
 import { costJudgementSchema, costReportSchema, type CostEvalInput, type CostEvalRow, type CostMetrics, type CostReport } from './cost-eval.js';
 import { outcomeClasses, type Outcome, type OutcomeResult, type PendingOutcome, type WaitKind, type WaitPhase } from './outcomes.js';
 import { escalationMarker } from './coding-context.js';
+import type { Incident, IncidentApproval, IncidentStore } from './incidents.js';
 import type { RuntimeEvent, RuntimeEventStore, RuntimeEventType, StoredRuntimeEvent } from './events.js';
 
 export interface Registration { repositoryId: number; repository: string; githubInstallationId: number }
@@ -25,7 +26,7 @@ const decode = (row: Row): StoredRun => ({ snapshot: snapshotSchema.parse(row.sn
   workflowId: row.workflow_id, runId: row.run_id, createdAt: row.created_at.toISOString(), approved: row.approved,
   cancelled: row.cancelled, terminal: row.terminal, result: row.result === null ? null : workerResultSchema.parse(row.result) });
 export interface StoredFinding extends Finding { firstSeen: string; lastSeen: string; resolvedAt: string | null }
-export class RuntimeStore implements SanityStore, RuntimeEventStore {
+export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentStore {
   private context = new AsyncLocalStorage<PoolClient>();
   private db() { return this.context.getStore() ?? this.pool; }
   constructor(readonly pool: Pool) {}
@@ -102,7 +103,17 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore {
       CREATE INDEX IF NOT EXISTS factory_runtime_events_time ON factory_runtime_events(recorded_at);
       CREATE TABLE IF NOT EXISTS factory_runtime_broker_life (
         id integer PRIMARY KEY CHECK (id = 1), instance text NOT NULL, started_at timestamptz NOT NULL, seen_at timestamptz NOT NULL,
-        ended boolean NOT NULL DEFAULT false);`);
+        ended boolean NOT NULL DEFAULT false);
+      CREATE TABLE IF NOT EXISTS factory_incidents (
+        id bigserial PRIMARY KEY, repository text NOT NULL, issue_number integer NOT NULL, pr_number integer, trigger text NOT NULL,
+        symptom text NOT NULL, cause text NOT NULL DEFAULT 'unklar', measure text NOT NULL, actor text NOT NULL, result text NOT NULL,
+        actions integer NOT NULL DEFAULT 1, module text NOT NULL, escalation boolean NOT NULL, occurred_at timestamptz NOT NULL,
+        last_action_at timestamptz NOT NULL, resolved_at timestamptz, keys text[] NOT NULL DEFAULT '{}');
+      CREATE INDEX IF NOT EXISTS factory_incidents_issue ON factory_incidents(repository, issue_number);
+      CREATE INDEX IF NOT EXISTS factory_incidents_time ON factory_incidents(occurred_at);
+      CREATE TABLE IF NOT EXISTS factory_incident_approvals (
+        repository text NOT NULL, key text NOT NULL, kind text NOT NULL, at timestamptz NOT NULL, PRIMARY KEY(repository,key));
+      CREATE INDEX IF NOT EXISTS factory_incident_approvals_time ON factory_incident_approvals(at);`);
   }
   /** The broker's own start (software-factory#194); the previous instance when it ended without a clean shutdown. */
   async brokerStarted(instance: string, at: Date): Promise<{ startedAt: Date; seenAt: Date } | null> {
@@ -445,6 +456,45 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore {
       [since, repositoryId, limit]);
     return rows.map(r => ({ id: Number(r.id), repository: r.repository, key: r.key, type: r.type, issueNumber: r.issue_number, taskVersion: r.task_version,
       executionId: r.execution_id, data: r.data, at: r.occurred_at.toISOString(), recordedAt: r.recorded_at.toISOString() }));
+  }
+  /** The intervention log (software-factory#437): incidents are stored once per action key; see runtime/incidents.ts. */
+  private incidentOf(r: { id: string; repository: string; issue_number: number; pr_number: number | null; trigger: string; symptom: string; cause: string; measure: string;
+    actor: string; result: string; actions: number; module: string; escalation: boolean; occurred_at: Date; last_action_at: Date; resolved_at: Date | null; keys: string[] }): Incident {
+    return { id: Number(r.id), repository: r.repository, issueNumber: r.issue_number, prNumber: r.pr_number, trigger: r.trigger as Incident['trigger'], symptom: r.symptom,
+      cause: r.cause, measure: r.measure, actor: r.actor as Incident['actor'], result: r.result as Incident['result'], actions: r.actions, module: r.module as Incident['module'],
+      escalation: r.escalation, occurredAt: r.occurred_at.toISOString(), lastActionAt: r.last_action_at.toISOString(), resolvedAt: r.resolved_at?.toISOString() ?? null, keys: r.keys };
+  }
+  async incidentsOfIssue(repository: string, issueNumber: number): Promise<Incident[]> {
+    const { rows } = await this.pool.query('SELECT * FROM factory_incidents WHERE repository=$1 AND issue_number=$2 ORDER BY occurred_at, id', [repository, issueNumber]);
+    return rows.map(r => this.incidentOf(r));
+  }
+  async openIncidents(repository: string): Promise<Incident[]> {
+    const { rows } = await this.pool.query("SELECT * FROM factory_incidents WHERE repository=$1 AND result IN ('offen','eskaliert') ORDER BY occurred_at, id", [repository]);
+    return rows.map(r => this.incidentOf(r));
+  }
+  async saveIncident(i: Incident): Promise<Incident> {
+    const values = [i.repository, i.issueNumber, i.prNumber, i.trigger, i.symptom, i.cause, i.measure, i.actor, i.result, i.actions, i.module, i.escalation,
+      i.occurredAt, i.lastActionAt, i.resolvedAt, i.keys];
+    if (i.id === null) {
+      const { rows } = await this.pool.query(`INSERT INTO factory_incidents(repository,issue_number,pr_number,trigger,symptom,cause,measure,actor,result,actions,module,escalation,occurred_at,last_action_at,resolved_at,keys)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`, values);
+      return this.incidentOf(rows[0]);
+    }
+    await this.pool.query(`UPDATE factory_incidents SET repository=$1,issue_number=$2,pr_number=$3,trigger=$4,symptom=$5,cause=$6,measure=$7,actor=$8,result=$9,actions=$10,module=$11,
+      escalation=$12,occurred_at=$13,last_action_at=$14,resolved_at=$15,keys=$16 WHERE id=$17`, [...values, i.id]);
+    return i;
+  }
+  /** Incidents that occurred since `since`, newest first. */
+  async incidents(since: Date, repository?: string | null): Promise<Incident[]> {
+    const { rows } = await this.pool.query('SELECT * FROM factory_incidents WHERE occurred_at >= $1 AND ($2::text IS NULL OR lower(repository)=lower($2)) ORDER BY occurred_at DESC, id DESC', [since, repository ?? null]);
+    return rows.map(r => this.incidentOf(r));
+  }
+  async recordApprovals(repository: string, approvals: IncidentApproval[]): Promise<void> {
+    for (const a of approvals) await this.pool.query('INSERT INTO factory_incident_approvals(repository,key,kind,at) VALUES($1,$2,$3,$4) ON CONFLICT(repository,key) DO NOTHING', [repository, a.key, a.kind, a.at]);
+  }
+  async incidentApprovals(since: Date): Promise<(IncidentApproval & { repository: string })[]> {
+    const { rows } = await this.pool.query<{ repository: string; key: string; kind: string; at: Date }>('SELECT repository,key,kind,at FROM factory_incident_approvals WHERE at >= $1', [since]);
+    return rows.map(r => ({ repository: r.repository, key: r.key, kind: r.kind as IncidentApproval['kind'], at: r.at.toISOString() }));
   }
   /** Open findings and those resolved in the last week, newest first. */
   async findings(repositoryId: number): Promise<StoredFinding[]> {

@@ -74328,10 +74328,21 @@ ${safe2(`Das unabh\xE4ngige KI-Review von #${f.number} verlangt \xC4nderungen. $
    * Sets or removes `sf:needs-human` on the pull request and, when given, on its task. Only changes what differs, so a
    * pass that finds the same state touches nothing.
    */
+  /** A person's approval, counted once per comment (the log's key); it is no intervention. */
+  approved(pr, c, id, approval) {
+    this.intervene({ kind: "approval", pullRequest: pr, key: `${approval}:${c.id}:${id.slice(0, 16)}`, approval, at: c.createdAt });
+  }
+  intervene(i) {
+    try {
+      this.options.intervention?.(i);
+    } catch {
+    }
+  }
   async needsHuman(f, on, task) {
     if (!this.api.needsHuman) return;
     if (on !== f.labels.includes(needsHumanLabel)) {
       await this.api.needsHuman(f.number, on);
+      this.intervene(on ? { kind: "escalation", pullRequest: f.number, at: (/* @__PURE__ */ new Date()).toISOString() } : { kind: "needs-human-cleared", pullRequest: f.number, issueNumber: task?.number ?? null, at: (/* @__PURE__ */ new Date()).toISOString() });
       f.labels = on ? [...f.labels, needsHumanLabel] : f.labels.filter((l) => l !== needsHumanLabel);
     }
     if (task && on !== task.labels.includes(needsHumanLabel)) {
@@ -74370,16 +74381,22 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     return { id, data };
   }
   /** The person whose last approve/revoke comment or check-run click with `id` decides; null when none approves. */
-  async approverOf(comments, id) {
+  async approverOf(comments, id, pr) {
     let by = null;
     for (const c of comments) {
       const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
       if (click?.type === "merge_check_approval") {
-        if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver;
+        if (click.approvalId === id && await this.api.canApprove(click.approver)) {
+          by = click.approver;
+          this.approved(pr, c, id, "monitor-approval");
+        }
         continue;
       }
       const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
-      if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === "approve" ? c.author : null;
+      if (match?.[2] === id && await this.api.canApprove(c.author)) {
+        by = match[1] === "approve" ? c.author : null;
+        if (by) this.approved(pr, c, id, "merge-approval");
+      }
     }
     return by;
   }
@@ -74396,7 +74413,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
       await this.explain(f, why);
       return false;
     }
-    const approver = await this.approverOf(f.comments, id);
+    const approver = await this.approverOf(f.comments, id, f.number);
     if (!approver) {
       const line = `/harness approve ${id}`;
       this.note(f.number, "approval-required", `\xC4nderungen im GitHub-Ordner warten auf Freigabe (critical). Freigeben mit diesem Kommentar am PR: ${line}`, "critical", { id, overrule: false });
@@ -74443,6 +74460,8 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     const authors = await this.api.pushedSince(publishedHead, f.head);
     if (!authors?.length) return `${refused} Der Head setzt den ver\xF6ffentlichten Commit nicht fort (umgeschriebene Historie).`;
     const unique = [...new Set(authors)];
+    const foreign = unique.filter((a) => !this.config.manager.trustedActors.includes(a));
+    if (foreign.length) this.intervene({ kind: "foreign-commits", pullRequest: f.number, head: f.head, authors: foreign.map((a) => a || "unbekannt"), at: (/* @__PURE__ */ new Date()).toISOString() });
     const trusted = await Promise.all(unique.map((a) => !!a && (this.config.manager.trustedActors.includes(a) || this.api.canApprove(a))));
     const outsiders = unique.filter((_, i) => !trusted[i]).map((a) => a || "unbekannt");
     let who = unique.join(", ");
@@ -75153,11 +75172,17 @@ ${riskNote ? `${riskNote}
           for (const c of comments) {
             const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
             if (click?.type === "merge_check_approval") {
-              if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver;
+              if (click.approvalId === id && await this.api.canApprove(click.approver)) {
+                by = click.approver;
+                this.approved(number5, c, id, "monitor-approval");
+              }
               continue;
             }
             const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
-            if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === "approve" ? c.author : null;
+            if (match?.[2] === id && await this.api.canApprove(c.author)) {
+              by = match[1] === "approve" ? c.author : null;
+              if (by) this.approved(number5, c, id, "merge-approval");
+            }
           }
           return by;
         };
@@ -75246,7 +75271,7 @@ ${riskNote ? `${riskNote}
             else {
               const earlier = this.events(live2).flatMap((e) => e.data.type === "merge_approval_granted" ? [e.data] : []).at(-1);
               const granted = earlier ? earlier.carriedFrom ?? earlier.approvalId : null;
-              const who = earlier && (earlier.approvalId !== approvalId || earlier.carriedFrom) ? await this.approverOf(live2.comments, granted) : null;
+              const who = earlier && (earlier.approvalId !== approvalId || earlier.carriedFrom) ? await this.approverOf(live2.comments, granted, live2.number) : null;
               if (earlier?.approvalId === approvalId && earlier.carriedFrom) {
                 if (who) approved = true;
                 else lapsed = { approver: earlier.approver, reason: "die Freigabe widerrufen wurde oder die Person nicht mehr freigeben darf" };
