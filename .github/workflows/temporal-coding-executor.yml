@@ -50,12 +50,12 @@ jobs:
         run: |
           [[ "$FACTORY_REF" =~ ^[a-f0-9]{40}$ ]]
           [[ "$HARNESS_REF" =~ ^[a-f0-9]{40}$ ]]
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: munichdeveloper/software-factory
           ref: ${{ inputs.factory-ref }}
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: '22'
       # With a priority list the first agent whose provider still has credit is chosen here; the keys stay in this step.
@@ -72,7 +72,7 @@ jobs:
         env:
           SF_REQUEST: ${{ steps.request.outputs.request }}
         run: printf '%s' "$SF_REQUEST" > "$RUNNER_TEMP/coding-request.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: coding-request-${{ steps.request.outputs.execution-id }}
           path: ${{ runner.temp }}/coding-request.json
@@ -80,7 +80,7 @@ jobs:
           retention-days: 7
       # The broker reads the choice to name the agent and to alert on used-up credit, also when no agent could run.
       - if: ${{ always() && hashFiles('coding-agent.json') != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: coding-agent-${{ fromJSON(inputs.request).executionId }}
           path: coding-agent.json
@@ -93,7 +93,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: coding-request-${{ needs.validate.outputs.execution-id }}
           path: ${{ runner.temp }}/sf-request
@@ -108,7 +108,7 @@ jobs:
             echo "::error::REQUEST_UNAVAILABLE: the validated coding request did not reach this job intact"; exit 1
           fi
           { echo 'request<<SF_CODING_REQUEST_EOF'; cat "$file"; echo; echo 'SF_CODING_REQUEST_EOF'; } >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.validate.outputs.base-sha }}
           path: target
@@ -148,13 +148,13 @@ jobs:
               echo "The previous attempt does not apply to the current base; it is available as a commit only"
             fi
           done < "$RUNNER_TEMP/sf-context.txt"
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: munichdeveloper/dev-agent-harness
           ref: ${{ inputs.harness-ref }}
           path: .runtime/harness
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: '22'
       # A rework continues the previous attempt, whose offline worker may have changed package.json without being able
@@ -233,14 +233,14 @@ jobs:
           if jq -e '(.generated // []) | any(.regenerate == true)' <<<"$SF_VALIDATION_PLAN" >/dev/null 2>&1; then regenerate=true; fi
           echo "regenerate=$regenerate" >> "$GITHUB_OUTPUT"
       - if: ${{ steps.regenerating.outputs.regenerate == 'true' }}
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: munichdeveloper/software-factory
           ref: ${{ inputs.factory-ref }}
           path: .runtime/factory
           persist-credentials: false
       - if: ${{ steps.regenerating.outputs.regenerate == 'true' }}
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.validate.outputs.base-sha }}
           path: regenerate
@@ -263,7 +263,7 @@ jobs:
       - if: ${{ always() && steps.regenerating.outputs.regenerate == 'true' }}
         name: Stop remaining regeneration processes
         run: sudo pkill -KILL -u sf-validator || true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: coding-result-${{ needs.validate.outputs.execution-id }}
           path: ${{ steps.regenerate.outcome == 'success' && steps.regenerate.outputs.artifact || steps.agent.outputs.artifact }}
@@ -271,7 +271,7 @@ jobs:
           retention-days: 7
       # Token usage of the run (harness usage.json), also when the agent failed, timed out or hit its spend cap.
       - if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: coding-usage-${{ needs.validate.outputs.execution-id }}
           path: ${{ runner.temp }}/harness-${{ needs.validate.outputs.execution-id }}/usage.json
