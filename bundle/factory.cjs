@@ -74324,20 +74324,37 @@ Gepr\xFCfter Head: \`${f.head}\`; Basis: \`${f.base}\`.`
 ${safe2(`Das unabh\xE4ngige KI-Review von #${f.number} verlangt \xC4nderungen. ${next}`)}`);
     await this.api.comment(task.number, journal + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal) - 4)).toString("utf8"));
   }
+  /** A person's approval, counted once per comment (the log's key); it is no intervention. */
+  approved(pr, c, id, approval) {
+    this.intervene({ kind: "approval", pullRequest: pr, key: `${approval}:${c.id}:${id.slice(0, 16)}`, approval, at: c.createdAt });
+  }
+  intervene(i) {
+    try {
+      this.options.intervention?.(i);
+    } catch {
+    }
+  }
   /**
    * Sets or removes `sf:needs-human` on the pull request and, when given, on its task. Only changes what differs, so a
-   * pass that finds the same state touches nothing.
+   * pass that finds the same state touches nothing. Setting it for a hand-over is an escalation for the intervention log;
+   * setting it to ask for a merge approval (`approval`) is not, approvals are their own category. `conflict` is a hand-over
+   * of a merge conflict, so the log names that module.
    */
-  async needsHuman(f, on, task) {
+  async needsHuman(f, on, task, reason = "handover") {
     if (!this.api.needsHuman) return;
+    let changed2 = false;
     if (on !== f.labels.includes(needsHumanLabel)) {
       await this.api.needsHuman(f.number, on);
+      if (on && reason !== "approval") this.intervene({ kind: "escalation", pullRequest: f.number, at: (/* @__PURE__ */ new Date()).toISOString(), ...reason === "conflict" ? { step: "conflict" } : {} });
       f.labels = on ? [...f.labels, needsHumanLabel] : f.labels.filter((l) => l !== needsHumanLabel);
+      changed2 = true;
     }
     if (task && on !== task.labels.includes(needsHumanLabel)) {
       await this.api.needsHuman(task.number, on);
       task.labels = on ? [...task.labels, needsHumanLabel] : task.labels.filter((l) => l !== needsHumanLabel);
+      changed2 = true;
     }
+    if (!on && changed2) this.intervene({ kind: "needs-human-cleared", pullRequest: f.number, issueNumber: task?.number ?? null, at: (/* @__PURE__ */ new Date()).toISOString() });
   }
   /** Tells the task, once per approval request, that its pull request waits for a person, why, and how to approve. */
   async approvalOnTask(task, snapshot2, data) {
@@ -74370,16 +74387,22 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     return { id, data };
   }
   /** The person whose last approve/revoke comment or check-run click with `id` decides; null when none approves. */
-  async approverOf(comments, id) {
+  async approverOf(comments, id, pr) {
     let by = null;
     for (const c of comments) {
       const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
       if (click?.type === "merge_check_approval") {
-        if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver;
+        if (click.approvalId === id && await this.api.canApprove(click.approver)) {
+          by = click.approver;
+          this.approved(pr, c, id, "monitor-approval");
+        }
         continue;
       }
       const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
-      if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === "approve" ? c.author : null;
+      if (match?.[2] === id && await this.api.canApprove(c.author)) {
+        by = match[1] === "approve" ? c.author : null;
+        if (by) this.approved(pr, c, id, "merge-approval");
+      }
     }
     return by;
   }
@@ -74396,7 +74419,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
       await this.explain(f, why);
       return false;
     }
-    const approver = await this.approverOf(f.comments, id);
+    const approver = await this.approverOf(f.comments, id, f.number);
     if (!approver) {
       const line = `/harness approve ${id}`;
       this.note(f.number, "approval-required", `\xC4nderungen im GitHub-Ordner warten auf Freigabe (critical). Freigeben mit diesem Kommentar am PR: ${line}`, "critical", { id, overrule: false });
@@ -74410,7 +74433,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
         autoMergeUpTo: this.config.merge.risk.autoMergeUpTo
       };
       await this.event(f, `merge-approval-required:${id}`, request2);
-      await this.needsHuman(f, true, task);
+      await this.needsHuman(f, true, task, "approval");
       if (task) await this.approvalOnTask(task, snapshot2, request2);
       await this.explain(f, `\xC4nderungen im GitHub-Ordner warten auf Freigabe (critical): ${data.files.map((x) => `\`${x.path.replaceAll("`", "")}\``).join(", ")}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
       return false;
@@ -74443,6 +74466,8 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     const authors = await this.api.pushedSince(publishedHead, f.head);
     if (!authors?.length) return `${refused} Der Head setzt den ver\xF6ffentlichten Commit nicht fort (umgeschriebene Historie).`;
     const unique = [...new Set(authors)];
+    const foreign = unique.filter((a) => !this.config.manager.trustedActors.includes(a));
+    if (foreign.length) this.intervene({ kind: "foreign-commits", pullRequest: f.number, head: f.head, authors: foreign.map((a) => a || "unbekannt"), at: (/* @__PURE__ */ new Date()).toISOString() });
     const trusted = await Promise.all(unique.map((a) => !!a && (this.config.manager.trustedActors.includes(a) || this.api.canApprove(a))));
     const outsiders = unique.filter((_, i) => !trusted[i]).map((a) => a || "unbekannt");
     let who = unique.join(", ");
@@ -74488,7 +74513,7 @@ ${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Di
     }
     const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Versuche der Aufgabe sind aufgebraucht (\`execution.maxRetries\`: ${this.config.execution.maxRetries}).` : "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe.";
     await this.event(f, `merge-handover:${conflictKey}`, { type: "merge_handover", prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: "conflict" });
-    if (this.api.needsHuman && !f.labels.includes(needsHumanLabel)) await this.api.needsHuman(f.number, true);
+    await this.needsHuman(f, true, void 0, "conflict");
     await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst aufl\xF6sen; danach folgen Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
   }
   /**
@@ -75153,11 +75178,17 @@ ${riskNote ? `${riskNote}
           for (const c of comments) {
             const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
             if (click?.type === "merge_check_approval") {
-              if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver;
+              if (click.approvalId === id && await this.api.canApprove(click.approver)) {
+                by = click.approver;
+                this.approved(number5, c, id, "monitor-approval");
+              }
               continue;
             }
             const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
-            if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === "approve" ? c.author : null;
+            if (match?.[2] === id && await this.api.canApprove(c.author)) {
+              by = match[1] === "approve" ? c.author : null;
+              if (by) this.approved(number5, c, id, "merge-approval");
+            }
           }
           return by;
         };
@@ -75246,7 +75277,7 @@ ${riskNote ? `${riskNote}
             else {
               const earlier = this.events(live2).flatMap((e) => e.data.type === "merge_approval_granted" ? [e.data] : []).at(-1);
               const granted = earlier ? earlier.carriedFrom ?? earlier.approvalId : null;
-              const who = earlier && (earlier.approvalId !== approvalId || earlier.carriedFrom) ? await this.approverOf(live2.comments, granted) : null;
+              const who = earlier && (earlier.approvalId !== approvalId || earlier.carriedFrom) ? await this.approverOf(live2.comments, granted, live2.number) : null;
               if (earlier?.approvalId === approvalId && earlier.carriedFrom) {
                 if (who) approved = true;
                 else lapsed = { approver: earlier.approver, reason: "die Freigabe widerrufen wurde oder die Person nicht mehr freigeben darf" };
@@ -75284,7 +75315,7 @@ ${riskNote ? `${riskNote}
               ...lapsed ? { lapsed } : {}
             });
             phase = "\xDCbergabe-Label setzen";
-            await this.needsHuman(live2, true, liveOwner);
+            await this.needsHuman(live2, true, liveOwner, "approval");
             if (liveOwner && riskGate) await this.approvalOnTask(liveOwner, snapshot2, {
               type: "merge_approval_required",
               prNumber: number5,
