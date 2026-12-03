@@ -13,7 +13,7 @@ export interface ReconcileSchedule {
   /** Stops the schedule and waits for running reconciliations. */
   stop(): Promise<void>;
 }
-type Options = Pick<ServerOptions, 'store' | 'notifications' | 'monitor' | 'queue' | 'analytics' | 'events'>;
+type Options = Pick<ServerOptions, 'store' | 'notifications' | 'monitor' | 'queue' | 'analytics' | 'events' | 'incidents'>;
 
 /**
  * The broker picks up work by itself: every interval it reconciles each bound repository in turn, so Factory runs

@@ -1,5 +1,6 @@
 import type { Config } from '../config/index.js';
 import type { Snapshot } from '../types.js';
+import type { MergeIntervention } from '../merge/contract.js';
 
 export interface MergePassReport { reviewed: number; updated: number; merged: number; errors: string[] }
 
@@ -28,7 +29,10 @@ export class RuntimeMerge {
   /** Applies a click on the approval button of the check run (issue #246); set where the broker has check runs. */
   checkApproval?: (config: Config, click: { pullRequest: number; head: string; identifier: string; login: string; deliveryId: string }) => Promise<{ applied: boolean }>;
   private progressByPr = new Map<number, MergeProgress>();
-  constructor(private repositoryId: number, private pass: (config: Config, snapshot: Snapshot, observe: MergeObserver) => Promise<MergePassReport>,
+  private pending: MergeIntervention[] = [];
+  /** What the merge pass saw for the intervention log since the last call (in memory, at most 500). */
+  takeInterventions(): MergeIntervention[] { const taken = this.pending; this.pending = []; return taken; }
+  constructor(private repositoryId: number, private pass: (config: Config, snapshot: Snapshot, observe: MergeObserver, intervene: (i: MergeIntervention) => void) => Promise<MergePassReport>,
     private intervalMs = 180000, private now: () => number = Date.now) {}
   /** Starts a pass unless merging is off, one is running or the last started recently. Never rejects. */
   start(config: Config, snapshot: Snapshot): Promise<void> | null {
@@ -38,7 +42,7 @@ export class RuntimeMerge {
       const previous = this.progressByPr.get(pullRequest);
       this.progressByPr.set(pullRequest, { pullRequest, step, detail: detail ? detail.slice(0, 400) : null,
         risk: risk ?? previous?.risk ?? null, at: new Date(this.now()).toISOString() });
-    }).then(report => {
+    }, i => { if (this.pending.length < 500) this.pending.push(i); }).then(report => {
       this.errors = report.errors.map(e => `Merge: ${e}`);
       // Errors carry pull request numbers and HTTP status codes only.
       if (report.reviewed || report.updated || report.merged || report.errors.length) console.log(JSON.stringify({ event: 'factory-merge',

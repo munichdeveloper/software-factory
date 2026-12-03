@@ -17,6 +17,7 @@ import type { QueueBoard } from './queue.js';
 import { loadAnalytics, type AnalyticsIssueSync } from './analytics.js';
 import type { OutcomeReader } from './outcomes.js';
 import { loadMetrics } from './metrics.js';
+import { loadIncidents, loadInterventionRate, type IncidentLog } from './incidents.js';
 import type { RemoteRunnerPool } from './runners.js';
 
 export interface RuntimeBinding { repository: RuntimeRepository; controller: RuntimeController;
@@ -41,6 +42,8 @@ export interface ServerOptions { managerToken: string; workerToken: string; bind
   analytics?: AnalyticsIssueSync;
   /** Runtime events (validation_failed, start_refused …), derived from every reconciliation; served at GET …/events. */
   events?: RuntimeEvents;
+  /** The intervention log (software-factory#437), told about every reconciliation; served at GET /v1/incidents and /v1/intervention-rate. */
+  incidents?: IncidentLog;
   /** Asks the schedule for a reconciliation soon (POST …/nudge, GitHub webhooks through the SF Manager); see ReconcileSchedule. */
   nudge?: (repositoryId: number) => boolean;
   /** Remote runner pool (POST /v1/runner-pool/claim|release, software-factory#359): its own token opens these routes and nothing else. */
@@ -78,7 +81,7 @@ const send = (response: ServerResponse, code: number, body: unknown) => { respon
  */
 /** Observations as the HTTP API answers them: without the broker-internal routing decision (see observationSchema). */
 const wire = <T extends { route?: unknown; usage?: unknown }>(observation: T): Omit<T, 'route' | 'usage'> => { const { route: _route, usage: _usage, ...rest } = observation; void _route; void _usage; return rest; };
-export async function reconcileBinding(binding: RuntimeBinding, options: Pick<ServerOptions, 'store' | 'notifications' | 'monitor' | 'queue' | 'analytics' | 'events'>) {
+export async function reconcileBinding(binding: RuntimeBinding, options: Pick<ServerOptions, 'store' | 'notifications' | 'monitor' | 'queue' | 'analytics' | 'events' | 'incidents'>) {
   const config = await binding.repository.config();
   if (config.execution.engine !== 'temporal') throw new Error('TEMPORAL_NOT_ENABLED');
   // Runs the previous release still serves end after their retention, so the planner can retry them on this release.
@@ -106,6 +109,7 @@ export async function reconcileBinding(binding: RuntimeBinding, options: Pick<Se
   await options.events?.observed(binding.repository, config, manager.lastSnapshot, manager.lastPreflightRefusals, manager.lastHolds);
   options.queue?.observed(binding.repository, config, manager.settledSnapshot, report, manager.lastRejections, binding.merge?.progress(), manager.lastHolds);
   await options.analytics?.observed(binding.repository.repository, manager.settledSnapshot, binding.merge?.progress(), binding.outcomes);
+  await options.incidents?.observed(binding.repository.repository, config, manager.settledSnapshot, binding.merge);
   return report;
 }
 
@@ -149,6 +153,15 @@ export function runtimeServer(options: ServerOptions) {
         const query = new URL(request.url ?? '/', 'http://localhost').searchParams;
         if (query.get('repository') && !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(query.get('repository')!)) { send(response, 400, { code: 'INVALID_REPOSITORY' }); return; }
         send(response, 200, await loadMetrics(options.store, query)); return;
+      }
+      if (path === '/v1/incidents' || path === '/v1/intervention-rate') {
+        // Read-only, like the metrics: the intervention log and the intervention rate computed from it.
+        if (!(monitorToken && secureEqual(token, monitorToken)) && !secureEqual(token, options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }
+        if (request.method !== 'GET') throw new Error('METHOD');
+        const query = new URL(request.url ?? '/', 'http://localhost').searchParams;
+        if (query.get('repository') && !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(query.get('repository')!)) { send(response, 400, { code: 'INVALID_REPOSITORY' }); return; }
+        if (query.get('bucket') && !['day', 'week'].includes(query.get('bucket')!)) { send(response, 400, { code: 'INVALID_BUCKET' }); return; }
+        send(response, 200, path === '/v1/incidents' ? await loadIncidents(options.store, query) : await loadInterventionRate(options.store, query)); return;
       }
       if (path.startsWith('/v1/runner-pool/')) {
         // The remote runner pool: its token claims one-job runner configurations and nothing else.
