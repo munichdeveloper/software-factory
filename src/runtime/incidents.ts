@@ -14,7 +14,7 @@ import type { MergeProgress } from './merge.js';
  * Detection uses what each reconciliation already reads (the snapshot, the reconstructed tasks) and what the merge pass saw
  * (foreign commits, hand-overs, approvals). It writes nothing to GitHub.
  */
-export const incidentTriggers = ['foreign-commits', 'replacement-pr', 'person-reset', 'issue-edit', 'escalation'] as const;
+export const incidentTriggers = ['foreign-commits', 'replacement-pr', 'person-reset', 'issue-edit', 'escalation', 'ops-action'] as const;
 export type IncidentTrigger = typeof incidentTriggers[number];
 export const incidentActors = ['factory', 'person', 'ops-agent'] as const;
 export type IncidentActor = typeof incidentActors[number];

@@ -166,16 +166,15 @@ it('leaves a stale branch alone when merge.updateBranch is off', async () => {
   const x = fixture(); x.f.mergeState = 'BEHIND'; x.cfg.merge.updateBranch = false;
   await x.run(); expect(x.api.update).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
 });
-it.each(['DIRTY', 'update'] as const)('hands an adopted pull request with a merge conflict (%s) over to a person, without review and without waiting for checks', async how => {
+it.each(['DIRTY', 'update'] as const)('only reports a merge conflict of an adopted pull request (%s) and leaves it as it is, without review and without waiting for checks', async how => {
   const x = fixture(); const needsHuman = vi.fn(async () => {}); Object.assign(x.api, { needsHuman });
   if (how === 'DIRTY') { x.f.mergeState = 'DIRTY'; x.f.checks = []; }
   else { x.f.mergeState = 'BEHIND'; vi.mocked(x.api.update).mockRejectedValue(new Error('MERGE_CONFLICT')); }
   const report = await x.run(); expect(report.errors).toEqual([]);
   expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
-  const handovers = x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).filter(d => d?.type === 'merge_handover');
-  expect(handovers).toEqual([expect.objectContaining({ decision: 'conflict', head: 'a'.repeat(40) })]);
-  expect(needsHuman).toHaveBeenCalledWith(52, true);
-  expect(x.f.comments.at(-1)!.body).toContain('Merge-Konflikte');
+  expect(x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).filter(d => d?.type === 'merge_handover')).toEqual([]);
+  expect(needsHuman).not.toHaveBeenCalled();
+  expect(x.f.comments.at(-1)!.body).toContain('Konflikt mit der Basis');
 });
 it('fails closed when context is incomplete or the review provider is unavailable', async () => {
   for (const stage of ['context', 'review'] as const) {
@@ -367,42 +366,18 @@ it('with Factory protection requires the head to contain the current base and up
   expect(mergeGate({ ...x.f, state: 'open', behindBy: null }, x.cfg)).toContain('unbekannt');
   expect(mergeGate({ ...x.f, state: 'open', behindBy: 0 }, config())).toContain('Serverseitige PR-Regeln');
 });
-it('sends a conflicting Factory pull request back to the coding worker as a conflict rework (execution.rework)', async () => {
-  const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY'; x.f.checks = []; x.cfg.execution.rework = true;
-  const task = x.snapshot.issues.find(i => i.number === 7)!, exec = 'e'.repeat(32);
-  x.snapshot.comments.get(7)!.unshift({ id: 0, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: encodeEvent({ version: 1, key: `intent:${exec}`,
-    at: clock.toISOString(), correlationId: 'c', data: { type: 'intent', actionId: 'a'.repeat(64), attempt: 0, input: { contractVersion: '1.0', repository: 'owner/target',
-      issueNumber: 7, taskVersion: taskVersion(task), description: task.body, acceptanceCriteria: ['Done'], contextReferences: [], executionId: exec,
-      allowedActions: ['publish_result'], limits: { timeoutMinutes: 30, maxOutputBytes: 16000 }, operation: 'sha256', worker: 'test' } } }) });
-  const tasks: { number: number; body: string }[] = [];
-  vi.mocked(x.api.comment).mockImplementation(async (number, body) => {
-    if (number === 7) tasks.push({ number, body }); else x.f.comments.push({ id: x.f.comments.length + 1, body, author: 'github-actions[bot]', createdAt: clock.toISOString() });
-  });
-  await x.owned(); expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
-  const journaled = tasks.map(t => decodeEvent({ id: 1, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: t.body }, x.cfg.manager.trustedActors)?.data);
-  expect(journaled).toEqual([expect.objectContaining({ type: 'merge_changes_requested', cause: 'conflict', prNumber: 52, executionId: 'e'.repeat(32) })]);
-  expect(tasks[0]!.body).toContain('Merge-Konflikt');
-  expect(x.f.comments.some(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type === 'merge_handover')).toBe(false);
-  // Once per head: the next pass journals nothing new on the task.
-  x.snapshot.comments.get(7)!.push({ id: 9, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: tasks[0]!.body });
-  await x.owned(); expect(tasks).toHaveLength(1);
-  x.snapshot.prs.push({ number: 52, state: 'open', merged: false, closingIssues: [7], referencedIssues: [], headRefName: `sf/issue-7/${exec}`, headSha: x.f.head });
-  const state = reconstruct(x.snapshot, x.cfg).find(t => t.issue.number === 7)!;
-  expect(state).toMatchObject({ reworkable: true, reworkCause: 'conflict' }); expect(state.reworkReview!.reason).toContain('Konfliktmarker');
-});
-it('hands a conflicting Factory pull request over to a person without execution.rework', async () => {
-  const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY'; x.cfg.execution.rework = false;
-  await x.owned();
-  expect(x.f.comments.some(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type === 'merge_handover')).toBe(true);
-  expect(x.f.comments.at(-1)!.body).toContain('execution.rework');
-});
-it('reports a conflict hand-over to the intervention log as an escalation of the merge conflict (#437)', async () => {
-  const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY'; x.cfg.execution.rework = false;
+it.each([true, false])('only reports a conflicting Factory pull request: no rework, no hand-over, no sf:needs-human (execution.rework %s)', async rework => {
+  const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY'; x.f.checks = []; x.cfg.execution.rework = rework;
   const needsHuman = vi.fn(async () => {}); Object.assign(x.api, { needsHuman });
+  const journaled: number[] = []; vi.mocked(x.api.comment).mockImplementation(async (number, body) => {
+    if (number === 7) journaled.push(number); else x.f.comments.push({ id: x.f.comments.length + 1, body, author: 'github-actions[bot]', createdAt: clock.toISOString() });
+  });
   const seen: MergeIntervention[] = [];
   await new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, intervention: i => { seen.push(i); } }).run(structuredClone(x.snapshot));
-  expect(needsHuman).toHaveBeenCalledWith(52, true);
-  expect(seen.filter(i => i.kind === 'escalation')).toEqual([expect.objectContaining({ kind: 'escalation', pullRequest: 52, step: 'conflict' })]);
+  expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+  expect(journaled).toEqual([]); expect(needsHuman).not.toHaveBeenCalled(); expect(seen.filter(i => i.kind === 'escalation')).toEqual([]);
+  expect(x.f.comments.some(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type === 'merge_handover')).toBe(false);
+  expect(x.f.comments.at(-1)!.body).toContain('Konflikt mit der Basis');
 });
 it('re-runs a failed required check once before review, and lets the failure stand after that', async () => {
   const x = temporal(); x.f.draft = false; x.f.checks[0]!.state = 'failure';
@@ -463,10 +438,10 @@ describe('a changed base is re-evaluated before a red check counts as a defect (
     const y = red(); y.f.labels = [...y.f.labels, 'sf:needs-human'];
     await y.owned(); expect(y.api.update).toHaveBeenCalledTimes(1); expect(y.f.labels).toContain('sf:needs-human');
   });
-  it('hands a conflict during the update to the conflict handling', async () => {
+  it('only reports a conflict during the update', async () => {
     const x = red(); x.cfg.execution.rework = false; x.api.update = vi.fn(async () => { throw new Error('MERGE_CONFLICT'); });
-    await x.owned(); expect(kinds(x)).toContain('merge_handover');
-    expect(x.f.comments.at(-1)!.body).toContain('Merge-Konflikte');
+    await x.owned(); expect(kinds(x)).not.toContain('merge_handover');
+    expect(x.f.comments.at(-1)!.body).toContain('Konflikt mit der Basis');
   });
 });
 it('an issue-scoped broker adopts no pull request by label', async () => {

@@ -56,8 +56,8 @@ export const eventSchema = z.strictObject({
     // (a person merges it themselves); the Slack notice risk_handover_required reads it.
     z.strictObject({ type: z.literal('merge_risk_handover'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
       riskKey: z.string().length(64), riskClass: riskClassSchema, autoMergeUpTo: riskClassSchema }),
-    // Written on the task when the independent review asked for changes to a Factory pull request, or when its branch
-    // conflicts with the base (cause conflict): the rework source.
+    // Written on the task when the independent review asked for changes to a Factory pull request: the rework source.
+    // `conflict` is no longer written (the ops agent resolves conflicts); it stays readable for journals written before.
     z.strictObject({ type: z.literal('merge_changes_requested'), prNumber: z.number().int().positive(), head: z.string().length(40),
       executionId: z.string().regex(/^[a-f0-9]{32}$/), reviewKey: z.string().length(64), review: mergeReviewSchema,
       cause: z.enum(['review', 'conflict', 'checks', 'threads']).optional() }),
