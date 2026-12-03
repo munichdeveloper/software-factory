@@ -70223,8 +70223,8 @@ var eventSchema = external_exports.strictObject({
       riskClass: riskClassSchema,
       autoMergeUpTo: riskClassSchema
     }),
-    // Written on the task when the independent review asked for changes to a Factory pull request, or when its branch
-    // conflicts with the base (cause conflict): the rework source.
+    // Written on the task when the independent review asked for changes to a Factory pull request: the rework source.
+    // `conflict` is no longer written (the ops agent resolves conflicts); it stays readable for journals written before.
     external_exports.strictObject({
       type: external_exports.literal("merge_changes_requested"),
       prNumber: external_exports.number().int().positive(),
@@ -72252,14 +72252,13 @@ function statusView(task, config2, context2) {
     if (task.refusal?.waiting) state.push("", `The next start waits for a new grant, a changed policy or configuration, or at the latest until ${task.refusal.until}.`);
   } else if (result?.status === "success" && task.reworkReview) {
     stage = "retry";
-    const conflict = task.reworkCause === "conflict";
     state = [
-      conflict ? "Implemented and independently validated, but the pull request branch conflicts with the current base." : "Implemented and independently validated, but the independent merge review asked for changes.",
+      "Implemented and independently validated, but the independent merge review asked for changes.",
       "",
-      `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes ${conflict ? "on the current base and resolves the conflicts" : "and receives the review findings"}.`
+      `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes and receives the review findings.`
     ];
     if (task.progress && task.progressExtra) state.push("", `Zus\xE4tzlicher Versuch, weil die Reviews konvergieren. Fortschritt: ${task.progress.join(" \u2192 ")} blockierende Funde.`);
-    needs = conflict ? "Nothing; the Factory resolves the merge conflicts on its own." : "Nothing; the Factory reworks the review findings on its own.";
+    needs = "Nothing; the Factory reworks the review findings on its own.";
   } else if (result?.status === "success") {
     stage = "awaiting-pr";
     state = ["Implemented and independently validated."];
@@ -72663,7 +72662,7 @@ ${marker2}`;
         const release = !rework && task.subscriptionApproval?.approved && this.config.execution.engine === "temporal" ? task.subscriptionApproval : void 0;
         const previous = rework ? (task.reworkFrom ?? task.latest).input.executionId : release ? release.executionId : retry ? task.latest.input.executionId : void 0;
         const rescue = !!previous && !!task.rescueDue;
-        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
+        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         if (this.config.execution.engine === "temporal" && this.options.workerRuntime?.preflight) {
           try {
             await this.options.workerRuntime.preflight(live2.number, previous, { escalate, released: !!release });
@@ -74176,11 +74175,6 @@ function mergeGate(f, config2) {
 var rejects = (review) => review.findings.some((x) => x.severity === "blocking") || ["request_changes", "defer"].includes(review.decision);
 var failedCheck = (state) => ["failure", "timed_out", "cancelled", "startup_failure", "error"].includes(state);
 var blockedLabel = (f) => f.labels.some((l) => ["sf:blocked", "harness:blocked"].includes(l));
-var conflictReview = (f) => ({
-  decision: "request_changes",
-  findings: [],
-  reason: `Merge-Konflikt: Der Branch ${f.headBranch} l\xE4sst sich nicht konfliktfrei mit ${f.baseBranch} (Basis ${f.base.slice(0, 7)}) zusammenf\xFChren. Setze die bisherigen \xC4nderungen dieses Versuchs auf der aktuellen Basis fort. Wo sie kollidieren, enth\xE4lt der Arbeitsbereich Konfliktmarker (<<<<<<<, =======, >>>>>>>). L\xF6se jeden Konflikt so auf, dass die neueren \xC4nderungen der Basis erhalten bleiben und die Aufgabe weiterhin vollst\xE4ndig erf\xFCllt ist. Baue nichts neu, was schon vorhanden ist, und hinterlasse keine Konfliktmarker.`
-});
 var pendingChecksLimitMs = 6 * 36e5;
 var clip3 = (s, n) => s.length > n ? `${s.slice(0, n - 1)}\u2026` : s;
 var scannerCheck = /gitguardian|gitleaks|trufflehog|secret/i;
@@ -74337,15 +74331,14 @@ ${safe2(`Das unabh\xE4ngige KI-Review von #${f.number} verlangt \xC4nderungen. $
   /**
    * Sets or removes `sf:needs-human` on the pull request and, when given, on its task. Only changes what differs, so a
    * pass that finds the same state touches nothing. Setting it for a hand-over is an escalation for the intervention log;
-   * setting it to ask for a merge approval (`approval`) is not, approvals are their own category. `conflict` is a hand-over
-   * of a merge conflict, so the log names that module.
+   * setting it to ask for a merge approval (`approval`) is not, approvals are their own category.
    */
   async needsHuman(f, on, task, reason = "handover") {
     if (!this.api.needsHuman) return;
     let changed2 = false;
     if (on !== f.labels.includes(needsHumanLabel)) {
       await this.api.needsHuman(f.number, on);
-      if (on && reason !== "approval") this.intervene({ kind: "escalation", pullRequest: f.number, at: (/* @__PURE__ */ new Date()).toISOString(), ...reason === "conflict" ? { step: "conflict" } : {} });
+      if (on && reason !== "approval") this.intervene({ kind: "escalation", pullRequest: f.number, at: (/* @__PURE__ */ new Date()).toISOString() });
       f.labels = on ? [...f.labels, needsHumanLabel] : f.labels.filter((l) => l !== needsHumanLabel);
       changed2 = true;
     }
@@ -74482,39 +74475,11 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     return null;
   }
   /**
-   * The branch conflicts with its base. A Factory pull request goes back to the coding worker as a rework when
-   * execution.rework allows one (journaled on the task once per head, like review findings); it resolves the conflict on
-   * the current base with the first-attempt agents. Everything else is handed over to a person (sf:needs-human).
+   * The branch conflicts with its base: only the status says so and the pull request stays as it is. The Factory does not
+   * resolve the conflict here and does not hand the pull request over; the ops agent (runtime/ops-agent.ts) finds it by itself.
    */
-  async conflict(f, snapshot2, ownership, adopted) {
-    const conflictKey = hash2({ protocol: "sf-merge-conflict-v1", repository: this.api.repository.toLowerCase(), head: f.head });
-    const executionId2 = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
-    const task = ownership && !adopted && executionId2 ? reconstruct(snapshot2, this.config).find((t) => t.issue.number === ownership.task.number) : void 0;
-    const limit3 = !!task && task.attemptsUsed > this.config.execution.maxRetries;
-    if (task && executionId2 && this.config.execution.rework && !limit3 && task.latest?.input.executionId === executionId2) {
-      const key = `merge-changes-requested:${conflictKey}`;
-      if (!(snapshot2.comments.get(task.issue.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
-        const journal = encodeEvent({
-          version: 1,
-          key,
-          at: (/* @__PURE__ */ new Date()).toISOString(),
-          correlationId: this.correlationId,
-          data: { type: "merge_changes_requested", prNumber: f.number, head: f.head, executionId: executionId2, reviewKey: conflictKey, review: conflictReview(f), cause: "conflict" }
-        });
-        const summary2 = `
-
-### Software Factory \u2013 Merge-Konflikt
-
-${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst einen weiteren Versuch, der die \xC4nderungen auf der aktuellen Basis fortsetzt und die Konflikte aufl\xF6st (bis zur Grenze von \`execution.maxRetries\`).`)}`;
-        await this.api.comment(task.issue.number, journal + summary2);
-      }
-      await this.explain(f, "Der Branch hat Merge-Konflikte mit der Basis. Die Factory l\xF6st sie mit einer Nacharbeit auf der aktuellen Basis auf; der neue Stand durchl\xE4uft danach Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.");
-      return;
-    }
-    const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Versuche der Aufgabe sind aufgebraucht (\`execution.maxRetries\`: ${this.config.execution.maxRetries}).` : "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe.";
-    await this.event(f, `merge-handover:${conflictKey}`, { type: "merge_handover", prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: "conflict" });
-    await this.needsHuman(f, true, void 0, "conflict");
-    await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst aufl\xF6sen; danach folgen Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
+  async conflict(f) {
+    await this.explain(f, "Konflikt mit der Basis.");
   }
   /**
    * Checks or review threads the Factory resolves itself (issue #251): a Factory pull request goes back to the coding worker as
@@ -74568,7 +74533,7 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
       head = await this.api.update(f.number, f.head);
     } catch (error62) {
       if (!(error62 instanceof Error && error62.message === "MERGE_CONFLICT")) throw error62;
-      await this.conflict(f, snapshot2, ownership, adopted);
+      await this.conflict(f);
       return false;
     }
     const updated = await this.read(f.number);
@@ -74832,7 +74797,7 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         if (f.state === "open" && !f.draft && f.sameRepository && !blockedLabel(f) && f.mergeState === "DIRTY") {
           phase = "Merge-Konflikt behandeln";
           this.note(number5, "conflict");
-          await this.conflict(f, snapshot2, ownership, adopted);
+          await this.conflict(f);
           continue;
         }
         if (f.state === "open" && !f.draft) {

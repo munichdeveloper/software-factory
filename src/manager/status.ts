@@ -139,12 +139,10 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     if (task.refusal?.waiting) state.push('', `The next start waits for a new grant, a changed policy or configuration, or at the latest until ${task.refusal.until}.`);
   } else if (result?.status === 'success' && task.reworkReview) {
     stage = 'retry';
-    const conflict = task.reworkCause === 'conflict';
-    state = [conflict ? 'Implemented and independently validated, but the pull request branch conflicts with the current base.'
-      : 'Implemented and independently validated, but the independent merge review asked for changes.',
-      '', `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes ${conflict ? 'on the current base and resolves the conflicts' : 'and receives the review findings'}.`];
+    state = ['Implemented and independently validated, but the independent merge review asked for changes.',
+      '', `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes and receives the review findings.`];
     if (task.progress && task.progressExtra) state.push('', `Zusätzlicher Versuch, weil die Reviews konvergieren. Fortschritt: ${task.progress.join(' → ')} blockierende Funde.`);
-    needs = conflict ? 'Nothing; the Factory resolves the merge conflicts on its own.' : 'Nothing; the Factory reworks the review findings on its own.';
+    needs = 'Nothing; the Factory reworks the review findings on its own.';
   } else if (result?.status === 'success') { stage = 'awaiting-pr'; state = ['Implemented and independently validated.']; needs = 'Review and merge the pull request. The Factory does not merge on its own in this installation.'; }
   else if (result?.status === 'blocked') {
     ({ state, needs } = blocked(task, context.repository, context.readyIsGrant, config)); stage = 'blocked';

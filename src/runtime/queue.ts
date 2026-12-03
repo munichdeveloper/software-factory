@@ -22,6 +22,8 @@ export interface QueueEntry {
   issueNumber: number; title: string; url: string; stage: QueueStage;
   /** The lifecycle label the Factory keeps on the issue. */
   status: Status;
+  /** The labels the issue carries (the ops agent reads sf:needs-human, harness:failed and harness:blocked from them). */
+  labels: string[];
   priority: 'high' | 'normal' | 'low' | null;
   attempts: { used: number; max: number };
   /** Since when the task is in its current position: the active run's start, the grant, or the last issue change. */
@@ -53,10 +55,10 @@ export interface QueueEntry {
 }
 /**
  * One coding attempt. kind: first, retry (after a failed run), rework (after a failed validation), review (after the
- * merge review asked for changes) or conflict (after the branch conflicted with its base).
+ * merge review asked for changes).
  */
 export interface QueueRun {
-  executionId: string; kind: 'first' | 'retry' | 'rework' | 'review' | 'conflict'; startedAt: string;
+  executionId: string; kind: 'first' | 'retry' | 'rework' | 'review'; startedAt: string;
   /** The runtime phase while it runs, else null. */
   phase: string | null; active: boolean;
   outcome: 'success' | 'blocked' | 'failed' | 'cancelled' | 'needs_approval' | null;
@@ -123,8 +125,7 @@ function runKind(task: Task, execution: Execution): QueueRun['kind'] {
   if (!previous) return 'first';
   const source = task.executions.find(e => e.input.executionId === previous);
   if (source?.result?.status !== 'success') return 'rework';
-  const requested = task.events.flatMap(e => e.data.type === 'merge_changes_requested' && e.data.executionId === previous ? [e.data] : []).at(-1);
-  return requested?.cause === 'conflict' ? 'conflict' : 'review';
+  return 'review';
 }
 function runs(task: Task): QueueRun[] {
   return task.executions.filter(e => e.input.taskVersion === task.version && !e.rejected).sort((a, b) => a.attempt - b.attempt).slice(-10).map(e => {
@@ -162,7 +163,7 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     : null;
   return {
     issueNumber: task.issue.number, title: task.issue.title, url: `https://github.com/${repository}/issues/${task.issue.number}`, stage,
-    status: task.desiredStatus, priority: label ? label.replace('harness:priority-', '') as QueueEntry['priority'] : null,
+    status: task.desiredStatus, labels: task.issue.labels, priority: label ? label.replace('harness:priority-', '') as QueueEntry['priority'] : null,
     attempts: { used: task.attemptsUsed, max: task.attemptLimit },
     since: startedAt ?? (stage === 'closed' ? merged?.mergedAt ?? task.issue.updatedAt : stage === 'queued' || stage === 'awaiting-grant' ? task.issue.readyAt ?? task.issue.updatedAt : task.latest?.at ?? task.issue.updatedAt),
     run: active && startedAt ? { executionId: active.input.executionId, phase: active.runtime?.phase ?? null, startedAt } : null,

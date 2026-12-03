@@ -97,7 +97,7 @@ export interface Task {
   progressExtra?: number;
   /** The next attempt is the rescue attempt: it runs on retryAgents and names rescueMarker. */
   rescueDue?: boolean;
-  /** Why the merge side asked for that rework: review findings, or a conflict of the branch with the base. */
+  /** Why the merge side asked for that rework (`conflict` only in journals written before the ops agent took conflicts over). */
   reworkCause?: 'review' | 'conflict' | 'checks' | 'threads';
   automaticBlockCause?: BlockCause;
   /** Open follow-up issues the Factory created from this task (`Origin: #n`). */
@@ -230,7 +230,6 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const source = latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     // The broker's merge review asked for changes to the pull request this very attempt published (and it is still open).
-    // Or its branch conflicts with the base (cause conflict): the same rework, which resolves the conflict on the current base.
     const requestedBy = source?.result?.status === 'success' && hasOpenPR ? events.flatMap(e => e.data.type === 'merge_changes_requested' &&
       e.data.executionId === source.input.executionId ? [e.data] : []).at(-1) : undefined;
     const requested = requestedBy?.review;

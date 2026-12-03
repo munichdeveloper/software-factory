@@ -192,22 +192,12 @@ picked up again when its base moved. A required check that is red on the base he
 "Basis ist ebenfalls rot" until the base changes.
 
 A branch that conflicts with its base (GitHub `mergeStateStatus` `DIRTY`, or an update
-GitHub refuses with a merge conflict) gets no pull-request checks, so the Factory does
-not wait for them and does not review it:
-
-- A Factory pull request of the task's latest attempt, with `execution.rework: true` and
-  attempts left within `execution.maxRetries`: the broker journals a
-  `merge_changes_requested` event with `cause: conflict` on the task, once per head. The
-  Manager starts a rework. The executor applies the previous attempt to the current
-  base and leaves git's conflict markers in the files where it collides; the worker
-  resolves them and is told so in its review context. A conflict rework stays on
-  `workers.coding.agents` and does not escalate to `retryAgents` by itself. The rework's
-  pull request replaces the old one and goes through checks, validation and review.
-- Everything else (rework off, attempts used up, a pull request adopted with
-  `sf:automerge`): a `merge_handover` event with `decision: conflict` and the label
-  `sf:needs-human` hand it over to a person; with
-  `notifications.slack.events.handover_required` that is announced on Slack. Commits a
-  person with write access pushes to resolve it are adopted.
+GitHub refuses with a merge conflict) gets no pull-request checks, so the merge pass does
+not wait for them and does not review it. It only reports "Konflikt mit der Basis" in the
+pull request status and leaves the pull request as it is: no rework, no journal entry on the
+task and no `sf:needs-human`. Resolving the conflict is the job of the ops agent
+(`docs/operations.md`, "Ops agent"), which the merge pass does not know. Commits a person
+with write access pushes to resolve it are adopted.
 
 Later commits on a Factory pull request (after the published, validated commit) are adopted
 when every commit author has write access or is in `manager.trustedActors`. Where an author
