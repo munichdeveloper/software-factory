@@ -101,6 +101,7 @@ merge:
     maxOutputTokens: 12000
     maxFiles: 60
     maxContextBytes: 250000
+    maxParts: 8 # ops agent PR #446 needed more than 4 parts (2026-12-03)
   postMergeWorkflows: []
   # Risk-based auto-merge (Johannes, 2026-11-30): Factory merges up to high risk on its own; only critical needs a person.
   risk:
