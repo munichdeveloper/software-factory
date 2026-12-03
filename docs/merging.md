@@ -234,6 +234,38 @@ person approves with `/harness approve <id>` (the id also binds the assessment)
 or, with `aboveThreshold: block`, merges by hand. `critical` is never merged
 automatically. With `merge_pr: approval` the class is only shown.
 
+### When an approval carries over a base update
+
+A granted approval stays valid while the pull request's own change stays the same.
+With each approval the merge manager journals (`merge_approval_granted`) the
+fingerprint of the pull request's own change, the risk class, the task version and
+the approver. The fingerprint is the hash of the changed files against the merge
+base: per file its path (and the previous path of a rename), its status and its
+diff, without the line numbers of the hunk headers, so a base that only moves the
+change within the file keeps it. After a branch update (typically the Factory
+merging the base in, no other commit) the earlier approval still applies, without
+a new `/harness approve`, when all of this holds: the fingerprint is identical,
+the risk class is not higher than the approved one, the approver's approval is not
+revoked and the task is unchanged. The Factory compares the change itself, not who
+updated the branch: a rebase that leaves the own diff identical keeps the approval
+as well. The required checks, the merge gate and the new AI review (no
+`request_changes`, no `blocking` finding) are checked as always. The pull request
+gets the note "Freigabe von @name gilt weiter: eigene Änderung unverändert, nur
+Basis aktualisiert."; the carried-over approval is journaled for the new id, so
+it also holds in a later pass when the merge did not happen in the same pass
+(merge budget `maxActionsPerRun`, a merge gate that is not `CLEAN` yet, a failed
+merge call), for a new review of the same head and over further base updates. It
+stays the approval of the id the person approved: `/harness revoke <id>` with
+that id ends it.
+
+Any other change needs a new approval, as before: a commit that changes the own
+diff, a higher risk class, a blocking finding, a revised task, or, for an
+approval a person gave for this very head, a new review or risk assessment of
+that head. The Factory then says so on the
+pull request, on the task and in the Slack approval message ("Die Freigabe von
+@name gilt nicht mehr, weil ...") before it posts the new id. Held-back GitHub
+folder changes keep their own approval, bound to the pushed head.
+
 ### Overruling a deferral
 
 When the AI review for the current head ends with `defer` and has no `blocking`

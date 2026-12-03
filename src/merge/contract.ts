@@ -51,7 +51,9 @@ export interface MergeFacts {
  */
 export interface ReviewChange { path: string; status: string; patch: string; content: string | null;
   /** Base version of a modified workflow file, for the content rules of the risk classification (merge/workflow-risk.ts). */
-  baseContent?: string | null; contentScope?: 'excerpt' | 'lockfile' | 'generated' }
+  baseContent?: string | null; contentScope?: 'excerpt' | 'lockfile' | 'generated';
+  /** The path a renamed file had before (status 'renamed'); part of the fingerprint of the pull request's own change (#378). */
+  previousPath?: string }
 export interface ReviewInput { facts: MergeFacts; trustedScope: string; trustedInstructions: string;
   sourceTask?: { number: number; title: string; body: string };
   changes: ReviewChange[];

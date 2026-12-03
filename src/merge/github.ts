@@ -182,7 +182,8 @@ export class GitHubMergePort implements MergePort {
       const content = file.status === 'removed' ? await read(file.filename, facts.base) : await read(file.filename, facts.head);
       // A modified workflow file also carries its base version: the risk classification compares both (workflow-risk.ts).
       const baseContent = file.status === 'modified' && isWorkflowFile(file.filename) ? await read(file.filename, facts.base) : undefined;
-      changes.push({ path: file.filename, status: file.status, patch: file.patch, content, ...(baseContent !== undefined ? { baseContent } : {}) });
+      changes.push({ path: file.filename, status: file.status, patch: file.patch, content, ...(baseContent !== undefined ? { baseContent } : {}),
+        ...(file.previous_filename ? { previousPath: file.previous_filename } : {}) });
       if (Buffer.byteLength(JSON.stringify({ facts: { ...facts, comments: [] }, instructions, changes })) > maxBytes) throw new Error('Review context exceeds limit; no truncated approval');
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };

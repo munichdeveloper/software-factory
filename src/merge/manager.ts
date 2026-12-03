@@ -8,7 +8,7 @@ import { permission, policyVersion } from '../policies/engine.js';
 import { stackBranch, stackBranchOrigin, stackComplete, stackOf } from '../state/stack.js';
 import { locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
 import { pullRequestReview } from './review-comments.js';
-import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, type RiskAssessor, type RiskRecord } from './risk.js';
+import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, riskRank, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
 import { safeRepoPath } from './base-files.js';
 import { combineReviews, contextLimitError, defaultMaxParts, partsLimitError, reviewParts } from './parts.js';
@@ -114,6 +114,15 @@ const passingStates = new Set(['success', 'neutral', 'skipped']);
 const permanentContextErrors = new Set(['Change set exceeds review file limit', 'Diff is incomplete or contains binary changes',
   'File cannot be reviewed completely', 'Binary file cannot be reviewed', contextLimitError, partsLimitError]);
 
+/**
+ * Fingerprint of a pull request's own change, its diff against the merge base (issue #378): per file the path, the previous path
+ * of a rename, the status and the patch. The line numbers of the hunk headers are left out: they move when the base changes
+ * elsewhere in the same file, while the changed lines and their context stay. Order of files does not matter.
+ */
+function changeFingerprint(changes: ReviewInput['changes']) {
+  return hash(changes.map(c => [c.path, c.previousPath ?? null, c.status, c.contentScope === 'lockfile' || c.contentScope === 'generated' ? c.patch
+    : c.patch.replace(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/gm, '@@')]).sort((a, b) => a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0));
+}
 export class MergeManager {
   constructor(private api: MergePort, private config: Config, private reviewer: MergeReviewer, private correlationId: string,
     private tasks?: Pick<GitHubPort, 'getIssue'>, private options: MergeOptions = {}) {}
@@ -200,7 +209,7 @@ export class MergeManager {
     const key = `merge-approval-required:${data.approvalId}`;
     if ((snapshot.comments.get(task.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) return;
     const journal = encodeEvent({ version: 1, key, at: new Date().toISOString(), correlationId: this.correlationId, data });
-    const summary = Buffer.from(`\n\n### Software Factory – Freigabe nötig\n\n${safe(`PR #${data.prNumber} ist geprüft, wartet aber auf eine menschliche Freigabe: Risiko ${data.riskClass} liegt über der Schwelle ${data.autoMergeUpTo} für automatisches Mergen. Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}\n\n\`/harness approve ${data.approvalId}\``);
+    const summary = Buffer.from(`\n\n### Software Factory – Freigabe nötig\n\n${safe(`PR #${data.prNumber} ist geprüft, wartet aber auf eine menschliche Freigabe: ${data.lapsed ? `Die Freigabe von @${data.lapsed.approver} gilt nicht mehr, weil ${data.lapsed.reason}. ` : ''}Risiko ${data.riskClass} liegt über der Schwelle ${data.autoMergeUpTo} für automatisches Mergen. Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}\n\n\`/harness approve ${data.approvalId}\``);
     await this.api.comment(task.number, journal + summary.subarray(0, Math.max(0, 60000 - Buffer.byteLength(journal) - 4)).toString('utf8'));
   }
   /**
@@ -921,19 +930,58 @@ export class MergeManager {
         }
         if (permission(this.config, 'merge_pr') === 'approval' || riskGate || heldGate) {
           const approvalId = approvalFor();
+          const held_ = (!!heldPushed && f.head === heldPushed.head);
           // The person who approved the held-back files approved this very head (the one the broker pushed).
-          const approved = (!!heldPushed && f.head === heldPushed.head) || !!await approverIn(live.comments);
+          const approver = held_ ? null : await approverIn(live.comments);
+          let approved = held_ || !!approver;
+          // An approval stays valid while the pull request's own change stays the same (issue #378). Held-back GitHub folder
+          // changes keep their head-bound approval.
+          let lapsed: { approver: string; reason: string } | undefined;
+          if (!held_ && !heldGate) {
+            const fingerprint = changeFingerprint((await load()).changes);
+            const grantClass = riskRecord && riskRecord.source !== 'error' ? riskRecord.class : null;
+            const taskNow = liveOwner ? taskVersion(liveOwner) : null;
+            const grantData = { prNumber: number, head: f.head, base: f.base, approvalId, fingerprint, riskClass: grantClass, task: taskNow };
+            if (approver) await this.event(live, `merge-approval-granted:${approvalId}`, { type: 'merge_approval_granted', ...grantData, approver });
+            else {
+              const earlier = this.events(live).flatMap(e => e.data.type === 'merge_approval_granted' ? [e.data] : []).at(-1);
+              // A carried-over approval is still the person's approval of the original id: its revocation ends it.
+              const granted = earlier ? earlier.carriedFrom ?? earlier.approvalId : null;
+              const who = earlier && (earlier.approvalId !== approvalId || earlier.carriedFrom) ? await this.approverOf(live.comments, granted!) : null;
+              if (earlier?.approvalId === approvalId && earlier.carriedFrom) {
+                // Carried over to exactly this id in an earlier pass that did not merge (merge budget, merge gate, failed merge):
+                // it still applies unless the person revoked the id they approved.
+                if (who) approved = true;
+                else lapsed = { approver: earlier.approver, reason: 'die Freigabe widerrufen wurde oder die Person nicht mehr freigeben darf' };
+              } else if (earlier && earlier.approvalId !== approvalId) {
+                const reason = !who ? 'die Freigabe widerrufen wurde oder die Person nicht mehr freigeben darf'
+                  // A carried-over approval also survives a new review of the same head (e.g. GitHub reported the merge state
+                  // late); a person's approval of a head stays bound to its id, as before.
+                  : earlier.head === f.head && !earlier.carriedFrom ? 'Review oder Risikobewertung für denselben Head haben sich geändert'
+                  : earlier.fingerprint !== fingerprint ? 'die eigene Änderung des PR (Diff gegen die Basis) sich geändert hat'
+                  : earlier.task !== taskNow ? 'die Aufgabe überarbeitet wurde'
+                  : earlier.riskClass !== null && (grantClass === null || riskRank(grantClass) > riskRank(earlier.riskClass)) ? `das Risiko von ${earlier.riskClass} auf ${grantClass ?? 'unbekannt'} gestiegen ist`
+                  : null;
+                if (reason === null) {
+                  approved = true;
+                  await this.event(live, `merge-approval-granted:${approvalId}`, { type: 'merge_approval_granted', ...grantData, approver: who!, riskClass: earlier.riskClass, carriedFrom: granted! },
+                    `Freigabe von @${who} gilt weiter: eigene Änderung unverändert, nur Basis aktualisiert.`);
+                } else lapsed = { approver: earlier.approver, reason };
+              }
+            }
+          }
           if (!approved) {
-            this.note(number, 'approval-required', `${riskGate ? `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe nötig.` : 'Menschliche Freigabe nötig.'} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`, null,
+            const lapseText = lapsed ? `Die Freigabe von @${lapsed.approver} gilt nicht mehr, weil ${lapsed.reason}. ` : '';
+            this.note(number, 'approval-required', `${lapseText}${riskGate ? `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe nötig.` : 'Menschliche Freigabe nötig.'} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`, null,
               riskRecord?.class !== 'critical' ? { id: approvalId, overrule: false } : undefined);
             if (riskGate) await this.event(live, `merge-approval-required:${approvalId}`, { type: 'merge_approval_required', prNumber: number,
-              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo });
+              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo, ...(lapsed ? { lapsed } : {}) });
             // Visible where people look: on the pull request and on its task, with the reason and the command (issue #204).
             phase = 'Übergabe-Label setzen';
             await this.needsHuman(live, true, liveOwner);
             if (liveOwner && riskGate) await this.approvalOnTask(liveOwner, snapshot, { type: 'merge_approval_required', prNumber: number,
-              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo });
-            await this.explain(live, `${riskGate ? `Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}. ` : ''}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`); continue;
+              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo, ...(lapsed ? { lapsed } : {}) });
+            await this.explain(live, `${lapseText}${riskGate ? `Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}. ` : ''}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`); continue;
           }
         }
         // Nothing waits for a person any more: the review lets the change through and no approval is (still) missing.
