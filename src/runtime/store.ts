@@ -113,7 +113,11 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       CREATE INDEX IF NOT EXISTS factory_incidents_time ON factory_incidents(occurred_at);
       CREATE TABLE IF NOT EXISTS factory_incident_approvals (
         repository text NOT NULL, key text NOT NULL, kind text NOT NULL, at timestamptz NOT NULL, PRIMARY KEY(repository,key));
-      CREATE INDEX IF NOT EXISTS factory_incident_approvals_time ON factory_incident_approvals(at);`);
+      CREATE INDEX IF NOT EXISTS factory_incident_approvals_time ON factory_incident_approvals(at);
+      CREATE TABLE IF NOT EXISTS factory_ops_actions (
+        repository text NOT NULL, kind text NOT NULL, key text NOT NULL, pr_number integer, at timestamptz NOT NULL, result text,
+        PRIMARY KEY(repository, kind, key));
+      CREATE INDEX IF NOT EXISTS factory_ops_actions_time ON factory_ops_actions(kind, at);`);
   }
   /** The broker's own start (software-factory#194); the previous instance when it ended without a clean shutdown. */
   async brokerStarted(instance: string, at: Date): Promise<{ startedAt: Date; seenAt: Date } | null> {
@@ -506,6 +510,23 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
   async incidentApprovals(since: Date): Promise<(IncidentApproval & { repository: string })[]> {
     const { rows } = await this.db().query<{ repository: string; key: string; kind: string; at: Date }>('SELECT repository,key,kind,at FROM factory_incident_approvals WHERE at >= $1', [since]);
     return rows.map(r => ({ repository: r.repository, key: r.key, kind: r.kind as IncidentApproval['kind'], at: r.at.toISOString() }));
+  }
+  /** The ops agent's actions (conflict runs, issues): what it did, once per key, and the counts behind its daily limits. */
+  async opsClaim(a: { repository: string; kind: string; key: string; pullRequest: number | null; at: string }): Promise<boolean> {
+    const { rowCount } = await this.db().query('INSERT INTO factory_ops_actions(repository,kind,key,pr_number,at) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING', [a.repository.toLowerCase(), a.kind, a.key, a.pullRequest, a.at]);
+    return (rowCount ?? 0) > 0;
+  }
+  async opsResult(repository: string, kind: string, key: string, result: string): Promise<void> {
+    await this.db().query('UPDATE factory_ops_actions SET result=$4 WHERE repository=$1 AND kind=$2 AND key=$3', [repository.toLowerCase(), kind, key, result]);
+  }
+  async opsFind(repository: string, kind: string, key: string): Promise<{ at: string; result: string | null } | null> {
+    const { rows } = await this.db().query<{ at: Date; result: string | null }>('SELECT at, result FROM factory_ops_actions WHERE repository=$1 AND kind=$2 AND key=$3', [repository.toLowerCase(), kind, key]);
+    return rows[0] ? { at: rows[0].at.toISOString(), result: rows[0].result } : null;
+  }
+  async opsCount(kind: string, since: Date, filter: { repository?: string; pullRequest?: number } = {}): Promise<number> {
+    const { rows } = await this.db().query<{ n: string }>('SELECT count(*) AS n FROM factory_ops_actions WHERE kind=$1 AND at >= $2 AND ($3::text IS NULL OR repository=$3) AND ($4::int IS NULL OR pr_number=$4)',
+      [kind, since, filter.repository?.toLowerCase() ?? null, filter.pullRequest ?? null]);
+    return Number(rows[0]?.n ?? 0);
   }
   /** Open findings and those resolved in the last week, newest first. */
   async findings(repositoryId: number): Promise<StoredFinding[]> {

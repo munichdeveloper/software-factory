@@ -13,7 +13,7 @@ import type { CostEvalRow, CostReport } from './cost-eval.js';
  * snapshots each reconciliation already fetched (no extra GitHub request). The view is served at GET /v1/analytics to
  * the monitor token, like the job queue; it carries issue titles and is never sent to Slack or logs.
  */
-export type AnalyticsStep = 'coding' | 'review' | 'risk' | 'planner' | 'reconcile' | 'cost-eval';
+export type AnalyticsStep = 'coding' | 'review' | 'risk' | 'planner' | 'reconcile' | 'cost-eval' | 'ops-agent';
 export interface AnalyticsTokens { input: number; output: number; cacheRead: number; cacheWrite: number }
 export interface AnalyticsCall {
   repository: string; step: AnalyticsStep; issueNumber: number | null; prNumber: number | null; executionId: string | null;
@@ -152,7 +152,7 @@ export interface AnalyticsView {
   /** The latest weekly look across all verdicts (Opus). */
   costReport?: StoredCostReport | null;
 }
-const steps: AnalyticsStep[] = ['coding', 'review', 'risk', 'planner', 'reconcile', 'cost-eval'];
+const steps: AnalyticsStep[] = ['coding', 'review', 'risk', 'planner', 'reconcile', 'cost-eval', 'ops-agent'];
 const round = (value: number) => Math.round(value * 10000) / 10000;
 /** Monday (UTC) of the week of an instant, as YYYY-MM-DD. */
 export function weekOf(at: string): string {
@@ -202,7 +202,7 @@ export function analyticsView(calls: AnalyticsCall[], issues: (AnalyticsIssue & 
     const f = features.get(k) ?? { repository: info?.repository ?? c.repository, issueNumber: c.issueNumber, title: info?.title ?? null,
       url: `https://github.com/${info?.repository ?? c.repository}/issues/${c.issueNumber}`,
       state: info?.mergedAt ? 'merged' : info?.state === 'closed' ? 'closed' : 'open', prNumber: info?.prNumber ?? null, mergedAt: info?.mergedAt ?? null,
-      mergedBy: info?.mergedBy ?? null, costUsd: 0, costInRange: 0, unknownCostCalls: 0, steps: { coding: 0, review: 0, risk: 0, planner: 0, reconcile: 0, 'cost-eval': 0 },
+      mergedBy: info?.mergedBy ?? null, costUsd: 0, costInRange: 0, unknownCostCalls: 0, steps: { coding: 0, review: 0, risk: 0, planner: 0, reconcile: 0, 'cost-eval': 0, 'ops-agent': 0 },
       codingRuns: 0, failedCodingRuns: 0, lastActivity: c.at, calls: [] } satisfies AnalyticsFeature;
     f.costUsd += c.costUsd ?? 0; if (inRange(c.at)) f.costInRange += c.costUsd ?? 0;
     if (c.costUsd === null) f.unknownCostCalls++;
