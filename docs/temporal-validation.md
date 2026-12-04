@@ -49,6 +49,7 @@ After the agent and the Harness's lockfile step, and before the artifact is uplo
 - A failing `npm ci` adopts nothing and blocks nothing: the validation's `install` check reports it, so `execution.rework` applies.
 - Only `success` results with changes are regenerated. Entries without the flag (a lint command, say) stay checks only.
 - `regenerate` applies to the npm profiles; paths naming `.github/`, agent instruction files or CODEOWNERS are refused by the plan schema.
+- `summarize: true` on a check-only entry (no `regenerate`) only affects the merge review: files under its `paths` are summarised there (e.g. `{ "command": "npx drizzle-kit generate", "paths": ["drizzle/meta"], "summarize": true }`), CI still runs the command and fails when the committed files differ. It may not name protected paths either.
 - If the step itself breaks, the agent's artifact is published unchanged and the `generated` check reports the stale files as before.
 
 ## Boundaries and evidence

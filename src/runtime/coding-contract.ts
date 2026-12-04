@@ -52,7 +52,9 @@ export const codingExecutionSchema = z.strictObject({ contractVersion: z.literal
    * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
    * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
    */
-  fallbacks: codingFallbackSchema.array().min(1).max(2).optional() })
+  fallbacks: codingFallbackSchema.array().min(1).max(2).optional(),
+  /** Broker to executor only: probe the credit of the agent although no fallback follows (the daily cap removed the subscription). Absent for executions dispatched before. */
+  probe: z.literal(true).optional() })
   .refine(r => r.worker === 'claude' || r.effort !== 'max', { path: ['effort'] })
   .refine(r => (r.worker === 'claude') === /^claude-/.test(r.model), { path: ['model'] });
 export type CodingExecutionRequest = z.infer<typeof codingExecutionSchema>;

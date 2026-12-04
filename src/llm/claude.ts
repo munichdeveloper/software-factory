@@ -26,7 +26,13 @@ export const claudeEffort = (effort: string | null | undefined): ClaudeEffort | 
 
 /** A failed Claude call with a fixed code only; the provider's own text never leaves this module. */
 export class ClaudeError extends Error {
-  constructor(readonly code: string, readonly status?: number) { super(`Claude ${code}`); }
+  /** account subscription: the answer came from the Claude subscription (Claude Code); resetAt: when its usage window ends, where named. */
+  readonly account?: 'subscription'; readonly resetAt?: string | null;
+  constructor(readonly code: string, readonly status?: number, details: { account?: 'subscription'; resetAt?: string | null } = {}) {
+    super(`Claude ${code}`);
+    if (details.account) this.account = details.account;
+    if (details.resetAt !== undefined) this.resetAt = details.resetAt;
+  }
 }
 export function claudeCode(error: unknown): string {
   if (error instanceof ClaudeError) return error.code;
@@ -68,7 +74,12 @@ export function claudeStructured(key: string, client?: Anthropic): ClaudeCall {
   };
 }
 
-/** One log line when Claude failed and OpenAI was asked instead: fixed codes only. */
-export function logFallback(role: 'planner' | 'review' | 'risk' | 'size-split', error: unknown) {
-  console.warn(JSON.stringify({ event: 'factory-llm-fallback', role, from: 'claude', to: 'openai', code: claudeCode(error) }));
+/**
+ * Where a fallback chain goes next: 'openai' after the Claude API key, 'subscription' (the Claude subscription through
+ * Claude Code, llm/claude-code.ts) after everything before it failed.
+ */
+export type FallbackTarget = 'openai' | 'subscription';
+/** One log line when a provider failed and the next one was asked instead: fixed codes only. */
+export function logFallback(role: 'planner' | 'review' | 'risk' | 'size-split', error: unknown, to: FallbackTarget = 'openai') {
+  console.warn(JSON.stringify({ event: 'factory-llm-fallback', role, from: to === 'openai' ? 'claude' : 'chain', to, code: claudeCode(error) }));
 }

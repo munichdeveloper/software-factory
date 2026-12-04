@@ -41,6 +41,10 @@ export class SubscriptionCap implements SubscriptionGate {
       'Freigeben: Button im SF Monitor oder dieser Kommentar am Issue (eine Person mit Schreibrecht):',
       subscriptionApprovalLine(approvalId)].join('\n'));
   }
+  /** Whether the cap is reached now, without a notice: the provider hold counts the subscription as unavailable then (SF #393). */
+  async capped(): Promise<boolean> {
+    return this.max !== null && await this.store.subscriptionRunsSince(new Date(this.now().getTime() - 86400000)) >= this.max;
+  }
   async allowed(repository: string): Promise<boolean> {
     if (this.max === null) return true;
     const now = this.now(), runs = await this.store.subscriptionRunsSince(new Date(now.getTime() - 86400000));

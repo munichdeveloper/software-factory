@@ -1,5 +1,6 @@
 import type { Issue, Status } from '../types.js';
 import { statuses } from '../types.js';
+import { issueMeta } from './meta.js';
 
 export const managedLabel = 'harness:managed';
 export const lifecycleLabels = statuses.map(s => `harness:${s}`);
@@ -24,6 +25,10 @@ export function withStatus(issue: Issue, to: Status): string[] {
 export function dependencies(body: string): number[] {
   const lines = body.match(/^Depends on:\s*.+$/gim) ?? [];
   return [...new Set(lines.flatMap(line => [...line.matchAll(/#(\d+)/g)].map(m => Number(m[1]))))];
+}
+/** The dependencies a task names itself: its `Depends on:` lines and, as a fallback, its `sf:meta` block. */
+export function declaredDependencies(issue: Pick<Issue, 'body' | 'contentEdits' | 'managedAt' | 'createdAt'>): number[] {
+  return [...new Set([...dependencies(issue.body), ...issueMeta(issue).meta.dependsOn ?? []])];
 }
 /** Every acceptance criterion of the task text, uncapped (the request limits are checked against this list). */
 export function acceptanceCriteriaItems(body: string): string[] {

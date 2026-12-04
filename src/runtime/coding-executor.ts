@@ -2,7 +2,9 @@ import type { Octokit } from '@octokit/rest';
 import { unzipSync } from 'fflate';
 import { z } from 'zod';
 import { codingExecutionSchema, fitContextReferences } from './coding-contract.js';
-import { agentSelectionSchema, type AgentSelection } from './agent-selection.js';
+import { agentSelectionSchema, subscriptionResetAt, type AgentSelection } from './agent-selection.js';
+import { accountOf } from './provider-hold.js';
+import type { Account } from '../llm/exhaustion.js';
 import { codingArtifactSchema, scopeGuidance, testSecretGuidance, validateChanges, type CodingArtifact } from '../workers/coding.js';
 import { attemptAgents, type CodingAgent, type Config } from '../config/index.js';
 import type { Routing } from '../llm/router.js';
@@ -11,7 +13,7 @@ import type { EffectPort } from './effects.js';
 import { hash } from '../state/identity.js';
 import { subscriptionApprovalId, subscriptionApprovalOf } from '../state/subscription-approval.js';
 import { bindValidation, validationReportSchema, type ValidationReport } from './validation-contract.js';
-import { defaultCodingBudgetUsd, usageEntry, type UsageEntry } from './usage.js';
+import { defaultCodingBudgetUsd, usageEntry, type UsageEntry, type UsageRecord } from './usage.js';
 import type { Reconciler } from './reconcile.js';
 import { failedChecksEntry, escalated, loopbackEntry, maxContextRefs, namedRefs, outputEntries, refEntry, reworkEntry, reworkOf, unavailableEntry } from './coding-context.js';
 
@@ -71,8 +73,9 @@ export interface CodingExecutionPort {
    * only because its daily cap is reached: the task is held for a person's approval of one run beyond the cap (SF #330).
    * `rejected`: the harness rejected the request or its artifact (the text after `Coding request or artifact rejected:`);
    * deterministic, so it is no infrastructure failure and no retry repairs it.
+   * `exhausted`: every agent met a used-up provider account (credit, quota, usage limit; SF #393): no attempt is spent.
    */
-  poll(snapshot: RunSnapshot, binding: string, config: Config): Promise<{ artifact: CodingArtifact; validation?: ValidationReport } | { failed: true; beforeAgent?: boolean; dependencies?: boolean; rejected?: string; subscriptionApproval?: { runs: number; max: number; approvalId: string } } | null>;
+  poll(snapshot: RunSnapshot, binding: string, config: Config): Promise<{ artifact: CodingArtifact; validation?: ValidationReport } | { failed: true; beforeAgent?: boolean; dependencies?: boolean; rejected?: string; exhausted?: boolean; subscriptionApproval?: { runs: number; max: number; approvalId: string } } | null>;
   cancel(snapshot: RunSnapshot, binding: string): Promise<void>;
 }
 /** Actions supplies disposable compute only. Temporal/broker retain dispatch, gate and publication authority. */
@@ -87,6 +90,27 @@ export const validationGuidance = '\n\nFactory execution context: your environme
 type Job = { name: string; conclusion: string | null; runner_id?: number | null; steps?: { name: string; conclusion: string | null }[] };
 /** The step of the code job that runs the coding harness; steps before it only prepare the runner and workspace. */
 const harnessStep = 'Run ./.runtime/harness';
+/**
+ * A coding run that failed because its provider answered that the account is used up (SF #393), from the code job's log
+ * after the harness step started. Only the provider's own answers count, in the form the agents print them: Claude Code's
+ * "API Error: 400 {…credit balance…}", Codex's insufficient_quota or "Quota exceeded. Check your plan and billing details",
+ * the subscription's usage-limit message. Returns when the account works again where the answer names it, or null.
+ */
+export function runExhaustion(log: string, account: Account): { resetAt: string | null } | null {
+  const start = log.indexOf(`##[group]${harnessStep}`), text = start >= 0 ? log.slice(start) : log;
+  if (account === 'anthropic') return /(?:API Error: 4(?:00|02|29)|"message"\s*:\s*")[^\n]{0,300}?(?:credit balance is too low|reached your specified API usage limits|enforced_spend_limit_reached)/i.test(text) ? { resetAt: null } : null;
+  if (account === 'openai') return /"code"\s*:\s*"insufficient_quota"|Quota exceeded\. Check your plan and billing details/i.test(text) ? { resetAt: null } : null;
+  return /Claude AI usage limit reached\|[0-9]{9,11}|(?:You've hit your (?:usage )?limit|(?:5-hour|weekly) limit reached)\s*[·∙•-]\s*resets/i.test(text) ? { resetAt: subscriptionResetAt(text) } : null;
+}
+/** A run counts as stopped by its provider only when it did hardly anything: at most two turns and a few cents (or no record). */
+const negligible = (record: UsageRecord | null) => !record || (record.turns ?? 0) <= 2 && (record.costUsd ?? 0) < 0.05;
+/** The broker's provider hold of coding runs (runtime/provider-hold.ts); never throws. */
+export interface CodingHoldPort {
+  /** Whether the repository's coding hold is active: its probe start asks the executor to probe every agent first. */
+  held(repositoryId: number): boolean;
+  /** Definite answers of the accounts a run met: used up (with the reset time where named) or working. */
+  observe(snapshot: RunSnapshot, answers: { account: Account; outcome: 'exhausted' | 'working'; resetAt: string | null }[], at: number): Promise<void>;
+}
 /** The step of the code job that installs the locked npm dependencies before the network is closed. */
 export const dependenciesStep = 'Prepare locked npm dependencies before network-isolated coding';
 /**
@@ -169,7 +193,9 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     /** Whether the Claude subscription may still take runs today (broker-wide daily cap); without it always. */
     private subscription?: SubscriptionGate,
     /** The survey before a first attempt (SF #255): related open and merged work as context; without it none. */
-    private reconciler?: Reconciler) {}
+    private reconciler?: Reconciler,
+    /** The provider hold (SF #393): told which accounts a run found used up or working; without it nothing is held. */
+    private providerHold?: CodingHoldPort) {}
   private async download(target: { owner: string; repo: string }, artifactId: number, limit: number, error: string) {
     const response = await this.api.actions.downloadArtifact({ ...target, artifact_id: artifactId, archive_format: 'zip', request: { parseSuccessResponseBody: false } });
     const reader = (response.data as ReadableStream<Uint8Array>).getReader(); const chunks: Uint8Array[] = []; let size = 0;
@@ -214,15 +240,20 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       } catch (error) { if (!missing(error)) throw error; entries.push(unavailableEntry('branch', branch)); }
       const failed = report?.checks.filter(c => c.status === 'failed') ?? [];
       if (report && failed.length) entries.push(failedChecksEntry(report));
-      if (report && failed.length) try {
-        const logs = (await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: report.workflowRunId, per_page: 100 }))
-          .filter(a => a.name === `coding-validation-logs-${previousId}` && !a.expired && a.size_in_bytes <= 2000000);
-        if (logs.length === 1) {
-          const wanted = failed.slice(0, 3).map(c => `${c.name}.log`);
-          const files = unzipSync(await this.download(target, logs[0]!.id, 2000000, 'VALIDATION_LOG_LIMIT'), { filter: entry => wanted.includes(entry.name) && entry.originalSize <= 70000 });
-          for (const name of wanted) if (files[name]) entries.push(...outputEntries(name.slice(0, -4), new TextDecoder().decode(files[name])));
-        }
-      } catch { /* The check names above stand on their own; their output is an aid, not a precondition. */ }
+      if (report && failed.length) {
+        // The stored excerpts of the report stand in for any check whose full log cannot be read (listing or download failed, log expired).
+        const logged = new Set<string>();
+        try {
+          const logs = (await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: report.workflowRunId, per_page: 100 }))
+            .filter(a => a.name === `coding-validation-logs-${previousId}` && !a.expired && a.size_in_bytes <= 2000000);
+          if (logs.length === 1) {
+            const wanted = failed.slice(0, 3).map(c => `${c.name}.log`);
+            const files = unzipSync(await this.download(target, logs[0]!.id, 2000000, 'VALIDATION_LOG_LIMIT'), { filter: entry => wanted.includes(entry.name) && entry.originalSize <= 70000 });
+            for (const name of wanted) if (files[name]) { const found = outputEntries(name.slice(0, -4), new TextDecoder().decode(files[name])); if (found.length) { entries.push(...found); logged.add(name.slice(0, -4)); } }
+          }
+        } catch { /* The check names above stand on their own; their output is an aid, not a precondition. */ }
+        for (const check of failed.slice(0, 3)) if (!logged.has(check.name) && check.output) entries.push(...outputEntries(check.name, check.output));
+      }
     }
     const named = namedRefs([input.description, ...input.acceptanceCriteria].join('\n')), refs: string[] = [], unavailable: string[] = [];
     const add = (commit: string, kind: 'branch' | 'commit' | 'pull', name: string) => { if (!seen.has(commit) && refs.length < maxContextRefs) { seen.add(commit); refs.push(refEntry(commit, kind, name)); } };
@@ -264,19 +295,32 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
    * The executor's agent choice (coding-agent-<id>), read once per execution and stored, so the publication names the
    * agent that ran and the broker alerts once about agents skipped for used-up credit. Absent or unreadable: null.
    */
-  /** Hands the run's usage record (coding-usage-<id>, uploaded also for failed runs) to onUsage; never fails the poll. */
-  private async usage(snapshot: RunSnapshot, target: { owner: string; repo: string }, runId: number, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[], billing: 'api' | 'subscription') {
-    if (!this.onUsage) return;
+  /** Hands the run's usage record (coding-usage-<id>, uploaded also for failed runs) to onUsage and returns it; never fails the poll. */
+  private async usage(snapshot: RunSnapshot, target: { owner: string; repo: string }, runId: number, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[], billing: 'api' | 'subscription'): Promise<UsageRecord | null> {
+    if (!this.onUsage) return null;
     try {
       const match = artifacts.filter(a => a.name === `coding-usage-${snapshot.admission.input.executionId}`);
       // usage.json carries the run's insight (trace, change size) since harness #19, bounded there to 150 kB.
-      if (match.length !== 1 || match[0]!.expired || match[0]!.size_in_bytes > usageArchiveLimit) return;
+      if (match.length !== 1 || match[0]!.expired || match[0]!.size_in_bytes > usageArchiveLimit) return null;
       const entry = usageEntry(snapshot, runId, decodeSingleJson(await this.download(target, match[0]!.id, usageArchiveLimit, 'USAGE_ARCHIVE_LIMIT'), 'usage.json', usageArchiveLimit), billing);
       if (entry) await this.onUsage(entry);
+      return entry?.record ?? null;
     } catch (error) {
       console.warn(JSON.stringify({ event: 'factory-usage', repository: snapshot.repository, executionId: snapshot.admission.input.executionId,
         outcome: 'unreadable', code: error instanceof Error ? error.message.slice(0, 80) : 'unknown' }));
+      return null;
     }
+  }
+  /** Whether the failed run's code job log shows its provider answering that the account is used up; unreadable: no. */
+  private async exhaustedRun(target: { owner: string; repo: string }, runId: number, account: Account) {
+    try {
+      const jobs = (await this.api.actions.listJobsForWorkflowRun({ ...target, run_id: runId, filter: 'latest', per_page: 100 })).data.jobs as (Job & { id: number })[];
+      const code = jobs.find(j => j.conclusion === 'failure' && (j.name === 'code' || j.name.endsWith(' / code')));
+      if (!code) return null;
+      const response = await this.api.actions.downloadJobLogsForWorkflowRun({ ...target, job_id: code.id });
+      const text = typeof response.data === 'string' ? response.data : String(response.data);
+      return text.length > 5000000 ? null : runExhaustion(text, account);
+    } catch { return null; }
   }
   private async selection(snapshot: RunSnapshot, binding: string, target: { owner: string; repo: string }, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[]) {
     const id = snapshot.admission.input.executionId;
@@ -394,12 +438,28 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
         return { usd: coding.maxCostUsd ?? defaultCodingBudgetUsd };
       } })).usd;
+    // Probe the one agent the cap left (see below), decided once and stored like the budget: an execution dispatched
+    // before probes existed keeps its request without one, so a later poll does not change the dispatched payload.
+    const probe = (await effects.perform({ key: 'coding-probe', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
+      validate: z.strictObject({ probe: z.boolean() }).parse, reconcile: async () => null,
+      apply: async () => {
+        // While the provider hold is active its one probe start probes the agent's credit first (SF #393), so a used-up
+        // account ends the run before the agent starts.
+        const held = !others.length && !!this.providerHold?.held(snapshot.repositoryId);
+        if (others.length || !capped && !held) return { probe: false };
+        try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { probe: false }; }
+        catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
+        return { probe: true };
+      } })).probe;
     const request = codingExecutionSchema.parse({ contractVersion: '3.0', executionId: input.executionId, worker: first!.agent,
       task: { id: `github:${snapshot.repository}#${input.issueNumber}`, version: input.taskVersion, description,
         // Whatever the broker added (survey, retry hints, overlap notes) stays within the harness limits (letterflow#101).
         acceptanceCriteria: input.acceptanceCriteria, contextReferences: fitContextReferences([...input.contextReferences, ...extra.entries, ...survey.entries.slice(0, room)]) }, baseSha: snapshot.baseSha,
       allowedActions: ['edit_workspace', 'run_commands'], model: first!.model, effort: first!.reasoningEffort,
       limits: { timeoutMinutes: input.limits.timeoutMinutes, maxFiles: 100, maxPatchBytes: 5000000, ...(budget === null ? {} : { maxCostUsd: budget }) },
+      // The cap removed the subscription and nothing is left behind the first agent: still probe its credit, so an empty
+      // balance holds for the subscription approval instead of failing.
+      ...(probe ? { probe: true } : {}),
       ...(others.length ? { fallbacks: others.map(a => ({ worker: a.agent, model: a.model, effort: a.reasoningEffort, ...(a.credential ? { credential: a.credential } : {}) })) } : {}) });
     const serialized = JSON.stringify(request); if (Buffer.byteLength(serialized) > 60000) throw new Error('EXECUTOR_REQUEST_LIMIT');
     const ref = `sf-temporal-executor/${input.executionId}`, name = `SF Temporal ${input.executionId} ${binding}`;
@@ -427,9 +487,17 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       throw error;
     }
     if (!run || run.status !== 'completed') return null;
-    const artifacts = run.conclusion === 'success' || request.fallbacks || this.onUsage ? await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: run.id, per_page: 100 }) : [];
-    const selection = request.fallbacks ? await this.selection(snapshot, binding, target, artifacts) : null;
-    await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api');
+    const artifacts = run.conclusion === 'success' || request.fallbacks || request.probe || this.onUsage ? await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: run.id, per_page: 100 }) : [];
+    const selection = request.fallbacks || request.probe ? await this.selection(snapshot, binding, target, artifacts) : null;
+    const usage = await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api');
+    // The accounts this run found used up or working, for the provider hold (SF #393): the credit probe's answers, and the
+    // agent that ran. A probed run whose choice is unreadable names no agent.
+    const ran = selection ? selection.selected : request.fallbacks || request.probe ? null : { worker: first!.agent, credential: first!.credential };
+    const at = Date.parse(run.updated_at) || Date.now();
+    const answers: Parameters<CodingHoldPort['observe']>[1] = [
+      ...(selection?.skipped.filter(s => s.reason === 'exhausted').map(s => ({ account: accountOf(s), outcome: 'exhausted' as const, resetAt: s.resetAt ?? null })) ?? []),
+      ...(selection?.selected ? [{ account: accountOf(selection.selected), outcome: 'working' as const, resetAt: null }] : [])];
+    const observe = async (extra: typeof answers = []) => { try { if ([...answers, ...extra].length) await this.providerHold?.observe(snapshot, [...answers, ...extra], at); } catch { /* the hold never fails a run */ } };
     if (run.conclusion !== 'success') {
       // No agent could run because every provider reported used-up credit: nothing started, so no attempt is spent.
       const noAgent = !!selection && !selection.selected;
@@ -439,9 +507,16 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         try { await this.subscription?.approvalRequested?.({ repository: snapshot.repository, issueNumber: input.issueNumber, approvalId, ...capped }); } catch { /* a notice never fails a run */ }
         return { failed: true as const, subscriptionApproval: { ...capped, approvalId } };
       }
+      // Every probed agent answered that its account is used up: nothing ran, and no attempt is spent (SF #393).
+      if (noAgent && selection!.skipped.length > 0 && selection!.skipped.every(s => s.reason === 'exhausted')) { await observe(); return { failed: true as const, exhausted: true }; }
       const cause = noAgent || await this.beforeAgent(target, run.id);
+      // The agent ran and its provider answered that the account is used up (one turn at $0): no attempt either.
+      const exhausted = !cause && ran && this.providerHold && negligible(usage) ? await this.exhaustedRun(target, run.id, accountOf(ran)) : null;
+      if (exhausted && ran) { await observe([{ account: accountOf(ran), outcome: 'exhausted', resetAt: exhausted.resetAt }]); return { failed: true as const, exhausted: true }; }
+      await observe();
       return { failed: true as const, ...(typeof cause === 'object' ? { rejected: cause.rejected } : cause === 'dependencies' ? { dependencies: true } : cause ? { beforeAgent: true } : {}) };
     }
+    await observe(ran && !selection ? [{ account: accountOf(ran), outcome: 'working', resetAt: null }] : []);
     const matches = artifacts.filter(a => a.name === `coding-result-${input.executionId}`);
     if (matches.length !== 1 || matches[0]!.expired || matches[0]!.size_in_bytes > 8000000) throw new Error('INVALID_EXECUTOR_ARTIFACT');
     const artifact = decodeCodingArchive(await this.download(target, matches[0]!.id, 8000000, 'ARTIFACT_ARCHIVE_LIMIT'));

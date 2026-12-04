@@ -1,7 +1,7 @@
 import { Octokit } from '@octokit/rest';
 import { zipSync, strToU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
-import { ActionsCodingExecutor, type SubscriptionGate, decodeCodingArchive, executorWrapper, legacyValidationGuidance, storedSelection, validationGuidance } from '../src/runtime/coding-executor.js';
+import { ActionsCodingExecutor, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, legacyValidationGuidance, storedSelection, validationGuidance } from '../src/runtime/coding-executor.js';
 import type { AgentSelection } from '../src/runtime/agent-selection.js';
 import { smallPullRequestGuidance, testSecretGuidance } from '../src/workers/coding.js';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
@@ -38,7 +38,7 @@ class Effects implements EffectPort {
     const receipt = evidence ?? await r.apply(); claim.receipt = receipt; return r.validate(receipt);
   }
 }
-function fixture(requestSnapshot = snapshot, extra?: (path: string) => unknown, previousValidation?: (id: string) => Promise<ValidationReport | null>, onSelection?: (s: RunSnapshot, selection: AgentSelection) => Promise<void>, routing?: Routing, onUsage?: (entry: UsageEntry) => Promise<void>, subscription?: SubscriptionGate, reconciler?: Reconciler) {
+function fixture(requestSnapshot = snapshot, extra?: (path: string) => unknown, previousValidation?: (id: string) => Promise<ValidationReport | null>, onSelection?: (s: RunSnapshot, selection: AgentSelection) => Promise<void>, routing?: Routing, onUsage?: (entry: UsageEntry) => Promise<void>, subscription?: SubscriptionGate, reconciler?: Reconciler, providerHold?: CodingHoldPort) {
   const requests: { task: { description: string; contextReferences: string[] } }[] = [], calls: string[] = [];
   const cfg = config(); cfg.workers.coding = { enabled: true, agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high', validationWorkflow: null, loopback: false, smallPullRequests: true };
   let ref = false, dispatches = 0, lost = false, before = false, complete = false, wrongHead = false, duplicate = false, badWrapper = false;
@@ -71,7 +71,7 @@ function fixture(requestSnapshot = snapshot, extra?: (path: string) => unknown, 
     const response = status === 204 ? new Response(null, { status }) : Response.json(data, { status }); Object.defineProperty(response, 'url', { value: String(input) }); return response;
   };
   const api = new Octokit({ auth: 'test-only', request: { fetch: fetcher }, log: { debug() {}, info() {}, warn() {}, error() {} } });
-  const executor = new ActionsCodingExecutor(api, () => effects, authorize, async () => ['factory[bot]'], previousValidation, onSelection, routing, onUsage, subscription, reconciler);
+  const executor = new ActionsCodingExecutor(api, () => effects, authorize, async () => ['factory[bot]'], previousValidation, onSelection, routing, onUsage, subscription, reconciler, providerHold);
   return { effects, cfg, requests, calls, poll: () => executor.poll(requestSnapshot, hash(requestSnapshot), cfg), workflowPaths, authorize, dispatches: () => dispatches, finish: () => { complete = true; },
     lose: () => { lost = true; }, before: () => { before = true; }, wrong: () => { wrongHead = true; }, duplicate: () => { duplicate = true; },
     badWrapper: () => { badWrapper = true; }, unrelated: () => { source = { ...source, baseSha: '9'.repeat(40) }; },missingValidation:()=>{missingValidation=true;},forgeValidation:()=>{forgedValidation=true;},blocked:()=>{source.result.status='blocked';} };
@@ -264,8 +264,57 @@ describe('the executor\'s agent choice', () => {
   });
   it('spends no attempt when no agent of the list had credit', async () => {
     const { f, seen } = setup(choice(false), 'failure');
-    expect(await f.poll()).toEqual({ failed: true, beforeAgent: true });
+    expect(await f.poll()).toEqual({ failed: true, exhausted: true });
     expect(seen).toEqual([choice(false)]);
+  });
+});
+
+describe('a capped run whose list is only the API agent and the subscription', () => {
+  const id = snapshot.admission.input.executionId, approvalId = subscriptionApprovalId('owner/target', 2, snapshot.admission.input.taskVersion, id);
+  const agents = [{ agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium' }, { agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high', credential: 'subscription' }];
+  const api = { worker: 'claude' as const, model: 'claude-sonnet-5-5', effort: 'medium' as const };
+  const setup = (allowed: boolean, selection: AgentSelection | null, list: unknown[] = agents, requested: unknown[] = []) => {
+    const runs = { total_count: 1, workflow_runs: [{ id: 12, display_title: `SF Temporal ${id} ${hash(snapshot)}`, head_sha: snapshot.baseSha, actor: { login: 'factory[bot]' },
+      run_attempt: 1, event: 'workflow_dispatch', status: 'completed', conclusion: 'failure' }] };
+    const f = fixture(snapshot, path => path.endsWith('/runs') ? runs
+      : path === '/actions/runs/12/artifacts' ? { total_count: selection ? 1 : 0, artifacts: selection ? [{ id: 17, name: `coding-agent-${id}`, size_in_bytes: 300, expired: false }] : [] }
+      : path === '/actions/artifacts/17/zip' ? new Response(zipSync({ 'coding-agent.json': strToU8(JSON.stringify(selection)) }) as BodyInit) : undefined,
+      undefined, undefined, undefined, undefined, { allowed: async () => allowed, usage: async () => ({ runs: 12, max: 12 }),
+        approvalRequested: async request => { requested.push(request); } });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents: list } as typeof f.cfg.workers.coding;
+    return f;
+  };
+  // A fixture without a finished run, so the executor dispatches and the request can be read.
+  const dispatching = (allowed: boolean, list: unknown[] = agents) => {
+    const f = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, { allowed: async () => allowed, usage: async () => ({ runs: 12, max: 12 }) });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents: list } as typeof f.cfg.workers.coding;
+    return f;
+  };
+  it('asks the executor to probe the remaining agent and holds for approval when its balance is empty', async () => {
+    const d = dispatching(false); await d.poll();
+    expect(d.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5', probe: true });
+    expect(d.requests[0]).not.toHaveProperty('fallbacks');
+    const requested: unknown[] = [];
+    const f = setup(false, { version: 1, executionId: id, selected: null, skipped: [{ ...api, reason: 'exhausted' }] }, agents, requested);
+    expect(await f.poll()).toEqual({ failed: true, subscriptionApproval: { runs: 12, max: 12, approvalId } });
+    expect(requested).toHaveLength(1);
+  });
+  it('runs the API agent when it has credit, so nothing is held', async () => {
+    const requested: unknown[] = [], f = setup(false, { version: 1, executionId: id, selected: api, skipped: [] }, agents, requested);
+    expect(await f.poll()).not.toHaveProperty('subscriptionApproval');
+    expect(requested).toEqual([]);
+  });
+  it('sends no probe to an execution dispatched before probes existed, so its request stays the dispatched one', async () => {
+    const f = fixture(snapshot, path => path === `/git/ref/heads/sf-temporal-executor/${id}` ? { object: { sha: snapshot.baseSha } } : undefined,
+      undefined, undefined, undefined, undefined, { allowed: async () => false, usage: async () => ({ runs: 12, max: 12 }) });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
+    await f.poll(); await f.poll();
+    expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5' }); expect(f.requests[0]).not.toHaveProperty('probe');
+  });
+  it('sends no probe below the cap or for an uncapped single agent', async () => {
+    const below = dispatching(true); await below.poll();
+    expect(below.requests[0]).not.toHaveProperty('probe'); expect(below.requests[0]).toHaveProperty('fallbacks');
+    const single = fixture(); await single.poll(); expect(single.requests[0]).not.toHaveProperty('probe');
   });
 });
 
@@ -295,7 +344,7 @@ describe('a run beyond the Claude subscription cap', () => {
   });
   it('holds nothing below the cap, and not when an agent failed for another reason than used-up credit', async () => {
     const requested: unknown[] = [], below = setup({ allowed: true, requested }, exhausted());
-    expect(await below.poll()).toEqual({ failed: true, beforeAgent: true });
+    expect(await below.poll()).toEqual({ failed: true, exhausted: true });
     const other = setup({ allowed: false, requested }, exhausted('rejected'));
     expect(await other.poll()).toEqual({ failed: true, beforeAgent: true });
     expect(requested).toEqual([]);
@@ -420,4 +469,61 @@ it('adds the survey of related work to a first attempt once and never to a rewor
   await r.poll();
   expect(r.requests[0]!.task.contextReferences.some(e => e.startsWith('sf-context reconcile'))).toBe(false);
   expect(survey).toHaveBeenCalledTimes(1);
+});
+
+describe('the provider hold (SF #393)', () => {
+  const id = snapshot.admission.input.executionId;
+  const hold = (held = false) => { const seen: Parameters<CodingHoldPort['observe']>[1][] = [];
+    return { seen, port: { held: () => held, observe: async (_s, answers) => { seen.push(answers); } } as CodingHoldPort }; };
+  /** A failed run of the single configured agent (Codex), whose code job log ends with `log`. */
+  const failed = (log: string, port: CodingHoldPort) => fixture(snapshot, path => path.endsWith('/runs') ? { total_count: 1, workflow_runs: [{ id: 12,
+      display_title: `SF Temporal ${id} ${hash(snapshot)}`, head_sha: snapshot.baseSha, actor: { login: 'factory[bot]' }, run_attempt: 1, event: 'workflow_dispatch',
+      status: 'completed', conclusion: 'failure', updated_at: '2026-12-02T01:20:00Z' }] }
+    : path === '/actions/runs/12/artifacts' ? { total_count: 0, artifacts: [] }
+    : path === '/actions/runs/12/jobs' ? { total_count: 1, jobs: [{ id: 21, name: 'code', conclusion: 'failure', runner_id: 3,
+      steps: [{ name: 'Run ./.runtime/harness', conclusion: 'failure' }] }] }
+    : path === '/actions/jobs/21/logs' ? new Response(`##[group]Run ./.runtime/harness\n${log}\n`, { headers: { 'content-type': 'text/plain' } }) : undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined, port);
+  it('spends no attempt and reports the used-up accounts when every probed agent answered exhausted', async () => {
+    const selection: AgentSelection = { version: 1, executionId: id, selected: null, skipped: [{ worker: 'claude', model: 'claude-opus-5-5', effort: 'high', reason: 'exhausted' },
+      { worker: 'claude', model: 'claude-opus-5-5', effort: 'high', credential: 'subscription', reason: 'exhausted', resetAt: '2026-12-02T05:00:00.000Z' }] };
+    const h = hold();
+    const f = fixture(snapshot, path => path.endsWith('/runs') ? { total_count: 1, workflow_runs: [{ id: 12, display_title: `SF Temporal ${id} ${hash(snapshot)}`, head_sha: snapshot.baseSha,
+        actor: { login: 'factory[bot]' }, run_attempt: 1, event: 'workflow_dispatch', status: 'completed', conclusion: 'failure' }] }
+      : path === '/actions/runs/12/artifacts' ? { total_count: 1, artifacts: [{ id: 17, name: `coding-agent-${id}`, size_in_bytes: 400, expired: false }] }
+      : path === '/actions/artifacts/17/zip' ? new Response(zipSync({ 'coding-agent.json': strToU8(JSON.stringify(selection)) }) as BodyInit) : undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, h.port);
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents: [{ agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' },
+      { agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high', credential: 'subscription' }] } as typeof f.cfg.workers.coding;
+    expect(await f.poll()).toEqual({ failed: true, exhausted: true });
+    expect(h.seen).toEqual([[{ account: 'anthropic', outcome: 'exhausted', resetAt: null }, { account: 'subscription', outcome: 'exhausted', resetAt: '2026-12-02T05:00:00.000Z' }]]);
+  });
+  it('spends no attempt when the agent ran and its provider answered that the quota is used up', async () => {
+    const h = hold();
+    const f = failed('stream error: {"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}', h.port);
+    expect(await f.poll()).toEqual({ failed: true, exhausted: true });
+    expect(h.seen).toEqual([[{ account: 'openai', outcome: 'exhausted', resetAt: null }]]);
+  });
+  it('counts a timeout as an attempt and reports no exhaustion', async () => {
+    const h = hold(), f = failed('stream error: The operation was aborted due to timeout (429 Too Many Requests, retry later)', h.port);
+    expect(await f.poll()).toEqual({ failed: true });
+    expect(h.seen).toEqual([]);
+  });
+  it('asks the probe of the single agent for the one start a hold lets through', async () => {
+    const f = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, undefined, undefined, hold(true).port);
+    await f.poll(); expect(f.requests[0]).toMatchObject({ worker: 'codex', probe: true });
+    const open = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, undefined, undefined, hold(false).port);
+    await open.poll(); expect(open.requests[0]).not.toHaveProperty('probe');
+  });
+  it('recognises only the providers\' own exhaustion answers in a run log', () => {
+    expect(runExhaustion('API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}', 'anthropic')).toEqual({ resetAt: null });
+    expect(runExhaustion('Claude AI usage limit reached|1796194800', 'subscription')).toEqual({ resetAt: '2026-12-02T07:00:00.000Z' });
+    expect(runExhaustion('Quota exceeded. Check your plan and billing details.', 'openai')).toEqual({ resetAt: null });
+    // The task text naming the messages, a rate limit, an overload or a network error are no such answer.
+    expect(runExhaustion('Task: the Anthropic API balance ran out ("Your credit balance is too low") and OpenAI said "Quota exceeded"', 'anthropic')).toBeNull();
+    expect(runExhaustion('Task: OpenAI said "Quota exceeded" and `insufficient_quota`', 'openai')).toBeNull();
+    expect(runExhaustion('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}', 'anthropic')).toBeNull();
+    expect(runExhaustion('API Error: 529 Overloaded', 'anthropic')).toBeNull();
+    expect(runExhaustion('fetch failed: ETIMEDOUT', 'subscription')).toBeNull();
+  });
 });

@@ -14,14 +14,18 @@ import { codingExecutionSchema, type CodingExecutionRequest, type CodingFallback
  * keeps the agent, which then retries as usual.
  */
 export type ProbeOutcome = 'available' | 'exhausted' | 'missing-key' | 'rejected';
-export type Probe = (agent: CodingFallback) => Promise<ProbeOutcome>;
+/** An exhausted answer may name when the account works again (the Claude subscription's usage window). */
+export type ProbeAnswer = ProbeOutcome | { outcome: ProbeOutcome; resetAt?: string };
+export type Probe = (agent: CodingFallback) => Promise<ProbeAnswer>;
 const agentSchema = z.strictObject({ worker: z.enum(['codex', 'claude']), model: z.string().regex(/^[a-zA-Z0-9._-]{1,100}$/), effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']),
   /** subscription: Claude Code with the Claude subscription's OAuth token instead of the API key. */
   credential: z.literal('subscription').optional() });
 /** What the executor uploads as coding-agent-<executionId>; the broker names the agent and alerts from it. */
 export const agentSelectionSchema = z.strictObject({ version: z.literal(1), executionId: z.string().regex(/^[a-f0-9]{32}$/),
   selected: agentSchema.nullable(),
-  skipped: z.strictObject({ ...agentSchema.shape, reason: z.enum(['exhausted', 'missing-key', 'rejected']) }).array().max(3) });
+  skipped: z.strictObject({ ...agentSchema.shape, reason: z.enum(['exhausted', 'missing-key', 'rejected']),
+    /** When an exhausted account works again, where its answer named it (the subscription's usage window, SF #393). */
+    resetAt: z.iso.datetime().optional() }).array().max(3) });
 export type AgentSelection = z.infer<typeof agentSelectionSchema>;
 
 /**
@@ -30,15 +34,17 @@ export type AgentSelection = z.infer<typeof agentSelectionSchema>;
  */
 export async function selectAgent(input: CodingExecutionRequest, probe: Probe): Promise<{ request: CodingExecutionRequest | null; selection: AgentSelection }> {
   const { fallbacks, ...plain } = input;
+  delete plain.probe; // a broker hint only; the Harness gets a plain request
   const candidates: CodingFallback[] = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...(fallbacks ?? [])];
   const skipped: AgentSelection['skipped'] = [];
   for (const candidate of candidates) {
-    const outcome = await probe(candidate);
+    const answer = await probe(candidate), outcome = typeof answer === 'string' ? answer : answer.outcome;
+    const resetAt = typeof answer === 'string' || outcome !== 'exhausted' ? undefined : answer.resetAt;
     if (outcome === 'available') {
       const request = codingExecutionSchema.parse({ ...plain, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
       return { request, selection: { version: 1, executionId: plain.executionId, selected: candidate, skipped } };
     }
-    skipped.push({ ...candidate, reason: outcome });
+    skipped.push({ ...candidate, reason: outcome, ...(resetAt ? { resetAt } : {}) });
   }
   return { request: null, selection: { version: 1, executionId: plain.executionId, selected: null, skipped } };
 }
@@ -54,17 +60,37 @@ export async function probeClaude(key: string | undefined, model: string, client
     await anthropic.messages.create({ model, max_tokens: 16, messages: [{ role: 'user', content: probeText }] });
     return 'available';
   } catch (error) {
-    // The monthly spend cap of the usage tier: a 429 that does not clear by waiting.
-    if (error instanceof Anthropic.EnforcedSpendLimitReachedError) return 'exhausted';
-    if (error instanceof Anthropic.RateLimitError) return /enforced_spend_limit_reached/.test(JSON.stringify(error.error ?? null)) ? 'exhausted' : 'available';
+    if (anthropicExhausted(error)) return 'exhausted';
     if (error instanceof Anthropic.AuthenticationError || error instanceof Anthropic.PermissionDeniedError) return 'rejected';
-    // A used-up prepaid balance, or the workspace/organization usage limit set in the Console (2026-11-23: "You have
-    // reached your specified API usage limits. You will regain access on <date>"), both 400 invalid_request_error.
-    if (error instanceof Anthropic.BadRequestError) return /credit balance|reached your specified API usage limits/i.test(error.message) ? 'exhausted' : 'available';
-    if (error instanceof Anthropic.APIConnectionError) return 'available';
-    if (error instanceof Anthropic.APIError && error.status === 402) return 'exhausted';
     return 'available';
   }
+}
+/**
+ * The definite answers of the Anthropic API that its credit is used up (SF #393: the probe and the provider hold use the
+ * same ones). The monthly spend cap of the usage tier (a 429 that does not clear by waiting), a used-up prepaid balance
+ * or the workspace/organization usage limit set in the Console (2026-11-23: "You have reached your specified API usage
+ * limits. You will regain access on <date>"), both 400 invalid_request_error, and 402. A rate limit without the spend
+ * cap, an overload, a timeout or a network error is no such answer.
+ */
+export const anthropicExhaustedText = /credit balance|reached your specified API usage limits/i;
+export function anthropicExhausted(error: unknown): boolean {
+  if (error instanceof Anthropic.EnforcedSpendLimitReachedError) return true;
+  if (error instanceof Anthropic.RateLimitError) return /enforced_spend_limit_reached/.test(JSON.stringify(error.error ?? null));
+  if (error instanceof Anthropic.BadRequestError) return anthropicExhaustedText.test(error.message);
+  return error instanceof Anthropic.APIError && error.status === 402;
+}
+/** OpenAI's definite answer that the credit is used up: 429 with insufficient_quota, or its "Quota exceeded" text. */
+export const openaiExhausted = (status: number, code: string, message = '') =>
+  status === 429 && (/insufficient_quota/.test(code) || /Quota exceeded/i.test(message));
+/**
+ * When the Claude subscription's usage window ends, from Claude Code's usage-limit answer ("Claude AI usage limit
+ * reached|<epoch seconds>"); null where the answer names no exact time.
+ */
+export function subscriptionResetAt(text: string): string | null {
+  const match = /usage limit reached\|([0-9]{9,11})\b/i.exec(text);
+  if (!match) return null;
+  const at = Number(match[1]) * 1000;
+  return Number.isFinite(at) ? new Date(at).toISOString() : null;
 }
 
 type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
@@ -79,9 +105,9 @@ export async function probeCodex(key: string | undefined, model: string, fetcher
   } catch { return 'available'; }
   if (response.ok) return 'available';
   if (response.status === 401 || response.status === 403) return 'rejected';
-  let code = '';
-  try { const body = await response.json() as { error?: { code?: unknown; type?: unknown } }; code = `${String(body.error?.code ?? '')} ${String(body.error?.type ?? '')}`; } catch { /* no body */ }
-  return response.status === 429 && /insufficient_quota/.test(code) ? 'exhausted' : 'available';
+  let code = '', message = '';
+  try { const body = await response.json() as { error?: { code?: unknown; type?: unknown; message?: unknown } }; code = `${String(body.error?.code ?? '')} ${String(body.error?.type ?? '')}`; message = String(body.error?.message ?? ''); } catch { /* no body */ }
+  return openaiExhausted(response.status, code, message) ? 'exhausted' : 'available';
 }
 
 export type CommandRunner = (command: string, args: string[], env: Record<string, string>, timeoutMs: number) => Promise<{ code: number; stdout: string }>;
@@ -98,7 +124,7 @@ const runCommand: CommandRunner = (command, args, env, timeoutMs) => new Promise
  * agent: the run itself then decides. Without retries, and without the API key in the environment, which Claude Code
  * would otherwise prefer.
  */
-export async function probeClaudeSubscription(token: string | undefined, model: string, version: string, run: CommandRunner = runCommand): Promise<ProbeOutcome> {
+export async function probeClaudeSubscription(token: string | undefined, model: string, version: string, run: CommandRunner = runCommand): Promise<ProbeAnswer> {
   if (!token) return 'missing-key';
   if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version)) return 'available';
   const home = await mkdtemp(join(tmpdir(), 'sf-claude-probe-'));
@@ -109,9 +135,10 @@ export async function probeClaudeSubscription(token: string | undefined, model: 
       DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
       ...(process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {}), ...(process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {})
     }, 180000);
-    let status: unknown = null;
-    try { status = (JSON.parse(result.stdout.trim().split('\n').pop() ?? '') as { api_error_status?: unknown }).api_error_status; } catch { return 'available'; }
-    if (status === 429) return 'exhausted';
+    let status: unknown = null, text: unknown = null;
+    try { ({ api_error_status: status, result: text } = JSON.parse(result.stdout.trim().split('\n').pop() ?? '') as { api_error_status?: unknown; result?: unknown }); } catch { return 'available'; }
+    // The usage window of the plan; its answer often names the reset time, until which the subscription is held (SF #393).
+    if (status === 429) { const resetAt = typeof text === 'string' ? subscriptionResetAt(text) : null; return resetAt ? { outcome: 'exhausted', resetAt } : 'exhausted'; }
     if (status === 401 || status === 403) return 'rejected';
     return 'available';
   } finally { await rm(home, { recursive: true, force: true }); }

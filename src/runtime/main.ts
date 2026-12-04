@@ -17,6 +17,7 @@ import { JevPlanner } from '../llm/jev-planner.js';
 import { CachedRiskSplitter, ClaudeRiskSplitter, FallbackRiskSplitter, OpenAIRiskSplitter, RiskSplitPlanner } from '../llm/risk-split.js';
 import { CachedSizeSplitter, ClaudeSizeSplitter, FallbackSizeSplitter, OpenAISizeSplitter, SizeSplitPlanner } from '../llm/size-split.js';
 import { claudeModels, claudeStructured } from '../llm/claude.js';
+import { claudeCodeSettings, claudeCodeStructured, claudeWithSubscription } from '../llm/claude-code.js';
 import { Reconciler } from './reconcile.js';
 import { ModelRouter, RouterAlerts, Routing, routerEndpoint } from '../llm/router.js';
 import { routedPlanner, routedReviewer, type RoutedModels } from '../llm/routed-models.js';
@@ -28,6 +29,10 @@ import { RuntimeController, type RuntimeRepository } from './controller.js';
 import { startReconcileSchedule, type ReconcileSchedule } from './schedule.js';
 import { QueueBoard } from './queue.js';
 import { AnalyticsIssueSync } from './analytics.js';
+import { IncidentLog } from './incidents.js';
+import { OpsAgent } from './ops-agent.js';
+import { githubOpsRepository } from './ops-agent-github.js';
+import type { MergeIntervention } from '../merge/contract.js';
 import { GitHubOutcomeReader } from './outcomes.js';
 import { configurePrices, setLlmCallSink } from '../llm/analytics.js';
 import { SanityMonitor } from './sanity.js';
@@ -57,6 +62,9 @@ import { MergeManager } from '../merge/manager.js';
 import { CheckApprovals, GitHubCheckRuns } from '../merge/check-run.js';
 import type { MergeObserver } from './merge.js';
 import { BrokerLife, WorkerWatch } from './broker-health.js';
+import { ProviderHolds } from './provider-hold.js';
+import { probeClaude, probeCodex, type ProbeOutcome } from './agent-selection.js';
+import { exhaustionOf } from '../llm/exhaustion.js';
 import { assertCanaryConfig, bindCanaryRepository, canaryLabel, canaryRepository, runCanary } from './canary.js';
 import { ClaudeMergeReviewer, FallbackMergeReviewer, OpenAIMergeReviewer } from '../merge/reviewer.js';
 import { ClaudeRiskAssessor, FallbackRiskAssessor, OpenAIRiskAssessor } from '../merge/risk.js';
@@ -150,6 +158,9 @@ export async function main(args = process.argv.slice(2)) {
   // Used-up agent credit (workers.coding.agents) goes to this channel, at most three times per agent.
   // The broker's own Anthropic key (deploy secret BROKER_ANTHROPIC_API_KEY): planner, merge review and risk ask Claude first.
   const claude = process.env.ANTHROPIC_API_KEY ? claudeStructured(process.env.ANTHROPIC_API_KEY) : undefined, models = claudeModels(process.env);
+  // The Claude subscription (deploy secret BROKER_CLAUDE_CODE_OAUTH_TOKEN) through the Claude Code CLI in the image: the
+  // last fallback of every broker model call, after the API key and OpenAI (Johannes, 2026-12-02). Not for cost reports.
+  const claudeCode = claudeCodeSettings(process.env), subscription = claudeCode ? claudeCodeStructured(claudeCode) : undefined;
   const creditChannel = process.env.FACTORY_CREDIT_ALERT_CHANNEL;
   const creditAlerts = process.env.SLACK_BOT_TOKEN && creditChannel ? new CreditAlerts(store, new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN), creditChannel) : undefined;
   // Runs on the Claude subscription (credential subscription) per 24 hours across all repositories; the cap goes to the credit channel.
@@ -173,6 +184,29 @@ export async function main(args = process.argv.slice(2)) {
   configurePrices(process.env);
   setLlmCallSink(store);
   setLlmCallMeter(new LlmCallMeter(usageSink, usageChannel, z.coerce.number().int().min(1).max(10000).parse(process.env.FACTORY_LLM_CALLS_ALERT_PER_HOUR ?? '20')));
+  // The provider hold (SF #393): when every account configured for coding runs or merge reviews is used up, the broker
+  // holds that purpose per repository instead of letting each run and review fail on its own. One notice per hold start
+  // and end goes to the repository's attention channel (notifications.slack.events.attention_required, #factory-todo).
+  const holdConfigs = new Map<number, () => Promise<Config>>();
+  const holdAlerts = process.env.SLACK_BOT_TOKEN ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined;
+  const probeAnswer = (outcome: ProbeOutcome) => outcome === 'exhausted' ? 'exhausted' as const : outcome === 'available' ? 'available' as const : 'unknown' as const;
+  const providerHolds = new ProviderHolds({
+    notice: async (target, text) => {
+      const config = await holdConfigs.get(target.repositoryId)?.(), slack = config?.notifications.slack, rule = slack?.events.attention_required;
+      const channel = rule?.channel ?? slack?.channel;
+      if (holdAlerts && slack?.enabled && rule?.enabled && channel) await holdAlerts.post(channel, text);
+    },
+    // The broker's own review accounts, probed with the existing minimal request; the subscription with one tiny call.
+    probe: async (target, _purpose, account) => {
+      if (account === 'anthropic') return probeAnswer(await probeClaude(process.env.ANTHROPIC_API_KEY, models.review));
+      if (account === 'openai') {
+        const config = await holdConfigs.get(target.repositoryId)?.();
+        return config ? probeAnswer(await probeCodex(process.env.OPENAI_API_KEY, config.merge.review.model)) : 'unknown';
+      }
+      if (!subscription) return 'unknown';
+      try { await subscription({ model: models.risk, maxTokens: 16, timeoutMs: 120000, system: 'Reply with ok true.', input: 'OK', schema: z.object({ ok: z.boolean() }) }); return 'available'; }
+      catch (error) { return exhaustionOf(error) ? 'exhausted' : 'unknown'; }
+    } });
   const routerChannel = process.env.FACTORY_ROUTER_ALERT_CHANNEL;
   const endpoint = routerEndpoint(process.env);
   console.log(JSON.stringify({ event: 'factory-router-endpoint', api: endpoint.api, key: !!endpoint.key }));
@@ -218,6 +252,9 @@ export async function main(args = process.argv.slice(2)) {
           return (await api.git.getRef({ owner, repo, ref: `heads/${branch}` })).data.object.sha;
         }
       };
+      holdConfigs.set(item.repositoryId, repository.config);
+      repository.providerHold = marks => providerHolds.coding(item, marks);
+      repository.subscriptionCapped = () => subscriptionCap.capped();
       repository.executorWrapper = async () => {
         try {
           const data = (await api.repos.getContent({ owner, repo, path: `.github/workflows/${item.executorWorkflow ?? codingWorkflow}`, ref: await repository.baseSha() })).data;
@@ -250,7 +287,11 @@ export async function main(args = process.argv.slice(2)) {
           usage: () => subscriptionCap.usage(), approvalRequested: async request => { try { await subscriptionCap.approvalRequested(request); } catch { /* a notice never fails a run */ } } },
         // Survey of related work before a first attempt (SF #255): GitHub facts, condensed by Claude Haiku with the
         // broker's key; without the key only the overlap facts. FACTORY_RECONCILE=off turns it off.
-        process.env.FACTORY_RECONCILE === 'off' ? undefined : new Reconciler(api, claude)),
+        process.env.FACTORY_RECONCILE === 'off' ? undefined : new Reconciler(api, claudeWithSubscription(claude, subscription)),
+        { held: () => providerHolds.held(item, 'coding'),
+          observe: async (_snapshot, answers, at) => {
+            for (const a of answers) if (a.outcome === 'exhausted') providerHolds.exhaustedAnswer(item, 'coding', a, at); else await providerHolds.workingAnswer(item, 'coding', a.account, at);
+          } }),
         publish: async (snapshot, binding, artifact, createdAt, validation) => { const config = await repository.config();
           // The agent that ran: the executor's stored choice for a priority list, otherwise the configured agent.
           const chosen = await storedSelection(effects(snapshot, binding), snapshot.admission.input.executionId, () => controller.authorize(snapshot, binding));
@@ -273,18 +314,24 @@ export async function main(args = process.argv.slice(2)) {
       const routed: RoutedModels = { routing, repository: item.repository, claude, openaiKey: process.env.OPENAI_API_KEY ?? '' };
       // Risk isolation (SF #210): the split texts come from the planner's Claude model (they write tasks), Claude first.
       const plainSplitter = new OpenAIRiskSplitter(process.env.OPENAI_API_KEY ?? '');
-      const splitter = new CachedRiskSplitter(claude ? new FallbackRiskSplitter(new ClaudeRiskSplitter(claude, models.planner), plainSplitter) : plainSplitter);
+      const riskSplitChain = claude ? new FallbackRiskSplitter(new ClaudeRiskSplitter(claude, models.planner), plainSplitter) : plainSplitter;
+      const splitter = new CachedRiskSplitter(subscription ? new FallbackRiskSplitter(riskSplitChain, new ClaudeRiskSplitter(subscription, models.planner), 'subscription') : riskSplitChain);
       // Size split (SF #315): the same models cut a task that is too large for one run into the tasks that replace it.
       const plainSizeSplitter = new OpenAISizeSplitter(process.env.OPENAI_API_KEY ?? '');
-      const sizeSplitter = new CachedSizeSplitter(claude ? new FallbackSizeSplitter(new ClaudeSizeSplitter(claude, models.planner), plainSizeSplitter) : plainSizeSplitter);
+      const sizeSplitChain = claude ? new FallbackSizeSplitter(new ClaudeSizeSplitter(claude, models.planner), plainSizeSplitter) : plainSizeSplitter;
+      const sizeSplitter = new CachedSizeSplitter(subscription ? new FallbackSizeSplitter(sizeSplitChain, new ClaudeSizeSplitter(subscription, models.planner), 'subscription') : sizeSplitChain);
       const sized = (inner: Planner) => new SizeSplitPlanner(new RiskSplitPlanner(inner, splitter), sizeSplitter);
       const openai = new OpenAIPlanner(process.env.OPENAI_API_KEY ?? ''), deterministic = sized(new StaticPlanner()),
         jev = sized(new JevPlanner(routing, item.repository, new StaticPlanner(), splitter, sizeSplitter));
-      const planner = new SizeSplitPlanner(routedPlanner(routed, claude ? new FallbackPlanner(new ClaudePlanner(claude, models.planner), openai) : openai), sizeSplitter);
+      // Every configured chain ends with the subscription when the broker has one: API key, OpenAI, then the subscription.
+      const plannerChain = claude ? new FallbackPlanner(new ClaudePlanner(claude, models.planner), openai) : openai;
+      const planner = new SizeSplitPlanner(routedPlanner(routed, subscription ? new FallbackPlanner(plannerChain, new ClaudePlanner(subscription, models.planner), 'subscription') : plannerChain), sizeSplitter);
       const reviewer = (config: Config) => { const plain = new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? '', config);
-        return routedReviewer(routed, config, claude ? new FallbackMergeReviewer(new ClaudeMergeReviewer(claude, models.review, config), plain) : plain); };
+        const chain = claude ? new FallbackMergeReviewer(new ClaudeMergeReviewer(claude, models.review, config), plain) : plain;
+        return routedReviewer(routed, config, subscription ? new FallbackMergeReviewer(chain, new ClaudeMergeReviewer(subscription, models.review, config), 'subscription') : chain); };
       const assessor = (config: Config) => { const plain = new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? '', config);
-        return claude ? new FallbackRiskAssessor(new ClaudeRiskAssessor(claude, models.risk, config), plain) : plain; };
+        const chain = claude ? new FallbackRiskAssessor(new ClaudeRiskAssessor(claude, models.risk, config), plain) : plain;
+        return subscription ? new FallbackRiskAssessor(chain, new ClaudeRiskAssessor(subscription, models.risk, config), 'subscription') : chain; };
       // The merge pass as a check run on each pull request (issue #208), with its own token limited to checks:write so
       // that an installation without that permission only loses the check run, never the broker's other tokens.
       const checkRuns = item.githubInstallationId ? new GitHubCheckRuns(item.repository, scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
@@ -297,13 +344,17 @@ export async function main(args = process.argv.slice(2)) {
       const workflowsApi = item.githubInstallationId ? scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
         privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '', installationId: item.githubInstallationId, repositoryId: item.repositoryId,
         permissions: { contents: 'write', workflows: 'write' } }) : undefined;
-      const mergeManager = (config: Config, observe?: MergeObserver) => new MergeManager(
+      const mergeManager = (config: Config, observe?: MergeObserver, intervention?: (i: MergeIntervention) => void) => new MergeManager(
         new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi),
         config, reviewer(config), `temporal-merge:${item.repositoryId}`, github,
-        { ownedOnly: !!item.issueNumbers, assessor: assessor(config), ...(observe ? { observe } : {}), ...(checkRuns ? { checkRuns, approvals } : {}) });
-      const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe) => mergeManager(config, observe).run(snapshot));
+        { ownedOnly: !!item.issueNumbers, assessor: assessor(config), ...(observe ? { observe } : {}), ...(intervention ? { intervention } : {}), ...(checkRuns ? { checkRuns, approvals } : {}),
+          reviewHold: { held: () => providerHolds.reviewHeld(item), exhausted: accounts => providerHolds.reviewExhausted(item, accounts), succeeded: () => providerHolds.reviewSucceeded(item) } });
+      const mergePort = (config: Config) => new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi);
+      const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe, intervention) => mergeManager(config, observe, intervention).run(snapshot));
       if (checkRuns) merge.checkApproval = (config, click) => mergeManager(config).checkApproval(click);
-      return { repository, controller, planner: config => config.llm.provider === 'static' ? deterministic : config.llm.provider === 'jev' ? jev : planner, merge,
+      // The ops agent reads the repository from the queue view, which exists once the schedule runs: built on demand.
+      const ops = (queue: QueueBoard) => githubOpsRepository({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config, queue, merge, store, mergePort });
+      return { repository, controller, ops, planner: config => config.llm.provider === 'static' ? deterministic : config.llm.provider === 'jev' ? jev : planner, merge,
         outcomes: new GitHubOutcomeReader(api, owner, repo) };
     };
     const bindings: RuntimeBinding[] = [];
@@ -345,8 +396,11 @@ export async function main(args = process.argv.slice(2)) {
     const interval = z.coerce.number().int().min(0).max(3600).parse(process.env.FACTORY_RECONCILE_INTERVAL_SECONDS ?? '180');
     // The job queue view for software-factory-monitor; FACTORY_MONITOR_TOKEN opens it read-only (unset: manager token only).
     const queue = new QueueBoard(undefined, interval || null);
+    queue.providerHolds = repositoryId => providerHolds.view(repositoryId);
     // Cost analytics (GET /v1/analytics, same token as the queue): issue titles and merges from each reconciliation.
     const analytics = new AnalyticsIssueSync(store);
+    // Intervention log (software-factory#437): measures how often a person has to step in; GET /v1/incidents and /v1/intervention-rate.
+    const incidents = new IncidentLog(store);
     // Runtime events (issue #188): failed validations, refused and resumed starts, failed runs, tasks that need a person.
     const events = new RuntimeEvents(store, undefined, process.env.SLACK_BOT_TOKEN ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined,
       new EventWebhooks(process.env.FACTORY_WEBHOOK_SECRET || undefined));
@@ -364,15 +418,20 @@ export async function main(args = process.argv.slice(2)) {
       if (remote) dispenser?.attach(remote);
       return { fallback, dispenser, runnerPool: token && remote ? { token, pool: remote } : undefined };
     })() : undefined;
-    const serverOptions = { monitor, queue, analytics, events, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
+    const serverOptions = { monitor, queue, analytics, events, incidents, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
       monitorToken: process.env.FACTORY_MONITOR_TOKEN ?? '', ...(notifications ? { notifications } : {}), ...(runnerFallback?.runnerPool ? { runnerPool: runnerFallback.runnerPool } : {}) };
     const port = z.coerce.number().int().min(1024).max(65535).parse(process.env.FACTORY_RUNTIME_PORT ?? '8095');
     const addresses = await listenAddresses(process.env.FACTORY_RUNTIME_LISTEN_ALIAS);
     // One server per address; they share the options, so a registration through either is served by both.
     const servers = addresses.map(() => runtimeServer(serverOptions));
     await Promise.all(servers.map((server, i) => new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(port, addresses[i], resolve); })));
-    const schedule = scheduled.current = startReconcileSchedule(bindings, { store, monitor, queue, analytics, events, ...(notifications ? { notifications } : {}) }, interval * 1000);
-    const stopSchedule = () => schedule.stop();
+    const schedule = scheduled.current = startReconcileSchedule(bindings, { store, monitor, queue, analytics, events, incidents, ...(notifications ? { notifications } : {}) }, interval * 1000);
+    // The ops agent (software-factory#438): looks for stuck work every 15 minutes; nothing else calls it. FACTORY_OPS_AGENT=off turns it off.
+    // Issues for repository-wide stuck items go to the factory repository (FACTORY_OPS_HOME_REPOSITORY).
+    const opsAgent = process.env.FACTORY_OPS_AGENT === 'off' ? undefined : new OpsAgent({ store, home: process.env.FACTORY_OPS_HOME_REPOSITORY ?? 'munichdeveloper/software-factory',
+      repositories: () => bindings.flatMap(b => b.ops ? [b.ops(queue)] : []) });
+    opsAgent?.start();
+    const stopSchedule = () => { opsAgent?.stop(); return schedule.stop(); };
     // Own interval (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.
     const runnerInterval = z.coerce.number().int().min(60).max(3600).parse(process.env.FACTORY_RUNNER_INTERVAL_SECONDS ?? '180');
     const stopRunners = runnerFallback ? startRunnerFallback(runnerFallback.fallback, runnerFallback.dispenser, runnerInterval * 1000) : () => {};

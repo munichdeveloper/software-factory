@@ -16,7 +16,7 @@ function quoted(text: string): string {
 const validationReasons: Record<string, string> = {
   CHECK_FAILED: 'at least one check failed', NO_PUBLISHABLE_CHANGES: 'the worker produced no changes', UNSUPPORTED_PROJECT: 'this project type is not supported by the validation',
   VALIDATION_SETUP_FAILED: 'the validation environment could not be set up', SOURCE_CHANGED: 'the checks modified the source files', CHECKS_COMPLETED: 'all checks completed',
-  TEST_INFRASTRUCTURE_FAILED: 'the test infrastructure the validation plan requests (services.postgres) did not start; no rework is started, fix the validation plan or runner and retry',
+  TEST_INFRASTRUCTURE_FAILED: 'the test infrastructure did not work (the services.postgres database did not start, or the browser setup (`browser-install`) or launch failed); no rework is started, fix the validation plan or runner and retry',
 };
 
 /**
@@ -38,6 +38,8 @@ function blocked(task: Task, repository: string, readyIsGrant: boolean, config: 
     const failed = validation?.failed.map(c => `\`${c.name}\`${c.exitCode === null ? '' : ` (exit code ${c.exitCode})`}`) ?? [];
     state.push(`**Blocked because the independent validation ${verdict === 'failed' ? 'failed' : `ended as \`${verdict}\``}**${validation ? `: ${validationReasons[validation.reason] ?? validation.reason}` : ''}.`);
     if (failed.length) state.push(`Failed checks: ${failed.join(', ')}.`);
+    // Program output, repeated as inert plain text in a code-free quotation (last lines of each failed check).
+    for (const entry of validation?.outputs?.slice(0, 3) ?? []) state.push('', `Last output of \`${entry.name}\` (unverified program output):`, ...entry.output.split('\n').slice(-40).map(line => `> ${quoted(line)}`.trimEnd()));
     if (validation) state.push(`Validation run: https://github.com/${repository}/actions/runs/${validation.runId}`,
       // The job log only carries the verdict; the output of each check is uploaded as a separate artifact of that run.
       `Output of the checks: download the artifact \`coding-validation-logs-${task.latest!.input.executionId}\` in the "Artifacts" section at the bottom of that run page (one log file per check, kept for 7 days).`);
@@ -59,7 +61,9 @@ export const queueStages = ['starting', 'running', 'awaiting-approval', 'awaitin
 export type QueueStage = typeof queueStages[number];
 export type StatusContext = { repository: string; readyIsGrant: boolean; rejection?: string; queued?: boolean;
   /** Why the last reconciliation did not start this startable task (software-factory#313), a fixed code. */
-  hold?: string };
+  hold?: string;
+  /** The provider hold's reason where the runtime refused the start with PROVIDER_HOLD (SF #393), the Factory's own text. */
+  providerHold?: string };
 /** What a hold means, in the status comment's words; unknown codes are named as they are. */
 const holdReasons: Record<string, string> = {
   PLANNER_NOT_PROPOSED: 'the planner did not propose this task for a start',
@@ -89,7 +93,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   const running = task.executions.find(e => e.active && e.runtime?.status === 'running' && e.runtime.phase !== 'awaiting-approval') ?? task.executions.find(e => e.active && e.run);
   const waiting = task.executions.some(e => e.active && e.runtime?.phase === 'awaiting-approval');
   const result = task.latest?.result;
-  const links = (result?.artifacts ?? []).filter(a => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
+  const prLinks = (result?.artifacts ?? []).filter(a => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
   const grant = 'An authorized person applies the label `harness:ready`. Nothing else is missing; the run starts on the next reconciliation.';
   let state: string[], needs = 'Nothing.', awaitsGrant = false, stage: QueueStage = 'queued';
   // A refusal of this reconciliation, or one recorded earlier that still holds.
@@ -100,7 +104,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   else if (running) { state = ['A worker is running.']; stage = 'running'; }
   else if (task.blockReason && !(result?.status === 'blocked' && task.automaticBlockCause === 'worker')) {
     state = [`**Blocked: ${task.blockReason}.**`]; stage = 'blocked';
-    needs = task.blockReason.startsWith('Unresolved dependencies') ? 'Close the issues this task depends on, or remove them from its `Depends on:` line.'
+    needs = task.blockReason.startsWith('Unresolved dependencies') ? 'Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.'
       : task.blockReason.startsWith('Missing Acceptance') ? 'Add a section `## Acceptance criteria` with at least one list item to the task text.'
       : task.blockReason.startsWith(protectedPathBlockPrefix) ? 'The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally.'
       : task.blockReason.endsWith(requestLimitBlockSuffix) ? `Shorten the task text or split it into smaller tasks: the coding request allows at most ${harnessRequestLimits.acceptanceCriteria} acceptance criteria of at most ${harnessRequestLimits.acceptanceCriterionChars} characters each and a description of at most ${harnessRequestLimits.descriptionChars} characters. The edited text is a new task version and starts again${context.readyIsGrant ? ' once `harness:ready` is applied' : ' on its own'}.`
@@ -112,6 +116,10 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     stage = 'awaiting-subscription-approval';
     state = [`**Wartet auf Freigabe für einen Lauf über das Claude-Abo-Tageslimit**${runs === null ? '' : ` (${runs} von ${max} Läufen in 24 Stunden)`}. Es wurde kein Versuch verbraucht.`];
     needs = `Eine Person mit Schreibrecht gibt genau diesen einen Lauf frei: Button im SF Monitor oder dieser Kommentar am Issue: \`${subscriptionApprovalLine(subscriptionApprovalId(context.repository, task.issue.number, task.version, task.subscriptionApproval.executionId))}\``;
+  } else if (rejection === 'PROVIDER_HOLD') {
+    // Every configured provider account is used up (SF #393): the task stays queued, nothing ran and no attempt is spent.
+    state = [`**${context.providerHold ?? 'Alle konfigurierten Konten erschöpft'}.** Die Factory startet keinen Lauf, bis ein Konto wieder antwortet; es wird kein Versuch verbraucht.`];
+    needs = 'Nichts; die Factory fragt die Konten höchstens alle 15 Minuten mit einer kleinen Anfrage ab und startet die Aufgabe in ihrer Reihenfolge von selbst, sobald ein Konto wieder antwortet. Guthaben oder Kontingent aufzuladen beschleunigt das.';
   } else if (rejection) {
     const ready = rejection.startsWith('READY_');
     // A retry after a failed attempt says so; "ready to run" alone hid that the previous run had failed.
@@ -136,7 +144,8 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     const conflict = task.reworkCause === 'conflict';
     state = [conflict ? 'Implemented and independently validated, but the pull request branch conflicts with the current base.'
       : 'Implemented and independently validated, but the independent merge review asked for changes.',
-      '', `Attempt ${task.attemptsUsed} of ${config.execution.maxRetries + 1}. A further attempt starts on its own; it continues these changes ${conflict ? 'on the current base and resolves the conflicts' : 'and receives the review findings'}.`];
+      '', `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes ${conflict ? 'on the current base and resolves the conflicts' : 'and receives the review findings'}.`];
+    if (task.progress && task.progressExtra) state.push('', `Zusätzlicher Versuch, weil die Reviews konvergieren. Fortschritt: ${task.progress.join(' → ')} blockierende Funde.`);
     needs = conflict ? 'Nothing; the Factory resolves the merge conflicts on its own.' : 'Nothing; the Factory reworks the review findings on its own.';
   } else if (result?.status === 'success') { stage = 'awaiting-pr'; state = ['Implemented and independently validated.']; needs = 'Review and merge the pull request. The Factory does not merge on its own in this installation.'; }
   else if (result?.status === 'blocked') {
@@ -170,7 +179,11 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   // What the latest finished agent run cost, once the broker recorded its usage.
   const spent = task.latest?.runtime?.usage;
   if (spent && task.issue.state === 'open') model.push(...(model.length ? [] : ['']), usageNoteEn(spent));
-  return { awaitsGrant, stage, body: [statusMarker, `**Software Factory** · \`${task.desiredStatus}\``, '', ...state, ...model, '', `**Needed from you:** ${needs}`,
-    ...(links.length ? ['', `**Pull request:** ${links.join(', ')}`] : []),
+  // Facts only (numbers and fixed text): the dependencies of all sources merged, and what in a metadata block was ignored.
+  const extra: string[] = [];
+  if (task.issue.state === 'open' && task.dependsOn.length) extra.push('', `**Dependencies** (\`Depends on:\` line, \`sf:meta\` block and GitHub "blocked by", combined): ${task.dependsOn.map(n => `#${n}`).join(', ')}.`);
+  if (task.issue.state === 'open' && task.metaProblems.length) extra.push('', ...task.metaProblems.map(p => `**Ignored metadata:** ${p}.`));
+  return { awaitsGrant, stage, body: [statusMarker, `**Software Factory** · \`${task.desiredStatus}\``, '', ...state, ...model, ...extra, '', `**Needed from you:** ${needs}`,
+    ...(prLinks.length ? ['', `**Pull request:** ${prLinks.join(', ')}`] : []),
     '', '_Kept up to date by the Factory. Editing or deleting this comment changes nothing._'].join('\n') };
 }

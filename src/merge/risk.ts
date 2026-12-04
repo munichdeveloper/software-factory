@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import type { Config } from '../config/index.js';
 import type { ReviewInput } from './contract.js';
-import { claudeEffort, logFallback, type ClaudeCall } from '../llm/claude.js';
+import { claudeEffort, logFallback, type ClaudeCall, type FallbackTarget } from '../llm/claude.js';
 import { openaiTokens, recordLlmCall } from '../llm/analytics.js';
+import { chainFailure, openaiFailure } from '../llm/exhaustion.js';
 import { workflowVerdict, type WorkflowVerdict } from './workflow-risk.js';
 
 /** Risk classes, ordered from least to most risky. */
@@ -224,7 +225,7 @@ export class OpenAIRiskAssessor implements RiskAssessor {
         text: { format: { type: 'json_schema', name: 'merge_risk', strict: true, schema: z.toJSONSchema(riskAssessmentSchema) } }
       })
     });
-    if (!response.ok) throw Object.assign(new Error('Risk assessment provider unavailable'), { status: response.status });
+    if (!response.ok) throw await openaiFailure(response, 'Risk assessment provider unavailable');
     const body = await response.json() as { status?: string; output?: { content?: { type?: string; text?: string }[] }[] };
     recordLlmCall('openai', assessor.model, assessor.reasoningEffort, openaiTokens(body), body.status === 'completed' ? 'success' : 'failed');
     if (body.status !== 'completed') throw new Error('Risk assessment incomplete or refused');
@@ -246,13 +247,15 @@ export class ClaudeRiskAssessor implements RiskAssessor {
 }
 /** Claude first, OpenAI when Claude gives no valid assessment; the configuration guard is never bypassed. */
 export class FallbackRiskAssessor implements RiskAssessor {
-  constructor(private primary: RiskAssessor, private secondary: RiskAssessor) {}
+  constructor(private primary: RiskAssessor, private secondary: RiskAssessor, private to: FallbackTarget = 'openai') {}
   async assess(input: RiskInput): Promise<RiskAssessment> {
     try { return await this.primary.assess(input); }
     catch (error) {
-      if (error instanceof Error && error.message === 'A real OpenAI risk assessor is required') throw error;
-      logFallback('risk', error);
-      return this.secondary.assess(input);
+      // The OpenAI assessor also refuses without a key; the subscription's assessor checks the configuration guard itself.
+      if (this.to === 'openai' && error instanceof Error && error.message === 'A real OpenAI risk assessor is required') throw error;
+      logFallback('risk', error, this.to);
+      // Only when every link answered that its account is used up does the chain report exhaustion (SF #393).
+      try { return await this.secondary.assess(input); } catch (next) { throw chainFailure(error, next); }
     }
   }
 }

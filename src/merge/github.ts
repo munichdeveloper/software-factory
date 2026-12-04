@@ -4,6 +4,7 @@ import { parse } from 'yaml';
 import { needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, type ReviewComment, type ReviewInput } from './contract.js';
 import { findingMarker } from './review-comments.js';
 import { isWorkflowFile } from './workflow-risk.js';
+import { safeRepoPath } from './base-files.js';
 import { isLockfile, lockfileSummary } from './lockfile.js';
 import { validationPlanSchema } from '../runtime/validation-contract.js';
 import { stackBranch, stackBranchOrigin } from '../state/stack.js';
@@ -160,7 +161,9 @@ export class GitHubMergePort implements MergePort {
     for (const file of files) {
       const entry = generated.find(e => e.paths.some(p => file.filename === p || file.filename.startsWith(`${p}/`)));
       if (entry) {
-        const summary = `Generierte Datei (${file.status}, ${file.changes} geänderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand.`;
+        const how = entry.regenerate ? 'CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand.'
+          : 'CI führt den Befehl aus und schlägt fehl, wenn die eingecheckten Dateien davon abweichen.';
+        const summary = `Generierte Datei (${file.status}, ${file.changes} geänderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. ${how}`;
         changes.push({ path: file.filename, status: file.status, patch: summary, content: null, contentScope: 'generated' });
         continue;
       }
@@ -179,19 +182,52 @@ export class GitHubMergePort implements MergePort {
       const content = file.status === 'removed' ? await read(file.filename, facts.base) : await read(file.filename, facts.head);
       // A modified workflow file also carries its base version: the risk classification compares both (workflow-risk.ts).
       const baseContent = file.status === 'modified' && isWorkflowFile(file.filename) ? await read(file.filename, facts.base) : undefined;
-      changes.push({ path: file.filename, status: file.status, patch: file.patch, content, ...(baseContent !== undefined ? { baseContent } : {}) });
+      changes.push({ path: file.filename, status: file.status, patch: file.patch, content, ...(baseContent !== undefined ? { baseContent } : {}),
+        ...(file.previous_filename ? { previousPath: file.previous_filename } : {}) });
       if (Buffer.byteLength(JSON.stringify({ facts: { ...facts, comments: [] }, instructions, changes })) > maxBytes) throw new Error('Review context exceeds limit; no truncated approval');
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
   }
-  /** The `generated` entries with `regenerate: true` of the base commit's validation plan; none when it is missing or invalid. */
+  /** Unchanged files of the base commit a review asked for: same size, binary and generated-file rules as `context`. */
+  async baseFiles(facts: MergeFacts, paths: string[], maxBytes: number): Promise<NonNullable<ReviewInput['baseFiles']>> {
+    const noRead = (path: string, ref: string) => this.api.repos.getContent({ ...this.target, path, ref });
+    const out: NonNullable<ReviewInput['baseFiles']> = [];
+    const read = async (path: string, ref: string, optional = false): Promise<string> => {
+      const { data } = await noRead(path, ref).catch(error => {
+        if (optional && error instanceof Error && 'status' in error && error.status === 404) return { data: null }; throw error; });
+      if (!data) return '';
+      if (!('content' in data) || data.encoding !== 'base64') throw new Error('not a file');
+      return Buffer.from(data.content, 'base64').toString('utf8');
+    };
+    const generated = await this.generatedEntries(facts.base, read);
+    let used = 0;
+    for (const raw of [...new Set(paths)]) {
+      const path = safeRepoPath(raw);
+      if (!path) { out.push({ path: raw, content: null, refused: 'Pfad liegt außerhalb des Repositorys' }); continue; }
+      if (generated.some(e => e.paths.some(p => path === p || path.startsWith(`${p}/`)))) { out.push({ path, content: null, refused: 'generierte Datei' }); continue; }
+      if (isLockfile(path)) { out.push({ path, content: null, refused: 'generierte Lockfile' }); continue; }
+      try {
+        const { data } = await noRead(path, facts.base);
+        if (Array.isArray(data) || !('content' in data) || data.encoding !== 'base64') { out.push({ path, content: null, refused: 'keine Datei' }); continue; }
+        if (data.size > maxBytes - used) { out.push({ path, content: null, refused: 'zu groß für den Review-Kontext' }); continue; }
+        const bytes = Buffer.from(data.content, 'base64');
+        if (bytes.includes(0)) { out.push({ path, content: null, refused: 'Binärdatei' }); continue; }
+        used += bytes.length; out.push({ path, content: bytes.toString('utf8') });
+      } catch (error) {
+        if (error instanceof Error && 'status' in error && error.status === 404) { out.push({ path, content: null, refused: 'existiert in der Basis nicht' }); continue; }
+        throw error;
+      }
+    }
+    return out;
+  }
+  /** The `generated` entries with `regenerate: true` or `summarize: true` of the base commit's validation plan; none when it is missing or invalid. */
   private async generatedEntries(base: string, read: (path: string, ref: string, optional?: boolean) => Promise<string>) {
     let text: string;
     try { text = await read('.github/software-factory.validation.json', base, true); }
     catch (error) { if (error && typeof error === 'object' && 'status' in error) throw error; return []; }
     try {
       const plan = validationPlanSchema.safeParse(JSON.parse(text));
-      return plan.success ? (plan.data.generated ?? []).filter(e => e.regenerate) : [];
+      return plan.success ? (plan.data.generated ?? []).filter(e => e.regenerate || e.summarize) : [];
     } catch { return []; }
   }
   async stackPullRequest(origin: number, title: string, body: string) {
@@ -250,6 +286,13 @@ export class GitHubMergePort implements MergePort {
     if (!pr.draft) return;
     await this.api.graphql('mutation($id:ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { isDraft } } }', { id: pr.node_id });
   }
+  /** The checks of a base commit, read like those of a head (check runs, else the Actions jobs). */
+  async baseChecks(base: string) {
+    const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: 'latest', per_page: 100 })
+      .then(list => list.map(c => ({ name: c.name, state: c.status === 'completed' ? c.conclusion ?? 'unknown' : c.status })))
+      .catch(async (error: unknown) => { if (!forbidden(error)) throw error; return (await this.actionJobs(base)).map(({ name, state }) => ({ name, state })); });
+    return runs;
+  }
   async rerunFailed(number: number, head: string, checks: string[]) {
     const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, event: 'pull_request', per_page: 100 });
     let count = 0;
@@ -294,6 +337,10 @@ export class GitHubMergePort implements MergePort {
     // 'ahead': head is from plus commits; anything else (diverged, rewritten history) is no continuation of the published commit.
     if (status !== 'ahead') return null;
     return commits.map(c => c.author?.login ?? c.committer?.login ?? '');
+  }
+  async pusherOf(branch: string, head: string) {
+    const { data } = await this.api.request('GET /repos/{owner}/{repo}/activity', { ...this.target, ref: `refs/heads/${branch}`, activity_type: 'push', per_page: 30 });
+    return (data as { after?: string; actor?: { login?: string } | null }[]).find(a => a.after === head)?.actor?.login ?? null;
   }
   async pushHeldBack(facts: MergeFacts, data: HeldBackData, approver: string) {
     const api = this.workflowsApi;
