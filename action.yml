@@ -61,11 +61,11 @@ runs:
         [[ "$MODE" == manager || "$MODE" == merge || "$MODE" == notify || "$MODE" == check-slack || "$MODE" == bootstrap || "$MODE" == worker || "$MODE" == deploy ]]
         [[ "$REF" =~ ^[a-f0-9]{40}$ ]]
         [[ "$GITHUB_REF_NAME" == "$DEFAULT_BRANCH" ]]
-    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
       with:
         node-version: '22'
     - if: inputs.mode == 'worker'
-      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: munichdeveloper/dev-agent-harness
         ref: ${{ inputs.harness-ref }}
@@ -97,7 +97,7 @@ runs:
         node "$GITHUB_ACTION_PATH/bundle/factory.cjs" "$MODE" --config-path "$CONFIG" "${args[@]}"
     - name: Upload mutation-free manager result
       if: inputs.dry-run == 'true' && inputs.mode == 'manager'
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: sf-sanity-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/sf-sanity.json
@@ -121,7 +121,7 @@ runs:
         if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
         node "$GITHUB_ACTION_PATH/bundle/factory.cjs" deploy-plan --config-path "$CONFIG" "${args[@]}"
     - if: inputs.mode == 'deploy' && steps.deploy-plan.outputs.deploy == 'true'
-      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         ref: ${{ steps.deploy-plan.outputs.sha }}
         path: .runtime/deploy-source
