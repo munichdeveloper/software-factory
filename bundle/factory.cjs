@@ -70147,6 +70147,7 @@ var plainReview = (review) => ({
   reason: review.reason,
   findings: review.findings.map(({ path: path4, severity, explanation }) => ({ path: path4, severity, explanation }))
 });
+var emptyChangeError = "Change set is empty";
 
 // src/state/events.ts
 var marker = "<!-- software-factory:v1 -->";
@@ -70281,6 +70282,17 @@ var eventSchema = external_exports.strictObject({
     // Written once when a person approves, with `/harness approve <id>`, one coding run beyond the Claude subscription's daily cap (SF #330).
     // executionId is the held execution the approval answers; the next execution of that task version is the one released.
     external_exports.strictObject({ type: external_exports.literal("subscription_approved"), executionId: external_exports.string().length(32), approvalId: external_exports.string().regex(/^[a-f0-9]{64}$/), approver: external_exports.string().max(100) }),
+    // Written once per head whose comparison with its base is empty (software-factory#384): the change is already on the base,
+    // the pull request is closed without merge and its task (at the version checked then) is done like a merged one. A
+    // later pass completes a task closure that failed from this record.
+    external_exports.strictObject({
+      type: external_exports.literal("merge_already_on_base"),
+      prNumber: external_exports.number().int().positive(),
+      head: external_exports.string().length(40),
+      base: external_exports.string().length(40),
+      task: external_exports.number().int().positive().nullable(),
+      taskVersion: external_exports.string().length(64).nullable()
+    }),
     external_exports.strictObject({ type: external_exports.literal("merge_status"), head: external_exports.string().length(40), base: external_exports.string().length(40), reason: external_exports.string().max(3e3) }),
     external_exports.strictObject({ type: external_exports.literal("decision"), action: external_exports.string().max(3e4), outcome: external_exports.enum(["allow", "deny", "approval", "executed", "refused"]), reason: external_exports.string().max(2e3) })
   ])
@@ -73780,7 +73792,8 @@ var GitHubMergePort = class {
   async context(facts, maxFiles, maxBytes) {
     const { data: comparison } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${facts.base}...${facts.head}`, per_page: 1 });
     const files2 = comparison.files ?? [];
-    if (!files2.length || files2.length > maxFiles) throw new Error("Change set exceeds review file limit");
+    if (!files2.length) throw new Error(emptyChangeError);
+    if (files2.length > maxFiles) throw new Error("Change set exceeds review file limit");
     const read = async (path4, ref, optional2 = false) => {
       try {
         const { data } = await this.api.repos.getContent({ ...this.target, path: path4, ref });
@@ -73917,6 +73930,9 @@ var GitHubMergePort = class {
     const { data: pr } = await this.api.pulls.create({ ...this.target, head: branch, base: repo.default_branch, title, body });
     await this.api.issues.addLabels({ ...this.target, issue_number: pr.number, labels: [this.adoptLabel] });
     return pr.number;
+  }
+  async closePullRequest(number5) {
+    await this.api.pulls.update({ ...this.target, pull_number: number5, state: "closed" });
   }
   async closeIssue(number5, body) {
     await this.api.issues.createComment({ ...this.target, issue_number: number5, body });
@@ -74815,6 +74831,59 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
 
 ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\` gemergt, noch nicht nach ${snapshot2.defaultBranch || "main"}. Er geht zusammen mit den \xFCbrigen Teilen des Stacks von #${origin} \xFCber einen gemeinsamen PR nach ${snapshot2.defaultBranch || "main"}, sobald alle Teile erledigt sind.`)}`);
   }
+  /** Why a pull request whose head adds nothing to its base is closed (software-factory#384), naming the base commit. */
+  onBaseReason(d, baseBranch) {
+    return `Die \xC4nderungen dieses PR sind bereits auf der Basis (\`${baseBranch}\`, Commit \`${d.base}\`): der Head \`${d.head}\` f\xFCgt nichts hinzu. Die Factory schlie\xDFt den PR ohne Merge.${d.task !== null ? ` Die Aufgabe #${d.task} ist damit wie nach einem Merge erledigt: keine Nacharbeit, kein neuer Versuch.` : ""}`;
+  }
+  /** The checks of the merge path before a task counts as done: still open, managed, not blocked, unrevised, no untrusted edit. */
+  taskUnchanged(task, version2) {
+    return task.state === "open" && !task.labels.includes("harness:blocked") && task.labels.includes("harness:managed") && taskVersion(task) === version2 && !untrustedEdit(task);
+  }
+  /**
+   * The comparison of head and base was empty (software-factory#384): the change is already on the base, e.g. the same
+   * commit reached it through another pull request. Nothing is left to review or merge, and no limit applies. The decision
+   * holds only for that head and base: the pull request and its task are read again right before closing, and any change
+   * (new commit, new base, adoption withdrawn, blocked, task closed, blocked, unmanaged or revised) leaves both open for a
+   * new evaluation. The decision is journaled before the pull request is closed, so a later pass completes the task.
+   */
+  async alreadyOnBase(f, snapshot2) {
+    const live2 = await this.read(f.number);
+    if (live2.head !== f.head || live2.base !== f.base || !this.eligible(live2, snapshot2) || live2.state !== "open" || live2.draft || !live2.sameRepository || blockedLabel(live2)) {
+      this.note(f.number, "review", "Stand hat sich w\xE4hrend der Pr\xFCfung ge\xE4ndert; erneute Pr\xFCfung folgt.");
+      await this.explain(live2, "PR, Head, Basis oder \xDCbernahme hat sich w\xE4hrend der Pr\xFCfung ge\xE4ndert; erneute Pr\xFCfung erforderlich.");
+      return;
+    }
+    const owner = this.owned(live2, snapshot2);
+    const task = owner && this.tasks ? await this.tasks.getIssue(owner.number) : owner;
+    if (owner && task && !this.taskUnchanged(task, taskVersion(owner))) {
+      this.note(f.number, "stopped", "Die zugeh\xF6rige Aufgabe wurde w\xE4hrend der Pr\xFCfung ver\xE4ndert.");
+      await this.explain(live2, "Die zugeh\xF6rige Aufgabe wurde w\xE4hrend der Pr\xFCfung geschlossen, blockiert, abgemeldet oder fachlich ver\xE4ndert; erneute Pr\xFCfung erforderlich.");
+      return;
+    }
+    const key = `merge-already-on-base:${live2.head}`;
+    const earlier = this.events(live2).find((e) => e.key === key)?.data;
+    const record2 = earlier?.type === "merge_already_on_base" ? earlier : { type: "merge_already_on_base", prNumber: live2.number, head: live2.head, base: live2.base, task: task?.number ?? null, taskVersion: task ? taskVersion(task) : null };
+    const why = this.onBaseReason(record2, live2.baseBranch);
+    await this.event(live2, key, record2, why);
+    await this.api.closePullRequest(live2.number);
+    live2.state = "closed";
+    this.note(f.number, "stopped", why);
+    await this.closeTaskOnBase(live2, record2, snapshot2);
+    await this.needsHuman(live2, false, task);
+  }
+  /** Closes the task of a pull request whose change was already on the base, once, if it is still the task checked then. */
+  async closeTaskOnBase(f, record2, snapshot2) {
+    if (record2.task === null || !this.api.closeIssue) return;
+    const task = this.tasks ? await this.tasks.getIssue(record2.task) : snapshot2.issues.find((i) => i.number === record2.task);
+    if (!task || task.state !== "open") return;
+    if (!this.taskUnchanged(task, record2.taskVersion)) {
+      await this.explain(f, `Die Aufgabe #${record2.task} wurde ver\xE4ndert, blockiert oder abgemeldet, nachdem die \xC4nderung auf der Basis festgestellt wurde; die Factory schlie\xDFt sie nicht.`);
+      return;
+    }
+    await this.api.closeIssue(record2.task, `### Software Factory \u2013 Erledigt
+
+${safe2(`Die \xC4nderung ist bereits auf der Basis (\`${f.baseBranch}\`, Commit \`${record2.base}\`); #${f.number} wurde ohne Merge geschlossen.`)}`);
+  }
   /**
    * Opens the pull request of every complete stack (all parts done) from its stack branch to the default branch, with the
    * adopt label: from there it is reviewed, risk-assessed and merged like any adopted pull request, all parts at once.
@@ -74882,7 +74951,12 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         f = await this.read(number5);
         if (!this.eligible(f, snapshot2)) continue;
         if (f.state === "closed") {
-          this.note(number5, f.mergeSha ? "merged" : "stopped", f.mergeSha ? null : "PR wurde ohne Merge geschlossen.");
+          const onBase = f.mergeSha ? void 0 : this.events(f).flatMap((e) => e.data.type === "merge_already_on_base" && e.data.head === f.head ? [e.data] : [])[0];
+          this.note(number5, f.mergeSha ? "merged" : "stopped", f.mergeSha ? null : onBase ? this.onBaseReason(onBase, f.baseBranch) : "PR wurde ohne Merge geschlossen.");
+          if (onBase) {
+            phase = "Aufgabe abschlie\xDFen (\xC4nderung bereits auf der Basis)";
+            await this.closeTaskOnBase(f, onBase, snapshot2);
+          }
           phase = "\xDCbergabe-Label entfernen";
           await this.needsHuman(f, false, this.owned(f, snapshot2));
           if (f.mergeSha && stackBranchOrigin(f.baseBranch) !== null) {
@@ -75510,10 +75584,24 @@ ${riskNote ? `${riskNote}
           continue;
         }
         const status = error62 instanceof Error && "status" in error62 && error62.status !== void 0 ? String(error62.status) : error62 instanceof Error && "code" in error62 && typeof error62.code === "string" ? error62.code : "unavailable";
+        if (f && error62 instanceof Error && error62.message === emptyChangeError && this.api.closePullRequest) {
+          phase = "PR schlie\xDFen (\xC4nderung bereits auf der Basis)";
+          try {
+            await this.alreadyOnBase(f, snapshot2);
+            continue;
+          } catch (failure2) {
+            const code = failure2 instanceof Error && "status" in failure2 && failure2.status !== void 0 ? String(failure2.status) : "unavailable";
+            report.errors.push(`PR #${number5}: closing the pull request whose change is already on the base not confirmed (${code})`);
+            this.note(number5, "error", `${phase} konnte nicht best\xE4tigt werden (${code}).`);
+            this.failedLastPass.add(number5);
+            continue;
+          }
+        }
         report.errors.push(`PR #${number5}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
         this.note(number5, "error", `${phase} konnte nicht best\xE4tigt werden (${status}).`);
         const reasons = {
           "Change set exceeds review file limit": "Die \xC4nderung \xFCberschreitet das konfigurierte Dateilimit f\xFCr einen vollst\xE4ndigen KI-Review.",
+          [emptyChangeError]: "Die \xC4nderungen dieses PR sind bereits auf der Basis; der Head f\xFCgt nichts hinzu.",
           [contextLimitError]: "Der vollst\xE4ndige Review-Kontext \xFCberschreitet das konfigurierte Gr\xF6\xDFenlimit, auch bei Pr\xFCfung in Teilen (merge.review.maxParts); eine gek\xFCrzte Pr\xFCfung gen\xFCgt nicht. Bitte den PR in kleinere PRs aufteilen.",
           [partsLimitError]: `Die Pr\xFCfung br\xE4uchte mehr als ${this.config.merge.review.maxParts ?? defaultMaxParts} Teile (merge.review.maxParts). Bitte den PR in kleinere PRs aufteilen (workers.coding.smallPullRequests).`,
           "Diff is incomplete or contains binary changes": "Der Diff ist unvollst\xE4ndig oder enth\xE4lt nicht pr\xFCfbare Bin\xE4r\xE4nderungen.",

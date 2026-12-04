@@ -36,6 +36,8 @@ export const plainReview = (review: LocatedReview): MergeReview => ({ decision: 
   findings: review.findings.map(({ path, severity, explanation }) => ({ path, severity, explanation })) });
 /** One inline comment of the GitHub pull request review, on a line of the head version that the diff shows. */
 export interface ReviewComment { path: string; line: number; body: string }
+/** `context` error: the head adds nothing to the base. Not a limit: the pull request is closed, not handed to a person. */
+export const emptyChangeError = 'Change set is empty';
 export interface MergeFacts {
   number: number; title: string; body: string; head: string; base: string; headBranch: string; baseBranch: string;
   state: string; draft: boolean; sameRepository: boolean; labels: string[]; mergeState: string; reviewDecision: string | null;
@@ -127,7 +129,9 @@ export interface MergePort {
    * is returned as it is. Returns the new head.
    */
   pushHeldBack?(facts: MergeFacts, data: HeldBackData, approver: string): Promise<string>;
-  /** Comments on the issue and closes it as completed (a stack part merged into its stack branch). */
+  /** Closes the pull request without merging (its changes are already on the base; the reason is journaled before). */
+  closePullRequest?(number: number): Promise<void>;
+  /** Comments on the issue and closes it as completed (a stack part merged into its stack branch, or a change already on the base). */
   closeIssue?(number: number, body: string): Promise<void>;
   /**
    * Publishes a fresh AI review as a GitHub pull request review of `head` with event COMMENT (display only; the journal

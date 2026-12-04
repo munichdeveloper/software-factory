@@ -73,6 +73,11 @@ export const eventSchema = z.strictObject({
     // Written once when a person approves, with `/harness approve <id>`, one coding run beyond the Claude subscription's daily cap (SF #330).
     // executionId is the held execution the approval answers; the next execution of that task version is the one released.
     z.strictObject({ type: z.literal('subscription_approved'), executionId: z.string().length(32), approvalId: z.string().regex(/^[a-f0-9]{64}$/), approver: z.string().max(100) }),
+    // Written once per head whose comparison with its base is empty (software-factory#384): the change is already on the base,
+    // the pull request is closed without merge and its task (at the version checked then) is done like a merged one. A
+    // later pass completes a task closure that failed from this record.
+    z.strictObject({ type: z.literal('merge_already_on_base'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
+      task: z.number().int().positive().nullable(), taskVersion: z.string().length(64).nullable() }),
     z.strictObject({ type: z.literal('merge_status'), head: z.string().length(40), base: z.string().length(40), reason: z.string().max(3000) }),
     z.strictObject({ type: z.literal('decision'), action: z.string().max(30000), outcome: z.enum(['allow', 'deny', 'approval', 'executed', 'refused']), reason: z.string().max(2000) })
   ])

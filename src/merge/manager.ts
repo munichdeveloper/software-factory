@@ -6,7 +6,7 @@ import { hash, taskVersion } from '../state/identity.js';
 import type { GitHubPort } from '../github/port.js';
 import { permission, policyVersion } from '../policies/engine.js';
 import { stackBranch, stackBranchOrigin, stackComplete, stackOf } from '../state/stack.js';
-import { conflictReasonPrefix, locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergeIntervention, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
+import { conflictReasonPrefix, emptyChangeError, locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergeIntervention, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
 import { pullRequestReview } from './review-comments.js';
 import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, riskRank, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
@@ -104,6 +104,8 @@ export interface ReviewHoldPort {
   /** A review or risk call succeeded. */
   succeeded(): Promise<void>;
 }
+/** The journaled decision that a pull request's change is already on its base (software-factory#384). */
+type AlreadyOnBase = Extract<HarnessEvent['data'], { type: 'merge_already_on_base' }>;
 /** A pull request the Factory published for a task, with the outcome it was published with. */
 interface Ownership { task: Snapshot['issues'][number]; status: string; publishedHead: string | null }
 
@@ -500,6 +502,58 @@ export class MergeManager {
     if (live.state !== 'open' || stackOf(live)?.origin !== origin) return;
     await this.api.closeIssue(task.number, `### Software Factory – Stack\n\n${safe(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\` gemergt, noch nicht nach ${snapshot.defaultBranch || 'main'}. Er geht zusammen mit den übrigen Teilen des Stacks von #${origin} über einen gemeinsamen PR nach ${snapshot.defaultBranch || 'main'}, sobald alle Teile erledigt sind.`)}`);
   }
+  /** Why a pull request whose head adds nothing to its base is closed (software-factory#384), naming the base commit. */
+  private onBaseReason(d: AlreadyOnBase, baseBranch: string) {
+    return `Die Änderungen dieses PR sind bereits auf der Basis (\`${baseBranch}\`, Commit \`${d.base}\`): der Head \`${d.head}\` fügt nichts hinzu. ` +
+      `Die Factory schließt den PR ohne Merge.${d.task !== null ? ` Die Aufgabe #${d.task} ist damit wie nach einem Merge erledigt: keine Nacharbeit, kein neuer Versuch.` : ''}`;
+  }
+  /** The checks of the merge path before a task counts as done: still open, managed, not blocked, unrevised, no untrusted edit. */
+  private taskUnchanged(task: Snapshot['issues'][number], version: string | null) {
+    return task.state === 'open' && !task.labels.includes('harness:blocked') && task.labels.includes('harness:managed') &&
+      taskVersion(task) === version && !untrustedEdit(task);
+  }
+  /**
+   * The comparison of head and base was empty (software-factory#384): the change is already on the base, e.g. the same
+   * commit reached it through another pull request. Nothing is left to review or merge, and no limit applies. The decision
+   * holds only for that head and base: the pull request and its task are read again right before closing, and any change
+   * (new commit, new base, adoption withdrawn, blocked, task closed, blocked, unmanaged or revised) leaves both open for a
+   * new evaluation. The decision is journaled before the pull request is closed, so a later pass completes the task.
+   */
+  private async alreadyOnBase(f: MergeFacts, snapshot: Snapshot) {
+    const live = await this.read(f.number);
+    if (live.head !== f.head || live.base !== f.base || !this.eligible(live, snapshot) || live.state !== 'open' || live.draft || !live.sameRepository || blockedLabel(live)) {
+      this.note(f.number, 'review', 'Stand hat sich während der Prüfung geändert; erneute Prüfung folgt.');
+      await this.explain(live, 'PR, Head, Basis oder Übernahme hat sich während der Prüfung geändert; erneute Prüfung erforderlich.'); return;
+    }
+    const owner = this.owned(live, snapshot);
+    const task = owner && this.tasks ? await this.tasks.getIssue(owner.number) : owner;
+    if (owner && task && !this.taskUnchanged(task, taskVersion(owner))) {
+      this.note(f.number, 'stopped', 'Die zugehörige Aufgabe wurde während der Prüfung verändert.');
+      await this.explain(live, 'Die zugehörige Aufgabe wurde während der Prüfung geschlossen, blockiert, abgemeldet oder fachlich verändert; erneute Prüfung erforderlich.'); return;
+    }
+    const key = `merge-already-on-base:${live.head}`;
+    // A decision journaled by an earlier pass whose closing failed stays the record (its base and task version).
+    const earlier = this.events(live).find(e => e.key === key)?.data;
+    const record: AlreadyOnBase = earlier?.type === 'merge_already_on_base' ? earlier
+      : { type: 'merge_already_on_base', prNumber: live.number, head: live.head, base: live.base, task: task?.number ?? null, taskVersion: task ? taskVersion(task) : null };
+    const why = this.onBaseReason(record, live.baseBranch);
+    await this.event(live, key, record, why);
+    await this.api.closePullRequest!(live.number);
+    live.state = 'closed';
+    this.note(f.number, 'stopped', why);
+    await this.closeTaskOnBase(live, record, snapshot);
+    await this.needsHuman(live, false, task);
+  }
+  /** Closes the task of a pull request whose change was already on the base, once, if it is still the task checked then. */
+  private async closeTaskOnBase(f: MergeFacts, record: AlreadyOnBase, snapshot: Snapshot) {
+    if (record.task === null || !this.api.closeIssue) return;
+    const task = this.tasks ? await this.tasks.getIssue(record.task) : snapshot.issues.find(i => i.number === record.task);
+    if (!task || task.state !== 'open') return;
+    if (!this.taskUnchanged(task, record.taskVersion)) {
+      await this.explain(f, `Die Aufgabe #${record.task} wurde verändert, blockiert oder abgemeldet, nachdem die Änderung auf der Basis festgestellt wurde; die Factory schließt sie nicht.`); return;
+    }
+    await this.api.closeIssue(record.task, `### Software Factory – Erledigt\n\n${safe(`Die Änderung ist bereits auf der Basis (\`${f.baseBranch}\`, Commit \`${record.base}\`); #${f.number} wurde ohne Merge geschlossen.`)}`);
+  }
   /**
    * Opens the pull request of every complete stack (all parts done) from its stack branch to the default branch, with the
    * adopt label: from there it is reviewed, risk-assessed and merged like any adopted pull request, all parts at once.
@@ -551,7 +605,10 @@ export class MergeManager {
         f = await this.read(number);
         if (!this.eligible(f, snapshot)) continue;
         if (f.state === 'closed') {
-          this.note(number, f.mergeSha ? 'merged' : 'stopped', f.mergeSha ? null : 'PR wurde ohne Merge geschlossen.');
+          // Closed by the Factory because its change was already on the base: the task closure is completed if it failed.
+          const onBase = f.mergeSha ? undefined : this.events(f).flatMap(e => e.data.type === 'merge_already_on_base' && e.data.head === f!.head ? [e.data] : [])[0];
+          this.note(number, f.mergeSha ? 'merged' : 'stopped', f.mergeSha ? null : onBase ? this.onBaseReason(onBase, f.baseBranch) : 'PR wurde ohne Merge geschlossen.');
+          if (onBase) { phase = 'Aufgabe abschließen (Änderung bereits auf der Basis)'; await this.closeTaskOnBase(f, onBase, snapshot); }
           // Nobody waits for an approval any more, also when a person merged or closed the pull request themselves.
           phase = 'Übergabe-Label entfernen';
           await this.needsHuman(f, false, this.owned(f, snapshot));
@@ -1039,10 +1096,21 @@ export class MergeManager {
         if (exhausted) { await hold?.exhausted(exhausted).catch(() => {}); pause(number); continue; }
         const status = error instanceof Error && 'status' in error && error.status !== undefined ? String(error.status)
           : error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'unavailable';
+        // The head adds nothing to the base: not a limit and no failure; the pull request is closed (software-factory#384).
+        if (f && error instanceof Error && error.message === emptyChangeError && this.api.closePullRequest) {
+          phase = 'PR schließen (Änderung bereits auf der Basis)';
+          try { await this.alreadyOnBase(f, snapshot); continue; } catch (failure) {
+            const code = failure instanceof Error && 'status' in failure && failure.status !== undefined ? String(failure.status) : 'unavailable';
+            report.errors.push(`PR #${number}: closing the pull request whose change is already on the base not confirmed (${code})`);
+            this.note(number, 'error', `${phase} konnte nicht bestätigt werden (${code}).`);
+            this.failedLastPass.add(number); continue;
+          }
+        }
         report.errors.push(`PR #${number}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
         this.note(number, 'error', `${phase} konnte nicht bestätigt werden (${status}).`);
         const reasons: Record<string, string> = {
           'Change set exceeds review file limit': 'Die Änderung überschreitet das konfigurierte Dateilimit für einen vollständigen KI-Review.',
+          [emptyChangeError]: 'Die Änderungen dieses PR sind bereits auf der Basis; der Head fügt nichts hinzu.',
           [contextLimitError]: 'Der vollständige Review-Kontext überschreitet das konfigurierte Größenlimit, auch bei Prüfung in Teilen (merge.review.maxParts); eine gekürzte Prüfung genügt nicht. Bitte den PR in kleinere PRs aufteilen.',
           [partsLimitError]: `Die Prüfung bräuchte mehr als ${this.config.merge.review.maxParts ?? defaultMaxParts} Teile (merge.review.maxParts). Bitte den PR in kleinere PRs aufteilen (workers.coding.smallPullRequests).`,
           'Diff is incomplete or contains binary changes': 'Der Diff ist unvollständig oder enthält nicht prüfbare Binäränderungen.',
