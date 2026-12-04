@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { World, bot, type Tick, type WorldOptions } from './scenario-world.js';
 import type { NotificationSink } from '../src/notifications/slack.js';
+import { maxConflictReworksPerDay, reconstruct } from '../src/state/reconstruct.js';
 
 /**
  * Rules that must hold once the surroundings are healthy again and the Manager had time to reconcile.
@@ -525,6 +526,32 @@ describe('the broker merges validated pull requests', () => {
     await w.mergePass(); await w.mergePass();
     expect(w.factoryMerges.map(m => m.pr)).toEqual([prs(w)[1]!.number]);
     await w.tick(); await healthy(w);
+  });
+  it('resolves merge conflicts without using attempts of the task, up to maxConflictReworksPerDay, then hands the next one over', async () => {
+    // The merge pass counts the day on the wall clock.
+    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.github.now = new Date(); w.open(1); await w.tick();
+    let current = execution(w, 1);
+    await w.finishCoding(current, 'passed'); await w.tick(); await w.tick();
+    const reworks: string[] = [];
+    for (let round = 0; round <= maxConflictReworksPerDay; round++) {
+      const pr = prs(w).filter(p => p.state === 'open').at(-1)!.number;
+      await w.mergePass(); w.moveBase(); w.conflictingHeads.add(w.pulls.get(pr)!.head);
+      await w.mergePass(); await w.mergePass();
+      if (round === maxConflictReworksPerDay) {
+        // The limit of the day is reached: this conflict goes to a person (and to the ops agent), no further run starts.
+        expect(w.pulls.get(pr)!.comments.some(c => c.body.includes('"decision": "conflict"') && c.body.includes('merge_handover'))).toBe(true);
+        await w.tick(); await w.tick(); expect(w.running()).toEqual([]);
+        break;
+      }
+      await w.tick(); await w.tick();
+      const next = execution(w, 1); expect(next).not.toBe(current);
+      expect(w.store.rows.get(next)!.snapshot.admission.input.contextReferences).toContain(`urn:sf-rework:${current}`);
+      reworks.push(next); current = next;
+      await w.finishCoding(current, 'passed'); await w.tick(); await w.tick();
+    }
+    expect(reworks).toHaveLength(maxConflictReworksPerDay);
+    const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
+    expect(task).toMatchObject({ attemptsUsed: 1, conflictReworksToday: maxConflictReworksPerDay });
   });
   it('leaves a pull request the review asked to change to a person when rework is off, or its attempts are used up', async () => {
     for (const options of [{ merging: true }, { merging: true, rework: true, maxRetries: 0 }]) {
