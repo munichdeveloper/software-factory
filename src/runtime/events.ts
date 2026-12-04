@@ -2,7 +2,7 @@ import type { Config } from '../config/index.js';
 import type { SanityAlertSink } from '../notifications/sanity-alerts.js';
 import type { Snapshot } from '../types.js';
 import type { EventWebhooks } from './webhooks.js';
-import { admissionBackoffMinutes, clearableRefusals, rescueMarker, infrastructureFailureCode, reconstruct, type Execution, type Task } from '../state/reconstruct.js';
+import { admissionBackoffMinutes, clearableRefusals, rescueMarker, infrastructureFailure, reconstruct, type Execution, type Task } from '../state/reconstruct.js';
 
 /**
  * Runtime events (docs/failure-events.md, issue #188 step 1). The broker derives them from what every reconciliation
@@ -68,7 +68,7 @@ export function deriveEvents(tasks: Task[]): RuntimeEvent[] {
       }
       if (e.result && ['failed', 'cancelled'].includes(e.result.status)) {
         push('run_failed', e, '', resultAt(task, e), { status: e.result.status, error: code(e.result.error),
-          infrastructure: e.result.error === infrastructureFailureCode, attempt: e.attempt,
+          infrastructure: infrastructureFailure(e.result.error), attempt: e.attempt,
           remainingAttempts: Math.max(0, task.attemptLimit - task.attemptsUsed) });
       }
     }

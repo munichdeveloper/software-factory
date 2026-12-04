@@ -70650,6 +70650,8 @@ function reviewEntries(review, limit3 = 8) {
 // src/state/reconstruct.ts
 var admissionRejectedSummary = "Runtime admission rejected before start";
 var infrastructureFailureCode = "EXECUTOR_INFRASTRUCTURE_FAILURE";
+var lostRunCode = "WORKFLOW_FAILED";
+var infrastructureFailure = (error62) => error62 === infrastructureFailureCode || error62 === lostRunCode;
 var infrastructureFailureSummary = "The coding run failed before the agent started";
 var providerExhaustedCode = "PROVIDER_EXHAUSTED";
 var freeInfrastructureFailures = 3;
@@ -70736,7 +70738,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     }
     const currentExecutions = executions.filter((e) => e.input.taskVersion === version2);
     currentExecutions.sort((a, b) => a.attempt - b.attempt);
-    currentExecutions.filter((e) => !e.rejected && e.result?.status === "failed" && e.result.error === infrastructureFailureCode).slice(0, freeInfrastructureFailures).forEach((e) => {
+    currentExecutions.filter((e) => !e.rejected && e.result?.status === "failed" && infrastructureFailure(e.result.error)).slice(0, freeInfrastructureFailures).forEach((e) => {
       e.infrastructure = true;
     });
     const real = currentExecutions.filter((e) => !e.rejected && !e.subscriptionHeld);
@@ -70787,14 +70789,16 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const hasClosingMerge = linked.some((p) => p.merged && p.closingIssues.includes(issue2.number) && (!issue2.reopenedAt || !!p.mergedAt && p.mergedAt > issue2.reopenedAt));
     const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`));
     const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
-    const source = latest ?? carried;
+    const lostReworkOf = latest?.infrastructure && latest.result?.error === lostRunCode ? reworkOf(latest.input) : null;
+    const lostReworkSource = lostReworkOf ? executions.find((e) => e.input.executionId === lostReworkOf && e.result?.status === "success") : void 0;
+    const source = lostReworkSource ?? latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     const requestedBy = source?.result?.status === "success" && hasOpenPR ? events.flatMap((e) => e.data.type === "merge_changes_requested" && e.data.executionId === source.input.executionId ? [e.data] : []).at(-1) : void 0;
     const requested = requestedBy?.review;
     const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
     const rescue = config2.execution.rescue, coding = config2.workers.coding;
     const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && requestedBy?.cause !== "conflict" && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
+    const agentOwned = !!source?.result && requestedBy?.cause !== "conflict" && (repairable || source.result.status === "failed" && !infrastructureFailure(source.result.error) && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
     const baseLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
     const counted = real.filter((e) => !e.infrastructure);
@@ -70810,7 +70814,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const attemptLimit = baseLimit + progressExtra;
     const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && (requestedBy?.cause === "conflict" ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     const reworkReview = reworkable && source?.result?.status === "success" ? requested : void 0;
-    const reworkFrom = reworkable && !latest ? carried : void 0;
+    const reworkFrom = reworkable ? lostReworkSource ?? (!latest ? carried : void 0) : void 0;
     let desiredStatus = issueStatus(issue2) ?? "backlog";
     if (issue2.state === "closed") desiredStatus = "done";
     else if (explicitBlock) desiredStatus = "blocked";
@@ -72710,7 +72714,7 @@ ${marker2}`;
         const release = !rework && task.subscriptionApproval?.approved && this.config.execution.engine === "temporal" ? task.subscriptionApproval : void 0;
         const previous = rework ? (task.reworkFrom ?? task.latest).input.executionId : release ? release.executionId : retry ? task.latest.input.executionId : void 0;
         const rescue = !!previous && !!task.rescueDue;
-        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
+        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && !infrastructureFailure(e.result.error) && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         if (this.config.execution.engine === "temporal" && this.options.workerRuntime?.preflight) {
           try {
             await this.options.workerRuntime.preflight(live2.number, previous, { escalate, released: !!release });

@@ -13,13 +13,20 @@ import { stackOf } from './stack.js';
 import { subscriptionApprovalCode, subscriptionApprovalUsage } from './subscription-approval.js';
 import { policyVersion } from '../policies/engine.js';
 import type { MergeReview } from '../merge/contract.js';
-import { conflictRework } from '../runtime/coding-context.js';
+import { conflictRework, reworkOf } from '../runtime/coding-context.js';
 
 /** Summary of the cancelled result the Manager writes when the runtime definitely refused a start. */
 export const admissionRejectedSummary = 'Runtime admission rejected before start';
 /** A refused start is offered again at the latest after this wait, doubling per refusal in a row (software-factory#53). */
 /** Error code and summary of a coding run that failed before any agent started (runner or workspace setup). */
 export const infrastructureFailureCode = 'EXECUTOR_INFRASTRUCTURE_FAILURE';
+/**
+ * The code of a run whose workflow ended without an inner error code (`workflowFailure` in the controller): the runtime
+ * lost the run, e.g. a deploy restarted it (SF #458). The agent's own failures reach the journal with their own code.
+ */
+export const lostRunCode = 'WORKFLOW_FAILED';
+/** A failure the agent does not own: the runner failed before the agent started, or the runtime lost the run. */
+export const infrastructureFailure = (error: string | null | undefined) => error === infrastructureFailureCode || error === lostRunCode;
 export const infrastructureFailureSummary = 'The coding run failed before the agent started';
 /** The workspace's locked npm dependencies could not be installed before the agent; costs an attempt (letterflow#34). */
 export const dependenciesFailureCode = 'WORKSPACE_DEPENDENCIES_FAILED';
@@ -193,7 +200,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     }
     const currentExecutions = executions.filter(e => e.input.taskVersion === version);
     currentExecutions.sort((a, b) => a.attempt - b.attempt);
-    currentExecutions.filter(e => !e.rejected && e.result?.status === 'failed' && e.result.error === infrastructureFailureCode)
+    currentExecutions.filter(e => !e.rejected && e.result?.status === 'failed' && infrastructureFailure(e.result.error))
       .slice(0, freeInfrastructureFailures).forEach(e => { e.infrastructure = true; });
     const real = currentExecutions.filter(e => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
@@ -269,7 +276,11 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // Where ready is a person's grant, the revised text needs its own grant first; until then the task waits on its pull request.
     const carried = !latest && hasOpenPR && (!snapshot.readyIsGrant || issue.labels.includes('harness:ready')) ? executions.filter(e => e.input.taskVersion !== version && !e.rejected && !!e.result &&
       linked.some(p => p.state === 'open' && ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
-    const source = latest ?? carried;
+    // A rework the runtime lost (SF #458) does not end the rework: its source stays the attempt it reworked, so the next
+    // start is that rework again (a conflict rework stays a conflict rework) instead of a retry from scratch.
+    const lostReworkOf = latest?.infrastructure && latest.result?.error === lostRunCode ? reworkOf(latest.input) : null;
+    const lostReworkSource = lostReworkOf ? executions.find(e => e.input.executionId === lostReworkOf && e.result?.status === 'success') : undefined;
+    const source = lostReworkSource ?? latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     // The broker's merge review asked for changes to the pull request this very attempt published (and it is still open).
     // Or its branch conflicts with the base (cause conflict): the same rework, which resolves the conflict on the current base.
@@ -281,7 +292,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const rescue = config.execution.rescue, coding = config.workers.coding;
     const rescueUsed = real.some(e => e.input.contextReferences.includes(rescueMarker));
     // A conflict is no failure of the agent: its rework never becomes the rescue attempt (it stays on workers.coding.agents).
-    const agentOwned = !!source?.result && requestedBy?.cause !== 'conflict' && (repairable || source.result.status === 'failed' && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
+    const agentOwned = !!source?.result && requestedBy?.cause !== 'conflict' && (repairable || source.result.status === 'failed' && !infrastructureFailure(source.result.error) && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config.execution.engine === 'temporal' && !!coding && coding.enabled && !!coding.retryAgents &&
       agentOwned && attemptsUsed === config.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
     const baseLimit = config.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
@@ -303,7 +314,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const reworkable = config.execution.rework && issue.state === 'open' && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
       repairable && (requestedBy?.cause === 'conflict' ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     const reworkReview = reworkable && source?.result?.status === 'success' ? requested : undefined;
-    const reworkFrom = reworkable && !latest ? carried : undefined;
+    const reworkFrom = reworkable ? lostReworkSource ?? (!latest ? carried : undefined) : undefined;
     let desiredStatus: Status = issueStatus(issue) ?? 'backlog';
     if (issue.state === 'closed') desiredStatus = 'done';
     else if (explicitBlock) desiredStatus = 'blocked';
