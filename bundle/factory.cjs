@@ -64981,6 +64981,236 @@ function openaiTokens(body) {
   return { input: Math.max(0, usage.input_tokens - cached2), output: usage.output_tokens, cacheRead: cached2, cacheWrite: 0 };
 }
 
+// src/llm/claude.ts
+var ClaudeError = class extends Error {
+  constructor(code, status, details = {}) {
+    super(`Claude ${code}`);
+    this.code = code;
+    this.status = status;
+    if (details.account) this.account = details.account;
+    if (details.resetAt !== void 0) this.resetAt = details.resetAt;
+  }
+  code;
+  status;
+  /** account subscription: the answer came from the Claude subscription (Claude Code); resetAt: when its usage window ends, where named. */
+  account;
+  resetAt;
+};
+
+// src/runtime/agent-selection.ts
+init_sdk();
+var import_node_child_process = require("node:child_process");
+var import_promises = require("node:fs/promises");
+var import_node_os = require("node:os");
+var import_node_path = require("node:path");
+
+// src/runtime/coding-contract.ts
+var worker = external_exports.enum(["codex", "claude"]);
+var model = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
+var effort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
+var agentValid = (r) => (r.worker === "claude" || r.effort !== "max") && r.worker === "claude" === /^claude-/.test(r.model);
+var credential = external_exports.literal("subscription").optional();
+var codingFallbackSchema = external_exports.strictObject({ worker, model, effort, credential }).refine(agentValid).refine((r) => !r.credential || r.worker === "claude");
+var codingExecutionSchema = external_exports.strictObject({
+  contractVersion: external_exports.literal("3.0"),
+  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
+  worker,
+  task: external_exports.strictObject({
+    id: external_exports.string().min(1).max(200),
+    version: external_exports.string().regex(/^[a-f0-9]{64}$/),
+    description: external_exports.string().min(1).max(2e4),
+    acceptanceCriteria: external_exports.string().min(1).array().min(1).max(20),
+    contextReferences: external_exports.string().max(1e3).array().max(30)
+  }),
+  baseSha: external_exports.string().regex(/^[a-f0-9]{40}$/),
+  allowedActions: external_exports.tuple([external_exports.literal("edit_workspace"), external_exports.literal("run_commands")]),
+  model,
+  effort,
+  limits: external_exports.strictObject({
+    timeoutMinutes: external_exports.number().int().min(1).max(60),
+    maxFiles: external_exports.literal(100),
+    maxPatchBytes: external_exports.literal(5e6),
+    /** Spend cap of the attempt (harness: Claude Code --max-budget-usd); absent for executions dispatched before caps existed. */
+    maxCostUsd: external_exports.number().positive().max(1e3).optional()
+  }),
+  /**
+   * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
+   * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
+   */
+  fallbacks: codingFallbackSchema.array().min(1).max(2).optional(),
+  /** Broker to executor only: probe the credit of the agent although no fallback follows (the daily cap removed the subscription). Absent for executions dispatched before. */
+  probe: external_exports.literal(true).optional()
+}).refine((r) => r.worker === "claude" || r.effort !== "max", { path: ["effort"] }).refine((r) => r.worker === "claude" === /^claude-/.test(r.model), { path: ["model"] });
+
+// src/runtime/agent-selection.ts
+var agentSchema = external_exports.strictObject({
+  worker: external_exports.enum(["codex", "claude"]),
+  model: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/),
+  effort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]),
+  /** subscription: Claude Code with the Claude subscription's OAuth token instead of the API key. */
+  credential: external_exports.literal("subscription").optional()
+});
+var agentSelectionSchema = external_exports.strictObject({
+  version: external_exports.literal(1),
+  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
+  selected: agentSchema.nullable(),
+  skipped: external_exports.strictObject({
+    ...agentSchema.shape,
+    reason: external_exports.enum(["exhausted", "missing-key", "rejected"]),
+    /** When an exhausted account works again, where its answer named it (the subscription's usage window, SF #393). */
+    resetAt: external_exports.iso.datetime().optional()
+  }).array().max(3)
+});
+async function selectAgent(input2, probe) {
+  const { fallbacks, ...plain } = input2;
+  delete plain.probe;
+  const candidates = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...fallbacks ?? []];
+  const skipped = [];
+  for (const candidate of candidates) {
+    const answer = await probe(candidate), outcome = typeof answer === "string" ? answer : answer.outcome;
+    const resetAt = typeof answer === "string" || outcome !== "exhausted" ? void 0 : answer.resetAt;
+    if (outcome === "available") {
+      const request2 = codingExecutionSchema.parse({ ...plain, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
+      return { request: request2, selection: { version: 1, executionId: plain.executionId, selected: candidate, skipped } };
+    }
+    skipped.push({ ...candidate, reason: outcome, ...resetAt ? { resetAt } : {} });
+  }
+  return { request: null, selection: { version: 1, executionId: plain.executionId, selected: null, skipped } };
+}
+var probeText = "Reply with OK.";
+var probeTimeout = 2e4;
+async function probeClaude(key, model2, client) {
+  if (!key) return "missing-key";
+  const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0, timeout: probeTimeout });
+  try {
+    await anthropic.messages.create({ model: model2, max_tokens: 16, messages: [{ role: "user", content: probeText }] });
+    return "available";
+  } catch (error62) {
+    if (anthropicExhausted(error62)) return "exhausted";
+    if (error62 instanceof Anthropic.AuthenticationError || error62 instanceof Anthropic.PermissionDeniedError) return "rejected";
+    return "available";
+  }
+}
+var anthropicExhaustedText = /credit balance|reached your specified API usage limits/i;
+function anthropicExhausted(error62) {
+  if (error62 instanceof Anthropic.EnforcedSpendLimitReachedError) return true;
+  if (error62 instanceof Anthropic.RateLimitError) return /enforced_spend_limit_reached/.test(JSON.stringify(error62.error ?? null));
+  if (error62 instanceof Anthropic.BadRequestError) return anthropicExhaustedText.test(error62.message);
+  return error62 instanceof Anthropic.APIError && error62.status === 402;
+}
+var openaiExhausted = (status, code, message = "") => status === 429 && (/insufficient_quota/.test(code) || /Quota exceeded/i.test(message));
+function subscriptionResetAt(text) {
+  const match = /usage limit reached\|([0-9]{9,11})\b/i.exec(text);
+  if (!match) return null;
+  const at = Number(match[1]) * 1e3;
+  return Number.isFinite(at) ? new Date(at).toISOString() : null;
+}
+async function probeCodex(key, model2, fetcher = fetch) {
+  if (!key) return "missing-key";
+  let response;
+  try {
+    response = await fetcher("https://api.openai.com/v1/responses", {
+      method: "POST",
+      signal: AbortSignal.timeout(probeTimeout),
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: model2, input: probeText, max_output_tokens: 16, store: false })
+    });
+  } catch {
+    return "available";
+  }
+  if (response.ok) return "available";
+  if (response.status === 401 || response.status === 403) return "rejected";
+  let code = "", message = "";
+  try {
+    const body = await response.json();
+    code = `${String(body.error?.code ?? "")} ${String(body.error?.type ?? "")}`;
+    message = String(body.error?.message ?? "");
+  } catch {
+  }
+  return openaiExhausted(response.status, code, message) ? "exhausted" : "available";
+}
+var runCommand = (command, args, env, timeoutMs) => new Promise((resolve5) => {
+  const child = (0, import_node_child_process.execFile)(command, args, { env, timeout: timeoutMs, maxBuffer: 1 << 20 }, (error62, stdout) => {
+    resolve5({ code: error62 ? typeof error62.code === "number" ? error62.code : 1 : 0, stdout: String(stdout) });
+  });
+  child.stdin?.end();
+});
+async function probeClaudeSubscription(token, model2, version2, run = runCommand) {
+  if (!token) return "missing-key";
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version2)) return "available";
+  const home = await (0, import_promises.mkdtemp)((0, import_node_path.join)((0, import_node_os.tmpdir)(), "sf-claude-probe-"));
+  try {
+    const result = await run("npx", [
+      "--yes",
+      `@anthropic-ai/claude-code@${version2}`,
+      "--print",
+      "--model",
+      model2,
+      "--max-turns",
+      "1",
+      "--output-format",
+      "json",
+      "--strict-mcp-config",
+      probeText
+    ], {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: home,
+      CLAUDE_CODE_OAUTH_TOKEN: token,
+      CLAUDE_CODE_MAX_RETRIES: "0",
+      DISABLE_AUTOUPDATER: "1",
+      DISABLE_TELEMETRY: "1",
+      DISABLE_ERROR_REPORTING: "1",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      ...process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {},
+      ...process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}
+    }, 18e4);
+    let status = null, text = null;
+    try {
+      ({ api_error_status: status, result: text } = JSON.parse(result.stdout.trim().split("\n").pop() ?? ""));
+    } catch {
+      return "available";
+    }
+    if (status === 429) {
+      const resetAt = typeof text === "string" ? subscriptionResetAt(text) : null;
+      return resetAt ? { outcome: "exhausted", resetAt } : "exhausted";
+    }
+    if (status === 401 || status === 403) return "rejected";
+    return "available";
+  } finally {
+    await (0, import_promises.rm)(home, { recursive: true, force: true });
+  }
+}
+function providerProbe(env) {
+  return (agent) => agent.credential === "subscription" ? probeClaudeSubscription(env.CLAUDE_CODE_OAUTH_TOKEN, agent.model, env.CLAUDE_CODE_VERSION ?? "") : agent.worker === "claude" ? probeClaude(env.ANTHROPIC_API_KEY, agent.model) : probeCodex(env.OPENAI_API_KEY, agent.model);
+}
+
+// src/llm/exhaustion.ts
+var ProvidersExhausted = class extends Error {
+  constructor(accounts) {
+    super("PROVIDERS_EXHAUSTED");
+    this.accounts = accounts;
+    this.name = "ProvidersExhausted";
+  }
+  accounts;
+};
+function exhaustionOf(error62) {
+  if (error62 instanceof ProvidersExhausted) return error62.accounts;
+  if (error62 instanceof ClaudeError) return error62.account === "subscription" && error62.status === 429 ? [{ account: "subscription", resetAt: error62.resetAt ?? null }] : null;
+  if (anthropicExhausted(error62)) return [{ account: "anthropic", resetAt: null }];
+  if (error62 instanceof Error && "provider" in error62 && error62.provider === "openai" && "exhausted" in error62 && error62.exhausted === true) return [{ account: "openai", resetAt: null }];
+  return null;
+}
+async function openaiFailure(response, message) {
+  let code = "", text = "";
+  try {
+    const body = await response.json();
+    code = `${String(body.error?.code ?? "")} ${String(body.error?.type ?? "")}`;
+    text = String(body.error?.message ?? "");
+  } catch {
+  }
+  return Object.assign(new Error(message), { status: response.status, provider: "openai", exhausted: openaiExhausted(response.status, code, text) });
+}
+
 // src/merge/workflow-risk.ts
 var import_node_util = require("node:util");
 var import_yaml = __toESM(require_dist(), 1);
@@ -65332,7 +65562,7 @@ var OpenAIRiskAssessor = class {
         text: { format: { type: "json_schema", name: "merge_risk", strict: true, schema: external_exports.toJSONSchema(riskAssessmentSchema) } }
       })
     });
-    if (!response.ok) throw Object.assign(new Error("Risk assessment provider unavailable"), { status: response.status });
+    if (!response.ok) throw await openaiFailure(response, "Risk assessment provider unavailable");
     const body = await response.json();
     recordLlmCall("openai", assessor.model, assessor.reasoningEffort, openaiTokens(body), body.status === "completed" ? "success" : "failed");
     if (body.status !== "completed") throw new Error("Risk assessment incomplete or refused");
@@ -69870,12 +70100,16 @@ var mergeReviewSchema = external_exports.strictObject({
   })).max(15)
 });
 var findingLocation = { line: external_exports.number().int().min(1).max(1e6).nullable(), excerpt: external_exports.string().max(300).nullable() };
+var maxNeedsFiles = 10;
 var reviewOutputSchema = external_exports.strictObject({
   ...mergeReviewSchema.shape,
+  /** Up to 10 repository paths of unchanged base files the review needs to read before it can decide (empty: none). */
+  needsFiles: external_exports.array(external_exports.string().min(1).max(500)).max(maxNeedsFiles).default([]),
   findings: external_exports.array(external_exports.strictObject({ ...mergeReviewSchema.shape.findings.element.shape, ...findingLocation })).max(15)
 });
 var locatedReviewSchema = external_exports.strictObject({
   ...mergeReviewSchema.shape,
+  needsFiles: external_exports.array(external_exports.string().min(1).max(500)).max(maxNeedsFiles).optional(),
   findings: external_exports.array(external_exports.strictObject({
     ...mergeReviewSchema.shape.findings.element.shape,
     line: findingLocation.line.optional(),
@@ -69940,7 +70174,24 @@ var eventSchema = external_exports.strictObject({
       base: external_exports.string().length(40),
       approvalId: external_exports.string().regex(/^[a-f0-9]{64}$/),
       riskClass: riskClassSchema,
-      autoMergeUpTo: riskClassSchema
+      autoMergeUpTo: riskClassSchema,
+      // Set when an earlier approval of this pull request no longer counts: whose it was and why (Slack says so).
+      lapsed: external_exports.strictObject({ approver: external_exports.string().max(100), reason: external_exports.string().max(500) }).optional()
+    }),
+    // Written once when an approval is granted (or carried over to a new base): what the approval covers, so a later branch update
+    // of the base alone keeps it. `fingerprint` is the hash of the pull request's own diff against the merge base; `carriedFrom`
+    // names the approval id the person granted when this approval was carried over to a new base.
+    external_exports.strictObject({
+      type: external_exports.literal("merge_approval_granted"),
+      prNumber: external_exports.number().int().positive(),
+      head: external_exports.string().length(40),
+      base: external_exports.string().length(40),
+      approvalId: external_exports.string().regex(/^[a-f0-9]{64}$/),
+      approver: external_exports.string().max(100),
+      fingerprint: external_exports.string().length(64),
+      riskClass: riskClassSchema.nullable(),
+      task: external_exports.string().max(100).nullable(),
+      carriedFrom: external_exports.string().regex(/^[a-f0-9]{64}$/).optional()
     }),
     // Written once when a person with approval rights overrules a `defer` of the merge review with `/harness approve <id>`.
     external_exports.strictObject({
@@ -70366,6 +70617,7 @@ function evaluate(action, ctx) {
 var admissionRejectedSummary = "Runtime admission rejected before start";
 var infrastructureFailureCode = "EXECUTOR_INFRASTRUCTURE_FAILURE";
 var infrastructureFailureSummary = "The coding run failed before the agent started";
+var providerExhaustedCode = "PROVIDER_EXHAUSTED";
 var freeInfrastructureFailures = 3;
 var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
@@ -70450,6 +70702,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
         result,
         active,
         ...!rejected && result?.status === "failed" && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {},
+        ...!rejected && result?.status === "failed" && result.error === providerExhaustedCode ? { exhausted: true } : {},
         ...rejected ? { rejected, ...rejection?.data.type === "admission_rejected" ? { rejectedPolicy: rejection.data.policyHash } : {} } : {},
         orphaned: active && !!runtime && (issue2.state === "closed" || input2.taskVersion !== version2),
         ambiguous: !runtime && !run && !result && elapsed > config2.execution.dispatchGraceMinutes * 6e4,
@@ -70463,7 +70716,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     });
     const real = currentExecutions.filter((e) => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
-    const attemptsUsed = real.filter((e) => !e.infrastructure).length;
+    const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted).length;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
     const refused = currentExecutions.filter((e) => e.rejected && (!latest || e.attempt > latest.attempt));
     const lastRefused = refused.at(-1);
@@ -70511,7 +70764,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
     const rescue = config2.execution.rescue, coding = config2.workers.coding;
     const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode);
+    const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
     const baseLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
     const counted = real.filter((e) => !e.infrastructure);
@@ -71023,12 +71276,15 @@ var observationSchema = external_exports.strictObject({
   usage: usageRecordSchema.optional()
 });
 var RuntimeAdmissionRejected = class extends Error {
-  constructor(code) {
+  /** detail: the Factory's own explanation, where the code alone does not say enough (the provider hold's accounts). */
+  constructor(code, detail) {
     super(code);
     this.code = code;
+    this.detail = detail;
     this.name = "RuntimeAdmissionRejected";
   }
   code;
+  detail;
 };
 var admissionCode = (error62) => error62 instanceof Error && /^[A-Z][A-Z_]+$/.test(error62.message) ? error62.message : null;
 
@@ -71839,7 +72095,7 @@ Decision: ${intent.actionId}
         url: `https://github.com/${github.repository}/pull/${pr.number}`,
         repository: github.repository,
         approvalId: e.data.approvalId,
-        detail: `Risiko ${e.data.riskClass} liegt \xFCber der Schwelle ${e.data.autoMergeUpTo}. Freigabe im PR: /harness approve ${e.data.approvalId}` + riskText(comments, e.data.head, e.data.base)
+        detail: `Risiko ${e.data.riskClass} liegt \xFCber der Schwelle ${e.data.autoMergeUpTo}. ${e.data.lapsed ? `Die Freigabe von @${e.data.lapsed.approver} gilt nicht mehr, weil ${e.data.lapsed.reason}. ` : ""}Freigabe im PR: /harness approve ${e.data.approvalId}` + riskText(comments, e.data.head, e.data.base)
       });
     }
   }
@@ -72007,6 +72263,9 @@ function statusView(task, config2, context2) {
     stage = "awaiting-subscription-approval";
     state = [`**Wartet auf Freigabe f\xFCr einen Lauf \xFCber das Claude-Abo-Tageslimit**${runs === null ? "" : ` (${runs} von ${max} L\xE4ufen in 24 Stunden)`}. Es wurde kein Versuch verbraucht.`];
     needs = `Eine Person mit Schreibrecht gibt genau diesen einen Lauf frei: Button im SF Monitor oder dieser Kommentar am Issue: \`${subscriptionApprovalLine(subscriptionApprovalId(context2.repository, task.issue.number, task.version, task.subscriptionApproval.executionId))}\``;
+  } else if (rejection === "PROVIDER_HOLD") {
+    state = [`**${context2.providerHold ?? "Alle konfigurierten Konten ersch\xF6pft"}.** Die Factory startet keinen Lauf, bis ein Konto wieder antwortet; es wird kein Versuch verbraucht.`];
+    needs = "Nichts; die Factory fragt die Konten h\xF6chstens alle 15 Minuten mit einer kleinen Anfrage ab und startet die Aufgabe in ihrer Reihenfolge von selbst, sobald ein Konto wieder antwortet. Guthaben oder Kontingent aufzuladen beschleunigt das.";
   } else if (rejection) {
     const ready = rejection.startsWith("READY_");
     const previous = result && ["failed", "cancelled"].includes(result.status) ? `The last run ${result.status === "cancelled" ? "was cancelled" : "failed"} (attempt ${task.attemptsUsed} of ${task.attemptLimit}). ` : "";
@@ -72303,6 +72562,7 @@ var Manager = class {
           readyIsGrant: !!snapshot2.readyIsGrant,
           rejection: this.rejections.find((r) => r.issueNumber === task.issue.number)?.code,
           hold: this.holds.get(task.issue.number),
+          providerHold: this.rejections.find((r) => r.issueNumber === task.issue.number)?.detail,
           queued: report.decisions.some((d) => d.action.issueNumber === task.issue.number && d.decision.reason === "Maximum parallel workers reached")
         });
         if (awaitsGrant && task.issue.state === "open") this.grantWaits.push({
@@ -72345,7 +72605,7 @@ var Manager = class {
     const at = snapshot2.readyIsGrant ? task.issue.readyAt : task.issue.managedAt;
     return at?.replace(/\D/g, "").slice(0, 17) || void 0;
   }
-  async execute(action, task, snapshot2) {
+  async execute(action, task, snapshot2, decidedLabels) {
     const live2 = await this.github.getIssue(task.issue.number);
     if (taskVersion(live2) !== action.taskVersion || !live2.labels.includes(managedLabel)) throw new Error("Task changed during execution; deferred to next run");
     if (live2.labels.includes("harness:blocked") && (!task.issue.labels.includes("harness:blocked") || lastBlockLabelEventId(live2) !== lastBlockLabelEventId(task.issue))) throw new Error("Block changed during execution; deferred to next run");
@@ -72359,6 +72619,7 @@ var Manager = class {
           }
         }
         if (action.status === "ready" && snapshot2.readyIsGrant && !live2.labels.includes("harness:ready")) return journaled;
+        if (snapshot2.readyIsGrant && live2.labels.includes("harness:ready") && (!decidedLabels.includes("harness:ready") || !task.issue.labels.includes("harness:ready"))) return journaled;
         const labels2 = withStatus(live2, action.status);
         if ([...live2.labels].sort().join("\0") === [...labels2].sort().join("\0")) return journaled;
         if (action.status === "blocked" && !live2.labels.includes("harness:blocked")) {
@@ -72443,13 +72704,13 @@ ${marker2}`;
         const release = !rework && task.subscriptionApproval?.approved && this.config.execution.engine === "temporal" ? task.subscriptionApproval : void 0;
         const previous = rework ? (task.reworkFrom ?? task.latest).input.executionId : release ? release.executionId : retry ? task.latest.input.executionId : void 0;
         const rescue = !!previous && !!task.rescueDue;
-        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode));
+        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         if (this.config.execution.engine === "temporal" && this.options.workerRuntime?.preflight) {
           try {
-            await this.options.workerRuntime.preflight(live2.number, previous);
+            await this.options.workerRuntime.preflight(live2.number, previous, { escalate, released: !!release });
           } catch (error62) {
             if (!(error62 instanceof RuntimeAdmissionRejected)) throw error62;
-            this.rejections.push({ issueNumber: live2.number, code: error62.code, recorded: false });
+            this.rejections.push({ issueNumber: live2.number, code: error62.code, recorded: false, ...error62.detail ? { detail: error62.detail } : {} });
             return false;
           }
         }
@@ -72581,6 +72842,7 @@ ${marker2}`;
       tasks = reconstruct(snapshot2, this.config, this.now());
     }
     this.observed = snapshot2;
+    const decided = new Map(tasks.map((t) => [t.issue.number, t.issue.labels]));
     report.tasks = tasks.length;
     for (const t of tasks) {
       if (t.blockReason) {
@@ -72672,7 +72934,7 @@ ${marker2}`;
         if (decision.outcome !== "allow" || this.config.execution.dryRun) continue;
         const rejectionsBefore = this.rejections.length;
         if (starting) outcomes2.set(action.issueNumber, "START_NOT_EXECUTED");
-        record2.executed = await this.execute(action, task, snapshot2);
+        record2.executed = await this.execute(action, task, snapshot2, decided.get(action.issueNumber) ?? task.issue.labels);
         const refused = this.rejections.slice(rejectionsBefore).find((r) => !r.recorded && r.issueNumber === action.issueNumber);
         if (refused && /^[A-Z][A-Z0-9_]{0,79}$/.test(refused.code)) await this.audit(action, "refused", refused.code, grant);
         if (starting && record2.executed) {
@@ -72701,7 +72963,7 @@ ${marker2}`;
     await this.publishStatus(report);
     for (const r of this.rejections) {
       report.blockers.push(`#${r.issueNumber}: runtime admission rejected (${r.code}); ${r.recorded ? "the execution was closed as cancelled" : "no execution was created"}`);
-      report.nextSteps.push(r.code.startsWith("READY_") ? `#${r.issueNumber}: an authorized human must apply harness:ready, then run the manager again` : `#${r.issueNumber}: resolve ${r.code} in the runtime registry or task, then run the manager again`);
+      report.nextSteps.push(r.code.startsWith("READY_") ? `#${r.issueNumber}: an authorized human must apply harness:ready, then run the manager again` : r.code === "PROVIDER_HOLD" ? `#${r.issueNumber}: waits until a configured provider account works again; the Factory resumes on its own` : `#${r.issueNumber}: resolve ${r.code} in the runtime registry or task, then run the manager again`);
     }
     if (this.config.notifications.slack.enabled && !this.config.execution.dryRun && this.config.autonomy.profile !== "advisory") {
       try {
@@ -72762,8 +73024,8 @@ function summary(report) {
 }
 
 // src/workers/harness-client.ts
-var import_node_child_process = require("node:child_process");
-var import_node_path = require("node:path");
+var import_node_child_process2 = require("node:child_process");
+var import_node_path2 = require("node:path");
 var import__ = __toESM(require__(), 1);
 
 // src/workers/contracts/request.schema.json
@@ -72953,7 +73215,7 @@ var validateResult = ajv.compile(result_schema_default);
 var HarnessProcessClient = class {
   constructor(entrypoint) {
     this.entrypoint = entrypoint;
-    if (!(0, import_node_path.isAbsolute)(entrypoint)) throw new Error("HARNESS_ENTRYPOINT must be an absolute path to the pinned Harness CLI");
+    if (!(0, import_node_path2.isAbsolute)(entrypoint)) throw new Error("HARNESS_ENTRYPOINT must be an absolute path to the pinned Harness CLI");
   }
   entrypoint;
   async execute(value) {
@@ -72978,7 +73240,7 @@ var HarnessProcessClient = class {
     const raw = await new Promise((resolve5, reject) => {
       const env = {};
       for (const key of ["SystemRoot", "WINDIR", "TEMP", "TMP"]) if (process.env[key]) env[key] = process.env[key];
-      const child = (0, import_node_child_process.spawn)(process.execPath, [this.entrypoint, "run"], { env, windowsHide: true, shell: false });
+      const child = (0, import_node_child_process2.spawn)(process.execPath, [this.entrypoint, "run"], { env, windowsHide: true, shell: false });
       let output2 = "", exceeded = false;
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
@@ -73213,6 +73475,14 @@ _${consequence(finding.severity)}_` });
   ].join("\n");
   const fallbackBody = [...top, ...section("Befunde", [...placed, ...unplaced]), ...tail].join("\n");
   return { body: clip(body, 6e4), fallbackBody: clip(fallbackBody, 6e4), comments };
+}
+
+// src/merge/base-files.ts
+function safeRepoPath(raw) {
+  if (!raw || raw.length > 500 || /[\0\\]/.test(raw) || raw.startsWith("/") || /^[a-zA-Z]:/.test(raw)) return null;
+  const parts = raw.split("/").filter((p) => p !== ".");
+  if (!parts.length || parts.some((p) => p === "" || p === ".." || p.toLowerCase() === ".git")) return null;
+  return parts.join("/");
 }
 
 // src/merge/lockfile.ts
@@ -73475,10 +73745,73 @@ var GitHubMergePort = class {
       if (!file2.patch) throw Object.assign(new Error("Diff is incomplete or contains binary changes"), { path: file2.filename });
       const content = file2.status === "removed" ? await read(file2.filename, facts.base) : await read(file2.filename, facts.head);
       const baseContent = file2.status === "modified" && isWorkflowFile(file2.filename) ? await read(file2.filename, facts.base) : void 0;
-      changes.push({ path: file2.filename, status: file2.status, patch: file2.patch, content, ...baseContent !== void 0 ? { baseContent } : {} });
+      changes.push({
+        path: file2.filename,
+        status: file2.status,
+        patch: file2.patch,
+        content,
+        ...baseContent !== void 0 ? { baseContent } : {},
+        ...file2.previous_filename ? { previousPath: file2.previous_filename } : {}
+      });
       if (Buffer.byteLength(JSON.stringify({ facts: { ...facts, comments: [] }, instructions, changes })) > maxBytes) throw new Error("Review context exceeds limit; no truncated approval");
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
+  }
+  /** Unchanged files of the base commit a review asked for: same size, binary and generated-file rules as `context`. */
+  async baseFiles(facts, paths, maxBytes) {
+    const noRead = (path4, ref) => this.api.repos.getContent({ ...this.target, path: path4, ref });
+    const out = [];
+    const read = async (path4, ref, optional2 = false) => {
+      const { data } = await noRead(path4, ref).catch((error62) => {
+        if (optional2 && error62 instanceof Error && "status" in error62 && error62.status === 404) return { data: null };
+        throw error62;
+      });
+      if (!data) return "";
+      if (!("content" in data) || data.encoding !== "base64") throw new Error("not a file");
+      return Buffer.from(data.content, "base64").toString("utf8");
+    };
+    const generated = await this.generatedEntries(facts.base, read);
+    let used = 0;
+    for (const raw of [...new Set(paths)]) {
+      const path4 = safeRepoPath(raw);
+      if (!path4) {
+        out.push({ path: raw, content: null, refused: "Pfad liegt au\xDFerhalb des Repositorys" });
+        continue;
+      }
+      if (generated.some((e) => e.paths.some((p) => path4 === p || path4.startsWith(`${p}/`)))) {
+        out.push({ path: path4, content: null, refused: "generierte Datei" });
+        continue;
+      }
+      if (isLockfile(path4)) {
+        out.push({ path: path4, content: null, refused: "generierte Lockfile" });
+        continue;
+      }
+      try {
+        const { data } = await noRead(path4, facts.base);
+        if (Array.isArray(data) || !("content" in data) || data.encoding !== "base64") {
+          out.push({ path: path4, content: null, refused: "keine Datei" });
+          continue;
+        }
+        if (data.size > maxBytes - used) {
+          out.push({ path: path4, content: null, refused: "zu gro\xDF f\xFCr den Review-Kontext" });
+          continue;
+        }
+        const bytes = Buffer.from(data.content, "base64");
+        if (bytes.includes(0)) {
+          out.push({ path: path4, content: null, refused: "Bin\xE4rdatei" });
+          continue;
+        }
+        used += bytes.length;
+        out.push({ path: path4, content: bytes.toString("utf8") });
+      } catch (error62) {
+        if (error62 instanceof Error && "status" in error62 && error62.status === 404) {
+          out.push({ path: path4, content: null, refused: "existiert in der Basis nicht" });
+          continue;
+        }
+        throw error62;
+      }
+    }
+    return out;
   }
   /** The `generated` entries with `regenerate: true` or `summarize: true` of the base commit's validation plan; none when it is missing or invalid. */
   async generatedEntries(base, read) {
@@ -73682,7 +74015,9 @@ Decide whether these exact head/base commits can be merged. Find concrete correc
 Choose request_changes for concrete blocking code problems; defer only for insufficient evidence (stub-only tests, facts outside the diff, spec deviations a person must decide) or an action_required workflow, never for pending or failed checks or unresolved review threads; update_branch only if code is acceptable, the only prerequisite is updating a BEHIND branch (with protection "factory": facts.behindBy > 0) and rerunning CI; merge only when code is acceptable and all evidence is sufficient. Any blocking finding prohibits merge/update_branch. Whether a human approves the merge is decided solely by the Factory's risk gate after your review. Critical paths, risk class or "needs human approval" are never a reason to defer; with sound code and sufficient evidence the decision is merge. Human/branch gates remain authoritative for real GitHub gates (e.g. "Approve workflows to run"). Approval is never automatic merely because tests pass.
 A large pull request may be reviewed in parts (reviewPart present): you review part reviewPart.index of reviewPart.total. untrustedChanges holds the full content of this part's files only; reviewPart.otherFiles lists every other changed file of the same head (with its patch where it fit), and the other parts are reviewed separately with the same rules. Judge this part's files completely, use the other files to check cross-file effects, and do not reject merely because other files' full content is absent here. A change with contentScope "excerpt" contains every changed line with wide surrounding context instead of the whole file. A change with contentScope "lockfile" is a generated npm lockfile: its patch lists the packages it adds, changes and removes (version, and the host of any package resolved outside registry.npmjs.org), its content is omitted, and CI installs the exact file with npm ci. Check that the packages fit the package.json change and treat packages resolved outside registry.npmjs.org or unexplained additions as findings. A change with contentScope "generated" is a file the repository regenerates from its sources (its patch names the generating command and the number of changed lines); its content and diff are omitted, and CI regenerates it and fails when the committed output differs from the build of the sources. Judge the source change and do not reject because the generated content is absent.
 Complete first review: check the WHOLE diff against the task's acceptance criteria (as far as the pull request text and facts state them) and list EVERY blocking finding in this one review, because the next review of a rework only checks the fixes and regressions, so a finding left out now is not found later. Check the acceptance criteria item by item; a criterion that is not met is a blocking finding that names the criterion.
-A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.`;
+A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.
+Unchanged files of the base commit are not shown by default: you see the diff and the changed files only. When code the change relies on (a function, migration, test, type or configuration) is not in the change set, do not defer or request changes for missing evidence at once. List the repository paths you need in needsFiles (at most 10, exact paths relative to the repository root, no globs) and set decision to defer without blocking findings; the Factory then loads those files from the base commit and asks you once more with them in untrustedBaseFiles (an entry with "refused" could not be shown, its reason is given). Ask only for files you really need and only once: a second request is treated as a deferral. Use an empty needsFiles when you need nothing.`;
+var withoutEmptyNeeds = ({ needsFiles, ...rest }) => needsFiles.length ? { ...rest, needsFiles } : rest;
 function reviewInput(input2, config2) {
   const { comments: _comments, labels: labels2, ...rest } = input2.facts;
   void _comments;
@@ -73702,6 +74037,7 @@ function reviewInput(input2, config2) {
     untrustedFacts: facts,
     untrustedSourceTask: input2.sourceTask ?? null,
     untrustedChanges: input2.changes,
+    ...input2.baseFiles ? { untrustedBaseFiles: input2.baseFiles } : {},
     ...input2.part ? { reviewPart: input2.part } : {}
   });
 }
@@ -73730,13 +74066,13 @@ var OpenAIMergeReviewer = class {
         text: { format: { type: "json_schema", name: "merge_review", strict: true, schema: external_exports.toJSONSchema(reviewOutputSchema) } }
       })
     });
-    if (!response.ok) throw Object.assign(new Error("Merge review provider unavailable"), { status: response.status });
+    if (!response.ok) throw await openaiFailure(response, "Merge review provider unavailable");
     const body = await response.json();
     recordLlmCall("openai", this.config.merge.review.model, this.config.merge.review.reasoningEffort, openaiTokens(body), body.status === "completed" ? "success" : "failed");
     if (body.status !== "completed") throw new Error("Merge review incomplete or refused");
     const text = body.output?.flatMap((o) => o.content ?? []).filter((c) => c.type === "output_text").map((c) => c.text ?? "").join("") ?? "";
     if (text.length > 5e4) throw new Error("Merge review output too large");
-    return reviewOutputSchema.parse(JSON.parse(text));
+    return withoutEmptyNeeds(reviewOutputSchema.parse(JSON.parse(text)));
   }
 };
 
@@ -73828,6 +74164,10 @@ function combineReviews(reviews, total) {
   const findings = reviews.flatMap((r, i) => r.findings.map((f) => ({ ...f, explanation: clip2(`Teil ${i + 1}/${total}: ${f.explanation}`, 2e3) }))).sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).slice(0, 15);
   return { decision, reason, findings };
 }
+
+// src/runtime/provider-hold.ts
+var holdProbeIntervalMs = 15 * 6e4;
+var reviewPausedText = "KI-Review pausiert: alle Review-Konten ersch\xF6pft";
 
 // src/merge/check-run.ts
 var checkRunName = "Software Factory / Merge";
@@ -73928,6 +74268,9 @@ var permanentContextErrors = /* @__PURE__ */ new Set([
   contextLimitError,
   partsLimitError
 ]);
+function changeFingerprint(changes) {
+  return hash2(changes.map((c) => [c.path, c.previousPath ?? null, c.status, c.contentScope === "lockfile" || c.contentScope === "generated" ? c.patch : c.patch.replace(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/gm, "@@")]).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
 var MergeManager = class {
   constructor(api, config2, reviewer, correlationId, tasks, options = {}) {
     this.api = api;
@@ -74035,20 +74378,37 @@ Gepr\xFCfter Head: \`${f.head}\`; Basis: \`${f.base}\`.`
 ${safe2(`Das unabh\xE4ngige KI-Review von #${f.number} verlangt \xC4nderungen. ${next}`)}`);
     await this.api.comment(task.number, journal + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal) - 4)).toString("utf8"));
   }
+  /** A person's approval, counted once per comment (the log's key); it is no intervention. */
+  approved(pr, c, id, approval) {
+    this.intervene({ kind: "approval", pullRequest: pr, key: `${approval}:${c.id}:${id.slice(0, 16)}`, approval, at: c.createdAt });
+  }
+  intervene(i) {
+    try {
+      this.options.intervention?.(i);
+    } catch {
+    }
+  }
   /**
    * Sets or removes `sf:needs-human` on the pull request and, when given, on its task. Only changes what differs, so a
-   * pass that finds the same state touches nothing.
+   * pass that finds the same state touches nothing. Setting it for a hand-over is an escalation for the intervention log;
+   * setting it to ask for a merge approval (`approval`) is not, approvals are their own category. `conflict` is a hand-over
+   * of a merge conflict, so the log names that module.
    */
-  async needsHuman(f, on, task) {
+  async needsHuman(f, on, task, reason = "handover") {
     if (!this.api.needsHuman) return;
+    let changed2 = false;
     if (on !== f.labels.includes(needsHumanLabel)) {
       await this.api.needsHuman(f.number, on);
+      if (on && reason !== "approval") this.intervene({ kind: "escalation", pullRequest: f.number, at: (/* @__PURE__ */ new Date()).toISOString(), ...reason === "conflict" ? { step: "conflict" } : {} });
       f.labels = on ? [...f.labels, needsHumanLabel] : f.labels.filter((l) => l !== needsHumanLabel);
+      changed2 = true;
     }
     if (task && on !== task.labels.includes(needsHumanLabel)) {
       await this.api.needsHuman(task.number, on);
       task.labels = on ? [...task.labels, needsHumanLabel] : task.labels.filter((l) => l !== needsHumanLabel);
+      changed2 = true;
     }
+    if (!on && changed2) this.intervene({ kind: "needs-human-cleared", pullRequest: f.number, issueNumber: task?.number ?? null, at: (/* @__PURE__ */ new Date()).toISOString() });
   }
   /** Tells the task, once per approval request, that its pull request waits for a person, why, and how to approve. */
   async approvalOnTask(task, snapshot2, data) {
@@ -74059,7 +74419,7 @@ ${safe2(`Das unabh\xE4ngige KI-Review von #${f.number} verlangt \xC4nderungen. $
 
 ### Software Factory \u2013 Freigabe n\xF6tig
 
-${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche Freigabe: Risiko ${data.riskClass} liegt \xFCber der Schwelle ${data.autoMergeUpTo} f\xFCr automatisches Mergen. Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}
+${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche Freigabe: ${data.lapsed ? `Die Freigabe von @${data.lapsed.approver} gilt nicht mehr, weil ${data.lapsed.reason}. ` : ""}Risiko ${data.riskClass} liegt \xFCber der Schwelle ${data.autoMergeUpTo} f\xFCr automatisches Mergen. Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}
 
 \`/harness approve ${data.approvalId}\``);
     await this.api.comment(task.number, journal + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal) - 4)).toString("utf8"));
@@ -74081,16 +74441,22 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     return { id, data };
   }
   /** The person whose last approve/revoke comment or check-run click with `id` decides; null when none approves. */
-  async approverOf(comments, id) {
+  async approverOf(comments, id, pr) {
     let by = null;
     for (const c of comments) {
       const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
       if (click?.type === "merge_check_approval") {
-        if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver;
+        if (click.approvalId === id && await this.api.canApprove(click.approver)) {
+          by = click.approver;
+          this.approved(pr, c, id, "monitor-approval");
+        }
         continue;
       }
       const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
-      if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === "approve" ? c.author : null;
+      if (match?.[2] === id && await this.api.canApprove(c.author)) {
+        by = match[1] === "approve" ? c.author : null;
+        if (by) this.approved(pr, c, id, "merge-approval");
+      }
     }
     return by;
   }
@@ -74107,7 +74473,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
       await this.explain(f, why);
       return false;
     }
-    const approver = await this.approverOf(f.comments, id);
+    const approver = await this.approverOf(f.comments, id, f.number);
     if (!approver) {
       const line = `/harness approve ${id}`;
       this.note(f.number, "approval-required", `\xC4nderungen im GitHub-Ordner warten auf Freigabe (critical). Freigeben mit diesem Kommentar am PR: ${line}`, "critical", { id, overrule: false });
@@ -74121,7 +74487,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
         autoMergeUpTo: this.config.merge.risk.autoMergeUpTo
       };
       await this.event(f, `merge-approval-required:${id}`, request2);
-      await this.needsHuman(f, true, task);
+      await this.needsHuman(f, true, task, "approval");
       if (task) await this.approvalOnTask(task, snapshot2, request2);
       await this.explain(f, `\xC4nderungen im GitHub-Ordner warten auf Freigabe (critical): ${data.files.map((x) => `\`${x.path.replaceAll("`", "")}\``).join(", ")}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
       return false;
@@ -74154,6 +74520,8 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     const authors = await this.api.pushedSince(publishedHead, f.head);
     if (!authors?.length) return `${refused} Der Head setzt den ver\xF6ffentlichten Commit nicht fort (umgeschriebene Historie).`;
     const unique = [...new Set(authors)];
+    const foreign = unique.filter((a) => !this.config.manager.trustedActors.includes(a));
+    if (foreign.length) this.intervene({ kind: "foreign-commits", pullRequest: f.number, head: f.head, authors: foreign.map((a) => a || "unbekannt"), at: (/* @__PURE__ */ new Date()).toISOString() });
     const trusted = await Promise.all(unique.map((a) => !!a && (this.config.manager.trustedActors.includes(a) || this.api.canApprove(a))));
     const outsiders = unique.filter((_, i) => !trusted[i]).map((a) => a || "unbekannt");
     let who = unique.join(", ");
@@ -74199,7 +74567,7 @@ ${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Di
     }
     const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Versuche der Aufgabe sind aufgebraucht (\`execution.maxRetries\`: ${this.config.execution.maxRetries}).` : "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe.";
     await this.event(f, `merge-handover:${conflictKey}`, { type: "merge_handover", prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: "conflict" });
-    if (this.api.needsHuman && !f.labels.includes(needsHumanLabel)) await this.api.needsHuman(f.number, true);
+    await this.needsHuman(f, true, void 0, "conflict");
     await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst aufl\xF6sen; danach folgen Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
   }
   /**
@@ -74427,6 +74795,13 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
       ...candidates.filter((n) => !waited.has(n) && !failed.has(n)),
       ...candidates.filter((n) => failed.has(n))
     ];
+    let paused = false;
+    const hold = this.options.reviewHold;
+    const pause = (number5) => {
+      paused = true;
+      this.waitedForBudget.add(number5);
+      this.note(number5, "waiting", `${reviewPausedText}.`);
+    };
     for (const number5 of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number5, issueNumber: snapshot2.prs.find((p) => p.number === number5)?.closingIssues[0] ?? null });
       let f;
@@ -74684,6 +75059,10 @@ Gepr\xFCfter Head: \`${f.head}\`.`
         });
         let planned;
         const plan = () => planned ??= load2().then((input2) => reviewParts(input2, maxContextBytes, maxParts));
+        if ((!cached2 || riskKey && !cachedRisk) && (paused || await hold?.held().catch(() => false))) {
+          pause(number5);
+          continue;
+        }
         if (!cached2 && report.reviewed >= this.config.merge.maxReviewsPerRun) {
           this.waitedForBudget.add(number5);
           this.note(number5, "waiting", "KI-Review folgt im n\xE4chsten Durchlauf (Review-Kontingent dieses Durchlaufs ausgesch\xF6pft).");
@@ -74691,10 +75070,17 @@ Gepr\xFCfter Head: \`${f.head}\`.`
         }
         let reviewNote = "", riskNote = "";
         const configuredAssessor = this.options.assessor;
+        const calls = { answered: false, riskExhausted: null };
         const assessor = configuredAssessor && { assess: async (i) => {
-          const assessed2 = await configuredAssessor.assess({ ...i, pullRequest: number5 });
-          riskNote = routeNoteDe(routeOutcome(assessed2));
-          return assessed2;
+          try {
+            const assessed2 = await configuredAssessor.assess({ ...i, pullRequest: number5 });
+            riskNote = routeNoteDe(routeOutcome(assessed2));
+            calls.answered = true;
+            return assessed2;
+          } catch (error62) {
+            calls.riskExhausted = exhaustionOf(error62) ?? calls.riskExhausted;
+            throw error62;
+          }
         } };
         let located;
         const reviewing = cached2?.data.type === "merge_review" ? Promise.resolve(cached2.data.review) : (async () => {
@@ -74703,17 +75089,63 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           const parts = await plan();
           phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : "KI-Review";
           this.note(number5, "review", parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
-          const reviews = [];
-          for (const part of parts) {
-            const reviewed = await this.reviewer.review(part);
-            reviewNote = routeNoteDe(routeOutcome(reviewed));
-            const parsed = locatedReviewSchema.parse(reviewed);
-            reviews.push(parsed);
-            if (rejects(parsed)) break;
+          const asksOnly = (r) => !!r.needsFiles?.length && r.decision !== "request_changes" && !r.findings.some((x) => x.severity === "blocking");
+          const runParts = async (list2) => {
+            const reviews = [];
+            const wanted = [];
+            for (const part of list2) {
+              const reviewed = await this.reviewer.review(part);
+              reviewNote = routeNoteDe(routeOutcome(reviewed));
+              const parsed = locatedReviewSchema.parse(reviewed);
+              reviews.push(parsed);
+              if (asksOnly(parsed)) {
+                wanted.push(...parsed.needsFiles);
+                continue;
+              }
+              if (rejects(parsed)) break;
+            }
+            return { reviews, wanted: [...new Set(wanted)].slice(0, maxNeedsFiles) };
+          };
+          const combine = (reviews, total2) => total2 > 1 ? locatedReviewSchema.parse(combineReviews(reviews, total2)) : reviews[0];
+          let round = await runParts(parts);
+          let total = parts.length;
+          const blockedElsewhere = round.reviews.some((r) => !asksOnly(r) && rejects(r));
+          if (round.wanted.length && !blockedElsewhere) {
+            phase = "Angeforderte Basisdateien laden";
+            const base = await load2();
+            const asked = round.wanted;
+            const shown = new Set(base.changes.map((c) => c.path));
+            const loaded = await (this.api.baseFiles?.(current, asked.filter((p) => safeRepoPath(p) !== null && !shown.has(safeRepoPath(p))), maxContextBytes / 2) ?? Promise.resolve([]));
+            const baseFiles = asked.map((p) => {
+              const safe3 = safeRepoPath(p);
+              if (!safe3) return { path: p, content: null, refused: "Pfad liegt au\xDFerhalb des Repositorys" };
+              if (shown.has(safe3)) return { path: safe3, content: null, refused: "Datei ist Teil der \xC4nderung und dort enthalten" };
+              return loaded.find((x) => x.path === safe3) ?? { path: safe3, content: null, refused: "nicht verf\xFCgbar" };
+            });
+            let second;
+            try {
+              second = reviewParts({ ...base, baseFiles }, maxContextBytes, maxParts);
+            } catch {
+              second = void 0;
+            }
+            const again = second ? await runParts(second) : { reviews: [], wanted: [] };
+            if (second && again.reviews.length) {
+              round = again;
+              total = second.length;
+            }
+            const missing = second ? again.wanted : asked;
+            if (!second || again.wanted.length && !again.reviews.some((r) => !asksOnly(r) && rejects(r))) {
+              const reason = `KI-Review braucht weitere Dateien der Basis, die nicht bereitgestellt werden konnten: ${missing.join(", ")}. Eine zweite Runde pro Head ist bereits verbraucht.`.slice(0, 3e3);
+              located = { decision: "defer", reason, findings: [] };
+              const result2 = mergeReviewSchema.parse(plainReview(located));
+              recordLlmVerdict("review", result2.decision, true);
+              return result2;
+            }
           }
-          located = parts.length > 1 ? locatedReviewSchema.parse(combineReviews(reviews, parts.length)) : reviews[0];
+          located = combine(round.reviews, total);
           const result = mergeReviewSchema.parse(plainReview(located));
           recordLlmVerdict("review", result.decision, rejects(result));
+          calls.answered = true;
           return result;
         })();
         const assessing = !riskKey ? Promise.resolve(null) : cachedRisk?.data.type === "merge_risk" ? Promise.resolve(cachedRisk.data.risk) : load2().then(
@@ -74748,6 +75180,14 @@ ${reviewNote ? `${reviewNote}
             message: error62 instanceof Error ? error62.message.slice(0, 300) : "unknown"
           })));
         }
+        if (calls.riskExhausted) {
+          await hold?.exhausted(calls.riskExhausted).catch(() => {
+          });
+          pause(number5);
+          continue;
+        }
+        if (calls.answered) await hold?.succeeded().catch(() => {
+        });
         this.note(number5, "review", null, riskRecord && riskRecord.source !== "error" ? riskRecord.class : null);
         if (riskKey && riskRecord) {
           if (riskRecord.source === "error") await this.explain(f, describeRisk(riskRecord, risk));
@@ -74792,11 +75232,17 @@ ${riskNote ? `${riskNote}
           for (const c of comments) {
             const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
             if (click?.type === "merge_check_approval") {
-              if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver;
+              if (click.approvalId === id && await this.api.canApprove(click.approver)) {
+                by = click.approver;
+                this.approved(number5, c, id, "monitor-approval");
+              }
               continue;
             }
             const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
-            if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === "approve" ? c.author : null;
+            if (match?.[2] === id && await this.api.canApprove(c.author)) {
+              by = match[1] === "approve" ? c.author : null;
+              if (by) this.approved(number5, c, id, "merge-approval");
+            }
           }
           return by;
         };
@@ -74872,12 +75318,43 @@ ${riskNote ? `${riskNote}
         }
         if (permission(this.config, "merge_pr") === "approval" || riskGate || heldGate) {
           const approvalId = approvalFor();
-          const approved = !!heldPushed && f.head === heldPushed.head || !!await approverIn(live2.comments);
+          const held_ = !!heldPushed && f.head === heldPushed.head;
+          const approver = held_ ? null : await approverIn(live2.comments);
+          let approved = held_ || !!approver;
+          let lapsed;
+          if (!held_ && !heldGate) {
+            const fingerprint2 = changeFingerprint((await load2()).changes);
+            const grantClass = riskRecord && riskRecord.source !== "error" ? riskRecord.class : null;
+            const taskNow = liveOwner ? taskVersion(liveOwner) : null;
+            const grantData = { prNumber: number5, head: f.head, base: f.base, approvalId, fingerprint: fingerprint2, riskClass: grantClass, task: taskNow };
+            if (approver) await this.event(live2, `merge-approval-granted:${approvalId}`, { type: "merge_approval_granted", ...grantData, approver });
+            else {
+              const earlier = this.events(live2).flatMap((e) => e.data.type === "merge_approval_granted" ? [e.data] : []).at(-1);
+              const granted = earlier ? earlier.carriedFrom ?? earlier.approvalId : null;
+              const who = earlier && (earlier.approvalId !== approvalId || earlier.carriedFrom) ? await this.approverOf(live2.comments, granted, live2.number) : null;
+              if (earlier?.approvalId === approvalId && earlier.carriedFrom) {
+                if (who) approved = true;
+                else lapsed = { approver: earlier.approver, reason: "die Freigabe widerrufen wurde oder die Person nicht mehr freigeben darf" };
+              } else if (earlier && earlier.approvalId !== approvalId) {
+                const reason = !who ? "die Freigabe widerrufen wurde oder die Person nicht mehr freigeben darf" : earlier.head === f.head && !earlier.carriedFrom ? "Review oder Risikobewertung f\xFCr denselben Head haben sich ge\xE4ndert" : earlier.fingerprint !== fingerprint2 ? "die eigene \xC4nderung des PR (Diff gegen die Basis) sich ge\xE4ndert hat" : earlier.task !== taskNow ? "die Aufgabe \xFCberarbeitet wurde" : earlier.riskClass !== null && (grantClass === null || riskRank(grantClass) > riskRank(earlier.riskClass)) ? `das Risiko von ${earlier.riskClass} auf ${grantClass ?? "unbekannt"} gestiegen ist` : null;
+                if (reason === null) {
+                  approved = true;
+                  await this.event(
+                    live2,
+                    `merge-approval-granted:${approvalId}`,
+                    { type: "merge_approval_granted", ...grantData, approver: who, riskClass: earlier.riskClass, carriedFrom: granted },
+                    `Freigabe von @${who} gilt weiter: eigene \xC4nderung unver\xE4ndert, nur Basis aktualisiert.`
+                  );
+                } else lapsed = { approver: earlier.approver, reason };
+              }
+            }
+          }
           if (!approved) {
+            const lapseText = lapsed ? `Die Freigabe von @${lapsed.approver} gilt nicht mehr, weil ${lapsed.reason}. ` : "";
             this.note(
               number5,
               "approval-required",
-              `${riskGate ? `Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe n\xF6tig.` : "Menschliche Freigabe n\xF6tig."} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`,
+              `${lapseText}${riskGate ? `Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe n\xF6tig.` : "Menschliche Freigabe n\xF6tig."} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`,
               null,
               riskRecord?.class !== "critical" ? { id: approvalId, overrule: false } : void 0
             );
@@ -74888,10 +75365,11 @@ ${riskNote ? `${riskNote}
               base: f.base,
               approvalId,
               riskClass: riskRecord.class,
-              autoMergeUpTo: risk.autoMergeUpTo
+              autoMergeUpTo: risk.autoMergeUpTo,
+              ...lapsed ? { lapsed } : {}
             });
             phase = "\xDCbergabe-Label setzen";
-            await this.needsHuman(live2, true, liveOwner);
+            await this.needsHuman(live2, true, liveOwner, "approval");
             if (liveOwner && riskGate) await this.approvalOnTask(liveOwner, snapshot2, {
               type: "merge_approval_required",
               prNumber: number5,
@@ -74899,9 +75377,10 @@ ${riskNote ? `${riskNote}
               base: f.base,
               approvalId,
               riskClass: riskRecord.class,
-              autoMergeUpTo: risk.autoMergeUpTo
+              autoMergeUpTo: risk.autoMergeUpTo,
+              ...lapsed ? { lapsed } : {}
             });
-            await this.explain(live2, `${riskGate ? `Risiko ${riskRecord.class} liegt \xFCber der Schwelle ${risk.autoMergeUpTo}. ` : ""}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`);
+            await this.explain(live2, `${lapseText}${riskGate ? `Risiko ${riskRecord.class} liegt \xFCber der Schwelle ${risk.autoMergeUpTo}. ` : ""}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`);
             continue;
           }
         }
@@ -74951,6 +75430,13 @@ ${riskNote ? `${riskNote}
         phase = "Workflows nach Merge";
         await this.postMerge(live2, sha6);
       } catch (error62) {
+        const exhausted = exhaustionOf(error62);
+        if (exhausted) {
+          await hold?.exhausted(exhausted).catch(() => {
+          });
+          pause(number5);
+          continue;
+        }
         const status = error62 instanceof Error && "status" in error62 && error62.status !== void 0 ? String(error62.status) : error62 instanceof Error && "code" in error62 && typeof error62.code === "string" ? error62.code : "unavailable";
         report.errors.push(`PR #${number5}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
         this.note(number5, "error", `${phase} konnte nicht best\xE4tigt werden (${status}).`);
@@ -75040,8 +75526,8 @@ var GitHubDeployPort = class {
 };
 
 // src/deploy/index.ts
-var import_node_child_process3 = require("node:child_process");
-var import_promises2 = require("node:fs/promises");
+var import_node_child_process4 = require("node:child_process");
+var import_promises3 = require("node:fs/promises");
 var import_node_stream = require("node:stream");
 
 // src/deploy/remote.ts
@@ -75163,14 +75649,14 @@ function remoteValue(output2, key) {
 }
 
 // src/deploy/transport.ts
-var import_node_child_process2 = require("node:child_process");
-var import_promises = require("node:fs/promises");
-var import_node_os = require("node:os");
-var import_node_path2 = require("node:path");
+var import_node_child_process3 = require("node:child_process");
+var import_promises2 = require("node:fs/promises");
+var import_node_os2 = require("node:os");
+var import_node_path3 = require("node:path");
 var limit2 = (text) => text.length > 2e4 ? text.slice(-2e4) : text;
 function runProcess(command, args, stdin, timeoutMs = 6e5, env) {
   return new Promise((resolve5, reject) => {
-    const child = (0, import_node_child_process2.spawn)(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ?? process.env });
+    const child = (0, import_node_child_process3.spawn)(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ?? process.env });
     let stdout = "", stderr = "";
     child.stdout.on("data", (chunk) => {
       stdout = limit2(stdout + chunk);
@@ -75210,11 +75696,11 @@ var SshTransport = class {
   files;
   prepare() {
     this.files ??= (async () => {
-      const dir = await (0, import_promises.mkdtemp)((0, import_node_path2.join)((0, import_node_os.tmpdir)(), "sf-deploy-"));
-      await (0, import_promises.chmod)(dir, 448);
-      const key = (0, import_node_path2.join)(dir, "id"), hosts = (0, import_node_path2.join)(dir, "known_hosts");
-      await (0, import_promises.writeFile)(key, this.target.privateKey.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
-      await (0, import_promises.writeFile)(hosts, this.target.knownHosts.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
+      const dir = await (0, import_promises2.mkdtemp)((0, import_node_path3.join)((0, import_node_os2.tmpdir)(), "sf-deploy-"));
+      await (0, import_promises2.chmod)(dir, 448);
+      const key = (0, import_node_path3.join)(dir, "id"), hosts = (0, import_node_path3.join)(dir, "known_hosts");
+      await (0, import_promises2.writeFile)(key, this.target.privateKey.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
+      await (0, import_promises2.writeFile)(hosts, this.target.knownHosts.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
       return { dir, key, hosts };
     })();
     return this.files;
@@ -75249,10 +75735,10 @@ var SshTransport = class {
       "--",
       this.target.host,
       bashCommand(script, args)
-    ], stdin, timeoutMs, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? (0, import_node_os.tmpdir)() });
+    ], stdin, timeoutMs, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? (0, import_node_os2.tmpdir)() });
   }
   async close() {
-    if (this.files) await (0, import_promises.rm)((await this.files).dir, { recursive: true, force: true });
+    if (this.files) await (0, import_promises2.rm)((await this.files).dir, { recursive: true, force: true });
   }
 };
 
@@ -75262,7 +75748,7 @@ async function readEvent(env = process.env) {
   let payload = {};
   if (env.GITHUB_EVENT_PATH) {
     try {
-      payload = JSON.parse(await (0, import_promises2.readFile)(env.GITHUB_EVENT_PATH, "utf8"));
+      payload = JSON.parse(await (0, import_promises3.readFile)(env.GITHUB_EVENT_PATH, "utf8"));
     } catch {
       payload = {};
     }
@@ -75328,7 +75814,7 @@ function renderDeployEnvironment(environment) {
 `).join("");
 }
 function archive(sourceDir) {
-  const child = (0, import_node_child_process3.spawn)("git", ["-C", sourceDir, "archive", "--format=tar", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
+  const child = (0, import_node_child_process4.spawn)("git", ["-C", sourceDir, "archive", "--format=tar", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
   const stream2 = new import_node_stream.PassThrough({ highWaterMark: 1 << 20 });
   child.stdout.pipe(stream2);
   const done = new Promise((resolve5) => {
@@ -75522,171 +76008,6 @@ var RuntimeHttpClient = class {
     await this.request(`runs/${executionId2}/cancel`, {});
   }
 };
-
-// src/runtime/coding-contract.ts
-var worker = external_exports.enum(["codex", "claude"]);
-var model = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
-var effort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
-var agentValid = (r) => (r.worker === "claude" || r.effort !== "max") && r.worker === "claude" === /^claude-/.test(r.model);
-var credential = external_exports.literal("subscription").optional();
-var codingFallbackSchema = external_exports.strictObject({ worker, model, effort, credential }).refine(agentValid).refine((r) => !r.credential || r.worker === "claude");
-var codingExecutionSchema = external_exports.strictObject({
-  contractVersion: external_exports.literal("3.0"),
-  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
-  worker,
-  task: external_exports.strictObject({
-    id: external_exports.string().min(1).max(200),
-    version: external_exports.string().regex(/^[a-f0-9]{64}$/),
-    description: external_exports.string().min(1).max(2e4),
-    acceptanceCriteria: external_exports.string().min(1).array().min(1).max(20),
-    contextReferences: external_exports.string().max(1e3).array().max(30)
-  }),
-  baseSha: external_exports.string().regex(/^[a-f0-9]{40}$/),
-  allowedActions: external_exports.tuple([external_exports.literal("edit_workspace"), external_exports.literal("run_commands")]),
-  model,
-  effort,
-  limits: external_exports.strictObject({
-    timeoutMinutes: external_exports.number().int().min(1).max(60),
-    maxFiles: external_exports.literal(100),
-    maxPatchBytes: external_exports.literal(5e6),
-    /** Spend cap of the attempt (harness: Claude Code --max-budget-usd); absent for executions dispatched before caps existed. */
-    maxCostUsd: external_exports.number().positive().max(1e3).optional()
-  }),
-  /**
-   * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
-   * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
-   */
-  fallbacks: codingFallbackSchema.array().min(1).max(2).optional(),
-  /** Broker to executor only: probe the credit of the agent although no fallback follows (the daily cap removed the subscription). Absent for executions dispatched before. */
-  probe: external_exports.literal(true).optional()
-}).refine((r) => r.worker === "claude" || r.effort !== "max", { path: ["effort"] }).refine((r) => r.worker === "claude" === /^claude-/.test(r.model), { path: ["model"] });
-
-// src/runtime/agent-selection.ts
-init_sdk();
-var import_node_child_process4 = require("node:child_process");
-var import_promises3 = require("node:fs/promises");
-var import_node_os2 = require("node:os");
-var import_node_path3 = require("node:path");
-var agentSchema = external_exports.strictObject({
-  worker: external_exports.enum(["codex", "claude"]),
-  model: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/),
-  effort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]),
-  /** subscription: Claude Code with the Claude subscription's OAuth token instead of the API key. */
-  credential: external_exports.literal("subscription").optional()
-});
-var agentSelectionSchema = external_exports.strictObject({
-  version: external_exports.literal(1),
-  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
-  selected: agentSchema.nullable(),
-  skipped: external_exports.strictObject({ ...agentSchema.shape, reason: external_exports.enum(["exhausted", "missing-key", "rejected"]) }).array().max(3)
-});
-async function selectAgent(input2, probe) {
-  const { fallbacks, ...plain } = input2;
-  delete plain.probe;
-  const candidates = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...fallbacks ?? []];
-  const skipped = [];
-  for (const candidate of candidates) {
-    const outcome = await probe(candidate);
-    if (outcome === "available") {
-      const request2 = codingExecutionSchema.parse({ ...plain, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
-      return { request: request2, selection: { version: 1, executionId: plain.executionId, selected: candidate, skipped } };
-    }
-    skipped.push({ ...candidate, reason: outcome });
-  }
-  return { request: null, selection: { version: 1, executionId: plain.executionId, selected: null, skipped } };
-}
-var probeText = "Reply with OK.";
-var probeTimeout = 2e4;
-async function probeClaude(key, model2, client) {
-  if (!key) return "missing-key";
-  const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0, timeout: probeTimeout });
-  try {
-    await anthropic.messages.create({ model: model2, max_tokens: 16, messages: [{ role: "user", content: probeText }] });
-    return "available";
-  } catch (error62) {
-    if (error62 instanceof Anthropic.EnforcedSpendLimitReachedError) return "exhausted";
-    if (error62 instanceof Anthropic.RateLimitError) return /enforced_spend_limit_reached/.test(JSON.stringify(error62.error ?? null)) ? "exhausted" : "available";
-    if (error62 instanceof Anthropic.AuthenticationError || error62 instanceof Anthropic.PermissionDeniedError) return "rejected";
-    if (error62 instanceof Anthropic.BadRequestError) return /credit balance|reached your specified API usage limits/i.test(error62.message) ? "exhausted" : "available";
-    if (error62 instanceof Anthropic.APIConnectionError) return "available";
-    if (error62 instanceof Anthropic.APIError && error62.status === 402) return "exhausted";
-    return "available";
-  }
-}
-async function probeCodex(key, model2, fetcher = fetch) {
-  if (!key) return "missing-key";
-  let response;
-  try {
-    response = await fetcher("https://api.openai.com/v1/responses", {
-      method: "POST",
-      signal: AbortSignal.timeout(probeTimeout),
-      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
-      body: JSON.stringify({ model: model2, input: probeText, max_output_tokens: 16, store: false })
-    });
-  } catch {
-    return "available";
-  }
-  if (response.ok) return "available";
-  if (response.status === 401 || response.status === 403) return "rejected";
-  let code = "";
-  try {
-    const body = await response.json();
-    code = `${String(body.error?.code ?? "")} ${String(body.error?.type ?? "")}`;
-  } catch {
-  }
-  return response.status === 429 && /insufficient_quota/.test(code) ? "exhausted" : "available";
-}
-var runCommand = (command, args, env, timeoutMs) => new Promise((resolve5) => {
-  const child = (0, import_node_child_process4.execFile)(command, args, { env, timeout: timeoutMs, maxBuffer: 1 << 20 }, (error62, stdout) => {
-    resolve5({ code: error62 ? typeof error62.code === "number" ? error62.code : 1 : 0, stdout: String(stdout) });
-  });
-  child.stdin?.end();
-});
-async function probeClaudeSubscription(token, model2, version2, run = runCommand) {
-  if (!token) return "missing-key";
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version2)) return "available";
-  const home = await (0, import_promises3.mkdtemp)((0, import_node_path3.join)((0, import_node_os2.tmpdir)(), "sf-claude-probe-"));
-  try {
-    const result = await run("npx", [
-      "--yes",
-      `@anthropic-ai/claude-code@${version2}`,
-      "--print",
-      "--model",
-      model2,
-      "--max-turns",
-      "1",
-      "--output-format",
-      "json",
-      "--strict-mcp-config",
-      probeText
-    ], {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      HOME: home,
-      CLAUDE_CODE_OAUTH_TOKEN: token,
-      CLAUDE_CODE_MAX_RETRIES: "0",
-      DISABLE_AUTOUPDATER: "1",
-      DISABLE_TELEMETRY: "1",
-      DISABLE_ERROR_REPORTING: "1",
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      ...process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {},
-      ...process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}
-    }, 18e4);
-    let status = null;
-    try {
-      status = JSON.parse(result.stdout.trim().split("\n").pop() ?? "").api_error_status;
-    } catch {
-      return "available";
-    }
-    if (status === 429) return "exhausted";
-    if (status === 401 || status === 403) return "rejected";
-    return "available";
-  } finally {
-    await (0, import_promises3.rm)(home, { recursive: true, force: true });
-  }
-}
-function providerProbe(env) {
-  return (agent) => agent.credential === "subscription" ? probeClaudeSubscription(env.CLAUDE_CODE_OAUTH_TOKEN, agent.model, env.CLAUDE_CODE_VERSION ?? "") : agent.worker === "claude" ? probeClaude(env.ANTHROPIC_API_KEY, agent.model) : probeCodex(env.OPENAI_API_KEY, agent.model);
-}
 
 // src/runtime/validation.ts
 var import_promises4 = require("node:fs/promises");

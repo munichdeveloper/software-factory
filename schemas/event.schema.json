@@ -1122,6 +1122,24 @@
                 "high",
                 "critical"
               ]
+            },
+            "lapsed": {
+              "type": "object",
+              "properties": {
+                "approver": {
+                  "type": "string",
+                  "maxLength": 100
+                },
+                "reason": {
+                  "type": "string",
+                  "maxLength": 500
+                }
+              },
+              "required": [
+                "approver",
+                "reason"
+              ],
+              "additionalProperties": false
             }
           },
           "required": [
@@ -1132,6 +1150,86 @@
             "approvalId",
             "riskClass",
             "autoMergeUpTo"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "merge_approval_granted"
+            },
+            "prNumber": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "head": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40
+            },
+            "base": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40
+            },
+            "approvalId": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "approver": {
+              "type": "string",
+              "maxLength": 100
+            },
+            "fingerprint": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "riskClass": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high",
+                    "critical"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "task": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 100
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "carriedFrom": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "required": [
+            "type",
+            "prNumber",
+            "head",
+            "base",
+            "approvalId",
+            "approver",
+            "fingerprint",
+            "riskClass",
+            "task"
           ],
           "additionalProperties": false
         },

@@ -114,6 +114,91 @@ reason, and logs `runner-wait-alert`. A failed delivery logs `runner-alert-faile
 minutes, at most every 30 minutes. To find out why a job is not served, search the broker log for the run id in
 `runner-not-served` and `runner-wait-alert`.
 
+## Provider hold: every account is used up
+
+When every account configured for a purpose is verifiably used up, the broker holds that purpose per repository
+instead of letting each run or review fail on its own (SF #393). Only definite provider answers count, the same ones the
+credit probe uses (`src/runtime/agent-selection.ts`): Anthropic 400 "credit balance" or "reached your specified API
+usage limits", the enforced spend limit (or 402); OpenAI 429 `insufficient_quota` or "Quota exceeded"; the Claude
+subscription's usage limit (its 5-hour or weekly window, a 429 or Claude Code's usage-limit message); and, for coding,
+the Factory's own daily subscription cap. A timeout, a rate limit without a quota code, a 5xx or a network error never
+starts a hold.
+
+- **Coding.** When every agent of `workers.coding.agents` (`retryAgents` for an escalated attempt, plus the router's
+  coding candidates) is used up or capped, the runtime preflight refuses the start with `PROVIDER_HOLD` before any
+  intent exists: no run is dispatched, no attempt is counted and no `harness:failed` is set. The task stays queued; its
+  status comment and the monitor queue show the reason, e.g. "Alle konfigurierten Konten erschöpft: Anthropic API, Abo
+  (Tageslimit), OpenAI". A run whose probed agents all answered exhausted, or whose agent's provider answered so during
+  the run (a run of at most two turns and a few cents whose code job log shows the provider's own answer), ends with
+  `PROVIDER_EXHAUSTED` and costs no attempt either, without the limit of three that applies to
+  `EXECUTOR_INFRASTRUCTURE_FAILURE`.
+- **Merge review and risk assessment.** When the reviewer chain (Claude, OpenAI, the subscription, or the routed
+  candidates) or the risk chain answers only with exhaustion, the merge pass makes no further review or risk call. Pull
+  requests that wait for one get the step `waiting` with "KI-Review pausiert: alle Review-Konten erschöpft" instead of
+  a per-PR error, keep their order, and are reviewed in the next pass after the hold ends. Checks, branch updates and
+  merges of already reviewed heads go on.
+- **The subscription's usage window.** A usage-limit answer of the Claude subscription counts as exhaustion of that
+  account and never asks a person for approval: the subscription is held until the reset time the answer names, or,
+  without one, probed again every 15 minutes, and used again on its own. The Factory's own daily cap
+  (`FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY`) and its per-run approval (`SUBSCRIPTION_APPROVAL_REQUIRED`) stay as they are.
+
+**Recovery.** While a hold lasts, the broker asks at most once per purpose and repository every 15 minutes with the
+existing probe request: for coding, one start goes through and its executor probes every agent before the agent runs;
+for reviews, the broker probes its own accounts (the minimal Messages and Responses requests, one tiny Claude Code call
+for the subscription). The first successful probe or call lifts the hold and the queue continues in its previous order;
+nobody needs to re-apply labels. Topping up a balance only shortens the wait until the next probe.
+
+**How to recognise it.** One Slack message when a hold starts ("SF Coding pausiert" or "SF KI-Review pausiert", with
+the used-up accounts) and one when it ends ("… läuft wieder"), in the repository's `attention_required` channel
+(`#factory-todo`), never one per task or pull request. `GET /v1/queue` lists the active holds per repository in
+`providerHolds` (purpose, since, reason, accounts, next probe); held tasks are at stage `queued` with the hold reason,
+and pull requests show the paused step. The broker logs `factory-provider-hold` with `outcome: started` or `ended`, and
+the report of each reconciliation names `PROVIDER_HOLD` for the held starts. The hold is kept in the broker's memory: after
+a restart the first run or review finds out again.
+
+## Intervention rate (Eingriffsquote)
+
+The central measure of how autonomous the Factory is: how often does someone from outside have to step in? The broker keeps
+an incident log and computes the rate from it. It only measures; nothing in the Factory reacts to an incident.
+
+**Definition.** An *intervention* (incident) is a write action from outside on a Factory task or its pull request, or the
+Factory's hand-over to a person (escalation):
+
+- (a) commits of an account other than the Factory's on the branch of a Factory pull request;
+- (b) a Factory task is closed through a pull request the Factory did not create (head branch `sf/issue-<n>/…` or `sf/stack-<n>`);
+- (c) a person closes a Factory pull request without a replacement, removes `harness:failed`, `harness:blocked`, `sf:needs-human` or `sf:blocked`, or edits the issue text while the task is blocked or failed;
+- (d) escalation: the Factory sets `sf:needs-human` on its own pull request to hand it over (not when the label only asks for a merge approval), gives a task up (attempts used up, review rework exhausted, blocked without a pull request) or the worker reports `blocked`.
+
+*Not* an incident, but counted separately per repository and day as approvals (`approvals`): the start grant
+(`harness:managed`, `harness:ready`), merge approvals (`/harness approve`, the monitor button) and run approvals above the
+subscription limit. Actions on the same task with the same trigger within 24 hours are one incident (`actions` counts them);
+a person's later action on an escalated incident sets it to `gelöst`. A *completed task* is a Factory issue whose pull
+request was merged (a stack pull request into the default branch counts once) or that was given up. The rate is
+incidents ÷ completed tasks in the window; an incident counts at its time, a task at its completion.
+
+**Detection** uses what each reconciliation reads anyway, plus what the merge pass sees; it needs no extra GitHub request.
+Label removals are found by comparing with the previous reconciliation, kept in memory: after a broker restart the first
+reconciliation detects none. The Factory's own removal of `sf:needs-human` (on the pull request or only on the task) is no
+person's reset. Recording an action runs under a database lock per task, so concurrent reconciliations create no duplicates. Only facts of the last 24 hours become incidents; history before the deploy is not filled in.
+The module (`start`, `coding`, `validation`, `merge-review`, `merge-conflict`, `checks`, `deploy`, `other`) comes from the last
+Factory state before the intervention (merge step, validation, attempts used); nothing detects `deploy` yet.
+
+**Fields** of an incident (table `factory_incidents`): `occurredAt`, `repository`, `issueNumber`, `prNumber`, `trigger`
+(`foreign-commits`, `replacement-pr`, `person-reset`, `issue-edit`, `escalation`), `symptom`, `cause` (default `unklar`),
+`measure`, `actor` (`factory`, `person`, `ops-agent`), `result` (`offen`, `gelöst`, `eskaliert`, `fehlgeschlagen`),
+`effort` (`actions`, `durationMs` until resolved, `costUsd` of the task's known model calls since, otherwise null),
+`module`, `escalation`, `lastActionAt`, `resolvedAt`. Open incidents become `gelöst` when the task is merged and
+`fehlgeschlagen` when it is given up.
+
+**Endpoints** (same authentication as `/v1/metrics`: manager or monitor token, read-only):
+
+- `GET /v1/incidents?days=&repository=` – the incidents with all fields, newest first (default 7 days).
+- `GET /v1/intervention-rate?days=&bucket=day|week&repository=` – per repository and in total (`total`, `repositories[]`):
+  `incidents`, `escalations`, `completedTasks`, `interventionRate`, `tasksWithIncidentShare`, `codingRuns` and
+  `incidentsPerCodingRun` (every coding run, rework included), `approvals`, as the sum over the window and as `series`
+  per day or week, plus `modules` (incidents per module). Default: 7 days, per day. Without completed tasks
+  `interventionRate` is `null`, not 0.
+
 ## Practical limits
 
 - Install one canonical wrapper. It serializes manager/bootstrap runs. Local
@@ -140,3 +225,42 @@ release procedures. Resolve the release tag to its SHA and install both pins at
 that SHA. Upgrades require review of workflow/runtime/config changes and both
 pin updates, validation and dry run. Merging and release publication are not
 performed automatically by this implementation task.
+
+## Ops agent
+
+The ops agent (`src/runtime/ops-agent.ts`, software-factory#438) is the proactive part of the broker: no other module calls it,
+and the merge pass and the reconciliation do not know it. Every 15 minutes (never more often) it goes through all registered
+repositories and looks for stuck work. The search is deterministic (queue view, merge pass state, sanity findings and the
+GitHub API, no language model); a pass without a stuck item costs 0 tokens. Each pass writes one log line
+(`factory-ops-agent`: repositories checked, stuck items found, model calls). `FACTORY_OPS_AGENT=off` turns it off.
+
+**Stuck** is: an open Factory pull request or one taken over with `sf:automerge` that conflicts with its base; a task or pull
+request with `sf:needs-human`, `harness:failed` or `harness:blocked`; a task or pull request whose state did not change for
+2 hours; an open sanity finding. States that wait for a person on purpose are not stuck: a missing start grant, a merge approval
+above `autoMergeUpTo`, a run approval above the subscription limit.
+
+**Approved actions** are a fixed list in the code (`approvedActions`). In this first slice it is empty: every stuck item
+becomes an issue and the agent calls no model. The action *resolve a merge conflict* is prepared (`resolveConflict`: a
+conflict run on the pull request's branch with a fixed short order, without using an attempt of the task, limits in the code:
+one run per pair of head and base, 2 per pull request and day, 10 per repository and day, cost limit
+`workers.coding.maxCostUsd`, model calls recorded as step `ops-agent`), but it is approved only once a runner on the coding
+executor exists. Until then the merge pass keeps its conflict rework (`docs/merging.md`), and a conflict counts as stuck only
+once it was handed over (`sf:needs-human`) or did not change for 2 hours. The agent never merges, never approves and sets no
+approval label.
+
+**Issues.** For every stuck item without a matching action the agent opens an issue in the repository of the item (repository-wide
+items, such as all starts refused, only in the factory repository, `FACTORY_OPS_HOME_REPOSITORY`; when that repository is not
+registered the agent logs `HOME_NOT_REGISTERED` and opens no issue for them) and does nothing else. The text is
+built from facts: task and pull request as links, kind, since when, the Factory's last status or error reason, what the agent
+tried and a suggested next step; text from issues, pull requests and logs appears only as a quote. The issue carries the label
+`sf:ops` and never a start label (`harness:managed`, `harness:ready`), so it never starts by itself. There is at most one open
+issue per stuck item (recognized by a marker in its text); a changed state is added as a comment, and when the item is gone the
+agent comments and closes the issue. At most 10 new issues a day over all repositories; beyond that one collective issue lists
+the rest.
+
+**Incident log.** Every action and every issue is an incident with actor `ops-agent` (module `merge-conflict` for conflicts, cause
+from the conflicting files: only lockfiles, only generated files, source code). An issue counts as an escalation.
+
+**Decision after the deploy** (3 days or about 30 Factory runs per action): an approved action stays if the escalations of its
+module and the overall intervention rate fall; otherwise it is taken out of the list. Every action comes as its own slice under
+this rule, the conflict run first.

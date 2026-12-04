@@ -38,7 +38,15 @@ export const eventSchema = z.strictObject({
     z.strictObject({ type: z.literal('workflow_dispatch'), workflow: z.string().max(100), ref: z.string().max(200), sha: z.string().length(40) }),
     // Written once per approval request of a risk gate; the Slack notice for a PR awaiting `/harness approve` reads it.
     z.strictObject({ type: z.literal('merge_approval_required'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
-      approvalId: z.string().regex(/^[a-f0-9]{64}$/), riskClass: riskClassSchema, autoMergeUpTo: riskClassSchema }),
+      approvalId: z.string().regex(/^[a-f0-9]{64}$/), riskClass: riskClassSchema, autoMergeUpTo: riskClassSchema,
+      // Set when an earlier approval of this pull request no longer counts: whose it was and why (Slack says so).
+      lapsed: z.strictObject({ approver: z.string().max(100), reason: z.string().max(500) }).optional() }),
+    // Written once when an approval is granted (or carried over to a new base): what the approval covers, so a later branch update
+    // of the base alone keeps it. `fingerprint` is the hash of the pull request's own diff against the merge base; `carriedFrom`
+    // names the approval id the person granted when this approval was carried over to a new base.
+    z.strictObject({ type: z.literal('merge_approval_granted'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
+      approvalId: z.string().regex(/^[a-f0-9]{64}$/), approver: z.string().max(100), fingerprint: z.string().length(64), riskClass: riskClassSchema.nullable(),
+      task: z.string().max(100).nullable(), carriedFrom: z.string().regex(/^[a-f0-9]{64}$/).optional() }),
     // Written once when a person with approval rights overrules a `defer` of the merge review with `/harness approve <id>`.
     z.strictObject({ type: z.literal('merge_defer_overridden'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
       approvalId: z.string().regex(/^[a-f0-9]{64}$/), approver: z.string().max(100) }),

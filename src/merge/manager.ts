@@ -6,10 +6,11 @@ import { hash, taskVersion } from '../state/identity.js';
 import type { GitHubPort } from '../github/port.js';
 import { permission, policyVersion } from '../policies/engine.js';
 import { stackBranch, stackBranchOrigin, stackComplete, stackOf } from '../state/stack.js';
-import { locatedReviewSchema, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
+import { locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergeIntervention, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
 import { pullRequestReview } from './review-comments.js';
-import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, type RiskAssessor, type RiskRecord } from './risk.js';
+import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, riskRank, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
+import { safeRepoPath } from './base-files.js';
 import { combineReviews, contextLimitError, defaultMaxParts, partsLimitError, reviewParts } from './parts.js';
 import { recordLlmVerdict, setLlmSubject, withLlmContext } from '../llm/analytics.js';
 import { reconstruct } from '../state/reconstruct.js';
@@ -17,6 +18,8 @@ import type { MergeObserver } from '../runtime/merge.js';
 import { dependencies } from '../state/lifecycle.js';
 import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
 import { isGitHubFolderPath } from '../workers/coding.js';
+import { exhaustionOf, type Exhaustion } from '../llm/exhaustion.js';
+import { reviewPausedText } from '../runtime/provider-hold.js';
 import { approvalIdentifier, checkRunName, checkRunView, type CheckApprovals, type MergeCheckRuns } from './check-run.js';
 
 const safe = (s: string) => s.replaceAll('@', '@\u200b').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -87,6 +90,19 @@ export interface MergeOptions {
   checkRuns?: MergeCheckRuns;
   /** The approvals the check-run buttons stand for (issue #246); without it the check run has no button. */
   approvals?: CheckApprovals;
+  /** The provider hold of review and risk calls (SF #393), kept across passes; without it every pass asks the chain. */
+  reviewHold?: ReviewHoldPort;
+  /** Told what counts for the intervention log (foreign commits, hand-overs, approvals); never fails the pass. */
+  intervention?: (i: MergeIntervention) => void;
+}
+/** The broker's review hold (runtime/provider-hold.ts) for one repository. */
+export interface ReviewHoldPort {
+  /** True while every review account is used up: no review or risk call (a due probe runs inside). */
+  held(): Promise<boolean>;
+  /** The reviewer or risk chain answered only with exhaustion. */
+  exhausted(accounts: Exhaustion[]): Promise<void>;
+  /** A review or risk call succeeded. */
+  succeeded(): Promise<void>;
 }
 /** A pull request the Factory published for a task, with the outcome it was published with. */
 interface Ownership { task: Snapshot['issues'][number]; status: string; publishedHead: string | null }
@@ -100,6 +116,15 @@ const passingStates = new Set(['success', 'neutral', 'skipped']);
 const permanentContextErrors = new Set(['Change set exceeds review file limit', 'Diff is incomplete or contains binary changes',
   'File cannot be reviewed completely', 'Binary file cannot be reviewed', contextLimitError, partsLimitError]);
 
+/**
+ * Fingerprint of a pull request's own change, its diff against the merge base (issue #378): per file the path, the previous path
+ * of a rename, the status and the patch. The line numbers of the hunk headers are left out: they move when the base changes
+ * elsewhere in the same file, while the changed lines and their context stay. Order of files does not matter.
+ */
+function changeFingerprint(changes: ReviewInput['changes']) {
+  return hash(changes.map(c => [c.path, c.previousPath ?? null, c.status, c.contentScope === 'lockfile' || c.contentScope === 'generated' ? c.patch
+    : c.patch.replace(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/gm, '@@')]).sort((a, b) => a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0));
+}
 export class MergeManager {
   constructor(private api: MergePort, private config: Config, private reviewer: MergeReviewer, private correlationId: string,
     private tasks?: Pick<GitHubPort, 'getIssue'>, private options: MergeOptions = {}) {}
@@ -166,27 +191,40 @@ export class MergeManager {
     const summary = Buffer.from(`\n\n### Software Factory – Review verlangt Änderungen\n\n${safe(`Das unabhängige KI-Review von #${f.number} verlangt Änderungen. ${next}`)}`);
     await this.api.comment(task.number, journal + summary.subarray(0, Math.max(0, 60000 - Buffer.byteLength(journal) - 4)).toString('utf8'));
   }
+  /** A person's approval, counted once per comment (the log's key); it is no intervention. */
+  private approved(pr: number, c: MergeFacts['comments'][number], id: string, approval: 'merge-approval' | 'monitor-approval') {
+    this.intervene({ kind: 'approval', pullRequest: pr, key: `${approval}:${c.id}:${id.slice(0, 16)}`, approval, at: c.createdAt });
+  }
+  private intervene(i: MergeIntervention) { try { this.options.intervention?.(i); } catch { /* the log never fails the pass */ } }
   /**
    * Sets or removes `sf:needs-human` on the pull request and, when given, on its task. Only changes what differs, so a
-   * pass that finds the same state touches nothing.
+   * pass that finds the same state touches nothing. Setting it for a hand-over is an escalation for the intervention log;
+   * setting it to ask for a merge approval (`approval`) is not, approvals are their own category. `conflict` is a hand-over
+   * of a merge conflict, so the log names that module.
    */
-  private async needsHuman(f: MergeFacts, on: boolean, task?: Snapshot['issues'][number]) {
+  private async needsHuman(f: MergeFacts, on: boolean, task?: Snapshot['issues'][number], reason: 'handover' | 'conflict' | 'approval' = 'handover') {
     if (!this.api.needsHuman) return;
+    let changed = false;
     if (on !== f.labels.includes(needsHumanLabel)) {
       await this.api.needsHuman(f.number, on);
+      if (on && reason !== 'approval') this.intervene({ kind: 'escalation', pullRequest: f.number, at: new Date().toISOString(), ...(reason === 'conflict' ? { step: 'conflict' } : {}) });
       f.labels = on ? [...f.labels, needsHumanLabel] : f.labels.filter(l => l !== needsHumanLabel);
+      changed = true;
     }
     if (task && on !== task.labels.includes(needsHumanLabel)) {
       await this.api.needsHuman(task.number, on);
       task.labels = on ? [...task.labels, needsHumanLabel] : task.labels.filter(l => l !== needsHumanLabel);
+      changed = true;
     }
+    // The Factory's own removal (on the pull request or only on the task) is no person's reset.
+    if (!on && changed) this.intervene({ kind: 'needs-human-cleared', pullRequest: f.number, issueNumber: task?.number ?? null, at: new Date().toISOString() });
   }
   /** Tells the task, once per approval request, that its pull request waits for a person, why, and how to approve. */
   private async approvalOnTask(task: Snapshot['issues'][number], snapshot: Snapshot, data: Extract<HarnessEvent['data'], { type: 'merge_approval_required' }>) {
     const key = `merge-approval-required:${data.approvalId}`;
     if ((snapshot.comments.get(task.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) return;
     const journal = encodeEvent({ version: 1, key, at: new Date().toISOString(), correlationId: this.correlationId, data });
-    const summary = Buffer.from(`\n\n### Software Factory – Freigabe nötig\n\n${safe(`PR #${data.prNumber} ist geprüft, wartet aber auf eine menschliche Freigabe: Risiko ${data.riskClass} liegt über der Schwelle ${data.autoMergeUpTo} für automatisches Mergen. Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}\n\n\`/harness approve ${data.approvalId}\``);
+    const summary = Buffer.from(`\n\n### Software Factory – Freigabe nötig\n\n${safe(`PR #${data.prNumber} ist geprüft, wartet aber auf eine menschliche Freigabe: ${data.lapsed ? `Die Freigabe von @${data.lapsed.approver} gilt nicht mehr, weil ${data.lapsed.reason}. ` : ''}Risiko ${data.riskClass} liegt über der Schwelle ${data.autoMergeUpTo} für automatisches Mergen. Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}\n\n\`/harness approve ${data.approvalId}\``);
     await this.api.comment(task.number, journal + summary.subarray(0, Math.max(0, 60000 - Buffer.byteLength(journal) - 4)).toString('utf8'));
   }
   /**
@@ -206,13 +244,13 @@ export class MergeManager {
     return { id, data };
   }
   /** The person whose last approve/revoke comment or check-run click with `id` decides; null when none approves. */
-  private async approverOf(comments: MergeFacts['comments'], id: string) {
+  private async approverOf(comments: MergeFacts['comments'], id: string, pr: number) {
     let by: string | null = null;
     for (const c of comments) {
       const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
-      if (click?.type === 'merge_check_approval') { if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver; continue; }
+      if (click?.type === 'merge_check_approval') { if (click.approvalId === id && await this.api.canApprove(click.approver)) { by = click.approver; this.approved(pr, c, id, 'monitor-approval'); } continue; }
       const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
-      if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === 'approve' ? c.author : null;
+      if (match?.[2] === id && await this.api.canApprove(c.author)) { by = match[1] === 'approve' ? c.author : null; if (by) this.approved(pr, c, id, 'merge-approval'); }
     }
     return by;
   }
@@ -226,14 +264,14 @@ export class MergeManager {
       const why = 'Der PR nennt zurückgehaltene Änderungen im GitHub-Ordner, aber kein Kommentar der Factory enthält sie (passend zur Kennung). Die Factory pusht und mergt nichts; bitte selbst prüfen.';
       this.note(f.number, 'handover', why); await this.needsHuman(f, true, task); await this.explain(f, why); return false;
     }
-    const approver = await this.approverOf(f.comments, id);
+    const approver = await this.approverOf(f.comments, id, f.number);
     if (!approver) {
       const line = `/harness approve ${id}`;
       this.note(f.number, 'approval-required', `Änderungen im GitHub-Ordner warten auf Freigabe (critical). Freigeben mit diesem Kommentar am PR: ${line}`, 'critical', { id, overrule: false });
       const request = { type: 'merge_approval_required' as const, prNumber: f.number, head: f.head, base: f.base, approvalId: id, riskClass: 'critical' as const,
         autoMergeUpTo: this.config.merge.risk.autoMergeUpTo };
       await this.event(f, `merge-approval-required:${id}`, request);
-      await this.needsHuman(f, true, task);
+      await this.needsHuman(f, true, task, 'approval');
       if (task) await this.approvalOnTask(task, snapshot, request);
       await this.explain(f, `Änderungen im GitHub-Ordner warten auf Freigabe (critical): ${data.files.map(x => `\`${x.path.replaceAll('`', '')}\``).join(', ')}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
       return false;
@@ -263,6 +301,8 @@ export class MergeManager {
     const authors = await this.api.pushedSince(publishedHead, f.head);
     if (!authors?.length) return `${refused} Der Head setzt den veröffentlichten Commit nicht fort (umgeschriebene Historie).`;
     const unique = [...new Set(authors)];
+    const foreign = unique.filter(a => !this.config.manager.trustedActors.includes(a));
+    if (foreign.length) this.intervene({ kind: 'foreign-commits', pullRequest: f.number, head: f.head, authors: foreign.map(a => a || 'unbekannt'), at: new Date().toISOString() });
     const trusted = await Promise.all(unique.map(a => !!a && (this.config.manager.trustedActors.includes(a) || this.api.canApprove(a))));
     const outsiders = unique.filter((_, i) => !trusted[i]).map(a => a || 'unbekannt');
     let who = unique.join(', ');
@@ -304,7 +344,8 @@ export class MergeManager {
       : limit ? `Die Versuche der Aufgabe sind aufgebraucht (\`execution.maxRetries\`: ${this.config.execution.maxRetries}).`
       : 'Der PR gehört nicht zum letzten Versuch der Aufgabe.';
     await this.event(f, `merge-handover:${conflictKey}`, { type: 'merge_handover', prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: 'conflict' });
-    if (this.api.needsHuman && !f.labels.includes(needsHumanLabel)) await this.api.needsHuman(f.number, true);
+    // Through needsHuman(), so the hand-over reaches the intervention log as an escalation (module merge-conflict).
+    await this.needsHuman(f, true, undefined, 'conflict');
     await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst auflösen; danach folgen Pflichtprüfungen, Validierung und ein neues KI-Review.`);
   }
   /**
@@ -496,6 +537,11 @@ export class MergeManager {
     this.waitedForBudget = new Set(); this.failedLastPass = new Set();
     const ordered = [...candidates.filter(n => waited.has(n) && !failed.has(n)), ...candidates.filter(n => !waited.has(n) && !failed.has(n)),
       ...candidates.filter(n => failed.has(n))];
+    // Every review account answered that it is used up (SF #393): no further review or risk call in this pass. Pull
+    // requests that need one wait with their order kept; everything else (checks, updates, cached verdicts) goes on.
+    let paused = false;
+    const hold = this.options.reviewHold;
+    const pause = (number: number) => { paused = true; this.waitedForBudget.add(number); this.note(number, 'waiting', `${reviewPausedText}.`); };
     for (const number of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number, issueNumber: snapshot.prs.find(p => p.number === number)?.closingIssues[0] ?? null });
       let f: MergeFacts | undefined;
@@ -719,14 +765,19 @@ export class MergeManager {
         const plan = () => planned ??= load().then(input => reviewParts(input, maxContextBytes, maxParts));
         // Which model did the work, when the model router was asked (router.review, router.risk); shown, never journaled.
         // The review budget of this pass is used up: the pull request is reviewed first in the next pass (#381).
+        if ((!cached || riskKey && !cachedRisk) && (paused || await hold?.held().catch(() => false))) { pause(number); continue; }
         if (!cached && report.reviewed >= this.config.merge.maxReviewsPerRun) {
           this.waitedForBudget.add(number);
           this.note(number, 'waiting', 'KI-Review folgt im nächsten Durchlauf (Review-Kontingent dieses Durchlaufs ausgeschöpft).'); continue;
         }
         let reviewNote = '', riskNote = '';
         const configuredAssessor = this.options.assessor;
+        // Whether a call of this pull request reached a working account, and the accounts its risk chain found used up.
+        const calls = { answered: false, riskExhausted: null as Exhaustion[] | null };
         const assessor: RiskAssessor | undefined = configuredAssessor && { assess: async i => {
-          const assessed = await configuredAssessor.assess({ ...i, pullRequest: number }); riskNote = routeNoteDe(routeOutcome(assessed)); return assessed; } };
+          try {
+            const assessed = await configuredAssessor.assess({ ...i, pullRequest: number }); riskNote = routeNoteDe(routeOutcome(assessed)); calls.answered = true; return assessed;
+          } catch (error) { calls.riskExhausted = exhaustionOf(error) ?? calls.riskExhausted; throw error; } } };
         // Review and risk assessment are independent and run in parallel; the assessment never rejects (failures are critical).
         // The fresh review with the locations of its findings (only for the GitHub review's inline comments).
         let located: LocatedReview | undefined;
@@ -736,19 +787,56 @@ export class MergeManager {
           const parts = await plan();
           phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : 'KI-Review';
           this.note(number, 'review', parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
-          const reviews: LocatedReview[] = [];
-          for (const part of parts) {
-            const reviewed = await this.reviewer.review(part);
-            reviewNote = routeNoteDe(routeOutcome(reviewed));
-            const parsed = locatedReviewSchema.parse(reviewed); reviews.push(parsed);
-            // A part that does not approve decides for the whole pull request; the remaining parts are not reviewed.
-            if (rejects(parsed)) break;
+          // Reviews every part; a part that does not approve decides for the whole pull request (the rest is not reviewed).
+          // A part that only asks for unchanged base files (needsFiles, no blocking finding) does not stop the others.
+          const asksOnly = (r: LocatedReview) => !!r.needsFiles?.length && r.decision !== 'request_changes' && !r.findings.some(x => x.severity === 'blocking');
+          const runParts = async (list: ReviewInput[]) => {
+            const reviews: LocatedReview[] = []; const wanted: string[] = [];
+            for (const part of list) {
+              const reviewed = await this.reviewer.review(part);
+              reviewNote = routeNoteDe(routeOutcome(reviewed));
+              const parsed = locatedReviewSchema.parse(reviewed); reviews.push(parsed);
+              if (asksOnly(parsed)) { wanted.push(...parsed.needsFiles!); continue; }
+              if (rejects(parsed)) break;
+            }
+            return { reviews, wanted: [...new Set(wanted)].slice(0, maxNeedsFiles) };
+          };
+          const combine = (reviews: LocatedReview[], total: number) => total > 1 ? locatedReviewSchema.parse(combineReviews(reviews, total)) : reviews[0]!;
+          let round = await runParts(parts); let total = parts.length;
+          const blockedElsewhere = round.reviews.some(r => !asksOnly(r) && rejects(r));
+          if (round.wanted.length && !blockedElsewhere) {
+            // One extra round per head: the requested unchanged base files are loaded and the review runs once more.
+            phase = 'Angeforderte Basisdateien laden';
+            const base = await load();
+            const asked = round.wanted;
+            const shown = new Set(base.changes.map(c => c.path));
+            const loaded = (await (this.api.baseFiles?.(current, asked.filter(p => safeRepoPath(p) !== null && !shown.has(safeRepoPath(p)!)), maxContextBytes / 2) ?? Promise.resolve([])));
+            const baseFiles: NonNullable<ReviewInput['baseFiles']> = asked.map(p => {
+              const safe = safeRepoPath(p);
+              if (!safe) return { path: p, content: null, refused: 'Pfad liegt außerhalb des Repositorys' };
+              if (shown.has(safe)) return { path: safe, content: null, refused: 'Datei ist Teil der Änderung und dort enthalten' };
+              return loaded.find(x => x.path === safe) ?? { path: safe, content: null, refused: 'nicht verfügbar' };
+            });
+            let second: typeof parts | undefined;
+            try { second = reviewParts({ ...base, baseFiles }, maxContextBytes, maxParts); } catch { second = undefined; }
+            const again = second ? await runParts(second) : { reviews: [], wanted: [] };
+            if (second && again.reviews.length) { round = again; total = second.length; }
+            const missing = (second ? again.wanted : asked);
+            if (!second || (again.wanted.length && !again.reviews.some(r => !asksOnly(r) && rejects(r)))) {
+              // Still asking (or no room for the files): a deferral that names the missing paths.
+              const reason = `KI-Review braucht weitere Dateien der Basis, die nicht bereitgestellt werden konnten: ${missing.join(', ')}. Eine zweite Runde pro Head ist bereits verbraucht.`.slice(0, 3000);
+              located = { decision: 'defer', reason, findings: [] };
+              const result = mergeReviewSchema.parse(plainReview(located));
+              recordLlmVerdict('review', result.decision, true);
+              return result;
+            }
           }
-          located = parts.length > 1 ? locatedReviewSchema.parse(combineReviews(reviews, parts.length)) : reviews[0]!;
+          located = combine(round.reviews, total);
           // The journal keeps the review without locations, readable by every release.
           const result = mergeReviewSchema.parse(plainReview(located));
           // Router evaluation: the verdict on what the (routed) coding model wrote, once per fresh review.
           recordLlmVerdict('review', result.decision, rejects(result));
+          calls.answered = true;
           return result;
         })();
         const assessing: Promise<RiskRecord | null> = !riskKey ? Promise.resolve(null) : cachedRisk?.data.type === 'merge_risk' ? Promise.resolve(cachedRisk.data.risk)
@@ -770,6 +858,9 @@ export class MergeManager {
             .catch((error: unknown) => console.warn(JSON.stringify({ event: 'merge-review-publish-failed', repository: this.api.repository, pullRequest: number,
               status: error && typeof error === 'object' && 'status' in error ? error.status : null, message: error instanceof Error ? error.message.slice(0, 300) : 'unknown' })));
         }
+        // The risk chain answered only with exhaustion: its assessment is not journaled, and the pass makes no further calls.
+        if (calls.riskExhausted) { await hold?.exhausted(calls.riskExhausted).catch(() => {}); pause(number); continue; }
+        if (calls.answered) await hold?.succeeded().catch(() => {});
         this.note(number, 'review', null, riskRecord && riskRecord.source !== 'error' ? riskRecord.class : null);
         if (riskKey && riskRecord) {
           // A failed assessment is not journaled, so the next pass assesses again; until then it counts as critical.
@@ -802,9 +893,9 @@ export class MergeManager {
           const id = approvalFor(); let by: string | null = null;
           for (const c of comments) {
             const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
-            if (click?.type === 'merge_check_approval') { if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver; continue; }
+            if (click?.type === 'merge_check_approval') { if (click.approvalId === id && await this.api.canApprove(click.approver)) { by = click.approver; this.approved(number, c, id, 'monitor-approval'); } continue; }
             const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
-            if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === 'approve' ? c.author : null;
+            if (match?.[2] === id && await this.api.canApprove(c.author)) { by = match[1] === 'approve' ? c.author : null; if (by) this.approved(number, c, id, 'merge-approval'); }
           }
           return by;
         };
@@ -857,19 +948,58 @@ export class MergeManager {
         }
         if (permission(this.config, 'merge_pr') === 'approval' || riskGate || heldGate) {
           const approvalId = approvalFor();
+          const held_ = (!!heldPushed && f.head === heldPushed.head);
           // The person who approved the held-back files approved this very head (the one the broker pushed).
-          const approved = (!!heldPushed && f.head === heldPushed.head) || !!await approverIn(live.comments);
+          const approver = held_ ? null : await approverIn(live.comments);
+          let approved = held_ || !!approver;
+          // An approval stays valid while the pull request's own change stays the same (issue #378). Held-back GitHub folder
+          // changes keep their head-bound approval.
+          let lapsed: { approver: string; reason: string } | undefined;
+          if (!held_ && !heldGate) {
+            const fingerprint = changeFingerprint((await load()).changes);
+            const grantClass = riskRecord && riskRecord.source !== 'error' ? riskRecord.class : null;
+            const taskNow = liveOwner ? taskVersion(liveOwner) : null;
+            const grantData = { prNumber: number, head: f.head, base: f.base, approvalId, fingerprint, riskClass: grantClass, task: taskNow };
+            if (approver) await this.event(live, `merge-approval-granted:${approvalId}`, { type: 'merge_approval_granted', ...grantData, approver });
+            else {
+              const earlier = this.events(live).flatMap(e => e.data.type === 'merge_approval_granted' ? [e.data] : []).at(-1);
+              // A carried-over approval is still the person's approval of the original id: its revocation ends it.
+              const granted = earlier ? earlier.carriedFrom ?? earlier.approvalId : null;
+              const who = earlier && (earlier.approvalId !== approvalId || earlier.carriedFrom) ? await this.approverOf(live.comments, granted!, live.number) : null;
+              if (earlier?.approvalId === approvalId && earlier.carriedFrom) {
+                // Carried over to exactly this id in an earlier pass that did not merge (merge budget, merge gate, failed merge):
+                // it still applies unless the person revoked the id they approved.
+                if (who) approved = true;
+                else lapsed = { approver: earlier.approver, reason: 'die Freigabe widerrufen wurde oder die Person nicht mehr freigeben darf' };
+              } else if (earlier && earlier.approvalId !== approvalId) {
+                const reason = !who ? 'die Freigabe widerrufen wurde oder die Person nicht mehr freigeben darf'
+                  // A carried-over approval also survives a new review of the same head (e.g. GitHub reported the merge state
+                  // late); a person's approval of a head stays bound to its id, as before.
+                  : earlier.head === f.head && !earlier.carriedFrom ? 'Review oder Risikobewertung für denselben Head haben sich geändert'
+                  : earlier.fingerprint !== fingerprint ? 'die eigene Änderung des PR (Diff gegen die Basis) sich geändert hat'
+                  : earlier.task !== taskNow ? 'die Aufgabe überarbeitet wurde'
+                  : earlier.riskClass !== null && (grantClass === null || riskRank(grantClass) > riskRank(earlier.riskClass)) ? `das Risiko von ${earlier.riskClass} auf ${grantClass ?? 'unbekannt'} gestiegen ist`
+                  : null;
+                if (reason === null) {
+                  approved = true;
+                  await this.event(live, `merge-approval-granted:${approvalId}`, { type: 'merge_approval_granted', ...grantData, approver: who!, riskClass: earlier.riskClass, carriedFrom: granted! },
+                    `Freigabe von @${who} gilt weiter: eigene Änderung unverändert, nur Basis aktualisiert.`);
+                } else lapsed = { approver: earlier.approver, reason };
+              }
+            }
+          }
           if (!approved) {
-            this.note(number, 'approval-required', `${riskGate ? `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe nötig.` : 'Menschliche Freigabe nötig.'} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`, null,
+            const lapseText = lapsed ? `Die Freigabe von @${lapsed.approver} gilt nicht mehr, weil ${lapsed.reason}. ` : '';
+            this.note(number, 'approval-required', `${lapseText}${riskGate ? `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe nötig.` : 'Menschliche Freigabe nötig.'} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`, null,
               riskRecord?.class !== 'critical' ? { id: approvalId, overrule: false } : undefined);
             if (riskGate) await this.event(live, `merge-approval-required:${approvalId}`, { type: 'merge_approval_required', prNumber: number,
-              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo });
+              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo, ...(lapsed ? { lapsed } : {}) });
             // Visible where people look: on the pull request and on its task, with the reason and the command (issue #204).
             phase = 'Übergabe-Label setzen';
-            await this.needsHuman(live, true, liveOwner);
+            await this.needsHuman(live, true, liveOwner, 'approval');
             if (liveOwner && riskGate) await this.approvalOnTask(liveOwner, snapshot, { type: 'merge_approval_required', prNumber: number,
-              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo });
-            await this.explain(live, `${riskGate ? `Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}. ` : ''}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`); continue;
+              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo, ...(lapsed ? { lapsed } : {}) });
+            await this.explain(live, `${lapseText}${riskGate ? `Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}. ` : ''}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`); continue;
           }
         }
         // Nothing waits for a person any more: the review lets the change through and no approval is (still) missing.
@@ -902,6 +1032,10 @@ export class MergeManager {
         phase = 'Workflows nach Merge';
         await this.postMerge(live, sha);
       } catch (error) {
+        // The reviewer chain answered only with exhaustion (SF #393): not this pull request's failure. It waits for the
+        // review with its order kept, and the pass makes no further review call.
+        const exhausted = exhaustionOf(error);
+        if (exhausted) { await hold?.exhausted(exhausted).catch(() => {}); pause(number); continue; }
         const status = error instanceof Error && 'status' in error && error.status !== undefined ? String(error.status)
           : error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'unavailable';
         report.errors.push(`PR #${number}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);

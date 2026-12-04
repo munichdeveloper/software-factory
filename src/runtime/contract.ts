@@ -66,7 +66,8 @@ export type RuntimeObservation = z.infer<typeof observationSchema>;
  * The caller may record a definite outcome; no workflow can exist for this execution.
  */
 export class RuntimeAdmissionRejected extends Error {
-  constructor(readonly code: string) { super(code); this.name = 'RuntimeAdmissionRejected'; }
+  /** detail: the Factory's own explanation, where the code alone does not say enough (the provider hold's accounts). */
+  constructor(readonly code: string, readonly detail?: string) { super(code); this.name = 'RuntimeAdmissionRejected'; }
 }
 export const admissionCode = (error: unknown) => error instanceof Error && /^[A-Z][A-Z_]+$/.test(error.message) ? error.message : null;
 export interface WorkerRuntimePort {
@@ -75,8 +76,10 @@ export interface WorkerRuntimePort {
   /**
    * Checks grants that must exist before a durable intent is written. Rejects with RuntimeAdmissionRejected.
    * `previousExecutionId` names the attempt a rework continues or a retry repeats; its grant may carry over.
+   * `start.escalate` (retryAgents) and `start.released` (an approved run beyond the subscription cap) name the agents the
+   * start would use: when every one of them is used up, the provider hold refuses it with PROVIDER_HOLD (SF #393).
    */
-  preflight?(issueNumber: number, previousExecutionId?: string): Promise<void>;
+  preflight?(issueNumber: number, previousExecutionId?: string, start?: { escalate?: boolean; released?: boolean }): Promise<void>;
   /**
    * Whether the cause of a journaled refusal is gone (issue #188 step 3, concept 6.1): the executor workflow pins the
    * runtime's release again, or the worker deployment of the runtime's release is known. Such a refusal no longer waits

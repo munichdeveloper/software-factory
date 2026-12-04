@@ -5,7 +5,7 @@ import { actionSchema, planSchema, riskSplitKeyPrefix, riskSplitPartMarker, size
 import { sizeSplitPart } from '../state/size-split.js';
 import { actionId, executionId, hash, taskVersion } from '../state/identity.js';
 import { decodeEvent, type HarnessEvent, type TimeoutPhase } from '../state/events.js';
-import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailureCode, reconstruct, overallLimitMinutes, type Execution, type Task } from '../state/reconstruct.js';
+import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailureCode, providerExhaustedCode, reconstruct, overallLimitMinutes, type Execution, type Task } from '../state/reconstruct.js';
 import { lastBlockLabelEventId } from '../state/blocks.js';
 import { managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
 import { evaluate, policyVersion, type Budget } from '../policies/engine.js';
@@ -41,7 +41,7 @@ function runtimePhase(phase: string): TimeoutPhase | null {
 export class Manager {
   private now: () => Date;
   /** Definite runtime admission rejections of the current run; reported as blockers, never as uncertain dispatches. */
-  private rejections: { issueNumber: number; code: string; recorded: boolean }[] = [];
+  private rejections: { issueNumber: number; code: string; recorded: boolean; detail?: string }[] = [];
   /** Open tasks whose status comment of this run says they wait for nothing but a person's grant. */
   private grantWaits: GrantWait[] = [];
   /** What this run saw before it acted. */
@@ -207,6 +207,7 @@ export class Manager {
         if (task.issue.state === 'closed' && !existing.length) continue;
         const { body, awaitsGrant } = statusView(task, this.config, { repository: this.github.repository, readyIsGrant: !!snapshot.readyIsGrant,
           rejection: this.rejections.find(r => r.issueNumber === task.issue.number)?.code, hold: this.holds.get(task.issue.number),
+          providerHold: this.rejections.find(r => r.issueNumber === task.issue.number)?.detail,
           queued: report.decisions.some(d => d.action.issueNumber === task.issue.number && d.decision.reason === 'Maximum parallel workers reached') });
         if (awaitsGrant && task.issue.state === 'open') this.grantWaits.push({ number: task.issue.number, title: task.issue.title,
           after: task.latest?.input.executionId });
@@ -239,7 +240,7 @@ export class Manager {
     const at = snapshot.readyIsGrant ? task.issue.readyAt : task.issue.managedAt;
     return at?.replace(/\D/g, '').slice(0, 17) || undefined;
   }
-  private async execute(action: Action, task: Task, snapshot: Snapshot): Promise<boolean> {
+  private async execute(action: Action, task: Task, snapshot: Snapshot, decidedLabels: string[]): Promise<boolean> {
     const live = await this.github.getIssue(task.issue.number);
     if (taskVersion(live) !== action.taskVersion || !live.labels.includes(managedLabel)) throw new Error('Task changed during execution; deferred to next run');
     if (live.labels.includes('harness:blocked') && (!task.issue.labels.includes('harness:blocked') ||
@@ -255,6 +256,13 @@ export class Manager {
         }
         // Where the label is a person's grant, the Factory never applies it itself (software-factory#109).
         if (action.status === 'ready' && snapshot.readyIsGrant && !live.labels.includes('harness:ready')) return journaled;
+        // A person's grant that arrived after the state the action was decided on (software-factory#358): the planner chose
+        // `transition → backlog` from the run's observed snapshot, read before `harness:ready` existed, and withStatus on the
+        // live labels would drop the grant. `decidedLabels` are that observed state, not the re-read before this action,
+        // which already contains a grant applied during the planning call. Write nothing; the next reconciliation decides
+        // with the grant present. A transition that ends a grant it was decided with (running, blocked, failed) is unaffected.
+        if (snapshot.readyIsGrant && live.labels.includes('harness:ready') &&
+          (!decidedLabels.includes('harness:ready') || !task.issue.labels.includes('harness:ready'))) return journaled;
         const labels = withStatus(live, action.status!);
         if ([...live.labels].sort().join('\0') === [...labels].sort().join('\0')) return journaled;
         if (action.status === 'blocked' && !live.labels.includes('harness:blocked')) {
@@ -325,13 +333,14 @@ export class Manager {
         const rescue = !!previous && !!task.rescueDue;
         const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== 'conflict' ||
           task.executions.some(e => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== 'success' &&
-            e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode));
+            e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         // A missing grant is known before anything durable exists: do not leave an intent that can never start.
         if (this.config.execution.engine === 'temporal' && this.options.workerRuntime?.preflight) {
-          try { await this.options.workerRuntime.preflight(live.number, previous); }
+          // escalate and release name the agents the start would use, for the provider hold (SF #393).
+          try { await this.options.workerRuntime.preflight(live.number, previous, { escalate, released: !!release }); }
           catch (error) {
             if (!(error instanceof RuntimeAdmissionRejected)) throw error;
-            this.rejections.push({ issueNumber: live.number, code: error.code, recorded: false }); return false;
+            this.rejections.push({ issueNumber: live.number, code: error.code, recorded: false, ...(error.detail ? { detail: error.detail } : {}) }); return false;
           }
         }
         // Intent first. If dispatch or subsequent writes fail, a future run observes this intent AND actual runs.
@@ -433,6 +442,8 @@ export class Manager {
     if (await this.withdrawEdited(tasks, report)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
     if (await this.recordSubscriptionApprovals(tasks)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
     this.observed = snapshot;
+    // The labels each action was decided on: the planner and reconciliation see this state, not the re-read before execution.
+    const decided = new Map(tasks.map(t => [t.issue.number, t.issue.labels]));
     report.tasks = tasks.length;
     for (const t of tasks) {
       if (t.blockReason) {
@@ -505,7 +516,7 @@ export class Manager {
         if (decision.outcome !== 'allow' || this.config.execution.dryRun) continue;
         const rejectionsBefore = this.rejections.length;
         if (starting) outcomes.set(action.issueNumber, 'START_NOT_EXECUTED');
-        record.executed = await this.execute(action, task, snapshot);
+        record.executed = await this.execute(action, task, snapshot, decided.get(action.issueNumber) ?? task.issue.labels);
         const refused = this.rejections.slice(rejectionsBefore).find(r => !r.recorded && r.issueNumber === action.issueNumber);
         if (refused && /^[A-Z][A-Z0-9_]{0,79}$/.test(refused.code)) await this.audit(action, 'refused', refused.code, grant);
         if (starting && record.executed) { started.add(action.issueNumber); outcomes.delete(action.issueNumber); }
@@ -532,6 +543,7 @@ export class Manager {
       report.blockers.push(`#${r.issueNumber}: runtime admission rejected (${r.code}); ${r.recorded ? 'the execution was closed as cancelled' : 'no execution was created'}`);
       report.nextSteps.push(r.code.startsWith('READY_')
         ? `#${r.issueNumber}: an authorized human must apply harness:ready, then run the manager again`
+        : r.code === 'PROVIDER_HOLD' ? `#${r.issueNumber}: waits until a configured provider account works again; the Factory resumes on its own`
         : `#${r.issueNumber}: resolve ${r.code} in the runtime registry or task, then run the manager again`);
     }
     if (this.config.notifications.slack.enabled && !this.config.execution.dryRun && this.config.autonomy.profile !== 'advisory') {

@@ -23,6 +23,13 @@ export const infrastructureFailureSummary = 'The coding run failed before the ag
 export const dependenciesFailureCode = 'WORKSPACE_DEPENDENCIES_FAILED';
 export const dependenciesFailureSummary = 'Installing the locked npm dependencies of the workspace failed before the agent started (package.json and package-lock.json do not match, or a package cannot be resolved)';
 /**
+ * A coding run that met only used-up provider accounts (credit, quota, the subscription's usage limit; SF #393): every
+ * probed agent answered exhausted, or the agent's provider answered so during the run. Costs no attempt, without limit:
+ * the provider hold (runtime/provider-hold.ts) lets at most one such run through per repository every 15 minutes.
+ */
+export const providerExhaustedCode = 'PROVIDER_EXHAUSTED';
+export const providerExhaustedSummary = 'Every configured provider account answered that its credit, quota or usage limit is used up; no attempt was spent';
+/**
  * Such failures cost no attempt, up to this many per task version: a setup step that fails every time (a broken
  * lockfile, say) must still reach the retry limit instead of retrying without end.
  */
@@ -40,6 +47,8 @@ export interface Execution { input: WorkerInput; attempt: number; actionId: stri
   rejectedPolicy?: string;
   /** The run failed before any agent started and is within the free allowance: it is no attempt. */
   infrastructure?: boolean;
+  /** The run met only used-up provider accounts (providerExhaustedCode): it is no attempt. */
+  exhausted?: boolean;
   /** The run ended held for a person's approval of a run beyond the Claude subscription's daily cap (SF #330): no attempt. */
   subscriptionHeld?: boolean }
 /** A task whose latest execution is held for the approval of one run beyond the subscription cap (SF #330). */
@@ -164,6 +173,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       const rejected = result?.status === 'cancelled' && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? 'UNKNOWN' : undefined;
       executions.push({ input, attempt, actionId, at: event.at, run, runtime, result, active,
         ...(!rejected && result?.status === 'failed' && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {}),
+        ...(!rejected && result?.status === 'failed' && result.error === providerExhaustedCode ? { exhausted: true } : {}),
         ...(rejected ? { rejected, ...(rejection?.data.type === 'admission_rejected' ? { rejectedPolicy: rejection.data.policyHash } : {}) } : {}),
         orphaned: active && !!runtime && (issue.state === 'closed' || input.taskVersion !== version),
         ambiguous: !runtime && !run && !result && elapsed > config.execution.dispatchGraceMinutes * 60000,
@@ -175,7 +185,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       .slice(0, freeInfrastructureFailures).forEach(e => { e.infrastructure = true; });
     const real = currentExecutions.filter(e => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
-    const attemptsUsed = real.filter(e => !e.infrastructure).length;
+    const attemptsUsed = real.filter(e => !e.infrastructure && !e.exhausted).length;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
     // Refused starts after the latest real attempt: the next start waits for a changed condition or the backoff.
     const refused = currentExecutions.filter(e => e.rejected && (!latest || e.attempt > latest.attempt));
@@ -242,7 +252,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // Tier 3 (issue #188 step 7): after maxRetries, one rescue attempt on retryAgents when the agent owns the failure.
     const rescue = config.execution.rescue, coding = config.workers.coding;
     const rescueUsed = real.some(e => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && (repairable || source.result.status === 'failed' && source.result.error !== infrastructureFailureCode);
+    const agentOwned = !!source?.result && (repairable || source.result.status === 'failed' && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config.execution.engine === 'temporal' && !!coding && coding.enabled && !!coding.retryAgents &&
       agentOwned && attemptsUsed === config.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
     const baseLimit = config.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
