@@ -98,6 +98,8 @@ export const routerSchema = z.strictObject({
 export type RouterConfig = z.infer<typeof routerSchema>;
 export type CodingCandidate = z.infer<typeof codingCandidateSchema>;
 export type LlmCandidate = z.infer<typeof llmCandidateSchema>;
+/** The longest agent limit a repository may set; the coding executor's job limit leaves room for it (software-factory#356). */
+export const maxWorkerTimeoutMinutes = 60;
 export const configSchema = z.strictObject({
   version: z.literal(1),
   factory: z.strictObject({ enabled: z.boolean().default(true), scope: z.string().min(1).max(4000) }),
@@ -128,7 +130,7 @@ export const configSchema = z.strictObject({
     engine: z.enum(['github-actions', 'temporal']).default('github-actions'),
     dryRun: z.boolean().default(false), maxParallelWorkers: bounded(1, 20, 1),
     maxRetries: bounded(0, 5, 2), maxNewIssues: bounded(0, 20, 3),
-    workerTimeoutMinutes: bounded(1, 30, 30), dispatchGraceMinutes: bounded(1, 60, 10),
+    workerTimeoutMinutes: bounded(1, maxWorkerTimeoutMinutes, 30), dispatchGraceMinutes: bounded(1, 60, 10),
     /** A failed independent validation starts a further attempt, within maxRetries, instead of waiting for a person. */
     rework: z.boolean().default(false),
     /**

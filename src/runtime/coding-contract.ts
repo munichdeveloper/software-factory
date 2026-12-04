@@ -45,7 +45,7 @@ export const codingExecutionSchema = z.strictObject({ contractVersion: z.literal
     contextReferences: z.string().max(limits.contextReferenceChars).array().max(limits.contextReferences) }),
   baseSha: z.string().regex(/^[a-f0-9]{40}$/), allowedActions: z.tuple([z.literal('edit_workspace'), z.literal('run_commands')]),
   model, effort,
-  limits: z.strictObject({ timeoutMinutes: z.number().int().min(1).max(30), maxFiles: z.literal(100), maxPatchBytes: z.literal(5000000),
+  limits: z.strictObject({ timeoutMinutes: z.number().int().min(1).max(60), maxFiles: z.literal(100), maxPatchBytes: z.literal(5000000),
     /** Spend cap of the attempt (harness: Claude Code --max-budget-usd); absent for executions dispatched before caps existed. */
     maxCostUsd: z.number().positive().max(1000).optional() }),
   /**

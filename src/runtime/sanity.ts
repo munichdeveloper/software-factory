@@ -2,7 +2,7 @@ import { monitoringChannel, monitoringSettings, type Config, type MonitoringSett
 import { sanityText, type SanityAlertSink } from '../notifications/sanity-alerts.js';
 import type { Snapshot } from '../types.js';
 import type { RunReport } from '../manager/report.js';
-import { reconstruct, type Task } from '../state/reconstruct.js';
+import { overallLimitMinutes, reconstruct, type Task } from '../state/reconstruct.js';
 import { dependencies } from '../state/lifecycle.js';
 
 /**
@@ -32,8 +32,9 @@ export function inspect(tasks: Task[], config: Config, settings: MonitoringSetti
       if (execution.ambiguous) found.push(finding('dispatch_unresolved', n, `Start of run ${id} unconfirmed for ${minutes(age)} min`, id));
       if (execution.runtime?.phase === 'awaiting-approval') {
         if (age > settings.approvalWaitHours * 3600000) found.push(finding('approval_waiting', n, `Run ${id} waits for approval for ${Math.floor(age / 3600000)} h`, id));
-      } else if (age > (execution.input.limits.timeoutMinutes + settings.stuckRunMinutes) * 60000) {
-        found.push(finding('run_stuck', n, `Run ${id} active for ${minutes(age)} min in phase ${execution.runtime?.phase ?? 'unknown'} (worker timeout ${execution.input.limits.timeoutMinutes} min)`, id));
+      } else if (age > (overallLimitMinutes(execution.input.limits.timeoutMinutes, config.execution.dispatchGraceMinutes) + settings.stuckRunMinutes) * 60000) {
+        // Counted from the overall limit the Manager cancels at, not from the coding limit: validation runs after coding.
+        found.push(finding('run_stuck', n, `Run ${id} active for ${minutes(age)} min in phase ${execution.runtime?.phase ?? 'unknown'} (overall limit ${overallLimitMinutes(execution.input.limits.timeoutMinutes, config.execution.dispatchGraceMinutes)} min)`, id));
       }
     }
   }

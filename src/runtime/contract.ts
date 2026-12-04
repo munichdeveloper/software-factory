@@ -3,6 +3,7 @@ import { workerInputSchema, workerResultSchema } from '../workers/contract.js';
 import { validationPlanSchema } from './validation-contract.js';
 import { routeRecordSchema } from '../llm/router.js';
 import { usageRecordSchema } from './usage.js';
+import type { TimeoutPhase } from '../state/events.js';
 
 const sha = z.string().regex(/^[a-f0-9]{40}$/);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -87,6 +88,11 @@ export interface WorkerRuntimePort {
   refusalCleared?(code: string): Promise<boolean>;
   start(admission: Admission): Promise<RuntimeObservation>;
   observations(executionIds: string[]): Promise<RuntimeObservation[]>;
+  /**
+   * Where a running execution actually is, read from its executor run and that run's jobs, for the summary of a timeout
+   * cancellation. Broker-internal (the HTTP client leaves it out); null where it cannot be told.
+   */
+  stage?(executionId: string): Promise<Exclude<TimeoutPhase, 'unknown'> | null>;
   cancel(executionId: string): Promise<void>;
 }
 export const workflowId = (repositoryId: number, executionId: string) => `sf-${repositoryId}-${executionId}`;

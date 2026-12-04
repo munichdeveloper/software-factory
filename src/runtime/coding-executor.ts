@@ -77,6 +77,20 @@ export interface CodingExecutionPort {
    */
   poll(snapshot: RunSnapshot, binding: string, config: Config): Promise<{ artifact: CodingArtifact; validation?: ValidationReport } | { failed: true; beforeAgent?: boolean; dependencies?: boolean; rejected?: string; exhausted?: boolean; subscriptionApproval?: { runs: number; max: number; approvalId: string } } | null>;
   cancel(snapshot: RunSnapshot, binding: string): Promise<void>;
+  /** Where the executor run is (dispatch wait, coding, validation, collect); null where that cannot be told. */
+  stage?(snapshot: RunSnapshot, binding: string): Promise<ExecutorStage | null>;
+}
+export type ExecutorStage = 'dispatch wait' | 'coding' | 'validation' | 'collect';
+/**
+ * The stage of an unfinished executor run from its jobs: the independent validation's jobs (`independent-validation`
+ * in the job name), else the coding jobs while one runs; jobs that only wait for a runner before any coding are
+ * dispatch wait; every job ended (the broker has yet to read the result) is collect.
+ */
+export function executorStage(jobs: { name: string; status: string }[]): ExecutorStage {
+  const open = jobs.filter(j => j.status !== 'completed'), validation = (j: { name: string }) => j.name.includes('independent-validation');
+  if (jobs.length > 0 && open.length === 0) return 'collect';
+  if (open.some(validation)) return 'validation';
+  return open.some(j => j.status === 'in_progress') ? 'coding' : 'dispatch wait';
 }
 /** Actions supplies disposable compute only. Temporal/broker retain dispatch, gate and publication authority. */
 /** Sent to executions dispatched before `validationGuidance`; kept verbatim so their requests stay identical. */
@@ -279,6 +293,17 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     return [...entries, ...refs, ...unavailable.slice(0, 4)].slice(0, 30 - input.contextReferences.length);
   }
   private async actors() { return typeof this.trustedActors === 'function' ? this.trustedActors() : this.trustedActors; }
+  async stage(snapshot: RunSnapshot, binding: string): Promise<ExecutorStage | null> {
+    if (binding !== hash(snapshot)) throw new Error('EXECUTOR_BINDING_MISMATCH');
+    const [owner, repo] = snapshot.repository.split('/') as [string, string], target = { owner, repo }, id = snapshot.admission.input.executionId;
+    const runs = await this.api.paginate(this.api.actions.listWorkflowRuns, { ...target, workflow_id: snapshot.executorWorkflow ?? codingWorkflow, branch: `sf-temporal-executor/${id}`, event: 'workflow_dispatch', per_page: 100 });
+    const matches = runs.filter(r => r.display_title === `SF Temporal ${id} ${binding}`);
+    if (matches.length > 1) return null;
+    const run = matches[0];
+    if (!run) return 'dispatch wait';
+    if (run.status === 'completed') return 'collect';
+    return executorStage((await this.api.actions.listJobsForWorkflowRun({ ...target, run_id: run.id, filter: 'latest', per_page: 100 })).data.jobs);
+  }
   async cancel(snapshot: RunSnapshot, binding: string) {
     if (binding !== hash(snapshot)) throw new Error('EXECUTOR_BINDING_MISMATCH');
     const [owner, repo] = snapshot.repository.split('/') as [string, string], target = { owner, repo }, id = snapshot.admission.input.executionId;
