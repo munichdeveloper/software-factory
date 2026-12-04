@@ -204,7 +204,8 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // The intent keeps the review it reworks (sf-context review-changes), so the cause is bound to it and later events
     // on the old pull request cannot change it. All task versions count: a revised text does not reset the safety net.
     for (const e of executions) if (conflictRework(e.input)) e.conflictRework = true;
-    const attemptsUsed = real.filter(e => !e.infrastructure && !e.exhausted && !e.conflictRework).length;
+    // A conflict rework uses no attempt unless it fails: its failure is the agent's and counts like any other attempt.
+    const attemptsUsed = real.filter(e => !e.infrastructure && !e.exhausted && !(e.conflictRework && (!e.result || e.result.status === 'success'))).length;
     const conflictReworks = executions.filter(e => e.conflictRework && !e.rejected && !e.subscriptionHeld).length;
     const conflictReworkAllowed = conflictReworks < maxConflictReworks;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
@@ -279,7 +280,8 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // Tier 3 (issue #188 step 7): after maxRetries, one rescue attempt on retryAgents when the agent owns the failure.
     const rescue = config.execution.rescue, coding = config.workers.coding;
     const rescueUsed = real.some(e => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && (repairable || source.result.status === 'failed' && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
+    // A conflict is no failure of the agent: its rework never becomes the rescue attempt (it stays on workers.coding.agents).
+    const agentOwned = !!source?.result && requestedBy?.cause !== 'conflict' && (repairable || source.result.status === 'failed' && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config.execution.engine === 'temporal' && !!coding && coding.enabled && !!coding.retryAgents &&
       agentOwned && attemptsUsed === config.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
     const baseLimit = config.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);

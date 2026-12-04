@@ -2,7 +2,7 @@ import type { HeldBackData } from './held-back.js';
 import { z } from 'zod';
 import type { Comment } from '../types.js';
 
-/** The start of the review reason a conflict rework hands the worker; the intent keeps it, so it tells a conflict rework for good. */
+/** The start of the review reason a conflict rework hands the worker. Text only: urn:sf-conflict-rework, never this wording, marks a conflict rework. */
 export const conflictReasonPrefix = 'Merge-Konflikt:';
 
 /** A Factory pull request the review sent back to a person (no automatic rework, or a decision that needs a human). */

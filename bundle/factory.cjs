@@ -70742,7 +70742,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const real = currentExecutions.filter((e) => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
     for (const e of executions) if (conflictRework(e.input)) e.conflictRework = true;
-    const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted && !e.conflictRework).length;
+    const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted && !(e.conflictRework && (!e.result || e.result.status === "success"))).length;
     const conflictReworks = executions.filter((e) => e.conflictRework && !e.rejected && !e.subscriptionHeld).length;
     const conflictReworkAllowed = conflictReworks < maxConflictReworks;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
@@ -70794,7 +70794,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
     const rescue = config2.execution.rescue, coding = config2.workers.coding;
     const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
+    const agentOwned = !!source?.result && requestedBy?.cause !== "conflict" && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
     const baseLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
     const counted = real.filter((e) => !e.infrastructure);

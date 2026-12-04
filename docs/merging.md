@@ -201,8 +201,9 @@ not wait for them and does not review it:
   Manager starts a rework. The executor applies the previous attempt to the current
   base and leaves git's conflict markers in the files where it collides; the worker
   resolves them and is told so in its review context. A conflict rework stays on
-  `workers.coding.agents` and does not escalate to `retryAgents` by itself. It uses no
-  attempt of the task: every merge into main can make the other open pull requests
+  `workers.coding.agents` and does not escalate to `retryAgents` by itself, nor does it become the rescue
+  attempt (`execution.rescue`). A successful conflict rework uses no
+  attempt of the task (a failed one counts like any failed attempt): every merge into main can make the other open pull requests
   conflict, and counting that used up the attempts of tasks whose work was fine. Each one has a
   new reason by nature (new commits on the base: a rework's result merges cleanly on the base
   it was built on), and a failed conflict rework ends the series (no conflict rework follows a
