@@ -80,6 +80,15 @@ it.each(['threads', 'patch', 'size', 'count', 'context'])('refuses incomplete ev
   const facts = await x.api.facts(52);
   await expect(x.api.context(facts, kind === 'count' ? 0 : 60, kind === 'context' ? 10 : 250000)).rejects.toThrow();
 });
+it('tells an empty comparison (change already on the base) apart from the file limit and closes such a pull request (software-factory#384)', async () => {
+  const empty = fixture({ files: [] });
+  await expect(empty.api.context(await empty.api.facts(52), 60, 250000)).rejects.toThrow('Change set is empty');
+  const one = fixture();
+  await expect(one.api.context(await one.api.facts(52), 1, 250000)).resolves.toBeDefined();
+  await expect(one.api.context(await one.api.facts(52), 0, 250000)).rejects.toThrow('Change set exceeds review file limit');
+  await empty.api.closePullRequest(52);
+  expect(empty.calls.find(c => c.method === 'PATCH' && c.path.endsWith('/pulls/52'))?.body).toEqual({ state: 'closed' });
+});
 it('does not treat an HTTP-success merge response with merged=false as completion', async () => {
   await expect(fixture({ failMerge: true }).api.merge(52, head, 'squash')).rejects.toThrow('did not confirm');
 });
