@@ -10,7 +10,8 @@ async function fixture(options: { smallPullRequests?: boolean; padding?: number 
   const cfg = config(); cfg.workers.test.enabled = false;
   cfg.workers.coding = { enabled: true, agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high', validationWorkflow: null, loopback: false, smallPullRequests: options.smallPullRequests ?? true };
   const gh = new MemoryGitHub(); gh.state.issues = [issue()];
-  if (options.padding) gh.state.issues[0]!.body += 'x'.repeat(options.padding);
+  // Padding goes into the description, not after the criteria: a criterion beyond 1000 characters blocks the task at intake.
+  if (options.padding) gh.state.issues[0]!.body = gh.state.issues[0]!.body.replace('\n\n## Acceptance criteria', `${'x'.repeat(options.padding)}\n\n## Acceptance criteria`);
   await new Manager(gh, cfg, new StaticPlanner(), { correlationId: 'test' }).run();
   const intent = (await gh.comments(1)).map(c => decodeEvent(c, cfg.manager.trustedActors)).find(e => e?.data.type === 'intent')!;
   if (intent.data.type !== 'intent') throw new Error('No delegation');

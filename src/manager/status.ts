@@ -3,6 +3,7 @@ import type { Task } from '../state/reconstruct.js';
 import { routeNoteEn } from '../llm/router.js';
 import { usageNoteEn } from '../runtime/usage.js';
 import { protectedPathBlockPrefix } from '../state/protected-paths.js';
+import { harnessRequestLimits, requestLimitBlockSuffix } from '../runtime/coding-contract.js';
 import { subscriptionApprovalId, subscriptionApprovalLine } from '../state/subscription-approval.js';
 
 export const statusMarker = '<!-- software-factory:status -->';
@@ -106,6 +107,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     needs = task.blockReason.startsWith('Unresolved dependencies') ? 'Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.'
       : task.blockReason.startsWith('Missing Acceptance') ? 'Add a section `## Acceptance criteria` with at least one list item to the task text.'
       : task.blockReason.startsWith(protectedPathBlockPrefix) ? 'The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally.'
+      : task.blockReason.endsWith(requestLimitBlockSuffix) ? `Shorten the task text or split it into smaller tasks: the coding request allows at most ${harnessRequestLimits.acceptanceCriteria} acceptance criteria of at most ${harnessRequestLimits.acceptanceCriterionChars} characters each and a description of at most ${harnessRequestLimits.descriptionChars} characters. The edited text is a new task version and starts again${context.readyIsGrant ? ' once `harness:ready` is applied' : ' on its own'}.`
       : task.automaticBlockCause === 'planner' ? 'The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is.'
       : 'Remove the label `harness:blocked` when the task may continue.';
   } else if (task.subscriptionApproval && !task.subscriptionApproval.approved && !rejection) {
