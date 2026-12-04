@@ -292,6 +292,8 @@ export interface RateMetrics {
   /** Share of the completed tasks with at least one incident; null without a completed task. */
   tasksWithIncidentShare: number | null;
   codingRuns: number; incidentsPerCodingRun: number | null; approvals: number;
+  /** Incidents of the window whose task is not completed yet: they count towards the rate once the task completes. */
+  openIncidents: number;
 }
 export interface RateSeries extends RateMetrics { modules: Record<IncidentModule, number>; series: ({ start: string } & RateMetrics)[] }
 export interface InterventionRateView {
@@ -317,24 +319,37 @@ export function interventionRate(input: { incidents: Incident[]; issues: (Analyt
     if (entry) entry.issues.push(i.issueNumber); else completed.set(key, { repository: i.repository, at, issues: [i.issueNumber] });
   }
   const withIncident = new Set(mine(input.incidents).map(i => `${i.repository.toLowerCase()}#${i.issueNumber}`));
-  const incidents = mine(input.incidents).filter(i => inWindow(i.occurredAt));
+  // An incident counts on the day its task completed (merged or given up), like the task itself, not on the day it was
+  // reported: an old hang reported late lands with its task. One whose task is still open counts once the task
+  // completes and is reported as open until then.
+  const completedAt = new Map<string, string>();
+  for (const i of mine(input.issues)) {
+    const at = i.mergedAt ?? (i.outcome === 'abandoned' ? i.closedAt : null);
+    if (at) completedAt.set(`${i.repository.toLowerCase()}#${i.issueNumber}`, at);
+  }
+  const attributed = mine(input.incidents).map(i => {
+    const done = completedAt.get(`${i.repository.toLowerCase()}#${i.issueNumber}`);
+    return { ...i, countedAt: done ?? null };
+  });
+  const incidents = attributed.filter((i): i is typeof i & { countedAt: string } => inWindow(i.countedAt));
+  const open = attributed.filter(i => i.countedAt === null && inWindow(i.occurredAt));
   const coding = mine(input.calls).filter(c => c.step === 'coding' && inWindow(c.at));
   const approvals = mine(input.approvals).filter(a => inWindow(a.at));
-  const repositories = [...new Set([...incidents, ...coding, ...approvals, ...completed.values()].map(r => r.repository))].sort();
+  const repositories = [...new Set([...incidents, ...open, ...coding, ...approvals, ...completed.values()].map(r => r.repository))].sort();
   const starts: string[] = [];
   for (let t = Date.parse(dayStart(options.from.getTime())); t <= options.to.getTime(); t += dayMs) { const b = bucketOf(new Date(t).toISOString()); if (!starts.includes(b)) starts.push(b); }
-  const metrics = (inc: Incident[], done: { repository: string; at: string; issues: number[] }[], runs: number, approved: number): RateMetrics => {
+  const metrics = (inc: Incident[], done: { repository: string; at: string; issues: number[] }[], runs: number, approved: number, pending: number): RateMetrics => {
     const withAny = done.filter(d => d.issues.some(n => withIncident.has(`${d.repository.toLowerCase()}#${n}`))).length;
     return { incidents: inc.length, escalations: inc.filter(i => i.escalation).length, completedTasks: done.length, interventionRate: ratio(inc.length, done.length),
-      tasksWithIncidentShare: ratio(withAny, done.length), codingRuns: runs, incidentsPerCodingRun: ratio(inc.length, runs), approvals: approved };
+      tasksWithIncidentShare: ratio(withAny, done.length), codingRuns: runs, incidentsPerCodingRun: ratio(inc.length, runs), approvals: approved, openIncidents: pending };
   };
   const series = (repository: string | null): RateSeries => {
     const pick = <T extends { repository: string }>(rows: T[]) => repository ? rows.filter(r => r.repository.toLowerCase() === repository.toLowerCase()) : rows;
-    const inc = pick(incidents), done = pick([...completed.values()]), runs = pick(coding), appr = pick(approvals);
+    const inc = pick(incidents), done = pick([...completed.values()]), runs = pick(coding), appr = pick(approvals), pending = pick(open);
     const modules = Object.fromEntries(incidentModules.map(m => [m, inc.filter(i => i.module === m).length])) as Record<IncidentModule, number>;
-    return { ...metrics(inc, done, runs.length, appr.length), modules, series: starts.map(start => ({ start,
-      ...metrics(inc.filter(i => bucketOf(i.occurredAt) === start), done.filter(d => bucketOf(d.at) === start), runs.filter(c => bucketOf(c.at) === start).length,
-        appr.filter(a => bucketOf(a.at) === start).length) })) };
+    return { ...metrics(inc, done, runs.length, appr.length, pending.length), modules, series: starts.map(start => ({ start,
+      ...metrics(inc.filter(i => bucketOf(i.countedAt) === start), done.filter(d => bucketOf(d.at) === start), runs.filter(c => bucketOf(c.at) === start).length,
+        appr.filter(a => bucketOf(a.at) === start).length, pending.filter(i => bucketOf(i.occurredAt) === start).length) })) };
   };
   return { generatedAt: (options.now ?? new Date()).toISOString(), from: options.from.toISOString(), to: options.to.toISOString(), days: Math.round((options.to.getTime() - options.from.getTime()) / dayMs),
     bucket: options.bucket, repository: options.repository ?? null, total: series(null), repositories: repositories.map(repository => ({ repository, ...series(repository) })) };
