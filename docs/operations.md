@@ -271,7 +271,8 @@ this rule, the conflict run first.
 (`npm run runtime:serve`, in production the Compose service `runtime-broker` in
 `operations/temporal-runtime/compose.production.yaml` on the runtime host) and ships with every broker deploy from `main`; no
 rollout to the target repositories is needed. It looks only at repositories with `execution.engine: temporal`. It talks to
-GitHub with each repository's App installation token, the same client the reconciliation uses. Settings:
+GitHub with each repository's scoped credential (App installation token or `githubTokenEnv`), the same client the
+reconciliation uses. Settings:
 
 - `FACTORY_OPS_AGENT=off` turns it off (default: on).
 - `FACTORY_OPS_HOME_REPOSITORY` is the repository for repository-wide issues and the collective issue (default
@@ -289,7 +290,9 @@ GitHub with each repository's App installation token, the same client the reconc
 | `tests/ops-agent.test.ts` | Tests |
 
 **What it keeps in memory.** When a state was first seen unchanged lives only in the broker process. After a broker restart a
-"state unchanged for 2 hours" item is found up to 2 hours later; labels, conflicts and sanity findings are found in the first pass.
+"state unchanged for 2 hours" item is found up to 2 hours later, and so is a conflict without `sf:needs-human` (while the
+conflict action is not approved, a conflict counts only after 2 hours unchanged). Labels (`sf:needs-human`, `harness:failed`,
+`harness:blocked`) and sanity findings are found in the first pass.
 Its actions, limits and issues survive a restart (`factory_ops_actions` and the marker in each issue).
 
 **Conflict run not wired yet.** `resolveConflict` needs a `ConflictRunner` on the repository view. `main.ts` passes none yet, so
