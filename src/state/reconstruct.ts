@@ -157,6 +157,12 @@ export const rescueMarker = 'urn:sf-rescue';
 export const maxProgressAttempts = 2;
 const blockingOf = (review: MergeReview) => review.findings.filter(f => f.severity === 'blocking');
 const findingKey = (f: { path: string; explanation: string }) => `${f.path}\n${f.explanation}`;
+/** Fixed allowance for the independent validation after coding: the runtime's validation deadline (runtime worker and workflow). */
+export const validationAllowanceMinutes = 40;
+/** Overall execution limit the Manager cancels at: coding limit + validation allowance + dispatch grace. */
+export const overallLimitMinutes = (codingMinutes: number, dispatchGraceMinutes: number): number => codingMinutes + validationAllowanceMinutes + dispatchGraceMinutes;
+/** Error code of an execution the Manager cancelled for exceeding the overall limit. */
+export const executionTimeoutCode = 'EXECUTION_TIMEOUT';
 export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()): Task[] {
   // Rescue attempts of the whole repository within the last 24 hours (execution.rescue.maxPerDay).
   const dayAgo = now.getTime() - 24 * 3600 * 1000;
@@ -180,6 +186,14 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       const runtime = snapshot.runtimeExecutions?.find(r => r.executionId === input.executionId);
       const found = events.find(e => e.data.type === 'result' && e.data.result.executionId === input.executionId && e.data.result.issueNumber === issue.number);
       let result = runtime?.result ?? (found?.data.type === 'result' ? found.data.result : undefined);
+      // A run the Manager cancelled for its time limit that then ended without a committed result says so, with the phase it was in.
+      const timeout = events.find(e => e.data.type === 'timeout_cancelled' && e.data.executionId === input.executionId)?.data;
+      const committed = !!result && !(runtime && ['failed', 'timed_out'].includes(runtime.status) && result.status === 'failed');
+      if (timeout?.type === 'timeout_cancelled' && !committed && (runtime ? runtime.status !== 'running' : run?.status === 'completed')) {
+        result = { contractVersion: '1.0', executionId: input.executionId, issueNumber: issue.number, status: 'cancelled',
+          summary: `Cancelled: exceeded the overall execution limit of ${timeout.limitMinutes} min after ${timeout.elapsedMinutes} min; phase at cancel time: ${timeout.phase}`,
+          artifacts: run?.url ? [run.url] : [], error: executionTimeoutCode, proposedActions: [] };
+      }
       if (!result && runtime && !['running'].includes(runtime.status)) result = { contractVersion: '1.0', executionId: input.executionId, issueNumber: issue.number,
         status: runtime.status === 'cancelled' ? 'cancelled' : 'failed', summary: 'Temporal execution ended without a committed worker result', artifacts: [], error: runtime.status, proposedActions: [] };
       if (!result && run?.status === 'completed') {
@@ -198,7 +212,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
         ...(rejected ? { rejected, ...(rejection?.data.type === 'admission_rejected' ? { rejectedPolicy: rejection.data.policyHash } : {}) } : {}),
         orphaned: active && !!runtime && (issue.state === 'closed' || input.taskVersion !== version),
         ambiguous: !runtime && !run && !result && elapsed > config.execution.dispatchGraceMinutes * 60000,
-        timedOut: runtime?.phase !== 'awaiting-approval' && !!(run || runtime) && active && elapsed > input.limits.timeoutMinutes * 60000 });
+        timedOut: runtime?.phase !== 'awaiting-approval' && !!(run || runtime) && active && elapsed > overallLimitMinutes(input.limits.timeoutMinutes, config.execution.dispatchGraceMinutes) * 60000 });
     }
     const currentExecutions = executions.filter(e => e.input.taskVersion === version);
     currentExecutions.sort((a, b) => a.attempt - b.attempt);

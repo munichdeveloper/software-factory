@@ -89,7 +89,9 @@ jobs:
   code:
     needs: validate
     runs-on: ${{ vars.SF_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 50
+    # Agent limit up to execution.workerTimeoutMinutes' maximum (60) plus regeneration (15) and preparation and upload
+    # (10); tests/executor-timeout.test.ts keeps it in step with the config schema (software-factory#356).
+    timeout-minutes: 85
     permissions:
       contents: read
     steps:

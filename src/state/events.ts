@@ -8,6 +8,9 @@ export const marker = '<!-- software-factory:v1 -->';
 const legacyMarker = '<!-- dev-agent-harness:v1 -->';
 export const blockCauseSchema = z.enum(['specification', 'dependencies', 'dispatch', 'worker', 'planner']);
 export type BlockCause = z.infer<typeof blockCauseSchema>;
+/** Where an execution was when the Manager cancelled it for exceeding the overall time limit; unknown where it could not be read. */
+export const timeoutPhaseSchema = z.enum(['dispatch wait', 'coding', 'validation', 'collect', 'unknown']);
+export type TimeoutPhase = z.infer<typeof timeoutPhaseSchema>;
 export const eventSchema = z.strictObject({
   version: z.literal(1), key: z.string().min(1).max(200), at: z.iso.datetime(), correlationId: z.string().max(100),
   data: z.discriminatedUnion('type', [
@@ -16,6 +19,9 @@ export const eventSchema = z.strictObject({
     z.strictObject({ type: z.literal('temporal_receipt'), executionId: z.string().length(32), workflowId: z.string().max(200), runId: z.uuid(), binding: z.string().length(64) }),
     z.strictObject({ type: z.literal('result'), result: workerResultSchema }),
     // The runtime definitely refused to start an execution; with the policy it was refused under (software-factory#53).
+    // The Manager asked to cancel an execution past its overall time limit; the result of the ended run names the phase.
+    z.strictObject({ type: z.literal('timeout_cancelled'), executionId: z.string().length(32), phase: timeoutPhaseSchema,
+      elapsedMinutes: z.number().int().nonnegative(), limitMinutes: z.number().int().positive() }),
     z.strictObject({ type: z.literal('admission_rejected'), executionId: z.string().length(32), code: z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/), policyHash: z.string().length(64) }),
     z.strictObject({ type: z.literal('block_intent'), taskVersion: z.string().length(64), cause: blockCauseSchema, afterLabelEventId: z.number().int().nonnegative() }),
     z.strictObject({ type: z.literal('issue_creation_intent'), followupKey: z.string().regex(/^[a-f0-9]{64}$/), actionId: z.string().regex(/^[a-f0-9]{64}$/) }),

@@ -4,8 +4,8 @@ import { planningCode, type Planner } from '../llm/provider.js';
 import { actionSchema, planSchema, riskSplitKeyPrefix, riskSplitPartMarker, sizeSplitKeyPrefix, type Action, type Snapshot } from '../types.js';
 import { sizeSplitPart } from '../state/size-split.js';
 import { actionId, executionId, hash, taskVersion } from '../state/identity.js';
-import { decodeEvent, type HarnessEvent } from '../state/events.js';
-import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailure, providerExhaustedCode, reconstruct, type Task } from '../state/reconstruct.js';
+import { decodeEvent, type HarnessEvent, type TimeoutPhase } from '../state/events.js';
+import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailure, providerExhaustedCode, reconstruct, overallLimitMinutes, type Execution, type Task } from '../state/reconstruct.js';
 import { lastBlockLabelEventId } from '../state/blocks.js';
 import { managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
 import { evaluate, policyVersion, type Budget } from '../policies/engine.js';
@@ -32,6 +32,11 @@ export interface ManagerOptions { correlationId: string; now?: () => Date; notif
 export function ownFields(action: Action): Action {
   return { ...action, status: action.kind === 'transition' ? action.status : null, priority: action.kind === 'prioritize' ? action.priority : null,
     followup: action.kind === 'create_followup' ? action.followup : null, attempt: ['start_worker', 'retry_worker'].includes(action.kind) ? action.attempt : null };
+}
+/** The cancel-time phase the runtime phase alone tells; null while the run is in its executor (see WorkerRuntimePort.stage). */
+function runtimePhase(phase: string): TimeoutPhase | null {
+  if (phase === 'starting' || phase === 'authorizing') return 'dispatch wait';
+  return phase === 'publishing' || phase === 'completed' ? 'collect' : null;
 }
 export class Manager {
   private now: () => Date;
@@ -223,6 +228,13 @@ export class Manager {
     const granted = grant && ['allow', 'refused'].includes(outcome) && ['start_worker', 'retry_worker'].includes(action.kind) ? `:grant-${grant}` : '';
     await this.event(action.issueNumber, `decision:${id}:${outcome}${outcome === 'refused' ? `:${reason}` : ''}${granted}`, { type: 'decision', action: JSON.stringify(action), outcome, reason });
   }
+  /** Journals the phase of a run cancelled for its overall time limit; the result of the ended run reports it (reconstruct). */
+  private async timeoutCancelled(task: Task, execution: Execution, phase: TimeoutPhase) {
+    const id = execution.input.executionId, since = new Date(execution.runtime?.createdAt ?? execution.run?.createdAt ?? execution.at).getTime();
+    await this.event(task.issue.number, `timeout:${id}`, { type: 'timeout_cancelled', executionId: id, phase,
+      elapsedMinutes: Math.max(0, Math.floor((this.now().getTime() - since) / 60000)),
+      limitMinutes: overallLimitMinutes(execution.input.limits.timeoutMinutes, this.config.execution.dispatchGraceMinutes) });
+  }
   /** The grant a start is decided under, as digits of its time: the person's `harness:ready`, else `harness:managed`. */
   private grantMark(task: Task, snapshot: Snapshot): string | undefined {
     const at = snapshot.readyIsGrant ? task.issue.readyAt : task.issue.managedAt;
@@ -363,13 +375,31 @@ export class Manager {
         return true;
       }
       case 'cancel_worker': {
-        for (const execution of task.executions.filter(e => (e.timedOut || e.orphaned) && e.runtime)) {
-          if (!this.options.workerRuntime) throw new Error('Temporal cancellation requires the runtime');
-          await this.options.workerRuntime.cancel(execution.input.executionId);
-        }
-        const runs = await this.github.runs(this.config.manager.workflow);
-        for (const e of task.executions.filter(e => e.timedOut && e.run)) {
-          if (runs.some(r => r.id === e.run!.id && r.status !== 'completed')) await this.github.cancelRun(e.run!.id);
+        const overdue = task.executions.filter(e => (e.timedOut || e.orphaned) && (e.runtime || e.run));
+        const runs = overdue.some(e => e.timedOut && !e.runtime) ? await this.github.runs(this.config.manager.workflow) : [];
+        for (const execution of overdue) {
+          const id = execution.input.executionId;
+          if (execution.runtime) {
+            const runtime = this.options.workerRuntime;
+            if (!runtime) throw new Error('Temporal cancellation requires the runtime');
+            if (execution.timedOut) {
+              // The actual state right before cancelling: a run that has ended meanwhile is collected, not cancelled.
+              const live = (await runtime.observations([id]))[0];
+              if (!live || live.status !== 'running') continue;
+              // Publishing in the runtime, or every Actions job ended: the work is done and only its result is still being
+              // read. That is collected, never cancelled (software-factory#356).
+              const phase = runtimePhase(live.phase) ?? (await runtime.stage?.(id).catch(() => null)) ?? 'unknown';
+              if (phase === 'collect') continue;
+              await this.timeoutCancelled(task, execution, phase);
+            }
+            await runtime.cancel(id);
+          } else if (execution.timedOut) {
+            const live = runs.find(r => r.id === execution.run!.id);
+            if (!live || live.status === 'completed') continue;
+            // A worker run has no separate validation: once its job runs, it is coding.
+            await this.timeoutCancelled(task, execution, live.status === 'in_progress' ? 'coding' : 'dispatch wait');
+            await this.github.cancelRun(live.id);
+          }
         }
         return true;
       }
