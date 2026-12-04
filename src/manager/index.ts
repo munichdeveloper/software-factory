@@ -10,7 +10,7 @@ import { lastBlockLabelEventId } from '../state/blocks.js';
 import { managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
 import { evaluate, policyVersion, type Budget } from '../policies/engine.js';
 import { workerInputSchema, type WorkerInput } from '../workers/contract.js';
-import { escalationMarker, retryMarker, reviewEntries, reworkMarker } from '../runtime/coding-context.js';
+import { conflictReworkMarker, escalationMarker, retryMarker, reviewEntries, reworkMarker } from '../runtime/coding-context.js';
 import { untrustedEdit, untrustedEditReason } from '../state/content-trust.js';
 import { reconciliationPlan } from './plan.js';
 import type { RunReport } from './report.js';
@@ -346,7 +346,7 @@ export class Manager {
         // Intent first. If dispatch or subsequent writes fail, a future run observes this intent AND actual runs.
         const input = workerInputSchema.parse({ contractVersion: '1.0', repository: this.github.repository,
           issueNumber: live.number, taskVersion: action.taskVersion, description: live.body, acceptanceCriteria: task.criteria,
-          contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
+          contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(previous && rework && task.reworkCause === 'conflict' ? [conflictReworkMarker] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
             ...(release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live.number, task.version, release.executionId))] : []),
             // A rework after a merge review hands the worker what the review asked to change.
             ...(rework && task.reworkReview ? reviewEntries(task.reworkReview) : [])], executionId: id,

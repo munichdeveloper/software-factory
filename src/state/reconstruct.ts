@@ -13,6 +13,7 @@ import { stackOf } from './stack.js';
 import { subscriptionApprovalCode, subscriptionApprovalUsage } from './subscription-approval.js';
 import { policyVersion } from '../policies/engine.js';
 import type { MergeReview } from '../merge/contract.js';
+import { conflictRework } from '../runtime/coding-context.js';
 
 /** Summary of the cancelled result the Manager writes when the runtime definitely refused a start. */
 export const admissionRejectedSummary = 'Runtime admission rejected before start';
@@ -51,6 +52,12 @@ export const admissionBackoffMinutes = (refusals: number) => Math.min(15 * 2 ** 
 /** Refusal codes whose cause the runtime can check again on its own (issue #188 step 3). */
 export const clearableRefusals = ['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'UNKNOWN_WORKER_DEPLOYMENT_VERSION'];
 
+/**
+ * Conflict reworks per task (all versions of its text), a safety net against cost: they use no attempt of the task (see reconstruct). Each one
+ * needs a new reason by nature (new commits on the base, since a rework's result merges cleanly on the base it was built
+ * on) and a successful, validated previous attempt; a failed conflict rework ends the series.
+ */
+export const maxConflictReworks = 6;
 export interface Execution { input: WorkerInput; attempt: number; actionId: string; at: string; run?: WorkflowRun; runtime?: import('../runtime/contract.js').RuntimeObservation; result?: WorkerResult; active: boolean; ambiguous: boolean; timedOut: boolean;
   /** A Temporal run whose task was closed or revised underneath it: its result can no longer be published. */
   orphaned: boolean;
@@ -62,6 +69,8 @@ export interface Execution { input: WorkerInput; attempt: number; actionId: stri
   infrastructure?: boolean;
   /** The run met only used-up provider accounts (providerExhaustedCode): it is no attempt. */
   exhausted?: boolean;
+  /** A rework that resolves a merge conflict with the base: it uses no attempt (maxConflictReworks bounds it). */
+  conflictRework?: boolean;
   /** The run ended held for a person's approval of a run beyond the Claude subscription's daily cap (SF #330): no attempt. */
   subscriptionHeld?: boolean }
 /** A task whose latest execution is held for the approval of one run beyond the subscription cap (SF #330). */
@@ -79,6 +88,10 @@ export interface Task {
   latest?: Execution;
   /** Real attempts of the current task version (refused starts and free infrastructure failures excluded): what counts against execution.maxRetries. */
   attemptsUsed: number;
+  /** Conflict reworks of the task over all versions of its text; at maxConflictReworks the merge pass hands a conflict over. */
+  conflictReworks: number;
+  /** Whether a further conflict rework is within maxConflictReworks. */
+  conflictReworkAllowed: boolean;
   /** The attempt number of the next intent; refused starts keep their numbers, so execution IDs stay unique. */
   nextAttempt: number;
   refusal?: AdmissionRefusal;
@@ -198,7 +211,17 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       .slice(0, freeInfrastructureFailures).forEach(e => { e.infrastructure = true; });
     const real = currentExecutions.filter(e => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
-    const attemptsUsed = real.filter(e => !e.infrastructure && !e.exhausted).length;
+    // A rework that resolves a merge conflict with the base is catching up with other merges, not a further try at the task:
+    // it uses no attempt. Every merge into main can make the other open pull requests conflict, so counting it used up the
+    // attempts of tasks whose work was fine (2026-12-04). maxConflictReworks bounds it; beyond that the merge pass
+    // hands the pull request over and the ops agent reports it.
+    // The intent keeps the review it reworks (sf-context review-changes), so the cause is bound to it and later events
+    // on the old pull request cannot change it. All task versions count: a revised text does not reset the safety net.
+    for (const e of executions) if (conflictRework(e.input)) e.conflictRework = true;
+    // A conflict rework uses no attempt unless it fails: its failure is the agent's and counts like any other attempt.
+    const attemptsUsed = real.filter(e => !e.infrastructure && !e.exhausted && !(e.conflictRework && (!e.result || e.result.status === 'success'))).length;
+    const conflictReworks = executions.filter(e => e.conflictRework && !e.rejected && !e.subscriptionHeld).length;
+    const conflictReworkAllowed = conflictReworks < maxConflictReworks;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
     // Refused starts after the latest real attempt: the next start waits for a changed condition or the backoff.
     const refused = currentExecutions.filter(e => e.rejected && (!latest || e.attempt > latest.attempt));
@@ -271,7 +294,8 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // Tier 3 (issue #188 step 7): after maxRetries, one rescue attempt on retryAgents when the agent owns the failure.
     const rescue = config.execution.rescue, coding = config.workers.coding;
     const rescueUsed = real.some(e => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && (repairable || source.result.status === 'failed' && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
+    // A conflict is no failure of the agent: its rework never becomes the rescue attempt (it stays on workers.coding.agents).
+    const agentOwned = !!source?.result && requestedBy?.cause !== 'conflict' && (repairable || source.result.status === 'failed' && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config.execution.engine === 'temporal' && !!coding && coding.enabled && !!coding.retryAgents &&
       agentOwned && attemptsUsed === config.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
     const baseLimit = config.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
@@ -291,7 +315,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
     const reworkable = config.execution.rework && issue.state === 'open' && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
-      repairable && attemptsUsed < attemptLimit;
+      repairable && (requestedBy?.cause === 'conflict' ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     const reworkReview = reworkable && source?.result?.status === 'success' ? requested : undefined;
     const reworkFrom = reworkable && !latest ? carried : undefined;
     let desiredStatus: Status = issueStatus(issue) ?? 'backlog';
@@ -323,7 +347,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const split = ownParts.length ? splitComplete(issue.number, snapshot.issues) : null;
     const previousPart = issue.state === 'open' ? waitsForPart(issue, snapshot.issues) : null;
     const member = stackOf(issue);
-    return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, nextAttempt, attemptLimit,
+    return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, conflictReworks, conflictReworkAllowed, nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
       ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
       ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),

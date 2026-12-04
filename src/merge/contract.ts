@@ -2,6 +2,9 @@ import type { HeldBackData } from './held-back.js';
 import { z } from 'zod';
 import type { Comment } from '../types.js';
 
+/** The start of the review reason a conflict rework hands the worker. Text only: urn:sf-conflict-rework, never this wording, marks a conflict rework. */
+export const conflictReasonPrefix = 'Merge-Konflikt:';
+
 /** A Factory pull request the review sent back to a person (no automatic rework, or a decision that needs a human). */
 export const needsHumanLabel = 'sf:needs-human';
 export const mergeReviewSchema = z.strictObject({ decision: z.enum(['merge', 'update_branch', 'request_changes', 'defer']),
