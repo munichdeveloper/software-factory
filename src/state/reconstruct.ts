@@ -3,7 +3,8 @@ import type { Issue, PullRequest, Snapshot, Status, WorkflowRun } from '../types
 import type { WorkerInput, WorkerResult } from '../workers/contract.js';
 import { decodeEvent, type BlockCause, type HarnessEvent } from './events.js';
 import { currentAutomaticBlock } from './blocks.js';
-import { acceptanceCriteria, declaredDependencies, issueStatus } from './lifecycle.js';
+import { acceptanceCriteria, acceptanceCriteriaItems, declaredDependencies, issueStatus } from './lifecycle.js';
+import { requestLimitBlockSuffix, requestLimitViolation } from '../runtime/coding-contract.js';
 import { taskVersion } from './identity.js';
 import { protectedPathBlockReason } from './protected-paths.js';
 import { splitComplete, splitPartsOf, waitsForPart } from './size-split.js';
@@ -34,6 +35,18 @@ export const providerExhaustedSummary = 'Every configured provider account answe
  * lockfile, say) must still reach the retry limit instead of retrying without end.
  */
 export const freeInfrastructureFailures = 3;
+/**
+ * The harness rejected the coding request (or its artifact) itself (`Coding request or artifact rejected:` in the run):
+ * a deterministic rejection that no retry repairs. The task is blocked with that text until its text changes.
+ */
+export const harnessRejectedCode = 'HARNESS_REQUEST_REJECTED';
+export const harnessRejectedSummary = 'The coding harness rejected the request or its artifact';
+/** The block reason of a task whose latest attempt the harness rejected, quoting the rejection inertly. */
+export function harnessRejectedBlockReason(summary: string): string {
+  const text = summary.startsWith(`${harnessRejectedSummary}: `) ? summary.slice(harnessRejectedSummary.length + 2) : summary;
+  const inert = [...text].filter(c => c >= ' ' && c !== '`' && c !== String.fromCharCode(127)).join('').trim().slice(0, 300);
+  return `Der Coding-Harness hat die Anfrage abgelehnt (\`${inert || 'ohne Angabe'}\`). ${requestLimitBlockSuffix}`;
+}
 export const admissionBackoffMinutes = (refusals: number) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 /** Refusal codes whose cause the runtime can check again on its own (issue #188 step 3). */
 export const clearableRefusals = ['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'UNKNOWN_WORKER_DEPLOYMENT_VERSION'];
@@ -206,6 +219,10 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const subscriptionApproval: SubscriptionHold | undefined = heldLast ? { executionId: heldLast.input.executionId, runs: usage?.runs ?? null, max: usage?.max ?? null,
       approved: !!approvedEvent, ...(approvedEvent?.data.type === 'subscription_approved' ? { approver: approvedEvent.data.approver } : {}) } : undefined;
     const criteria = acceptanceCriteria(issue.body);
+    // The text goes to the harness as it is; beyond its request limits it would be rejected on every attempt.
+    const requestLimits = issue.state === 'open' ? requestLimitViolation({ description: issue.body, acceptanceCriteria: acceptanceCriteriaItems(issue.body) }) : undefined;
+    // The harness rejected this very text anyway: no retry repairs that, a revised text (a new version) starts again.
+    const rejectedRequest = issue.state === 'open' && latest?.result?.error === harnessRejectedCode ? harnessRejectedBlockReason(latest.result.summary) : undefined;
     const nativeDeps = snapshot.nativeDependencies?.get(issue.number) ?? [];
     const deps = [...new Set([...declaredDependencies(issue), ...nativeDeps])];
     const metaProblems = issue.state === 'open' ? issueMeta(issue).problems : [];
@@ -219,10 +236,12 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(', ')}`
       : !criteria.length ? 'Missing Acceptance criteria section'
       : protectedPaths ? protectedPaths
+      : requestLimits ? requestLimits
+      : rejectedRequest ? rejectedRequest
       : explicitBlock ? 'Issue explicitly marked blocked; clear the blocked label to resume'
       : semanticBlock ? 'Planner marked task blocked; revise the task or clear the blocked label' : undefined;
     const automaticBlockCause: BlockCause | undefined = executions.some(e => e.ambiguous) ? 'dispatch'
-      : unresolvedNames.length ? 'dependencies' : !criteria.length || protectedPaths ? 'specification'
+      : unresolvedNames.length ? 'dependencies' : !criteria.length || protectedPaths || requestLimits || rejectedRequest ? 'specification'
       : semanticBlock ? 'planner' : latest?.result?.status === 'blocked' ? 'worker' : undefined;
     // Explicit links only (software-factory#324): the Factory's own branch, GitHub's closing references, or a trusted
     // `sf:meta` block naming the task. A mention in the text of a pull request links nothing. A branch name proves
