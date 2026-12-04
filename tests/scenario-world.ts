@@ -332,4 +332,6 @@ export class World {
   }
   /** The workflow dies without publishing (worker lost, timeout on the Temporal side). */
   crash(executionId: string) { const row = this.store.rows.get(executionId)!; this.workflows.set(row.workflowId, 'FAILED'); this.log.push(`crash ${executionId}`); }
+  /** The workflow hits its time limit without publishing: a failure of the attempt (WORKFLOW_TIMED_OUT), not of the infrastructure. */
+  timeOut(executionId: string) { const row = this.store.rows.get(executionId)!; this.workflows.set(row.workflowId, 'TIMED_OUT'); this.log.push(`time out ${executionId}`); }
 }

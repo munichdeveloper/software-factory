@@ -58,6 +58,24 @@ Completed runs without a worker callback are recorded as durable terminal
 results by an allowed manager transition, so later Actions-run retention expiry
 does not turn a known failure into an uncertain dispatch.
 
+## A failed attempt while the task's own pull request is open
+
+- **Rework again.** If the latest attempt failed (not for infrastructure), the task's only open pull requests are its own
+  Factory pull requests, and the merge review or a conflict (`merge_changes_requested`) was recorded for the attempt that
+  published that pull request, the Manager proposes the same rework from that pull request again, within the attempt limit
+  (the failed rework used an attempt, a conflict rework included, so the repeat stops there).
+  In ready-label mode the grant that admitted that attempt covers the rework (same task text): the Manager does not move
+  the task to `ready` and never applies `harness:ready` itself.
+  This also holds after the text was revised: when the pull request belongs to an attempt at the earlier text and a rework
+  at the revised text failed, the next rework continues that pull request and names the failed rework too
+  (`urn:sf-retry:<id>`). The grant for the revised text that admitted the failed rework carries over; the earlier text's
+  grant never does.
+- **No retry, no rework.** A plain retry never starts while a pull request of the task is open. If no rework applies
+  either, the queue stage is `failed` with the reason `RETRY_BLOCKED_BY_OPEN_PR` (not `retry`), and the status comment
+  says what to do: merge or close the open pull request (the Factory then retries on its own), or revise the task text.
+- The queue lists every open pull request on the task's own branches (`sf/issue-<n>/<executionId>` of any attempt), also
+  when the latest attempt published none.
+
 ## Uncertain dispatch
 
 Dispatch and comment persistence are not a transaction; GitHub provides no
