@@ -78,12 +78,20 @@ describe('regular Factory manager on Temporal', () => {
   });
   it.each([
     ['running', 'coding', 'coding'], ['running', null, 'unknown'], ['running', undefined, 'unknown'],
-    ['starting', 'coding', 'dispatch wait'], ['authorizing', null, 'dispatch wait'], ['publishing', 'validation', 'collect'],
+    ['starting', 'coding', 'dispatch wait'], ['authorizing', null, 'dispatch wait'],
   ] as const)('reports the phase at cancel time from the runtime phase %s and the executor stage %s as %s', async (phase, stage, expected) => {
     const f = fixture(); await f.run(); f.observations[0]!.phase = phase;
     const value = stage; if (value !== undefined) f.runtime.stage = vi.fn(async () => value);
     await f.run(at(81));
     expect(f.runtime.cancel).toHaveBeenCalledOnce(); expect(events(f, 'timeout_cancelled')).toMatchObject([{ phase: expected }]);
+  });
+  it.each([['publishing', 'validation'], ['running', 'collect']] as const)(
+    'does not cancel a run past the overall limit whose work is done (runtime phase %s, executor stage %s): it is collected', async (phase, stage) => {
+    // Actions completed while Temporal still runs (reads the result): cancelling would lose finished work (software-factory#356).
+    const f = fixture(); await f.run(); f.observations[0]!.phase = phase;
+    f.runtime.stage = vi.fn(async () => stage);
+    await f.run(at(81));
+    expect(f.runtime.cancel).not.toHaveBeenCalled(); expect(events(f, 'timeout_cancelled')).toEqual([]);
   });
   it('does not cancel a timed out run that completed between the snapshot and the cancellation, and collects its result', async () => {
     const f = fixture(); await f.run(); const r = f.observations[0]!; r.phase = 'running';

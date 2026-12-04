@@ -385,7 +385,10 @@ export class Manager {
               // The actual state right before cancelling: a run that has ended meanwhile is collected, not cancelled.
               const live = (await runtime.observations([id]))[0];
               if (!live || live.status !== 'running') continue;
+              // Publishing in the runtime, or every Actions job ended: the work is done and only its result is still being
+              // read. That is collected, never cancelled (software-factory#356).
               const phase = runtimePhase(live.phase) ?? (await runtime.stage?.(id).catch(() => null)) ?? 'unknown';
+              if (phase === 'collect') continue;
               await this.timeoutCancelled(task, execution, phase);
             }
             await runtime.cancel(id);

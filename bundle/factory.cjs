@@ -65734,6 +65734,7 @@ var routerSchema = external_exports.strictObject({
   }).optional(),
   planner: routerCandidates(llmCandidateSchema).optional()
 });
+var maxWorkerTimeoutMinutes = 60;
 var configSchema = external_exports.strictObject({
   version: external_exports.literal(1),
   factory: external_exports.strictObject({ enabled: external_exports.boolean().default(true), scope: external_exports.string().min(1).max(4e3) }),
@@ -65768,7 +65769,7 @@ var configSchema = external_exports.strictObject({
     maxParallelWorkers: bounded(1, 20, 1),
     maxRetries: bounded(0, 5, 2),
     maxNewIssues: bounded(0, 20, 3),
-    workerTimeoutMinutes: bounded(1, 60, 30),
+    workerTimeoutMinutes: bounded(1, maxWorkerTimeoutMinutes, 30),
     dispatchGraceMinutes: bounded(1, 60, 10),
     /** A failed independent validation starts a further attempt, within maxRetries, instead of waiting for a person. */
     rework: external_exports.boolean().default(false),
@@ -72801,6 +72802,7 @@ ${marker2}`;
               const live3 = (await runtime.observations([id]))[0];
               if (!live3 || live3.status !== "running") continue;
               const phase = runtimePhase(live3.phase) ?? await runtime.stage?.(id).catch(() => null) ?? "unknown";
+              if (phase === "collect") continue;
               await this.timeoutCancelled(task, execution, phase);
             }
             await runtime.cancel(id);
