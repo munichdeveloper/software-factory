@@ -574,6 +574,34 @@ describe('the broker merges validated pull requests', () => {
     expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${third}`]);
     await healthy(w);
   });
+  it('reworks again after a failed rework of the revised text, on the grant for that text (success, change request, revision, failed rework)', async () => {
+    for (const readyLabel of [false, true]) {
+      const w = new World({ merging: true, rework: true, readyLabel, maxRetries: 2 }); w.open(1); if (readyLabel) w.grant(1); await w.tick();
+      const first = execution(w, 1);
+      await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+      const pr = prs(w)[0]!.number;
+      await w.mergePass(); w.moveBase(); w.conflictingHeads.add(w.pulls.get(pr)!.head);
+      await w.mergePass(); await w.mergePass();
+      // The text is revised (and, where ready is a grant, granted again) before the rework starts: it continues the pull request.
+      w.revise(1); await w.tick();
+      if (readyLabel) { w.advance(5); w.grant(1); }
+      await w.tick(); await w.tick();
+      const second = execution(w, 1); expect(second).not.toBe(first);
+      expect(w.store.rows.get(second)!.snapshot.admission.input.contextReferences).toContain(`urn:sf-rework:${first}`);
+      w.crash(second); await w.tick(); await w.tick(); await w.tick();
+      const third = execution(w, 1); expect([first, second]).not.toContain(third);
+      const input = w.store.rows.get(third)!.snapshot.admission.input;
+      expect(input.contextReferences).toEqual(expect.arrayContaining([`urn:sf-rework:${first}`, `urn:sf-retry:${second}`]));
+      expect(input.taskVersion).toBe(w.store.rows.get(second)!.snapshot.admission.input.taskVersion);
+      // The grant for the revised text carries over; the earlier text's grant does not.
+      expect(w.store.rows.get(third)!.snapshot.readyApproval).toEqual(w.store.rows.get(second)!.snapshot.readyApproval);
+      if (readyLabel) expect(w.store.rows.get(third)!.snapshot.readyApproval).not.toEqual(w.store.rows.get(first)!.snapshot.readyApproval);
+      expect(w.events(1).filter(e => e.type === 'admission_rejected')).toEqual([]);
+      await w.finishCoding(third, 'passed'); await w.tick(); await w.tick();
+      expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${third}`]);
+      await healthy(w);
+    }
+  });
   it('names the open pull request as the reason when neither rework nor retry can start', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 2 }); w.open(1); await w.tick();
     const first = execution(w, 1);

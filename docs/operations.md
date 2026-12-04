@@ -65,6 +65,10 @@ does not turn a known failure into an uncertain dispatch.
   published that pull request, the Manager proposes the same rework from that pull request again, within the attempt limit.
   In ready-label mode the grant that admitted that attempt covers the rework (same task text): the Manager does not move
   the task to `ready` and never applies `harness:ready` itself.
+  This also holds after the text was revised: when the pull request belongs to an attempt at the earlier text and a rework
+  at the revised text failed, the next rework continues that pull request and names the failed rework too
+  (`urn:sf-retry:<id>`). The grant for the revised text that admitted the failed rework carries over; the earlier text's
+  grant never does.
 - **No retry, no rework.** A plain retry never starts while a pull request of the task is open. If no rework applies
   either, the queue stage is `failed` with the reason `RETRY_BLOCKED_BY_OPEN_PR` (not `retry`), and the status comment
   says what to do: merge or close the open pull request (the Factory then retries on its own), or revise the task text.

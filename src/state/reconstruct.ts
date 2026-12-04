@@ -12,6 +12,7 @@ import { issueMeta } from './meta.js';
 import { stackOf } from './stack.js';
 import { subscriptionApprovalCode, subscriptionApprovalUsage } from './subscription-approval.js';
 import { policyVersion } from '../policies/engine.js';
+import { reworkOf } from '../runtime/coding-context.js';
 import type { MergeReview } from '../merge/contract.js';
 
 /** Summary of the cancelled result the Manager writes when the runtime definitely refused a start. */
@@ -102,6 +103,8 @@ export interface Task {
    * attempt at the earlier text still waited for its rework (issue #188 step 5, variant A).
    */
   reworkFrom?: Execution;
+  /** The failed attempt at the current text that reworked `reworkFrom`, an attempt at an earlier text; its grant carries the next rework. */
+  reworkBridge?: Execution;
   /** Real attempts this task version may use: maxRetries + 1, plus a rescue attempt while one is due or used (issue #188 step 7). */
   attemptLimit: number;
   /** Blocking findings of the merge review of each attempt of this task version that got one, oldest first (the trace of the progress). */
@@ -249,7 +252,10 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // The latest attempt failed (not for infrastructure) while the task's own pull request is still open: the rework
     // that pull request waits for is proposed again from the attempt that published it, instead of deadlocking.
     const failedLatest = !!latest?.result && ['failed', 'cancelled'].includes(latest.result.status) && !latest.infrastructure && latest.result.error !== infrastructureFailureCode;
-    const publisher = failedLatest && hasOpenPR ? executions.filter(e => e !== latest && e.input.taskVersion === version && !e.rejected && e.result?.status === 'success' &&
+    // An attempt at an earlier text counts when an attempt at the current text already reworked it (issue #188 step 5,
+    // variant A): that rework failed, and its grant for the current text carries the next one (software-factory#355).
+    const bridges = (e: Execution) => executions.some(x => x.input.taskVersion === version && reworkOf(x.input) === e.input.executionId);
+    const publisher = failedLatest && hasOpenPR ? executions.filter(e => e !== latest && (e.input.taskVersion === version || bridges(e)) && !e.rejected && e.result?.status === 'success' &&
       linked.some(p => p.state === 'open' && ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`) &&
       events.some(ev => ev.data.type === 'merge_changes_requested' && ev.data.executionId === e.input.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
     const source = latest ?? carried;
@@ -287,6 +293,9 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       repairable && attemptsUsed < attemptLimit;
     const reworkReview = reworkable && (source?.result?.status === 'success' || publisher) ? requested : undefined;
     const reworkFrom = reworkable ? (!latest ? carried : publisher) : undefined;
+    // The failed attempt at the current text that reworked an attempt at an earlier text: the next rework names it, so
+    // the runtime keeps its grant for the current text instead of the earlier attempt's grant (software-factory#355).
+    const reworkBridge = reworkFrom && latest && reworkFrom.input.taskVersion !== version ? latest : undefined;
     let desiredStatus: Status = issueStatus(issue) ?? 'backlog';
     if (issue.state === 'closed') desiredStatus = 'done';
     else if (explicitBlock) desiredStatus = 'blocked';
@@ -324,7 +333,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
       blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
-      ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}),
+      ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}), ...(reworkBridge ? { reworkBridge } : {}),
       ...(member ? { stack: member.origin } : {}) };
   });
   // One part of a stack at a time: the stack branch never moves under a run, and each part builds on the ones before it.

@@ -70629,6 +70629,21 @@ function evaluate(action, ctx) {
   return decide("allow", ctx.approved ? "Concrete action approved by a repository maintainer" : "Permitted by configured autonomy policy");
 }
 
+// src/runtime/coding-context.ts
+var reworkMarker = (previousExecutionId) => `urn:sf-rework:${previousExecutionId}`;
+function reworkOf(input2) {
+  const ids = input2.contextReferences.flatMap((r) => r.match(/^urn:sf-rework:([a-f0-9]{32})$/)?.[1] ?? []);
+  return ids.length === 1 ? ids[0] : null;
+}
+var retryMarker = (previousExecutionId) => `urn:sf-retry:${previousExecutionId}`;
+var escalationMarker = "urn:sf-escalate";
+var label = (value) => value.replace(/[^A-Za-z0-9._/#-]/g, "").slice(0, 200);
+function reviewEntries(review, limit3 = 8) {
+  const inert = (s) => [...s].filter((c) => c === "\n" || c >= " " && c !== String.fromCharCode(127)).join("").replace(/\s+/g, " ").trim();
+  const findings = [...review.findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).slice(0, limit3);
+  return [`sf-context review-changes: ${inert(review.reason)}`, ...findings.map((f) => `sf-context review-finding ${f.severity === "blocking" ? "blocking" : "warning"} ${label(f.path) || "-"}: ${inert(f.explanation)}`)].map((entry) => entry.slice(0, 1e3));
+}
+
 // src/state/reconstruct.ts
 var admissionRejectedSummary = "Runtime admission rejected before start";
 var infrastructureFailureCode = "EXECUTOR_INFRASTRUCTURE_FAILURE";
@@ -70766,7 +70781,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`));
     const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
     const failedLatest = !!latest?.result && ["failed", "cancelled"].includes(latest.result.status) && !latest.infrastructure && latest.result.error !== infrastructureFailureCode;
-    const publisher = failedLatest && hasOpenPR ? executions.filter((e) => e !== latest && e.input.taskVersion === version2 && !e.rejected && e.result?.status === "success" && linked.some((p) => p.state === "open" && ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`) && events.some((ev) => ev.data.type === "merge_changes_requested" && ev.data.executionId === e.input.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
+    const bridges = (e) => executions.some((x) => x.input.taskVersion === version2 && reworkOf(x.input) === e.input.executionId);
+    const publisher = failedLatest && hasOpenPR ? executions.filter((e) => e !== latest && (e.input.taskVersion === version2 || bridges(e)) && !e.rejected && e.result?.status === "success" && linked.some((p) => p.state === "open" && ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`) && events.some((ev) => ev.data.type === "merge_changes_requested" && ev.data.executionId === e.input.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
     const source = latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     const requestedFor = source?.result?.status === "success" ? source : publisher;
@@ -70792,6 +70808,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && attemptsUsed < attemptLimit;
     const reworkReview = reworkable && (source?.result?.status === "success" || publisher) ? requested : void 0;
     const reworkFrom = reworkable ? !latest ? carried : publisher : void 0;
+    const reworkBridge = reworkFrom && latest && reworkFrom.input.taskVersion !== version2 ? latest : void 0;
     let desiredStatus = issueStatus(issue2) ?? "backlog";
     if (issue2.state === "closed") desiredStatus = "done";
     else if (explicitBlock) desiredStatus = "blocked";
@@ -70842,6 +70859,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       reworkable,
       ...reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? "review" } : {},
       ...reworkFrom ? { reworkFrom } : {},
+      ...reworkBridge ? { reworkBridge } : {},
       ...member ? { stack: member.origin } : {}
     };
   });
@@ -71801,17 +71819,6 @@ var OpenAIPlanner = class {
   }
 };
 
-// src/runtime/coding-context.ts
-var reworkMarker = (previousExecutionId) => `urn:sf-rework:${previousExecutionId}`;
-var retryMarker = (previousExecutionId) => `urn:sf-retry:${previousExecutionId}`;
-var escalationMarker = "urn:sf-escalate";
-var label = (value) => value.replace(/[^A-Za-z0-9._/#-]/g, "").slice(0, 200);
-function reviewEntries(review, limit3 = 8) {
-  const inert = (s) => [...s].filter((c) => c === "\n" || c >= " " && c !== String.fromCharCode(127)).join("").replace(/\s+/g, " ").trim();
-  const findings = [...review.findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).slice(0, limit3);
-  return [`sf-context review-changes: ${inert(review.reason)}`, ...findings.map((f) => `sf-context review-finding ${f.severity === "blocking" ? "blocking" : "warning"} ${label(f.path) || "-"}: ${inert(f.explanation)}`)].map((entry) => entry.slice(0, 1e3));
-}
-
 // src/manager/plan.ts
 function reconciliationPlan(tasks) {
   return tasks.flatMap((t) => {
@@ -72713,7 +72720,7 @@ ${marker2}`;
         const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         if (this.config.execution.engine === "temporal" && this.options.workerRuntime?.preflight) {
           try {
-            await this.options.workerRuntime.preflight(live2.number, previous, { escalate, released: !!release });
+            await this.options.workerRuntime.preflight(live2.number, rework && task.reworkBridge ? task.reworkBridge.input.executionId : previous, { escalate, released: !!release });
           } catch (error62) {
             if (!(error62 instanceof RuntimeAdmissionRejected)) throw error62;
             this.rejections.push({ issueNumber: live2.number, code: error62.code, recorded: false, ...error62.detail ? { detail: error62.detail } : {} });
@@ -72730,6 +72737,7 @@ ${marker2}`;
           contextReferences: [
             `https://github.com/${this.github.repository}/issues/${live2.number}`,
             ...previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : [],
+            ...rework && task.reworkBridge ? [retryMarker(task.reworkBridge.input.executionId)] : [],
             ...escalate ? [escalationMarker] : [],
             ...rescue ? [rescueMarker] : [],
             ...release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live2.number, task.version, release.executionId))] : [],
