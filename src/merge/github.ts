@@ -1,7 +1,7 @@
 import { heldBackTrailer, type HeldBackData } from './held-back.js';
 import { Octokit } from '@octokit/rest';
 import { parse } from 'yaml';
-import { needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, type ReviewComment, type ReviewInput } from './contract.js';
+import { emptyChangeError, needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, type ReviewComment, type ReviewInput } from './contract.js';
 import { findingMarker } from './review-comments.js';
 import { isWorkflowFile } from './workflow-risk.js';
 import { safeRepoPath } from './base-files.js';
@@ -144,7 +144,8 @@ export class GitHubMergePort implements MergePort {
     // Compare immutable commit IDs, not a mutable pull-request diff endpoint.
     const { data: comparison } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${facts.base}...${facts.head}`, per_page: 1 });
     const files = comparison.files ?? [];
-    if (!files.length || files.length > maxFiles) throw new Error('Change set exceeds review file limit');
+    if (!files.length) throw new Error(emptyChangeError);
+    if (files.length > maxFiles) throw new Error('Change set exceeds review file limit');
     const read = async (path: string, ref: string, optional = false): Promise<string> => {
       try {
         const { data } = await this.api.repos.getContent({ ...this.target, path, ref });
@@ -244,6 +245,9 @@ export class GitHubMergePort implements MergePort {
     const { data: pr } = await this.api.pulls.create({ ...this.target, head: branch, base: repo.default_branch, title, body });
     await this.api.issues.addLabels({ ...this.target, issue_number: pr.number, labels: [this.adoptLabel] });
     return pr.number;
+  }
+  async closePullRequest(number: number) {
+    await this.api.pulls.update({ ...this.target, pull_number: number, state: 'closed' });
   }
   async closeIssue(number: number, body: string) {
     await this.api.issues.createComment({ ...this.target, issue_number: number, body });
