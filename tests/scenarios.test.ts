@@ -214,8 +214,18 @@ describe('lifecycle scenarios', () => {
       expect(w.events(1).flatMap(e => e.type === 'intent' ? [e.input.contextReferences] : [])[1], end).toContain(`urn:sf-retry:${first}`);
       expect(w.store.rows.get(second)!.snapshot.readyApproval, end).toEqual(w.store.rows.get(first)!.snapshot.readyApproval);
       expect(w.github.readyFor(1).filter(e => e.event === 'labeled'), end).toHaveLength(1);
-      // At the limit the task stays failed; a new attempt needs a revised task.
-      if (end === 'crash') w.crash(second); else await w.finish(second, 'failed');
+      // At the limit the task stays failed; a new attempt needs a revised task. A crashed workflow is a run the runtime
+      // lost (WORKFLOW_FAILED, SF #458): it uses no attempt, up to freeInfrastructureFailures per task version.
+      if (end === 'crash') {
+        w.crash(second); await w.tick(); await w.tick();
+        const third = execution(w, 1); expect(third).not.toBe(second); expect(w.status(1)).toEqual(['running']);
+        w.crash(third); await w.tick(); await w.tick();
+        const fourth = execution(w, 1); expect(fourth).not.toBe(third);
+        // The free budget (3) is used up: further crashes count, and after two counted ones the limit (maxRetries 1) is reached.
+        w.crash(fourth); await w.tick(); await w.tick();
+        const fifth = execution(w, 1); expect(fifth).not.toBe(fourth);
+        w.crash(fifth);
+      } else await w.finish(second, 'failed');
       await w.tick(); await w.tick();
       expect(w.status(1), end).toEqual(['failed']);
       expect(w.running(), end).toEqual([]);
@@ -609,6 +619,27 @@ describe('the broker merges validated pull requests', () => {
     const references = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input.contextReferences;
     expect(references).toContain('urn:sf-conflict-rework');
     expect(references).not.toContain('urn:sf-rescue'); expect(references).not.toContain('urn:sf-escalate');
+  });
+  it('starts a conflict rework again when the runtime lost it, without using an attempt (SF #458)', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number;
+    await w.mergePass(); w.moveBase(); w.conflictingHeads.add(w.pulls.get(pr)!.head);
+    await w.mergePass(); await w.mergePass();
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    // A deploy restarts the runtime: the workflow ends without a result (WORKFLOW_FAILED).
+    w.crash(second); await w.tick(); await w.tick(); await w.tick();
+    const third = execution(w, 1); expect(third).not.toBe(second);
+    const references = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input.contextReferences;
+    expect(references).toContain(`urn:sf-rework:${first}`); expect(references).toContain('urn:sf-conflict-rework');
+    expect(references).not.toContain(`urn:sf-retry:${second}`); expect(references).not.toContain('urn:sf-escalate');
+    const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
+    expect(task).toMatchObject({ attemptsUsed: 1, conflictReworks: 2 });
+    await w.finishCoding(third, 'passed'); await w.tick(); await w.tick();
+    await w.mergePass(); await w.mergePass();
+    expect(w.factoryMerges.map(m => m.pr)).toEqual([prs(w).at(-1)!.number]);
   });
   it('ends the series when a conflict rework fails: no further conflict rework, and the failed rework uses an attempt', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();

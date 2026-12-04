@@ -134,6 +134,11 @@ starts a hold.
   the run (a run of at most two turns and a few cents whose code job log shows the provider's own answer), ends with
   `PROVIDER_EXHAUSTED` and costs no attempt either, without the limit of three that applies to
   `EXECUTOR_INFRASTRUCTURE_FAILURE`.
+- **Lost runs.** A run whose workflow ended without an inner error code (`WORKFLOW_FAILED`, e.g. a deploy restarted the
+  runtime while it ran) is a run the runtime lost, not a failure of the agent (SF #458). Like
+  `EXECUTOR_INFRASTRUCTURE_FAILURE` it costs no attempt, within the same three free failures per task version, and does
+  not escalate to `retryAgents`. A lost rework starts again as the same rework of the same attempt (a conflict rework
+  stays a conflict rework and still counts toward `maxConflictReworks`).
 - **Merge review and risk assessment.** When the reviewer chain (Claude, OpenAI, the subscription, or the routed
   candidates) or the risk chain answers only with exhaustion, the merge pass makes no further review or risk call. Pull
   requests that wait for one get the step `waiting` with "KI-Review pausiert: alle Review-Konten erschöpft" instead of

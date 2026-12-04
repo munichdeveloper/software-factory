@@ -15,7 +15,7 @@ import type { ReadyApproval } from './contract.js';
 import { bindValidation, type ValidationPlan, type ValidationReport } from './validation-contract.js';
 import { retryOf, reworkOf } from './coding-context.js';
 import { subscriptionApprovalCode, subscriptionApprovalSummary } from '../state/subscription-approval.js';
-import { dependenciesFailureCode, dependenciesFailureSummary, harnessRejectedCode, harnessRejectedSummary, infrastructureFailureCode, infrastructureFailureSummary, providerExhaustedCode, providerExhaustedSummary } from '../state/reconstruct.js';
+import { dependenciesFailureCode, dependenciesFailureSummary, harnessRejectedCode, harnessRejectedSummary, infrastructureFailureCode, infrastructureFailureSummary, lostRunCode, providerExhaustedCode, providerExhaustedSummary } from '../state/reconstruct.js';
 import { blockedOnProtectedPath } from '../state/protected-paths.js';
 import { stackBranch, stackBranchOrigin, stackOf } from '../state/stack.js';
 import { accountOf, providerHoldCode, type AccountMark, type HoldDecision } from './provider-hold.js';
@@ -73,7 +73,7 @@ export async function workflowFailure(handle: { result(): Promise<unknown> }, st
     }
     if (code) return code;
   }
-  return 'WORKFLOW_FAILED';
+  return lostRunCode;
 }
 function failedResult(snapshot: RunSnapshot, code: string): WorkerResult {
   const input = snapshot.admission.input, before = notDispatched.includes(code);
