@@ -144,7 +144,8 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     const conflict = task.reworkCause === 'conflict';
     state = [conflict ? 'Implemented and independently validated, but the pull request branch conflicts with the current base.'
       : 'Implemented and independently validated, but the independent merge review asked for changes.',
-      '', `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes ${conflict ? 'on the current base and resolves the conflicts' : 'and receives the review findings'}.`];
+      '', conflict ? 'A conflict rework starts on its own; it continues these changes on the current base and resolves the conflicts. It uses no attempt of the task.'
+        : `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes and receives the review findings.`];
     if (task.progress && task.progressExtra) state.push('', `Zusätzlicher Versuch, weil die Reviews konvergieren. Fortschritt: ${task.progress.join(' → ')} blockierende Funde.`);
     needs = conflict ? 'Nothing; the Factory resolves the merge conflicts on its own.' : 'Nothing; the Factory reworks the review findings on its own.';
   } else if (result?.status === 'success') { stage = 'awaiting-pr'; state = ['Implemented and independently validated.']; needs = 'Review and merge the pull request. The Factory does not merge on its own in this installation.'; }

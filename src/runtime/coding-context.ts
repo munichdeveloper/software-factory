@@ -27,6 +27,12 @@ export function retryOf(input: { contextReferences: string[] }): string | null {
  */
 export const escalationMarker = 'urn:sf-escalate';
 export const escalated = (input: { contextReferences: string[] }) => input.contextReferences.includes(escalationMarker);
+/**
+ * Written by the Manager into the intent of a rework whose merge review cause is `conflict`: such a rework uses no
+ * attempt of the task (see reconstruct). Only this marker decides it, never the wording of the review.
+ */
+export const conflictReworkMarker = 'urn:sf-conflict-rework';
+export const conflictRework = (input: { contextReferences: string[] }) => !!reworkOf(input) && input.contextReferences.includes(conflictReworkMarker);
 
 // Ref and branch names are echoed into a prompt and a shell-free git call: keep them to an inert alphabet.
 const label = (value: string) => value.replace(/[^A-Za-z0-9._/#-]/g, '').slice(0, 200);

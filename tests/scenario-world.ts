@@ -139,6 +139,8 @@ export class World {
   private reviewedHeads = new Set<string>();
   /** Heads the independent review asks to change instead of approving. */
   readonly refusedHeads = new Set<string>();
+  /** The reason the review gives for a refused head. */
+  refusalReason = 'Ungeprüfte Rechtsaussage.';
   /** Heads whose branch conflicts with the base: GitHub reports DIRTY and refuses to update them. */
   readonly conflictingHeads = new Set<string>();
   readonly log: string[] = [];
@@ -321,7 +323,7 @@ export class World {
     // A reviewer that approves acceptable code and asks for an update when the branch is behind.
     const reviewer = { review: async (input: { facts: MergeFacts }) => {
       this.reviewedHeads.add(`${input.facts.number}:${input.facts.head}`);
-      if (this.refusedHeads.has(input.facts.head)) return { decision: 'request_changes' as const, reason: 'Ungeprüfte Rechtsaussage.',
+      if (this.refusedHeads.has(input.facts.head)) return { decision: 'request_changes' as const, reason: this.refusalReason,
         findings: [{ path: 'src/change.txt', severity: 'blocking' as const, explanation: 'AVV-Angabe ohne Quelle.' }] };
       return { decision: input.facts.behindBy ? 'update_branch' as const : 'merge' as const, reason: 'Geprüft.', findings: [] };
     } };

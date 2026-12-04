@@ -19,7 +19,7 @@ export const followupSchema = z.strictObject({
 // All fields are required and nullable where inapplicable, including for OpenAI strict output.
 export const actionSchema = z.strictObject({
   kind: z.enum(actionKinds), issueNumber: z.number().int().positive(), taskVersion: z.string().regex(/^[a-f0-9]{64}$/),
-  status: statusSchema.nullable(), priority: z.enum(['high', 'normal', 'low']).nullable(), attempt: z.number().int().min(0).max(5).nullable(),
+  status: statusSchema.nullable(), priority: z.enum(['high', 'normal', 'low']).nullable(), attempt: z.number().int().min(0).max(20).nullable(),
   followup: followupSchema.nullable(), reason: z.string().min(1).max(2000)
 });
 export const planSchema = z.strictObject({ version: z.literal(1), actions: z.array(actionSchema).max(100) });
