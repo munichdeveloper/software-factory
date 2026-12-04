@@ -2,13 +2,15 @@ import { describe, expect, it, vi } from 'vitest';
 import { heldBackBodyMarker, heldBackComment, heldBackId } from '../src/merge/held-back.js';
 import { config, clock, MemoryGitHub, issue } from './helpers.js';
 import { MergeManager, mergeGate } from '../src/merge/manager.js';
-import type { MergeFacts, MergePort, MergeReview, ReviewInput } from '../src/merge/contract.js';
+import type { MergeFacts, MergeIntervention, MergePort, MergeReview, ReviewInput } from '../src/merge/contract.js';
 import { decodeEvent, encodeEvent } from '../src/state/events.js';
 import { taskVersion } from '../src/state/identity.js';
 import { reconstruct } from '../src/state/reconstruct.js';
 import { OpenAIMergeReviewer } from '../src/merge/reviewer.js';
 import { deliverNotifications } from '../src/notifications/slack.js';
 import { ModelRouter, routedCall, Routing } from '../src/llm/router.js';
+import { ProvidersExhausted } from '../src/llm/exhaustion.js';
+import { ProviderHolds } from '../src/runtime/provider-hold.js';
 
 function fixture(decision: MergeReview['decision'] = 'merge') {
   const cfg = config(); cfg.merge.enabled = true; cfg.autonomy.overrides.merge_pr = 'allow'; cfg.llm.provider = 'openai';
@@ -394,6 +396,14 @@ it('hands a conflicting Factory pull request over to a person without execution.
   expect(x.f.comments.some(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type === 'merge_handover')).toBe(true);
   expect(x.f.comments.at(-1)!.body).toContain('execution.rework');
 });
+it('reports a conflict hand-over to the intervention log as an escalation of the merge conflict (#437)', async () => {
+  const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY'; x.cfg.execution.rework = false;
+  const needsHuman = vi.fn(async () => {}); Object.assign(x.api, { needsHuman });
+  const seen: MergeIntervention[] = [];
+  await new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, intervention: i => { seen.push(i); } }).run(structuredClone(x.snapshot));
+  expect(needsHuman).toHaveBeenCalledWith(52, true);
+  expect(seen.filter(i => i.kind === 'escalation')).toEqual([expect.objectContaining({ kind: 'escalation', pullRequest: 52, step: 'conflict' })]);
+});
 it('re-runs a failed required check once before review, and lets the failure stand after that', async () => {
   const x = temporal(); x.f.draft = false; x.f.checks[0]!.state = 'failure';
   x.rerunFailed.mockResolvedValueOnce(1);
@@ -565,6 +575,30 @@ it('clears sf:needs-human on the pull request and its task when a person merged 
   expect(x.api.merge).not.toHaveBeenCalled();
   expect(x.f.labels).not.toContain('sf:needs-human'); expect(task.labels).not.toContain('sf:needs-human');
   expect(needsHuman.mock.calls).toEqual([[52, true], [7, true], [52, false], [7, false]]);
+});
+it('tells the intervention log about approvals and its own label removals, and counts an approval request as no escalation (#437)', async () => {
+  const x = temporal(); x.f.draft = false; x.cfg.merge.risk.enabled = true;
+  const assessor = { assess: vi.fn(async () => ({ class: 'high' as const, reason: 'Schreibt in ein externes System.', factors: [] })) };
+  const task = x.snapshot.issues.find(i => i.number === 7)!;
+  const needsHuman = vi.fn(async (n: number, on: boolean) => {
+    if (n === 52) x.f.labels = on ? [...x.f.labels, 'sf:needs-human'] : x.f.labels.filter(l => l !== 'sf:needs-human');
+    if (n === 7) task.labels = on ? [...task.labels, 'sf:needs-human'] : task.labels.filter(l => l !== 'sf:needs-human');
+  });
+  Object.assign(x.api, { needsHuman });
+  const seen: MergeIntervention[] = [];
+  const run = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor, intervention: i => { seen.push(i); } }).run(x.snapshot);
+  await run();
+  expect(x.f.labels).toContain('sf:needs-human'); expect(task.labels).toContain('sf:needs-human');
+  expect(seen).toEqual([]);
+  const id = [...x.f.comments].reverse().find(c => c.body.includes('/harness approve'))!.body.match(/\/harness approve ([a-f0-9]{64})/)![1]!;
+  x.f.comments.push({ id: 900, author: 'maintainer', body: `/harness approve ${id}`, createdAt: clock.toISOString() });
+  // The label is gone from the pull request already: the Factory's removal on the task alone still counts as its own.
+  x.f.labels = x.f.labels.filter(l => l !== 'sf:needs-human');
+  expect((await run()).merged).toBe(1);
+  expect(task.labels).not.toContain('sf:needs-human');
+  expect(seen.filter(i => i.kind === 'escalation')).toEqual([]);
+  expect(seen).toContainEqual(expect.objectContaining({ kind: 'approval', approval: 'merge-approval', pullRequest: 52 }));
+  expect(seen).toContainEqual(expect.objectContaining({ kind: 'needs-human-cleared', pullRequest: 52, issueNumber: 7 }));
 });
 it('leaves sf:needs-human alone when nothing waits for a person', async () => {
   const x = temporal(); x.f.draft = false;
@@ -867,6 +901,21 @@ describe('merge pass budget (#381)', () => {
     x.prs.set(33, { ...structuredClone(x.prs.get(31)!), number: 33, state: 'open', mergeSha: null, head: '3'.repeat(40), comments: [] });
     await manager.run(structuredClone(x.snapshot));
     expect(x.reviewer.review.mock.calls.map(c => c[0].facts.number)).toEqual([33, 30]);
+  });
+  it('makes no further review call in the pass when every review account is used up, and keeps the order (#393)', async () => {
+    const x = several([50, 51, 52]); x.cfg.merge.maxReviewsPerRun = 5; x.cfg.merge.maxActionsPerRun = 5;
+    x.reviewer.review.mockRejectedValue(new ProvidersExhausted([{ account: 'anthropic', resetAt: null }, { account: 'openai', resetAt: null }]));
+    const target = { repositoryId: 42, repository: 'owner/target' }, holds = new ProviderHolds();
+    const reviewHold = { held: () => holds.reviewHeld(target), exhausted: (a: ConstructorParameters<typeof ProvidersExhausted>[0]) => holds.reviewExhausted(target, a),
+      succeeded: () => holds.reviewSucceeded(target) };
+    const observed: [number, string, string | null | undefined][] = [];
+    const report = await x.run({ reviewHold, observe: (n, step, detail) => observed.push([n, step, detail]) });
+    expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(report.errors).toEqual([]);
+    expect(observed.filter(([, step]) => step === 'waiting' || step === 'error')).toEqual([50, 51, 52].map(n => [n, 'waiting', 'KI-Review pausiert: alle Review-Konten erschöpft.']));
+    expect(x.api.merge).not.toHaveBeenCalled();
+    expect(holds.view(42)).toEqual([expect.objectContaining({ purpose: 'review', accounts: ['Anthropic API', 'OpenAI'] })]);
+    // While the hold lasts, the next pass makes no review call either.
+    await x.run({ reviewHold }); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
   });
   it('ends the pass on a rate limit (#391)', async () => {
     const x = several([40, 41]); x.cfg.merge.maxReviewsPerRun = 5;
