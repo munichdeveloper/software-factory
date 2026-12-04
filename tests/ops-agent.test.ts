@@ -99,7 +99,7 @@ function world(over: Partial<OpsObservation> = {}, result: ConflictRunResult = {
     issues: { open: async () => issues.filter(i => !closed.includes(i.number)).map(i => ({ ...i })),
       create: async (title, body, labels) => { const i = { number: 100 + issues.length, title, body, url: `https://github.com/${name}/issues/${100 + issues.length}` }; issues.push(i); created.push({ title, labels }); return i; },
       update: async (n, body) => { issues.find(i => i.number === n)!.body = body; }, comment: async (n, body) => { comments.push([n, body]); }, close: async n => { closed.push(n); } } };
-  const agent = new OpsAgent({ store: st, repositories: () => [repo], home: 'o/factory', now: () => new Date(clock), log: l => logs.push(l), actions: ['resolve-conflict'] });
+  const agent = new OpsAgent({ store: st, repositories: () => [repo], home: name, now: () => new Date(clock), log: l => logs.push(l), actions: ['resolve-conflict'] });
   return { agent, st, repo, obs, issues, comments, closed, created, run, logs, async pass() { const r = await agent.pass(); advance(16); return r; } };
 }
 const conflict = (over: Partial<OpsPull> = {}) => ({ tasks: [task({ stage: 'awaiting-pr', pullRequests: [5] })], pulls: [pull({ mergeState: 'DIRTY', ...over })] });
@@ -223,6 +223,14 @@ describe('ops agent', () => {
     expect(factory.created).toEqual([{ title: expect.stringContaining('Starts des Repositories'), labels: ['sf:ops'] }]);
     expect(other.created).toEqual([{ title: expect.stringContaining('o/r#1'), labels: ['sf:ops'] }]);
   });
+  it('opens no issue in the affected repository for a repository-wide item when the factory repository is not registered', async () => {
+    const other = world({ tasks: [task({ stage: 'refused', since: at(200), reason: 'RUNNER_UNAVAILABLE' })] }, undefined, false, 'o/r');
+    const logs: Record<string, unknown>[] = [];
+    const agent = new OpsAgent({ store: other.st, repositories: () => [other.repo], home: 'o/factory', now: () => new Date(clock), log: l => logs.push(l) });
+    await agent.pass();
+    expect(other.created.map(c => c.title)).toEqual([expect.stringContaining('o/r#1')]);
+    expect(logs).toContainEqual(expect.objectContaining({ code: 'HOME_NOT_REGISTERED' }));
+  });
   it('closes the issue of a repository that has no stuck item any more, also when it is not the factory repository', async () => {
     const factory = world({ tasks: [] }, undefined, false, 'o/factory');
     const other = world({ tasks: [task({ labels: ['sf:needs-human'], stage: 'failed' })] }, undefined, false, 'o/r');
@@ -242,5 +250,21 @@ describe('ops agent', () => {
     expect(await agent.pass()).toMatchObject({ stuck: 1, modelCalls: 0, actions: 0, issuesCreated: 1 });
     expect(w.run).not.toHaveBeenCalled();
     expect(w.st.incidents).toMatchObject([{ actor: 'ops-agent', escalation: true, module: 'merge-conflict' }]);
+  });
+});
+
+describe('ops agent adapter', () => {
+  it('sees Factory stack pull requests without the adopt label, and skips foreign and other pull requests', async () => {
+    const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
+    const pr = (number: number, ref: string, repo = 'o/r', labels: string[] = []) => ({ number, head: { ref, repo: { full_name: repo } }, labels: labels.map(name => ({ name })) });
+    const listed = [pr(1, 'sf/stack-7'), pr(2, `sf/issue-3/${'a'.repeat(32)}`), pr(3, 'feature/x'), pr(4, 'sf/stack-8', 'fork/r'), pr(5, 'claude/fix', 'o/r', ['sf:automerge'])];
+    const facts = vi.fn(async (n: number) => ({ number: n, title: 'PR', headBranch: 'b', head: 'a'.repeat(40), base: 'b'.repeat(40), baseBranch: 'main', draft: false,
+      sameRepository: true, labels: [], mergeState: 'CLEAN', checks: [] }));
+    const api = { paginate: async () => listed, pulls: { list: () => undefined } } as never;
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { findings: async () => [] } as never,
+      config: async () => ({ execution: { engine: 'temporal' }, merge: { adoptLabel: 'sf:automerge' }, workers: { coding: null } }) as never,
+      queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({ facts }) as never });
+    const obs = await port.observe();
+    expect(obs.pulls.map(p => p.number)).toEqual([1, 2, 5]);
   });
 });

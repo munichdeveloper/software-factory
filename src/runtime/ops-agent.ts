@@ -336,13 +336,16 @@ export class OpsAgent {
               if (!item.kinds.length) continue;
             } else attempts = outcome.attempts;
           }
-          const target = item.scope === 'repository' ? home ?? port : port;
+          // A repository-wide item belongs to the factory repository only, never to the repository it was found in.
+          const target = item.scope === 'repository' ? home : port;
+          if (!target) { this.log({ event: 'factory-ops-agent-failed', repository: port.repository, code: 'HOME_NOT_REGISTERED' }); continue; }
           wanted.add(`${target.repository}\n${item.key}`);
           await this.ensureIssue(target, item, attempts, now, report, await issuesOf(target), overflow);
         } catch { this.log({ event: 'factory-ops-agent-failed', repository: port.repository, code: 'STUCK_FAILED', key: keyHash(stuck.key) }); }
       }
       // The collective issue (daily limit reached) lists the stuck items without an issue of their own.
-      const collectiveTarget = home ?? repositories[0];
+      const collectiveTarget = home;
+      if (!collectiveTarget && overflow.length) this.log({ event: 'factory-ops-agent-failed', repository: this.options.home, code: 'HOME_NOT_REGISTERED' });
       if (collectiveTarget && !failed.has(collectiveTarget.repository)) {
         try {
           const entry = await issuesOf(collectiveTarget);

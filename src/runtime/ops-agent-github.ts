@@ -4,6 +4,7 @@ import type { MergePort } from '../merge/contract.js';
 import type { QueueBoard } from './queue.js';
 import type { RuntimeMerge } from './merge.js';
 import type { RuntimeStore } from './store.js';
+import { factoryPullRequest } from './incidents.js';
 import { opsLabel, type ConflictRunner, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
 
 /**
@@ -28,7 +29,8 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const port = a.mergePort(config), pulls = [];
       for (const p of listed) {
         const adopted = p.labels.some(l => l.name === config.merge.adoptLabel);
-        if (!adopted && !p.head.ref.startsWith('sf/issue-')) continue;
+        // Factory pull requests (sf/issue-<n>/… and sf/stack-<n>) and the ones taken over with the adopt label.
+        if (!adopted && !factoryPullRequest({ headRefName: p.head.ref, foreignHead: p.head.repo?.full_name.toLowerCase() !== a.repository.toLowerCase() })) continue;
         const f = await port.facts(p.number), step = progress?.get(p.number);
         pulls.push({ number: f.number, title: f.title, headBranch: f.headBranch, head: f.head, base: f.base, baseBranch: f.baseBranch, draft: f.draft, sameRepository: f.sameRepository,
           labels: f.labels, mergeState: f.mergeState, checks: f.checks.map(c => ({ name: c.name, state: c.state })), mergeStep: step?.step ?? null, mergeDetail: step?.detail ?? null, adopted });

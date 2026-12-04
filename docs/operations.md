@@ -249,7 +249,8 @@ once it was handed over (`sf:needs-human`) or did not change for 2 hours. The ag
 approval label.
 
 **Issues.** For every stuck item without a matching action the agent opens an issue in the repository of the item (repository-wide
-items, such as all starts refused, in the factory repository, `FACTORY_OPS_HOME_REPOSITORY`) and does nothing else. The text is
+items, such as all starts refused, only in the factory repository, `FACTORY_OPS_HOME_REPOSITORY`; when that repository is not
+registered the agent logs `HOME_NOT_REGISTERED` and opens no issue for them) and does nothing else. The text is
 built from facts: task and pull request as links, kind, since when, the Factory's last status or error reason, what the agent
 tried and a suggested next step; text from issues, pull requests and logs appears only as a quote. The issue carries the label
 `sf:ops` and never a start label (`harness:managed`, `harness:ready`), so it never starts by itself. There is at most one open
