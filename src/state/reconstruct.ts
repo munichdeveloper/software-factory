@@ -1,12 +1,13 @@
 import type { Config } from '../config/index.js';
-import type { Issue, Snapshot, Status, WorkflowRun } from '../types.js';
+import type { Issue, PullRequest, Snapshot, Status, WorkflowRun } from '../types.js';
 import type { WorkerInput, WorkerResult } from '../workers/contract.js';
 import { decodeEvent, type BlockCause, type HarnessEvent } from './events.js';
 import { currentAutomaticBlock } from './blocks.js';
-import { acceptanceCriteria, dependencies, issueStatus } from './lifecycle.js';
+import { acceptanceCriteria, declaredDependencies, issueStatus } from './lifecycle.js';
 import { taskVersion } from './identity.js';
 import { protectedPathBlockReason } from './protected-paths.js';
 import { splitComplete, splitPartsOf, waitsForPart } from './size-split.js';
+import { issueMeta } from './meta.js';
 import { stackOf } from './stack.js';
 import { subscriptionApprovalCode, subscriptionApprovalUsage } from './subscription-approval.js';
 import { policyVersion } from '../policies/engine.js';
@@ -21,6 +22,13 @@ export const infrastructureFailureSummary = 'The coding run failed before the ag
 /** The workspace's locked npm dependencies could not be installed before the agent; costs an attempt (letterflow#34). */
 export const dependenciesFailureCode = 'WORKSPACE_DEPENDENCIES_FAILED';
 export const dependenciesFailureSummary = 'Installing the locked npm dependencies of the workspace failed before the agent started (package.json and package-lock.json do not match, or a package cannot be resolved)';
+/**
+ * A coding run that met only used-up provider accounts (credit, quota, the subscription's usage limit; SF #393): every
+ * probed agent answered exhausted, or the agent's provider answered so during the run. Costs no attempt, without limit:
+ * the provider hold (runtime/provider-hold.ts) lets at most one such run through per repository every 15 minutes.
+ */
+export const providerExhaustedCode = 'PROVIDER_EXHAUSTED';
+export const providerExhaustedSummary = 'Every configured provider account answered that its credit, quota or usage limit is used up; no attempt was spent';
 /**
  * Such failures cost no attempt, up to this many per task version: a setup step that fails every time (a broken
  * lockfile, say) must still reach the retry limit instead of retrying without end.
@@ -39,6 +47,8 @@ export interface Execution { input: WorkerInput; attempt: number; actionId: stri
   rejectedPolicy?: string;
   /** The run failed before any agent started and is within the free allowance: it is no attempt. */
   infrastructure?: boolean;
+  /** The run met only used-up provider accounts (providerExhaustedCode): it is no attempt. */
+  exhausted?: boolean;
   /** The run ended held for a person's approval of a run beyond the Claude subscription's daily cap (SF #330): no attempt. */
   subscriptionHeld?: boolean }
 /** A task whose latest execution is held for the approval of one run beyond the subscription cap (SF #330). */
@@ -63,6 +73,10 @@ export interface Task {
   subscriptionApproval?: SubscriptionHold;
   blocked: boolean; blockReason?: string;
   hasOpenPR: boolean; hasClosingMerge: boolean; criteria: string[];
+  /** Every dependency: the `Depends on:` line, the `sf:meta` block and GitHub's native "blocked by", merged. */
+  dependsOn: number[];
+  /** Problems of `sf:meta` blocks of the task text and its open pull requests; ignored, named on the status comment. */
+  metaProblems: string[];
   /**
    * The latest attempt failed only its independent validation, or the independent merge review asked for changes to its
    * pull request, and a further attempt is allowed to repair it.
@@ -77,6 +91,10 @@ export interface Task {
   reworkFrom?: Execution;
   /** Real attempts this task version may use: maxRetries + 1, plus a rescue attempt while one is due or used (issue #188 step 7). */
   attemptLimit: number;
+  /** Blocking findings of the merge review of each attempt of this task version that got one, oldest first (the trace of the progress). */
+  progress?: number[];
+  /** The attempt limit includes extra attempts granted because the reviews converge (3 → 2 → 1 blocking findings). */
+  progressExtra?: number;
   /** The next attempt is the rescue attempt: it runs on retryAgents and names rescueMarker. */
   rescueDue?: boolean;
   /** Why the merge side asked for that rework: review findings, or a conflict of the branch with the base. */
@@ -100,6 +118,10 @@ export const followupOrigin = (body: string): number | null =>
   body.includes('<!-- harness:followup:') ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 /** Context reference of a rescue attempt (issue #188 step 7). */
 export const rescueMarker = 'urn:sf-rescue';
+/** Extra rework attempts per task version beyond maxRetries while the merge reviews measurably converge (docs/configuration.md). */
+export const maxProgressAttempts = 2;
+const blockingOf = (review: MergeReview) => review.findings.filter(f => f.severity === 'blocking');
+const findingKey = (f: { path: string; explanation: string }) => `${f.path}\n${f.explanation}`;
 export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()): Task[] {
   // Rescue attempts of the whole repository within the last 24 hours (execution.rescue.maxPerDay).
   const dayAgo = now.getTime() - 24 * 3600 * 1000;
@@ -137,6 +159,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       const rejected = result?.status === 'cancelled' && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? 'UNKNOWN' : undefined;
       executions.push({ input, attempt, actionId, at: event.at, run, runtime, result, active,
         ...(!rejected && result?.status === 'failed' && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {}),
+        ...(!rejected && result?.status === 'failed' && result.error === providerExhaustedCode ? { exhausted: true } : {}),
         ...(rejected ? { rejected, ...(rejection?.data.type === 'admission_rejected' ? { rejectedPolicy: rejection.data.policyHash } : {}) } : {}),
         orphaned: active && !!runtime && (issue.state === 'closed' || input.taskVersion !== version),
         ambiguous: !runtime && !run && !result && elapsed > config.execution.dispatchGraceMinutes * 60000,
@@ -148,7 +171,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       .slice(0, freeInfrastructureFailures).forEach(e => { e.infrastructure = true; });
     const real = currentExecutions.filter(e => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
-    const attemptsUsed = real.filter(e => !e.infrastructure).length;
+    const attemptsUsed = real.filter(e => !e.infrastructure && !e.exhausted).length;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
     // Refused starts after the latest real attempt: the next start waits for a changed condition or the backoff.
     const refused = currentExecutions.filter(e => e.rejected && (!latest || e.attempt > latest.attempt));
@@ -169,32 +192,41 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const subscriptionApproval: SubscriptionHold | undefined = heldLast ? { executionId: heldLast.input.executionId, runs: usage?.runs ?? null, max: usage?.max ?? null,
       approved: !!approvedEvent, ...(approvedEvent?.data.type === 'subscription_approved' ? { approver: approvedEvent.data.approver } : {}) } : undefined;
     const criteria = acceptanceCriteria(issue.body);
-    const deps = dependencies(issue.body);
+    const nativeDeps = snapshot.nativeDependencies?.get(issue.number) ?? [];
+    const deps = [...new Set([...declaredDependencies(issue), ...nativeDeps])];
+    const metaProblems = issue.state === 'open' ? issueMeta(issue).problems : [];
     const unresolved = deps.filter(n => snapshot.dependencyStates.get(n) !== true);
+    const unresolvedNames = [...unresolved.map(n => `#${n}`), ...snapshot.externalBlockers?.get(issue.number) ?? []];
     const automaticBlock = currentAutomaticBlock(issue, events, config.manager.trustedActors);
     const explicitBlock = issue.labels.includes('harness:blocked') && !automaticBlock;
     const semanticBlock = automaticBlock?.cause === 'planner' && automaticBlock.taskVersion === version;
     // A task asking for changes the coding worker may not make (CI workflows, agent files) is never started.
     const protectedPaths = issue.state === 'open' ? protectedPathBlockReason(issue.title, issue.body) : undefined;
-    const blockReason = unresolved.length ? `Unresolved dependencies: ${unresolved.map(n => `#${n}`).join(', ')}`
+    const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(', ')}`
       : !criteria.length ? 'Missing Acceptance criteria section'
       : protectedPaths ? protectedPaths
       : explicitBlock ? 'Issue explicitly marked blocked; clear the blocked label to resume'
       : semanticBlock ? 'Planner marked task blocked; revise the task or clear the blocked label' : undefined;
     const automaticBlockCause: BlockCause | undefined = executions.some(e => e.ambiguous) ? 'dispatch'
-      : unresolved.length ? 'dependencies' : !criteria.length || protectedPaths ? 'specification'
+      : unresolvedNames.length ? 'dependencies' : !criteria.length || protectedPaths ? 'specification'
       : semanticBlock ? 'planner' : latest?.result?.status === 'blocked' ? 'worker' : undefined;
-    const linked = snapshot.prs.filter(p => p.closingIssues.includes(issue.number) || p.referencedIssues.includes(issue.number));
+    // Explicit links only (software-factory#324): the Factory's own branch, GitHub's closing references, or a trusted
+    // `sf:meta` block naming the task. A mention in the text of a pull request links nothing. A branch name proves
+    // nothing in a fork (anyone can name a branch sf/issue-72/…): only a branch of this repository counts.
+    const ownBranch = (p: PullRequest) => !p.foreignHead ? p.headRefName : undefined;
+    const linked = snapshot.prs.filter(p => p.closingIssues.includes(issue.number) || p.metaTask === issue.number ||
+      !!ownBranch(p)?.startsWith(`sf/issue-${issue.number}/`));
+    const prProblems = issue.state === 'open' ? linked.filter(p => p.state === 'open').flatMap(p => (p.metaProblems ?? []).map(m => `pull request #${p.number}: ${m}`)) : [];
     const hasOpenPR = linked.some(p => p.state === 'open');
     const hasClosingMerge = linked.some(p => p.merged && p.closingIssues.includes(issue.number) &&
       (!issue.reopenedAt || (!!p.mergedAt && p.mergedAt > issue.reopenedAt)));
     // The only open pull requests are the ones the Factory published for this task's own attempts: a rework replaces them.
-    const ownPRsOnly = linked.filter(p => p.state === 'open').every(p => executions.some(e => p.headRefName === `sf/issue-${issue.number}/${e.input.executionId}`));
+    const ownPRsOnly = linked.filter(p => p.state === 'open').every(p => executions.some(e => ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`));
     // A revised task without an attempt of its own continues the open pull request of the last attempt at an earlier text
     // when that one waited for a rework (issue #188 step 5, variant A): editing the issue no longer drops the rework.
     // Where ready is a person's grant, the revised text needs its own grant first; until then the task waits on its pull request.
     const carried = !latest && hasOpenPR && (!snapshot.readyIsGrant || issue.labels.includes('harness:ready')) ? executions.filter(e => e.input.taskVersion !== version && !e.rejected && !!e.result &&
-      linked.some(p => p.state === 'open' && p.headRefName === `sf/issue-${issue.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
+      linked.some(p => p.state === 'open' && ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
     const source = latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     // The broker's merge review asked for changes to the pull request this very attempt published (and it is still open).
@@ -206,10 +238,25 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // Tier 3 (issue #188 step 7): after maxRetries, one rescue attempt on retryAgents when the agent owns the failure.
     const rescue = config.execution.rescue, coding = config.workers.coding;
     const rescueUsed = real.some(e => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && (repairable || source.result.status === 'failed' && source.result.error !== infrastructureFailureCode);
+    const agentOwned = !!source?.result && (repairable || source.result.status === 'failed' && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config.execution.engine === 'temporal' && !!coding && coding.enabled && !!coding.retryAgents &&
       agentOwned && attemptsUsed === config.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
-    const attemptLimit = config.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    const baseLimit = config.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    // Progress: the review of each attempt (the last one it got) and its blocking findings. Attempts converge when the
+    // latest review has fewer blocking findings than the one before it and repeats none of the earlier ones.
+    const counted = real.filter(e => !e.infrastructure);
+    const reviews = counted.flatMap(e => {
+      const r = events.flatMap(x => x.data.type === 'merge_changes_requested' && x.data.executionId === e.input.executionId && (x.data.cause ?? 'review') === 'review' ? [x.data.review] : []).at(-1);
+      return r ? [{ execution: e, blocking: blockingOf(r) }] : [];
+    });
+    const lastReview = reviews.at(-1), previousReview = reviews.at(-2);
+    const converging = !!requested && (requestedBy?.cause ?? 'review') === 'review' && !!lastReview && lastReview.execution === counted.at(-1) && !!previousReview &&
+      previousReview.execution === counted.at(-2) && lastReview.blocking.length < previousReview.blocking.length &&
+      !lastReview.blocking.some(f => reviews.slice(0, -1).some(r => r.blocking.some(g => findingKey(g) === findingKey(f))));
+    const extraUsed = Math.min(maxProgressAttempts, Math.max(0, attemptsUsed - baseLimit));
+    const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
+    const progressExtra = extraUsed + (extraDue ? 1 : 0);
+    const attemptLimit = baseLimit + progressExtra;
     const reworkable = config.execution.rework && issue.state === 'open' && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
       repairable && attemptsUsed < attemptLimit;
     const reworkReview = reworkable && source?.result?.status === 'success' ? requested : undefined;
@@ -223,7 +270,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // A task that only waits for its dependencies keeps a person's ready grant (SF #319): the label stays, the start is
     // denied while the dependencies are open, and the task starts on that grant once they are closed. Moving it to
     // blocked would take the label off and revoke the grant (READY_APPROVAL_REVOKED), although nobody withdrew it.
-    else if (blockReason && unresolved.length && snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && !latest) desiredStatus = 'ready';
+    else if (blockReason && unresolvedNames.length && snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && !latest) desiredStatus = 'ready';
     else if (blockReason) desiredStatus = 'blocked';
     // A rework of revised text runs on a grant for that text (issue #188 step 5): the label stays until the rework started.
     else if (reworkable) desiredStatus = reworkFrom && snapshot.readyIsGrant ? 'ready' : 'failed';
@@ -245,9 +292,10 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const member = stackOf(issue);
     return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
+      ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
       ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
-      blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, reworkable,
+      blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
       ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}),
       ...(member ? { stack: member.origin } : {}) };
   });

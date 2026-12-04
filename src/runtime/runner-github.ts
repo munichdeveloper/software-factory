@@ -1,5 +1,5 @@
 import type { Octokit } from '@octokit/rest';
-import { runnerLabel, runnerVariable, type RunnerJob, type RunnerRepositoryPort } from './runners.js';
+import { runnerLabel, runnerVariable, runPageSize, type RunnerJob, type RunnerRepositoryPort } from './runners.js';
 
 const status = (error: unknown) => error && typeof error === 'object' && 'status' in error ? error.status : undefined;
 
@@ -30,12 +30,18 @@ export function runnerRepository(repositoryId: number, repository: string, actio
         await admin.request('POST /repos/{owner}/{repo}/actions/variables', { owner, repo, name: runnerVariable, value });
       }
     },
-    runs: async (since, runStatus) => (await actions.actions.listWorkflowRunsForRepo({ owner, repo, per_page: 50,
-      created: `>=${since.toISOString().replace(/\.\d{3}Z$/, 'Z')}`, ...(runStatus ? { status: runStatus } : {}) })).data.workflow_runs
+    runs: async (since, runStatus, page = 1) => (await actions.actions.listWorkflowRunsForRepo({ owner, repo, per_page: runPageSize, page,
+      ...(since ? { created: `>=${since.toISOString().replace(/\.\d{3}Z$/, 'Z')}` } : {}), ...(runStatus ? { status: runStatus } : {}) })).data.workflow_runs
       .map(r => ({ id: r.id, status: r.status ?? '', conclusion: r.conclusion ?? null, createdAt: r.created_at })),
     jobs: async runId => (await actions.actions.listJobsForWorkflowRun({ owner, repo, run_id: runId, filter: 'latest', per_page: 100 })).data.jobs
       .map((j): RunnerJob => ({ id: j.id, runId, status: j.status, conclusion: j.conclusion ?? null, labels: j.labels,
         runnerId: j.runner_id ?? null, steps: j.steps?.length ?? 0, startedAt: j.started_at ?? null, completedAt: j.completed_at ?? null })),
+    run: async runId => {
+      try {
+        const r = (await actions.actions.getWorkflowRun({ owner, repo, run_id: runId })).data;
+        return { id: r.id, status: r.status ?? '', conclusion: r.conclusion ?? null, createdAt: r.created_at };
+      } catch (error) { if (status(error) === 404) return null; throw error; }
+    },
     rerunFailedJobs: async runId => { await actions.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: runId }); },
     jitConfig: async name => (await admin.request('POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig', { owner, repo, name,
       runner_group_id: 1, labels: [runnerLabel], work_folder: 'work' })).data.encoded_jit_config,

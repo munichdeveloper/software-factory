@@ -54519,8 +54519,8 @@ function ko_default() {
 var capitalizeFirstCharacter = (text) => {
   return text.charAt(0).toUpperCase() + text.slice(1);
 };
-function getUnitTypeFromNumber(number4) {
-  const abs = Math.abs(number4);
+function getUnitTypeFromNumber(number5) {
+  const abs = Math.abs(number5);
   const last = abs % 10;
   const last2 = abs % 100;
   if (last2 >= 11 && last2 <= 19 || last === 0)
@@ -64981,6 +64981,236 @@ function openaiTokens(body) {
   return { input: Math.max(0, usage.input_tokens - cached2), output: usage.output_tokens, cacheRead: cached2, cacheWrite: 0 };
 }
 
+// src/llm/claude.ts
+var ClaudeError = class extends Error {
+  constructor(code, status, details = {}) {
+    super(`Claude ${code}`);
+    this.code = code;
+    this.status = status;
+    if (details.account) this.account = details.account;
+    if (details.resetAt !== void 0) this.resetAt = details.resetAt;
+  }
+  code;
+  status;
+  /** account subscription: the answer came from the Claude subscription (Claude Code); resetAt: when its usage window ends, where named. */
+  account;
+  resetAt;
+};
+
+// src/runtime/agent-selection.ts
+init_sdk();
+var import_node_child_process = require("node:child_process");
+var import_promises = require("node:fs/promises");
+var import_node_os = require("node:os");
+var import_node_path = require("node:path");
+
+// src/runtime/coding-contract.ts
+var worker = external_exports.enum(["codex", "claude"]);
+var model = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
+var effort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
+var agentValid = (r) => (r.worker === "claude" || r.effort !== "max") && r.worker === "claude" === /^claude-/.test(r.model);
+var credential = external_exports.literal("subscription").optional();
+var codingFallbackSchema = external_exports.strictObject({ worker, model, effort, credential }).refine(agentValid).refine((r) => !r.credential || r.worker === "claude");
+var codingExecutionSchema = external_exports.strictObject({
+  contractVersion: external_exports.literal("3.0"),
+  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
+  worker,
+  task: external_exports.strictObject({
+    id: external_exports.string().min(1).max(200),
+    version: external_exports.string().regex(/^[a-f0-9]{64}$/),
+    description: external_exports.string().min(1).max(2e4),
+    acceptanceCriteria: external_exports.string().min(1).array().min(1).max(20),
+    contextReferences: external_exports.string().max(1e3).array().max(30)
+  }),
+  baseSha: external_exports.string().regex(/^[a-f0-9]{40}$/),
+  allowedActions: external_exports.tuple([external_exports.literal("edit_workspace"), external_exports.literal("run_commands")]),
+  model,
+  effort,
+  limits: external_exports.strictObject({
+    timeoutMinutes: external_exports.number().int().min(1).max(30),
+    maxFiles: external_exports.literal(100),
+    maxPatchBytes: external_exports.literal(5e6),
+    /** Spend cap of the attempt (harness: Claude Code --max-budget-usd); absent for executions dispatched before caps existed. */
+    maxCostUsd: external_exports.number().positive().max(1e3).optional()
+  }),
+  /**
+   * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
+   * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
+   */
+  fallbacks: codingFallbackSchema.array().min(1).max(2).optional(),
+  /** Broker to executor only: probe the credit of the agent although no fallback follows (the daily cap removed the subscription). Absent for executions dispatched before. */
+  probe: external_exports.literal(true).optional()
+}).refine((r) => r.worker === "claude" || r.effort !== "max", { path: ["effort"] }).refine((r) => r.worker === "claude" === /^claude-/.test(r.model), { path: ["model"] });
+
+// src/runtime/agent-selection.ts
+var agentSchema = external_exports.strictObject({
+  worker: external_exports.enum(["codex", "claude"]),
+  model: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/),
+  effort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]),
+  /** subscription: Claude Code with the Claude subscription's OAuth token instead of the API key. */
+  credential: external_exports.literal("subscription").optional()
+});
+var agentSelectionSchema = external_exports.strictObject({
+  version: external_exports.literal(1),
+  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
+  selected: agentSchema.nullable(),
+  skipped: external_exports.strictObject({
+    ...agentSchema.shape,
+    reason: external_exports.enum(["exhausted", "missing-key", "rejected"]),
+    /** When an exhausted account works again, where its answer named it (the subscription's usage window, SF #393). */
+    resetAt: external_exports.iso.datetime().optional()
+  }).array().max(3)
+});
+async function selectAgent(input2, probe) {
+  const { fallbacks, ...plain } = input2;
+  delete plain.probe;
+  const candidates = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...fallbacks ?? []];
+  const skipped = [];
+  for (const candidate of candidates) {
+    const answer = await probe(candidate), outcome = typeof answer === "string" ? answer : answer.outcome;
+    const resetAt = typeof answer === "string" || outcome !== "exhausted" ? void 0 : answer.resetAt;
+    if (outcome === "available") {
+      const request2 = codingExecutionSchema.parse({ ...plain, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
+      return { request: request2, selection: { version: 1, executionId: plain.executionId, selected: candidate, skipped } };
+    }
+    skipped.push({ ...candidate, reason: outcome, ...resetAt ? { resetAt } : {} });
+  }
+  return { request: null, selection: { version: 1, executionId: plain.executionId, selected: null, skipped } };
+}
+var probeText = "Reply with OK.";
+var probeTimeout = 2e4;
+async function probeClaude(key, model2, client) {
+  if (!key) return "missing-key";
+  const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0, timeout: probeTimeout });
+  try {
+    await anthropic.messages.create({ model: model2, max_tokens: 16, messages: [{ role: "user", content: probeText }] });
+    return "available";
+  } catch (error62) {
+    if (anthropicExhausted(error62)) return "exhausted";
+    if (error62 instanceof Anthropic.AuthenticationError || error62 instanceof Anthropic.PermissionDeniedError) return "rejected";
+    return "available";
+  }
+}
+var anthropicExhaustedText = /credit balance|reached your specified API usage limits/i;
+function anthropicExhausted(error62) {
+  if (error62 instanceof Anthropic.EnforcedSpendLimitReachedError) return true;
+  if (error62 instanceof Anthropic.RateLimitError) return /enforced_spend_limit_reached/.test(JSON.stringify(error62.error ?? null));
+  if (error62 instanceof Anthropic.BadRequestError) return anthropicExhaustedText.test(error62.message);
+  return error62 instanceof Anthropic.APIError && error62.status === 402;
+}
+var openaiExhausted = (status, code, message = "") => status === 429 && (/insufficient_quota/.test(code) || /Quota exceeded/i.test(message));
+function subscriptionResetAt(text) {
+  const match = /usage limit reached\|([0-9]{9,11})\b/i.exec(text);
+  if (!match) return null;
+  const at = Number(match[1]) * 1e3;
+  return Number.isFinite(at) ? new Date(at).toISOString() : null;
+}
+async function probeCodex(key, model2, fetcher = fetch) {
+  if (!key) return "missing-key";
+  let response;
+  try {
+    response = await fetcher("https://api.openai.com/v1/responses", {
+      method: "POST",
+      signal: AbortSignal.timeout(probeTimeout),
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: model2, input: probeText, max_output_tokens: 16, store: false })
+    });
+  } catch {
+    return "available";
+  }
+  if (response.ok) return "available";
+  if (response.status === 401 || response.status === 403) return "rejected";
+  let code = "", message = "";
+  try {
+    const body = await response.json();
+    code = `${String(body.error?.code ?? "")} ${String(body.error?.type ?? "")}`;
+    message = String(body.error?.message ?? "");
+  } catch {
+  }
+  return openaiExhausted(response.status, code, message) ? "exhausted" : "available";
+}
+var runCommand = (command, args, env, timeoutMs) => new Promise((resolve5) => {
+  const child = (0, import_node_child_process.execFile)(command, args, { env, timeout: timeoutMs, maxBuffer: 1 << 20 }, (error62, stdout) => {
+    resolve5({ code: error62 ? typeof error62.code === "number" ? error62.code : 1 : 0, stdout: String(stdout) });
+  });
+  child.stdin?.end();
+});
+async function probeClaudeSubscription(token, model2, version2, run = runCommand) {
+  if (!token) return "missing-key";
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version2)) return "available";
+  const home = await (0, import_promises.mkdtemp)((0, import_node_path.join)((0, import_node_os.tmpdir)(), "sf-claude-probe-"));
+  try {
+    const result = await run("npx", [
+      "--yes",
+      `@anthropic-ai/claude-code@${version2}`,
+      "--print",
+      "--model",
+      model2,
+      "--max-turns",
+      "1",
+      "--output-format",
+      "json",
+      "--strict-mcp-config",
+      probeText
+    ], {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: home,
+      CLAUDE_CODE_OAUTH_TOKEN: token,
+      CLAUDE_CODE_MAX_RETRIES: "0",
+      DISABLE_AUTOUPDATER: "1",
+      DISABLE_TELEMETRY: "1",
+      DISABLE_ERROR_REPORTING: "1",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      ...process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {},
+      ...process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}
+    }, 18e4);
+    let status = null, text = null;
+    try {
+      ({ api_error_status: status, result: text } = JSON.parse(result.stdout.trim().split("\n").pop() ?? ""));
+    } catch {
+      return "available";
+    }
+    if (status === 429) {
+      const resetAt = typeof text === "string" ? subscriptionResetAt(text) : null;
+      return resetAt ? { outcome: "exhausted", resetAt } : "exhausted";
+    }
+    if (status === 401 || status === 403) return "rejected";
+    return "available";
+  } finally {
+    await (0, import_promises.rm)(home, { recursive: true, force: true });
+  }
+}
+function providerProbe(env) {
+  return (agent) => agent.credential === "subscription" ? probeClaudeSubscription(env.CLAUDE_CODE_OAUTH_TOKEN, agent.model, env.CLAUDE_CODE_VERSION ?? "") : agent.worker === "claude" ? probeClaude(env.ANTHROPIC_API_KEY, agent.model) : probeCodex(env.OPENAI_API_KEY, agent.model);
+}
+
+// src/llm/exhaustion.ts
+var ProvidersExhausted = class extends Error {
+  constructor(accounts) {
+    super("PROVIDERS_EXHAUSTED");
+    this.accounts = accounts;
+    this.name = "ProvidersExhausted";
+  }
+  accounts;
+};
+function exhaustionOf(error62) {
+  if (error62 instanceof ProvidersExhausted) return error62.accounts;
+  if (error62 instanceof ClaudeError) return error62.account === "subscription" && error62.status === 429 ? [{ account: "subscription", resetAt: error62.resetAt ?? null }] : null;
+  if (anthropicExhausted(error62)) return [{ account: "anthropic", resetAt: null }];
+  if (error62 instanceof Error && "provider" in error62 && error62.provider === "openai" && "exhausted" in error62 && error62.exhausted === true) return [{ account: "openai", resetAt: null }];
+  return null;
+}
+async function openaiFailure(response, message) {
+  let code = "", text = "";
+  try {
+    const body = await response.json();
+    code = `${String(body.error?.code ?? "")} ${String(body.error?.type ?? "")}`;
+    text = String(body.error?.message ?? "");
+  } catch {
+  }
+  return Object.assign(new Error(message), { status: response.status, provider: "openai", exhausted: openaiExhausted(response.status, code, text) });
+}
+
 // src/merge/workflow-risk.ts
 var import_node_util = require("node:util");
 var import_yaml = __toESM(require_dist(), 1);
@@ -65332,7 +65562,7 @@ var OpenAIRiskAssessor = class {
         text: { format: { type: "json_schema", name: "merge_risk", strict: true, schema: external_exports.toJSONSchema(riskAssessmentSchema) } }
       })
     });
-    if (!response.ok) throw Object.assign(new Error("Risk assessment provider unavailable"), { status: response.status });
+    if (!response.ok) throw await openaiFailure(response, "Risk assessment provider unavailable");
     const body = await response.json();
     recordLlmCall("openai", assessor.model, assessor.reasoningEffort, openaiTokens(body), body.status === "completed" ? "success" : "failed");
     if (body.status !== "completed") throw new Error("Risk assessment incomplete or refused");
@@ -69870,12 +70100,16 @@ var mergeReviewSchema = external_exports.strictObject({
   })).max(15)
 });
 var findingLocation = { line: external_exports.number().int().min(1).max(1e6).nullable(), excerpt: external_exports.string().max(300).nullable() };
+var maxNeedsFiles = 10;
 var reviewOutputSchema = external_exports.strictObject({
   ...mergeReviewSchema.shape,
+  /** Up to 10 repository paths of unchanged base files the review needs to read before it can decide (empty: none). */
+  needsFiles: external_exports.array(external_exports.string().min(1).max(500)).max(maxNeedsFiles).default([]),
   findings: external_exports.array(external_exports.strictObject({ ...mergeReviewSchema.shape.findings.element.shape, ...findingLocation })).max(15)
 });
 var locatedReviewSchema = external_exports.strictObject({
   ...mergeReviewSchema.shape,
+  needsFiles: external_exports.array(external_exports.string().min(1).max(500)).max(maxNeedsFiles).optional(),
   findings: external_exports.array(external_exports.strictObject({
     ...mergeReviewSchema.shape.findings.element.shape,
     line: findingLocation.line.optional(),
@@ -69932,7 +70166,24 @@ var eventSchema = external_exports.strictObject({
       base: external_exports.string().length(40),
       approvalId: external_exports.string().regex(/^[a-f0-9]{64}$/),
       riskClass: riskClassSchema,
-      autoMergeUpTo: riskClassSchema
+      autoMergeUpTo: riskClassSchema,
+      // Set when an earlier approval of this pull request no longer counts: whose it was and why (Slack says so).
+      lapsed: external_exports.strictObject({ approver: external_exports.string().max(100), reason: external_exports.string().max(500) }).optional()
+    }),
+    // Written once when an approval is granted (or carried over to a new base): what the approval covers, so a later branch update
+    // of the base alone keeps it. `fingerprint` is the hash of the pull request's own diff against the merge base; `carriedFrom`
+    // names the approval id the person granted when this approval was carried over to a new base.
+    external_exports.strictObject({
+      type: external_exports.literal("merge_approval_granted"),
+      prNumber: external_exports.number().int().positive(),
+      head: external_exports.string().length(40),
+      base: external_exports.string().length(40),
+      approvalId: external_exports.string().regex(/^[a-f0-9]{64}$/),
+      approver: external_exports.string().max(100),
+      fingerprint: external_exports.string().length(64),
+      riskClass: riskClassSchema.nullable(),
+      task: external_exports.string().max(100).nullable(),
+      carriedFrom: external_exports.string().regex(/^[a-f0-9]{64}$/).optional()
     }),
     // Written once when a person with approval rights overrules a `defer` of the merge review with `/harness approve <id>`.
     external_exports.strictObject({
@@ -70042,6 +70293,71 @@ function currentAutomaticBlock(issue2, events, trustedActors) {
   }
 }
 
+// src/state/content-trust.ts
+function untrustedEdit(issue2, since = issue2.managedAt ?? issue2.createdAt) {
+  const floor = since ? Date.parse(since) : Number.NEGATIVE_INFINITY;
+  return issue2.contentEdits?.find((e) => !e.trusted && !(Date.parse(e.at) <= floor));
+}
+var untrustedEditReason = (edit) => `Task text was changed after its approval by ${edit.actor ? `@${edit.actor}` : "an unknown account"}, who has no write access`;
+
+// src/state/meta.ts
+var blockPattern = /<!--[ \t]*sf:meta[ \t]*\r?\n([\s\S]*?)-->/g;
+var anyBlock = /<!--[ \t]*sf:meta\b/g;
+var number4 = /^[1-9]\d{0,8}$/;
+function parseMeta(text) {
+  const meta3 = {}, problems = [];
+  const mentions = text.match(anyBlock)?.length ?? 0;
+  if (!mentions) return { meta: meta3, problems };
+  const blocks = [...text.matchAll(blockPattern)];
+  if (mentions > 1) return { meta: meta3, problems: ["more than one `sf:meta` block; all ignored"] };
+  if (!blocks.length) return { meta: meta3, problems: ["malformed `sf:meta` block (it must start on its own line and end with `-->`); ignored"] };
+  const parsed = {}, seen = /* @__PURE__ */ new Set(), bad = [], unknown2 = [];
+  for (const [index, raw] of blocks[0][1].split(/\r?\n/).entries()) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = line.match(/^([a-z-]+):[ \t]*(.*)$/);
+    if (!m) {
+      bad.push(`line ${index + 1} of the block`);
+      continue;
+    }
+    const [, key, value] = m;
+    if (!["task", "depends-on", "stack"].includes(key)) {
+      unknown2.push(key);
+      continue;
+    }
+    if (seen.has(key)) {
+      bad.push(`\`${key}\` given twice`);
+      continue;
+    }
+    seen.add(key);
+    if (key === "task") {
+      if (number4.test(value)) parsed.task = Number(value);
+      else bad.push("`task`");
+    } else if (key === "depends-on") {
+      const list2 = value.match(/^\[[ \t]*((?:\d+[ \t]*(?:,[ \t]*\d+[ \t]*)*)?)\]$/);
+      const items = list2 ? list2[1].match(/\d+/g) ?? [] : null;
+      if (items && items.every((i) => number4.test(i))) parsed.dependsOn = [...new Set(items.map(Number))];
+      else bad.push("`depends-on`");
+    } else {
+      const s = value.match(/^\{[ \t]*origin:[ \t]*(\d+)(?:[ \t]*,[ \t]*part:[ \t]*(\d+)[ \t]*,[ \t]*of:[ \t]*(\d+))?[ \t]*\}$/);
+      const origin = s ? Number(s[1]) : 0, part = s?.[2] ? Number(s[2]) : null, of = s?.[3] ? Number(s[3]) : null;
+      if (s && origin > 0 && (part === null || of !== null && part >= 1 && of >= 2 && part <= of && of <= 20)) parsed.stack = { origin, part, of };
+      else bad.push("`stack`");
+    }
+  }
+  if (unknown2.length) problems.push(`unknown key${unknown2.length > 1 ? "s" : ""} in the \`sf:meta\` block ignored: ${unknown2.map((k) => `\`${k.slice(0, 30)}\``).join(", ")}`);
+  if (bad.length) {
+    problems.push(`malformed \`sf:meta\` block ignored (${bad.join(", ")})`);
+    return { meta: meta3, problems };
+  }
+  return { meta: parsed, problems };
+}
+function issueMeta(issue2) {
+  const parsed = parseMeta(issue2.body);
+  if (!parsed.problems.length && !Object.keys(parsed.meta).length) return parsed;
+  return untrustedEdit(issue2) ? { meta: {}, problems: [] } : parsed;
+}
+
 // src/state/lifecycle.ts
 var managedLabel = "harness:managed";
 var lifecycleLabels = statuses.map((s) => `harness:${s}`);
@@ -70066,6 +70382,9 @@ function withStatus(issue2, to) {
 function dependencies(body) {
   const lines = body.match(/^Depends on:\s*.+$/gim) ?? [];
   return [...new Set(lines.flatMap((line) => [...line.matchAll(/#(\d+)/g)].map((m) => Number(m[1]))))];
+}
+function declaredDependencies(issue2) {
+  return [.../* @__PURE__ */ new Set([...dependencies(issue2.body), ...issueMeta(issue2).meta.dependsOn ?? []])];
 }
 function acceptanceCriteria(body) {
   const section = body.match(/^#{1,3}\s+(?:Acceptance criteria|Akzeptanzkriterien|Abnahmekriterien)\s*\r?\n([\s\S]*?)(?=^#{1,3}\s|$(?![\s\S]))/im)?.[1] ?? "";
@@ -70169,7 +70488,10 @@ function stackOf(issue2) {
   const split = sizeSplitPart(issue2.body);
   if (split && issue2.authorType === "Bot" && issue2.body.includes("<!-- harness:followup:")) return { origin: split.origin, part: split.part, of: split.of };
   const m = issue2.body.match(stackLine);
-  if (!m) return null;
+  if (!m) {
+    const block = issueMeta(issue2).meta.stack;
+    return block && block.origin !== issue2.number ? block : null;
+  }
   const origin = Number(m[1]);
   if (!origin || origin === issue2.number) return null;
   const part = m[2] ? Number(m[2]) : null, of = m[3] ? Number(m[3]) : null;
@@ -70194,13 +70516,6 @@ function subscriptionApprovalUsage(summary2) {
 var subscriptionApprovalId = (repository, issueNumber, taskVersion2, heldExecutionId) => hash2({ kind: "subscription-approval", repository: repository.toLowerCase(), issueNumber, taskVersion: taskVersion2, heldExecutionId });
 var subscriptionApprovalLine = (approvalId) => `/harness approve ${approvalId}`;
 var subscriptionApprovalMarker = (approvalId) => `urn:sf-subscription-approval:${approvalId}`;
-
-// src/state/content-trust.ts
-function untrustedEdit(issue2, since = issue2.managedAt ?? issue2.createdAt) {
-  const floor = since ? Date.parse(since) : Number.NEGATIVE_INFINITY;
-  return issue2.contentEdits?.find((e) => !e.trusted && !(Date.parse(e.at) <= floor));
-}
-var untrustedEditReason = (edit) => `Task text was changed after its approval by ${edit.actor ? `@${edit.actor}` : "an unknown account"}, who has no write access`;
 
 // src/policies/engine.ts
 var defaults2 = {
@@ -70294,11 +70609,16 @@ function evaluate(action, ctx) {
 var admissionRejectedSummary = "Runtime admission rejected before start";
 var infrastructureFailureCode = "EXECUTOR_INFRASTRUCTURE_FAILURE";
 var infrastructureFailureSummary = "The coding run failed before the agent started";
+var providerExhaustedCode = "PROVIDER_EXHAUSTED";
 var freeInfrastructureFailures = 3;
 var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 var rescueMarker = "urn:sf-rescue";
+var maxProgressAttempts = 2;
+var blockingOf = (review) => review.findings.filter((f) => f.severity === "blocking");
+var findingKey = (f) => `${f.path}
+${f.explanation}`;
 function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
   const dayAgo = now.getTime() - 24 * 3600 * 1e3;
   const rescuesToday = [...snapshot2.comments.values()].reduce((n, comments) => n + comments.filter((c) => {
@@ -70357,6 +70677,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
         result,
         active,
         ...!rejected && result?.status === "failed" && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {},
+        ...!rejected && result?.status === "failed" && result.error === providerExhaustedCode ? { exhausted: true } : {},
         ...rejected ? { rejected, ...rejection?.data.type === "admission_rejected" ? { rejectedPolicy: rejection.data.policyHash } : {} } : {},
         orphaned: active && !!runtime && (issue2.state === "closed" || input2.taskVersion !== version2),
         ambiguous: !runtime && !run && !result && elapsed > config2.execution.dispatchGraceMinutes * 6e4,
@@ -70370,7 +70691,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     });
     const real = currentExecutions.filter((e) => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
-    const attemptsUsed = real.filter((e) => !e.infrastructure).length;
+    const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted).length;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
     const refused = currentExecutions.filter((e) => e.rejected && (!latest || e.attempt > latest.attempt));
     const lastRefused = refused.at(-1);
@@ -70393,19 +70714,24 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       ...approvedEvent?.data.type === "subscription_approved" ? { approver: approvedEvent.data.approver } : {}
     } : void 0;
     const criteria = acceptanceCriteria(issue2.body);
-    const deps = dependencies(issue2.body);
+    const nativeDeps = snapshot2.nativeDependencies?.get(issue2.number) ?? [];
+    const deps = [.../* @__PURE__ */ new Set([...declaredDependencies(issue2), ...nativeDeps])];
+    const metaProblems = issue2.state === "open" ? issueMeta(issue2).problems : [];
     const unresolved = deps.filter((n) => snapshot2.dependencyStates.get(n) !== true);
+    const unresolvedNames = [...unresolved.map((n) => `#${n}`), ...snapshot2.externalBlockers?.get(issue2.number) ?? []];
     const automaticBlock = currentAutomaticBlock(issue2, events, config2.manager.trustedActors);
     const explicitBlock = issue2.labels.includes("harness:blocked") && !automaticBlock;
     const semanticBlock = automaticBlock?.cause === "planner" && automaticBlock.taskVersion === version2;
     const protectedPaths = issue2.state === "open" ? protectedPathBlockReason(issue2.title, issue2.body) : void 0;
-    const blockReason = unresolved.length ? `Unresolved dependencies: ${unresolved.map((n) => `#${n}`).join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
-    const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolved.length ? "dependencies" : !criteria.length || protectedPaths ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
-    const linked = snapshot2.prs.filter((p) => p.closingIssues.includes(issue2.number) || p.referencedIssues.includes(issue2.number));
+    const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
+    const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolvedNames.length ? "dependencies" : !criteria.length || protectedPaths ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
+    const ownBranch = (p) => !p.foreignHead ? p.headRefName : void 0;
+    const linked = snapshot2.prs.filter((p) => p.closingIssues.includes(issue2.number) || p.metaTask === issue2.number || !!ownBranch(p)?.startsWith(`sf/issue-${issue2.number}/`));
+    const prProblems = issue2.state === "open" ? linked.filter((p) => p.state === "open").flatMap((p) => (p.metaProblems ?? []).map((m) => `pull request #${p.number}: ${m}`)) : [];
     const hasOpenPR = linked.some((p) => p.state === "open");
     const hasClosingMerge = linked.some((p) => p.merged && p.closingIssues.includes(issue2.number) && (!issue2.reopenedAt || !!p.mergedAt && p.mergedAt > issue2.reopenedAt));
-    const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => p.headRefName === `sf/issue-${issue2.number}/${e.input.executionId}`));
-    const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && p.headRefName === `sf/issue-${issue2.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
+    const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`));
+    const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
     const source = latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     const requestedBy = source?.result?.status === "success" && hasOpenPR ? events.flatMap((e) => e.data.type === "merge_changes_requested" && e.data.executionId === source.input.executionId ? [e.data] : []).at(-1) : void 0;
@@ -70413,9 +70739,20 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
     const rescue = config2.execution.rescue, coding = config2.workers.coding;
     const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode);
+    const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
-    const attemptLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    const baseLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
+    const counted = real.filter((e) => !e.infrastructure);
+    const reviews = counted.flatMap((e) => {
+      const r = events.flatMap((x) => x.data.type === "merge_changes_requested" && x.data.executionId === e.input.executionId && (x.data.cause ?? "review") === "review" ? [x.data.review] : []).at(-1);
+      return r ? [{ execution: e, blocking: blockingOf(r) }] : [];
+    });
+    const lastReview = reviews.at(-1), previousReview = reviews.at(-2);
+    const converging = !!requested && (requestedBy?.cause ?? "review") === "review" && !!lastReview && lastReview.execution === counted.at(-1) && !!previousReview && previousReview.execution === counted.at(-2) && lastReview.blocking.length < previousReview.blocking.length && !lastReview.blocking.some((f) => reviews.slice(0, -1).some((r) => r.blocking.some((g) => findingKey(g) === findingKey(f))));
+    const extraUsed = Math.min(maxProgressAttempts, Math.max(0, attemptsUsed - baseLimit));
+    const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
+    const progressExtra = extraUsed + (extraDue ? 1 : 0);
+    const attemptLimit = baseLimit + progressExtra;
     const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && attemptsUsed < attemptLimit;
     const reworkReview = reworkable && source?.result?.status === "success" ? requested : void 0;
     const reworkFrom = reworkable && !latest ? carried : void 0;
@@ -70425,7 +70762,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     else if (issueStatus(issue2) === "done") desiredStatus = "backlog";
     else if (executions.some((e) => e.active)) desiredStatus = executions.some((e) => e.ambiguous) ? "blocked" : executions.some((e) => e.runtime?.phase === "awaiting-approval") ? "awaiting-approval" : "running";
     else if (hasClosingMerge) desiredStatus = "done";
-    else if (blockReason && unresolved.length && snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && !latest) desiredStatus = "ready";
+    else if (blockReason && unresolvedNames.length && snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && !latest) desiredStatus = "ready";
     else if (blockReason) desiredStatus = "blocked";
     else if (reworkable) desiredStatus = reworkFrom && snapshot2.readyIsGrant ? "ready" : "failed";
     else if (snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && latest?.result && ["failed", "cancelled"].includes(latest.result.status) && attemptsUsed < attemptLimit) desiredStatus = "ready";
@@ -70451,6 +70788,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       nextAttempt,
       attemptLimit,
       ...rescueAvailable ? { rescueDue: true } : {},
+      ...reviews.length > 1 ? { progress: reviews.map((r) => r.blocking.length) } : {},
+      ...progressExtra ? { progressExtra } : {},
       ...refusal ? { refusal } : {},
       ...subscriptionApproval ? { subscriptionApproval } : {},
       openFollowups,
@@ -70462,6 +70801,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       hasOpenPR,
       hasClosingMerge,
       criteria,
+      dependsOn: deps,
+      metaProblems: [...metaProblems, ...prProblems],
       reworkable,
       ...reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? "review" } : {},
       ...reworkFrom ? { reworkFrom } : {},
@@ -70699,8 +71040,13 @@ var generatedEntry = external_exports.strictObject({
    * The coding job reruns the command after the agent, with network and the locked dependencies installed, and adopts
    * the changes inside `paths` into the same change (SF #281). No default: plans without it keep their hash.
    */
-  regenerate: external_exports.literal(true).optional()
-}).refine((e) => !e.regenerate || !e.paths.some(isProtectedRegeneratedPath), "Regenerated paths may not name protected files (.github, agent instructions, CODEOWNERS)");
+  regenerate: external_exports.literal(true).optional(),
+  /**
+   * Marks the paths of a check-only entry as generated output for the merge review (summarised, not shown in full);
+   * CI still runs the command and fails when the committed files differ. No default: plans without it keep their hash.
+   */
+  summarize: external_exports.boolean().optional()
+}).refine((e) => !(e.regenerate || e.summarize) || !e.paths.some(isProtectedRegeneratedPath), "Regenerated or summarized paths may not name protected files (.github, agent instructions, CODEOWNERS)");
 var environmentKey = external_exports.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/).refine((k) => !reserved.test(k), "Reserved validation environment key");
 var postgresService = external_exports.strictObject({ version: external_exports.number().int().min(12).max(18), env: environmentKey });
 var validationPlanSchema = external_exports.strictObject({
@@ -70722,7 +71068,9 @@ var validationPlanSchema = external_exports.strictObject({
 var validationCheckSchema = external_exports.strictObject({
   name: external_exports.enum(["install", "test", "build", "browser-install", "browser", "compose-config", "docker-start", "docker-smoke", "docker-stop", "database-start", "database-stop", "generated", "source-integrity"]),
   status: external_exports.enum(["passed", "failed", "skipped"]),
-  exitCode: external_exports.number().int().min(-1).max(255).nullable()
+  exitCode: external_exports.number().int().min(-1).max(255).nullable(),
+  /** The last lines of a failed check's output, secrets masked. */
+  output: external_exports.string().max(3e3).optional()
 });
 var validationReportSchema = external_exports.strictObject({
   version: external_exports.literal(1),
@@ -70890,6 +71238,8 @@ var observationSchema = external_exports.strictObject({
     status: external_exports.enum(["passed", "failed", "unsupported", "invalid"]),
     reason: external_exports.string().regex(/^[A-Z_]{1,40}$/),
     failed: external_exports.strictObject({ name: external_exports.string().regex(/^[a-z-]{1,30}$/), exitCode: external_exports.number().int().nullable() }).array().max(10),
+    /** The last lines of the failed checks' output, secrets masked, so the cause is readable without the artifacts. */
+    outputs: external_exports.strictObject({ name: external_exports.string().regex(/^[a-z-]{1,30}$/), output: external_exports.string().max(3e3) }).array().max(10).optional(),
     runId: external_exports.number().int().positive().safe()
   }).optional(),
   /**
@@ -70901,12 +71251,15 @@ var observationSchema = external_exports.strictObject({
   usage: usageRecordSchema.optional()
 });
 var RuntimeAdmissionRejected = class extends Error {
-  constructor(code) {
+  /** detail: the Factory's own explanation, where the code alone does not say enough (the provider hold's accounts). */
+  constructor(code, detail) {
     super(code);
     this.code = code;
+    this.detail = detail;
     this.name = "RuntimeAdmissionRejected";
   }
   code;
+  detail;
 };
 var admissionCode = (error62) => error62 instanceof Error && /^[A-Z][A-Z_]+$/.test(error62.message) ? error62.message : null;
 
@@ -70953,8 +71306,8 @@ function inheritedFrom(issue2) {
   return origin && origin !== issue2.number ? origin : null;
 }
 var maxInheritance = 3;
-async function readyApprovalOf(number4, source, trustedActors, expected, rework) {
-  const issue2 = await source.getIssue(number4);
+async function readyApprovalOf(number5, source, trustedActors, expected, rework) {
+  const issue2 = await source.getIssue(number5);
   const canApprove = (actor) => source.canApprove(actor);
   const originGrant = (n, depth) => async () => {
     const origin2 = await source.getIssue(n), above = inheritedFrom(origin2);
@@ -70969,7 +71322,7 @@ async function readyApprovalOf(number4, source, trustedActors, expected, rework)
   const origin = inheritedFrom(issue2);
   return authorizeReadyLabel(
     issue2,
-    await source.readyEvents(number4),
+    await source.readyEvents(number5),
     canApprove,
     trustedActors,
     expected,
@@ -71026,9 +71379,9 @@ var GitHubClient = class {
     if (!("content" in data) || data.encoding !== "base64") throw new Error(`Cannot read config ${path4}`);
     return Buffer.from(data.content, "base64").toString("utf8");
   }
-  async getIssue(number4) {
-    const { data } = await this.api.issues.get({ ...this.target, issue_number: number4 });
-    if (data.pull_request) throw new Error(`#${number4} is a pull request, not a task`);
+  async getIssue(number5) {
+    const { data } = await this.api.issues.get({ ...this.target, issue_number: number5 });
+    if (data.pull_request) throw new Error(`#${number5} is a pull request, not a task`);
     const issue2 = normalizeIssue(data);
     return issue2.labels.includes(managedLabel) ? this.withTimeline(issue2) : issue2;
   }
@@ -71053,24 +71406,24 @@ var GitHubClient = class {
     return issue2;
   }
   /** Every body revision with its editor. Fails rather than reporting an incomplete history. */
-  async bodyEdits(number4) {
+  async bodyEdits(number5) {
     const result = [];
     let cursor = null;
     do {
       const page = await this.api.graphql(
         `query($owner:String!,$repo:String!,$number:Int!,$cursor:String) { repository(owner:$owner,name:$repo) {
         issue(number:$number) { userContentEdits(first:100, after:$cursor) { nodes { editedAt editor { login } } pageInfo { hasNextPage endCursor } } } } }`,
-        { ...this.target, number: number4, cursor }
+        { ...this.target, number: number5, cursor }
       );
       const connection = page.repository.issue?.userContentEdits;
-      if (!connection) throw new Error(`Content history of #${number4} is unavailable`);
+      if (!connection) throw new Error(`Content history of #${number5} is unavailable`);
       for (const node2 of connection.nodes) if (node2) result.push({ actor: node2.editor?.login ?? "", at: node2.editedAt });
       cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
     } while (cursor);
     return result;
   }
-  async comments(number4) {
-    const rows = await this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number4, per_page: 100 });
+  async comments(number5) {
+    const rows = await this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number5, per_page: 100 });
     return rows.map((c) => ({ id: c.id, body: c.body ?? "", author: c.user?.login ?? "", createdAt: c.created_at }));
   }
   async canApprove(login) {
@@ -71081,26 +71434,26 @@ var GitHubClient = class {
       return false;
     }
   }
-  async readyApproval(number4, trustedActors, expected, rework) {
+  async readyApproval(number5, trustedActors, expected, rework) {
     return readyApprovalOf(
-      number4,
+      number5,
       { getIssue: (n) => this.getIssue(n), readyEvents: (n) => this.readyEvents(n), canApprove: (actor) => this.canApprove(actor) },
       trustedActors,
       expected,
       rework
     );
   }
-  async readyEvents(number4) {
-    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number4, per_page: 100 });
+  async readyEvents(number5) {
+    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number5, per_page: 100 });
     return timeline.flatMap((e) => {
       if (e.event !== "labeled" && e.event !== "unlabeled" || !("label" in e) || e.label?.name !== "harness:ready" || !("id" in e) || typeof e.id !== "number" || !("created_at" in e) || typeof e.created_at !== "string") return [];
       return [{ id: e.id, event: e.event, actor: "actor" in e ? e.actor?.login ?? "" : "", createdAt: e.created_at }];
     });
   }
   /** The `managed-label` grant: who applied `harness:managed`; Factory follow-ups inherit their origin's, at most three levels deep. */
-  async managedApproval(number4, trustedActors, depth = 0) {
-    const issue2 = await this.getIssue(number4);
-    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number4, per_page: 100 });
+  async managedApproval(number5, trustedActors, depth = 0) {
+    const issue2 = await this.getIssue(number5);
+    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number5, per_page: 100 });
     const events = timeline.flatMap((e) => {
       if (e.event !== "labeled" && e.event !== "unlabeled" || !("label" in e) || e.label?.name !== managedLabel || !("id" in e) || typeof e.id !== "number" || !("created_at" in e) || typeof e.created_at !== "string") return [];
       return [{ id: e.id, event: e.event, actor: "actor" in e ? e.actor?.login ?? "" : "", createdAt: e.created_at }];
@@ -71111,7 +71464,7 @@ var GitHubClient = class {
       events,
       (actor) => this.canApprove(actor),
       trustedActors,
-      origin && origin !== number4 && depth < 3 ? () => this.managedApproval(origin, trustedActors, depth + 1) : void 0,
+      origin && origin !== number5 && depth < 3 ? () => this.managedApproval(origin, trustedActors, depth + 1) : void 0,
       depth > 0
     );
   }
@@ -71129,12 +71482,17 @@ var GitHubClient = class {
   async pullRequests() {
     const result = [];
     let cursor = null;
+    const writers = /* @__PURE__ */ new Map();
+    const writer = (login) => {
+      if (!writers.has(login)) writers.set(login, this.canApprove(login));
+      return writers.get(login);
+    };
     do {
       const data = await this.api.graphql(`
         query($owner:String!, $repo:String!, $cursor:String) {
           repository(owner:$owner, name:$repo) {
             pullRequests(first:50, after:$cursor, orderBy:{field:UPDATED_AT,direction:DESC}) {
-              nodes { number state merged mergedAt body title headRefName headRefOid mergedBy { login __typename } closingIssuesReferences(first:100) {
+              nodes { number state merged mergedAt body title headRefName headRefOid headRepository { nameWithOwner } author { login } editor { login } lastEditedAt mergedBy { login __typename } closingIssuesReferences(first:100) {
                 nodes { number repository { nameWithOwner } } pageInfo { hasNextPage }
               }} pageInfo { hasNextPage endCursor }
             }
@@ -71142,6 +71500,10 @@ var GitHubClient = class {
         }`, { ...this.target, cursor });
       const connection = data.repository.pullRequests;
       for (const pr of connection.nodes) {
+        const block = parseMeta(pr.body ?? "");
+        const hasBlock = block.problems.length > 0 || block.meta.task !== void 0;
+        const editor = pr.editor?.login, edited = !!pr.lastEditedAt;
+        const trusted = hasBlock && !!pr.author?.login && await writer(pr.author.login) && (!edited || !!editor && (editor === pr.author.login || await writer(editor)));
         if (pr.closingIssuesReferences.pageInfo.hasNextPage) throw new Error(`PR #${pr.number} has over 100 closing links; refusing incomplete reconciliation`);
         result.push({
           number: pr.number,
@@ -71151,17 +71513,53 @@ var GitHubClient = class {
           title: pr.title,
           headRefName: pr.headRefName,
           headSha: pr.headRefOid,
+          ...pr.headRepository?.nameWithOwner.toLowerCase() === this.repository.toLowerCase() ? {} : { foreignHead: true },
           mergedBy: pr.mergedBy ? {
             login: pr.mergedBy.__typename === "Bot" && !pr.mergedBy.login.endsWith("[bot]") ? `${pr.mergedBy.login}[bot]` : pr.mergedBy.login,
             type: pr.mergedBy.__typename
           } : void 0,
           closingIssues: pr.closingIssuesReferences.nodes.filter((i) => i.repository.nameWithOwner.toLowerCase() === this.repository.toLowerCase()).map((i) => i.number),
-          referencedIssues: [...pr.body.matchAll(/(?<![\w/])#(\d+)\b/g)].map((m) => Number(m[1]))
+          // Prose mentions are context only; they never link (software-factory#324).
+          referencedIssues: [...pr.body.matchAll(/(?<![\w/])#(\d+)\b/g)].map((m) => Number(m[1])),
+          ...trusted && block.meta.task !== void 0 ? { metaTask: block.meta.task } : {},
+          ...trusted && block.problems.length ? { metaProblems: block.problems } : {}
         });
       }
       cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
     } while (cursor);
     return result;
+  }
+  /**
+   * GitHub's native "blocked by" relations of every open managed task, and the state of each blocker. One GraphQL request
+   * per 100 open managed tasks and pass (no request per issue); the blockers' states come with it, so they need no
+   * further request either.
+   */
+  async nativeDependencies() {
+    const blockers = /* @__PURE__ */ new Map(), closed = /* @__PURE__ */ new Map(), external = /* @__PURE__ */ new Map();
+    let cursor = null;
+    do {
+      const data = await this.api.graphql(`
+        query($owner:String!, $repo:String!, $cursor:String, $labels:[String!]) {
+          repository(owner:$owner, name:$repo) {
+            issues(first:100, after:$cursor, states:OPEN, labels:$labels) {
+              nodes { number blockedBy(first:50) { nodes { number state repository { nameWithOwner } } pageInfo { hasNextPage } } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }`, { ...this.target, cursor, labels: [managedLabel] });
+      const connection = data.repository?.issues;
+      if (!connection) break;
+      for (const issue2 of connection.nodes) {
+        if (issue2.blockedBy?.pageInfo.hasNextPage) throw new Error(`Issue #${issue2.number} has over 50 blockers; refusing incomplete reconciliation`);
+        const own2 = (issue2.blockedBy?.nodes ?? []).filter((b) => b.repository.nameWithOwner.toLowerCase() === this.repository.toLowerCase());
+        if (own2.length) blockers.set(issue2.number, own2.map((b) => b.number));
+        for (const b of own2) closed.set(b.number, b.state !== "OPEN");
+        const foreign = (issue2.blockedBy?.nodes ?? []).filter((b) => b.repository.nameWithOwner.toLowerCase() !== this.repository.toLowerCase() && b.state === "OPEN");
+        if (foreign.length) external.set(issue2.number, foreign.map((b) => `${b.repository.nameWithOwner}#${b.number}`));
+      }
+      cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
+    } while (cursor);
+    return { blockers, closed, external };
   }
   async snapshot(workflow) {
     const [{ data: repo }, rows, prs, runs] = await Promise.all([
@@ -71177,14 +71575,26 @@ var GitHubClient = class {
     const comments = new Map(issues.map((i) => [i.number, []]));
     for (const issue2 of current) comments.set(issue2.number, await this.comments(issue2.number));
     const dependencyStates = /* @__PURE__ */ new Map();
-    for (const n of new Set(issues.flatMap((i) => dependencies(i.body)))) {
+    const native = await this.nativeDependencies();
+    for (const [n, isClosed] of native.closed) dependencyStates.set(n, isClosed);
+    for (const n of new Set(issues.flatMap((i) => declaredDependencies(i)))) {
+      if (dependencyStates.has(n)) continue;
       try {
         dependencyStates.set(n, (await this.getIssue(n)).state === "closed");
       } catch {
         dependencyStates.set(n, false);
       }
     }
-    return { issues, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates };
+    return {
+      issues,
+      comments,
+      prs,
+      runs,
+      defaultBranch: repo.default_branch,
+      dependencyStates,
+      nativeDependencies: native.blockers,
+      ...native.external.size ? { externalBlockers: native.external } : {}
+    };
   }
   async writeEvent(issue2, event) {
     await this.api.issues.createComment({ ...this.target, issue_number: issue2, body: encodeEvent(event) });
@@ -71660,7 +72070,7 @@ Decision: ${intent.actionId}
         url: `https://github.com/${github.repository}/pull/${pr.number}`,
         repository: github.repository,
         approvalId: e.data.approvalId,
-        detail: `Risiko ${e.data.riskClass} liegt \xFCber der Schwelle ${e.data.autoMergeUpTo}. Freigabe im PR: /harness approve ${e.data.approvalId}` + riskText(comments, e.data.head, e.data.base)
+        detail: `Risiko ${e.data.riskClass} liegt \xFCber der Schwelle ${e.data.autoMergeUpTo}. ${e.data.lapsed ? `Die Freigabe von @${e.data.lapsed.approver} gilt nicht mehr, weil ${e.data.lapsed.reason}. ` : ""}Freigabe im PR: /harness approve ${e.data.approvalId}` + riskText(comments, e.data.head, e.data.base)
       });
     }
   }
@@ -71757,7 +72167,7 @@ var validationReasons = {
   VALIDATION_SETUP_FAILED: "the validation environment could not be set up",
   SOURCE_CHANGED: "the checks modified the source files",
   CHECKS_COMPLETED: "all checks completed",
-  TEST_INFRASTRUCTURE_FAILED: "the test infrastructure the validation plan requests (services.postgres) did not start; no rework is started, fix the validation plan or runner and retry"
+  TEST_INFRASTRUCTURE_FAILED: "the test infrastructure did not work (the services.postgres database did not start, or the browser setup (`browser-install`) or launch failed); no rework is started, fix the validation plan or runner and retry"
 };
 function blocked(task, repository, readyIsGrant, config2) {
   const result = task.latest.result, validation = task.latest.runtime?.validation;
@@ -71771,6 +72181,7 @@ function blocked(task, repository, readyIsGrant, config2) {
     const failed = validation?.failed.map((c) => `\`${c.name}\`${c.exitCode === null ? "" : ` (exit code ${c.exitCode})`}`) ?? [];
     state.push(`**Blocked because the independent validation ${verdict === "failed" ? "failed" : `ended as \`${verdict}\``}**${validation ? `: ${validationReasons[validation.reason] ?? validation.reason}` : ""}.`);
     if (failed.length) state.push(`Failed checks: ${failed.join(", ")}.`);
+    for (const entry of validation?.outputs?.slice(0, 3) ?? []) state.push("", `Last output of \`${entry.name}\` (unverified program output):`, ...entry.output.split("\n").slice(-40).map((line) => `> ${quoted(line)}`.trimEnd()));
     if (validation) state.push(
       `Validation run: https://github.com/${repository}/actions/runs/${validation.runId}`,
       // The job log only carries the verdict; the output of each check is uploaded as a separate artifact of that run.
@@ -71801,7 +72212,7 @@ function statusView(task, config2, context2) {
   const running = task.executions.find((e) => e.active && e.runtime?.status === "running" && e.runtime.phase !== "awaiting-approval") ?? task.executions.find((e) => e.active && e.run);
   const waiting = task.executions.some((e) => e.active && e.runtime?.phase === "awaiting-approval");
   const result = task.latest?.result;
-  const links = (result?.artifacts ?? []).filter((a) => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
+  const prLinks = (result?.artifacts ?? []).filter((a) => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
   const grant = "An authorized person applies the label `harness:ready`. Nothing else is missing; the run starts on the next reconciliation.";
   let state, needs = "Nothing.", awaitsGrant = false, stage = "queued";
   const rejection = context2.rejection ?? (task.refusal?.waiting ? task.refusal.code : void 0);
@@ -71821,12 +72232,15 @@ function statusView(task, config2, context2) {
   } else if (task.blockReason && !(result?.status === "blocked" && task.automaticBlockCause === "worker")) {
     state = [`**Blocked: ${task.blockReason}.**`];
     stage = "blocked";
-    needs = task.blockReason.startsWith("Unresolved dependencies") ? "Close the issues this task depends on, or remove them from its `Depends on:` line." : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
+    needs = task.blockReason.startsWith("Unresolved dependencies") ? 'Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.' : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
   } else if (task.subscriptionApproval && !task.subscriptionApproval.approved && !rejection) {
     const { runs, max } = task.subscriptionApproval;
     stage = "awaiting-subscription-approval";
     state = [`**Wartet auf Freigabe f\xFCr einen Lauf \xFCber das Claude-Abo-Tageslimit**${runs === null ? "" : ` (${runs} von ${max} L\xE4ufen in 24 Stunden)`}. Es wurde kein Versuch verbraucht.`];
     needs = `Eine Person mit Schreibrecht gibt genau diesen einen Lauf frei: Button im SF Monitor oder dieser Kommentar am Issue: \`${subscriptionApprovalLine(subscriptionApprovalId(context2.repository, task.issue.number, task.version, task.subscriptionApproval.executionId))}\``;
+  } else if (rejection === "PROVIDER_HOLD") {
+    state = [`**${context2.providerHold ?? "Alle konfigurierten Konten ersch\xF6pft"}.** Die Factory startet keinen Lauf, bis ein Konto wieder antwortet; es wird kein Versuch verbraucht.`];
+    needs = "Nichts; die Factory fragt die Konten h\xF6chstens alle 15 Minuten mit einer kleinen Anfrage ab und startet die Aufgabe in ihrer Reihenfolge von selbst, sobald ein Konto wieder antwortet. Guthaben oder Kontingent aufzuladen beschleunigt das.";
   } else if (rejection) {
     const ready = rejection.startsWith("READY_");
     const previous = result && ["failed", "cancelled"].includes(result.status) ? `The last run ${result.status === "cancelled" ? "was cancelled" : "failed"} (attempt ${task.attemptsUsed} of ${task.attemptLimit}). ` : "";
@@ -71843,8 +72257,9 @@ function statusView(task, config2, context2) {
     state = [
       conflict ? "Implemented and independently validated, but the pull request branch conflicts with the current base." : "Implemented and independently validated, but the independent merge review asked for changes.",
       "",
-      `Attempt ${task.attemptsUsed} of ${config2.execution.maxRetries + 1}. A further attempt starts on its own; it continues these changes ${conflict ? "on the current base and resolves the conflicts" : "and receives the review findings"}.`
+      `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes ${conflict ? "on the current base and resolves the conflicts" : "and receives the review findings"}.`
     ];
+    if (task.progress && task.progressExtra) state.push("", `Zus\xE4tzlicher Versuch, weil die Reviews konvergieren. Fortschritt: ${task.progress.join(" \u2192 ")} blockierende Funde.`);
     needs = conflict ? "Nothing; the Factory resolves the merge conflicts on its own." : "Nothing; the Factory reworks the review findings on its own.";
   } else if (result?.status === "success") {
     stage = "awaiting-pr";
@@ -71885,15 +72300,19 @@ function statusView(task, config2, context2) {
   const model2 = routed && task.issue.state === "open" ? ["", routeNoteEn(routed.record, routed.agent)] : [];
   const spent = task.latest?.runtime?.usage;
   if (spent && task.issue.state === "open") model2.push(...model2.length ? [] : [""], usageNoteEn(spent));
+  const extra = [];
+  if (task.issue.state === "open" && task.dependsOn.length) extra.push("", `**Dependencies** (\`Depends on:\` line, \`sf:meta\` block and GitHub "blocked by", combined): ${task.dependsOn.map((n) => `#${n}`).join(", ")}.`);
+  if (task.issue.state === "open" && task.metaProblems.length) extra.push("", ...task.metaProblems.map((p) => `**Ignored metadata:** ${p}.`));
   return { awaitsGrant, stage, body: [
     statusMarker,
     `**Software Factory** \xB7 \`${task.desiredStatus}\``,
     "",
     ...state,
     ...model2,
+    ...extra,
     "",
     `**Needed from you:** ${needs}`,
-    ...links.length ? ["", `**Pull request:** ${links.join(", ")}`] : [],
+    ...prLinks.length ? ["", `**Pull request:** ${prLinks.join(", ")}`] : [],
     "",
     "_Kept up to date by the Factory. Editing or deleting this comment changes nothing._"
   ].join("\n") };
@@ -72114,6 +72533,7 @@ var Manager = class {
           readyIsGrant: !!snapshot2.readyIsGrant,
           rejection: this.rejections.find((r) => r.issueNumber === task.issue.number)?.code,
           hold: this.holds.get(task.issue.number),
+          providerHold: this.rejections.find((r) => r.issueNumber === task.issue.number)?.detail,
           queued: report.decisions.some((d) => d.action.issueNumber === task.issue.number && d.decision.reason === "Maximum parallel workers reached")
         });
         if (awaitsGrant && task.issue.state === "open") this.grantWaits.push({
@@ -72145,7 +72565,7 @@ var Manager = class {
     const at = snapshot2.readyIsGrant ? task.issue.readyAt : task.issue.managedAt;
     return at?.replace(/\D/g, "").slice(0, 17) || void 0;
   }
-  async execute(action, task, snapshot2) {
+  async execute(action, task, snapshot2, decidedLabels) {
     const live2 = await this.github.getIssue(task.issue.number);
     if (taskVersion(live2) !== action.taskVersion || !live2.labels.includes(managedLabel)) throw new Error("Task changed during execution; deferred to next run");
     if (live2.labels.includes("harness:blocked") && (!task.issue.labels.includes("harness:blocked") || lastBlockLabelEventId(live2) !== lastBlockLabelEventId(task.issue))) throw new Error("Block changed during execution; deferred to next run");
@@ -72159,6 +72579,7 @@ var Manager = class {
           }
         }
         if (action.status === "ready" && snapshot2.readyIsGrant && !live2.labels.includes("harness:ready")) return journaled;
+        if (snapshot2.readyIsGrant && live2.labels.includes("harness:ready") && (!decidedLabels.includes("harness:ready") || !task.issue.labels.includes("harness:ready"))) return journaled;
         const labels2 = withStatus(live2, action.status);
         if ([...live2.labels].sort().join("\0") === [...labels2].sort().join("\0")) return journaled;
         if (action.status === "blocked" && !live2.labels.includes("harness:blocked")) {
@@ -72243,13 +72664,13 @@ ${marker2}`;
         const release = !rework && task.subscriptionApproval?.approved && this.config.execution.engine === "temporal" ? task.subscriptionApproval : void 0;
         const previous = rework ? (task.reworkFrom ?? task.latest).input.executionId : release ? release.executionId : retry ? task.latest.input.executionId : void 0;
         const rescue = !!previous && !!task.rescueDue;
-        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode));
+        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         if (this.config.execution.engine === "temporal" && this.options.workerRuntime?.preflight) {
           try {
-            await this.options.workerRuntime.preflight(live2.number, previous);
+            await this.options.workerRuntime.preflight(live2.number, previous, { escalate, released: !!release });
           } catch (error62) {
             if (!(error62 instanceof RuntimeAdmissionRejected)) throw error62;
-            this.rejections.push({ issueNumber: live2.number, code: error62.code, recorded: false });
+            this.rejections.push({ issueNumber: live2.number, code: error62.code, recorded: false, ...error62.detail ? { detail: error62.detail } : {} });
             return false;
           }
         }
@@ -72368,6 +72789,7 @@ ${marker2}`;
       tasks = reconstruct(snapshot2, this.config, this.now());
     }
     this.observed = snapshot2;
+    const decided = new Map(tasks.map((t) => [t.issue.number, t.issue.labels]));
     report.tasks = tasks.length;
     for (const t of tasks) {
       if (t.blockReason) {
@@ -72459,7 +72881,7 @@ ${marker2}`;
         if (decision.outcome !== "allow" || this.config.execution.dryRun) continue;
         const rejectionsBefore = this.rejections.length;
         if (starting) outcomes2.set(action.issueNumber, "START_NOT_EXECUTED");
-        record2.executed = await this.execute(action, task, snapshot2);
+        record2.executed = await this.execute(action, task, snapshot2, decided.get(action.issueNumber) ?? task.issue.labels);
         const refused = this.rejections.slice(rejectionsBefore).find((r) => !r.recorded && r.issueNumber === action.issueNumber);
         if (refused && /^[A-Z][A-Z0-9_]{0,79}$/.test(refused.code)) await this.audit(action, "refused", refused.code, grant);
         if (starting && record2.executed) {
@@ -72488,7 +72910,7 @@ ${marker2}`;
     await this.publishStatus(report);
     for (const r of this.rejections) {
       report.blockers.push(`#${r.issueNumber}: runtime admission rejected (${r.code}); ${r.recorded ? "the execution was closed as cancelled" : "no execution was created"}`);
-      report.nextSteps.push(r.code.startsWith("READY_") ? `#${r.issueNumber}: an authorized human must apply harness:ready, then run the manager again` : `#${r.issueNumber}: resolve ${r.code} in the runtime registry or task, then run the manager again`);
+      report.nextSteps.push(r.code.startsWith("READY_") ? `#${r.issueNumber}: an authorized human must apply harness:ready, then run the manager again` : r.code === "PROVIDER_HOLD" ? `#${r.issueNumber}: waits until a configured provider account works again; the Factory resumes on its own` : `#${r.issueNumber}: resolve ${r.code} in the runtime registry or task, then run the manager again`);
     }
     if (this.config.notifications.slack.enabled && !this.config.execution.dryRun && this.config.autonomy.profile !== "advisory") {
       try {
@@ -72549,8 +72971,8 @@ function summary(report) {
 }
 
 // src/workers/harness-client.ts
-var import_node_child_process = require("node:child_process");
-var import_node_path = require("node:path");
+var import_node_child_process2 = require("node:child_process");
+var import_node_path2 = require("node:path");
 var import__ = __toESM(require__(), 1);
 
 // src/workers/contracts/request.schema.json
@@ -72740,7 +73162,7 @@ var validateResult = ajv.compile(result_schema_default);
 var HarnessProcessClient = class {
   constructor(entrypoint) {
     this.entrypoint = entrypoint;
-    if (!(0, import_node_path.isAbsolute)(entrypoint)) throw new Error("HARNESS_ENTRYPOINT must be an absolute path to the pinned Harness CLI");
+    if (!(0, import_node_path2.isAbsolute)(entrypoint)) throw new Error("HARNESS_ENTRYPOINT must be an absolute path to the pinned Harness CLI");
   }
   entrypoint;
   async execute(value) {
@@ -72765,7 +73187,7 @@ var HarnessProcessClient = class {
     const raw = await new Promise((resolve5, reject) => {
       const env = {};
       for (const key of ["SystemRoot", "WINDIR", "TEMP", "TMP"]) if (process.env[key]) env[key] = process.env[key];
-      const child = (0, import_node_child_process.spawn)(process.execPath, [this.entrypoint, "run"], { env, windowsHide: true, shell: false });
+      const child = (0, import_node_child_process2.spawn)(process.execPath, [this.entrypoint, "run"], { env, windowsHide: true, shell: false });
       let output2 = "", exceeded = false;
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
@@ -73002,6 +73424,14 @@ _${consequence(finding.severity)}_` });
   return { body: clip(body, 6e4), fallbackBody: clip(fallbackBody, 6e4), comments };
 }
 
+// src/merge/base-files.ts
+function safeRepoPath(raw) {
+  if (!raw || raw.length > 500 || /[\0\\]/.test(raw) || raw.startsWith("/") || /^[a-zA-Z]:/.test(raw)) return null;
+  const parts = raw.split("/").filter((p) => p !== ".");
+  if (!parts.length || parts.some((p) => p === "" || p === ".." || p.toLowerCase() === ".git")) return null;
+  return parts.join("/");
+}
+
 // src/merge/lockfile.ts
 var lockfileNames = ["package-lock.json", "npm-shrinkwrap.json"];
 var isLockfile = (path4) => lockfileNames.includes(path4.split("/").at(-1));
@@ -73096,11 +73526,11 @@ var GitHubMergePort = class {
     const prs = this.settledAfterMs === void 0 ? listed : listed.filter((p) => p.state === "open" || this.now() - Date.parse(p.updated_at) < this.settledAfterMs);
     return prs.filter((p) => p.labels.some((l) => l.name === this.adoptLabel) || p.head.ref.startsWith("sf/issue-")).sort((a, b) => Number(b.labels.some((l) => l.name === this.adoptLabel)) - Number(a.labels.some((l) => l.name === this.adoptLabel)) || a.number - b.number).map((p) => p.number);
   }
-  async facts(number4) {
+  async facts(number5) {
     const [{ data: pr }, { data: repo }, comments] = await Promise.all([
-      this.api.pulls.get({ ...this.target, pull_number: number4 }),
+      this.api.pulls.get({ ...this.target, pull_number: number5 }),
       this.api.repos.get(this.target),
-      this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number4, per_page: 100 })
+      this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number5, per_page: 100 })
     ]);
     const branchRules = () => this.api.paginate(this.api.repos.getBranchRules, { ...this.target, branch: repo.default_branch, per_page: 100 });
     const stacked = stackBranchOrigin(pr.base.ref) !== null;
@@ -73130,7 +73560,7 @@ var GitHubMergePort = class {
       this.api.graphql(`
         query($owner:String!,$repo:String!,$number:Int!) { repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
           mergeStateStatus reviewDecision mergedBy { __typename } reviewThreads(first:100) { ${threadFields} }
-        } } }`, { ...this.target, number: number4 })
+        } } }`, { ...this.target, number: number5 })
     ]);
     const native = graph.repository.pullRequest;
     const threads = [...native.reviewThreads.nodes];
@@ -73138,17 +73568,17 @@ var GitHubMergePort = class {
       if (pages >= maxThreadPages) throw new Error("Too many review threads to verify");
       const next = (await this.api.graphql(`
         query($owner:String!,$repo:String!,$number:Int!,$after:String) { repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
-          reviewThreads(first:100, after:$after) { ${threadFields} } } } }`, { ...this.target, number: number4, after: page.endCursor ?? null })).repository.pullRequest.reviewThreads;
+          reviewThreads(first:100, after:$after) { ${threadFields} } } } }`, { ...this.target, number: number5, after: page.endCursor ?? null })).repository.pullRequest.reviewThreads;
       threads.push(...next.nodes);
       page = next.pageInfo;
     }
     const behindBy = pr.state === "open" ? (await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${ref.data.object.sha}...${pr.head.sha}`, per_page: 1 })).data.behind_by : null;
-    this.threadResolution.set(number4, rules.some((r) => r.type === "pull_request" && !!r.parameters?.required_review_thread_resolution));
+    this.threadResolution.set(number5, rules.some((r) => r.type === "pull_request" && !!r.parameters?.required_review_thread_resolution));
     const required2 = rules.filter((r) => r.type === "required_status_checks");
     const latestStatuses = /* @__PURE__ */ new Map();
     for (const status of statuses2) if (!latestStatuses.has(status.context)) latestStatuses.set(status.context, status.state);
     return {
-      number: number4,
+      number: number5,
       title: pr.title,
       body: pr.body ?? "",
       head: pr.head.sha,
@@ -73166,7 +73596,7 @@ var GitHubMergePort = class {
       mergeActorType: native.mergedBy?.__typename ?? null,
       checks: [
         ...checks,
-        ...runs.filter((r) => r.head_sha === pr.head.sha && r.conclusion === "action_required" && r.pull_requests?.some((p) => p.number === number4)).map((r) => ({ name: `Workflow-Freigabe erforderlich: ${r.name ?? r.path} (${r.html_url})`, state: "action_required" })),
+        ...runs.filter((r) => r.head_sha === pr.head.sha && r.conclusion === "action_required" && r.pull_requests?.some((p) => p.number === number5)).map((r) => ({ name: `Workflow-Freigabe erforderlich: ${r.name ?? r.path} (${r.html_url})`, state: "action_required" })),
         ...[...latestStatuses].map(([name, state]) => ({ name, state }))
       ],
       strictChecks: required2.some((r) => r.parameters?.strict_required_status_checks_policy) && rules.some((r) => r.type === "pull_request"),
@@ -73184,14 +73614,14 @@ var GitHubMergePort = class {
     const login = (a) => a ? a.__typename === "Bot" && !a.login.endsWith("[bot]") ? `${a.login}[bot]` : a.login : "";
     return comments.length > 0 && comments.every((c) => c.body.startsWith(findingMarker) && this.ownAuthors.includes(login(c.author)));
   }
-  async review(number4, head, body, comments, fallbackBody) {
-    if (comments.length && this.threadResolution.get(number4) !== false) {
+  async review(number5, head, body, comments, fallbackBody) {
+    if (comments.length && this.threadResolution.get(number5) !== false) {
       comments = [];
       body = fallbackBody;
     }
     const post = (text, inline) => this.api.pulls.createReview({
       ...this.target,
-      pull_number: number4,
+      pull_number: number5,
       commit_id: head,
       event: "COMMENT",
       body: text,
@@ -73245,7 +73675,8 @@ var GitHubMergePort = class {
     for (const file2 of files2) {
       const entry = generated.find((e) => e.paths.some((p) => file2.filename === p || file2.filename.startsWith(`${p}/`)));
       if (entry) {
-        const summary2 = `Generierte Datei (${file2.status}, ${file2.changes} ge\xE4nderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand.`;
+        const how = entry.regenerate ? "CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand." : "CI f\xFChrt den Befehl aus und schl\xE4gt fehl, wenn die eingecheckten Dateien davon abweichen.";
+        const summary2 = `Generierte Datei (${file2.status}, ${file2.changes} ge\xE4nderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. ${how}`;
         changes.push({ path: file2.filename, status: file2.status, patch: summary2, content: null, contentScope: "generated" });
         continue;
       }
@@ -73262,12 +73693,75 @@ var GitHubMergePort = class {
       if (!file2.patch) throw Object.assign(new Error("Diff is incomplete or contains binary changes"), { path: file2.filename });
       const content = file2.status === "removed" ? await read(file2.filename, facts.base) : await read(file2.filename, facts.head);
       const baseContent = file2.status === "modified" && isWorkflowFile(file2.filename) ? await read(file2.filename, facts.base) : void 0;
-      changes.push({ path: file2.filename, status: file2.status, patch: file2.patch, content, ...baseContent !== void 0 ? { baseContent } : {} });
+      changes.push({
+        path: file2.filename,
+        status: file2.status,
+        patch: file2.patch,
+        content,
+        ...baseContent !== void 0 ? { baseContent } : {},
+        ...file2.previous_filename ? { previousPath: file2.previous_filename } : {}
+      });
       if (Buffer.byteLength(JSON.stringify({ facts: { ...facts, comments: [] }, instructions, changes })) > maxBytes) throw new Error("Review context exceeds limit; no truncated approval");
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
   }
-  /** The `generated` entries with `regenerate: true` of the base commit's validation plan; none when it is missing or invalid. */
+  /** Unchanged files of the base commit a review asked for: same size, binary and generated-file rules as `context`. */
+  async baseFiles(facts, paths, maxBytes) {
+    const noRead = (path4, ref) => this.api.repos.getContent({ ...this.target, path: path4, ref });
+    const out = [];
+    const read = async (path4, ref, optional2 = false) => {
+      const { data } = await noRead(path4, ref).catch((error62) => {
+        if (optional2 && error62 instanceof Error && "status" in error62 && error62.status === 404) return { data: null };
+        throw error62;
+      });
+      if (!data) return "";
+      if (!("content" in data) || data.encoding !== "base64") throw new Error("not a file");
+      return Buffer.from(data.content, "base64").toString("utf8");
+    };
+    const generated = await this.generatedEntries(facts.base, read);
+    let used = 0;
+    for (const raw of [...new Set(paths)]) {
+      const path4 = safeRepoPath(raw);
+      if (!path4) {
+        out.push({ path: raw, content: null, refused: "Pfad liegt au\xDFerhalb des Repositorys" });
+        continue;
+      }
+      if (generated.some((e) => e.paths.some((p) => path4 === p || path4.startsWith(`${p}/`)))) {
+        out.push({ path: path4, content: null, refused: "generierte Datei" });
+        continue;
+      }
+      if (isLockfile(path4)) {
+        out.push({ path: path4, content: null, refused: "generierte Lockfile" });
+        continue;
+      }
+      try {
+        const { data } = await noRead(path4, facts.base);
+        if (Array.isArray(data) || !("content" in data) || data.encoding !== "base64") {
+          out.push({ path: path4, content: null, refused: "keine Datei" });
+          continue;
+        }
+        if (data.size > maxBytes - used) {
+          out.push({ path: path4, content: null, refused: "zu gro\xDF f\xFCr den Review-Kontext" });
+          continue;
+        }
+        const bytes = Buffer.from(data.content, "base64");
+        if (bytes.includes(0)) {
+          out.push({ path: path4, content: null, refused: "Bin\xE4rdatei" });
+          continue;
+        }
+        used += bytes.length;
+        out.push({ path: path4, content: bytes.toString("utf8") });
+      } catch (error62) {
+        if (error62 instanceof Error && "status" in error62 && error62.status === 404) {
+          out.push({ path: path4, content: null, refused: "existiert in der Basis nicht" });
+          continue;
+        }
+        throw error62;
+      }
+    }
+    return out;
+  }
+  /** The `generated` entries with `regenerate: true` or `summarize: true` of the base commit's validation plan; none when it is missing or invalid. */
   async generatedEntries(base, read) {
     let text;
     try {
@@ -73278,7 +73772,7 @@ var GitHubMergePort = class {
     }
     try {
       const plan = validationPlanSchema.safeParse(JSON.parse(text));
-      return plan.success ? (plan.data.generated ?? []).filter((e) => e.regenerate) : [];
+      return plan.success ? (plan.data.generated ?? []).filter((e) => e.regenerate || e.summarize) : [];
     } catch {
       return [];
     }
@@ -73300,33 +73794,33 @@ var GitHubMergePort = class {
     await this.api.issues.addLabels({ ...this.target, issue_number: pr.number, labels: [this.adoptLabel] });
     return pr.number;
   }
-  async closePullRequest(number4, body) {
-    await this.api.issues.createComment({ ...this.target, issue_number: number4, body });
-    await this.api.pulls.update({ ...this.target, pull_number: number4, state: "closed" });
+  async closePullRequest(number5, body) {
+    await this.api.issues.createComment({ ...this.target, issue_number: number5, body });
+    await this.api.pulls.update({ ...this.target, pull_number: number5, state: "closed" });
   }
-  async closeIssue(number4, body) {
-    await this.api.issues.createComment({ ...this.target, issue_number: number4, body });
-    await this.api.issues.update({ ...this.target, issue_number: number4, state: "closed", state_reason: "completed" });
+  async closeIssue(number5, body) {
+    await this.api.issues.createComment({ ...this.target, issue_number: number5, body });
+    await this.api.issues.update({ ...this.target, issue_number: number5, state: "closed", state_reason: "completed" });
   }
-  async comment(number4, body) {
-    await this.api.issues.createComment({ ...this.target, issue_number: number4, body });
+  async comment(number5, body) {
+    await this.api.issues.createComment({ ...this.target, issue_number: number5, body });
   }
-  async update(number4, head) {
+  async update(number5, head) {
     try {
-      await this.api.pulls.updateBranch({ ...this.target, pull_number: number4, expected_head_sha: head });
+      await this.api.pulls.updateBranch({ ...this.target, pull_number: number5, expected_head_sha: head });
     } catch (error62) {
       if (error62 instanceof Error && "status" in error62 && error62.status === 422 && /conflict/i.test(error62.message)) throw new Error("MERGE_CONFLICT", { cause: error62 });
       throw error62;
     }
     for (let i = 0; i < 15; i++) {
-      const { data } = await this.api.pulls.get({ ...this.target, pull_number: number4 });
+      const { data } = await this.api.pulls.get({ ...this.target, pull_number: number5 });
       if (data.head.sha !== head) return data.head.sha;
       await new Promise((resolve5) => setTimeout(resolve5, 1e3));
     }
     throw new Error("Branch update pending; next run will recover");
   }
-  async merge(number4, head, method) {
-    const { data } = await this.api.pulls.merge({ ...this.target, pull_number: number4, sha: head, merge_method: method });
+  async merge(number5, head, method) {
+    const { data } = await this.api.pulls.merge({ ...this.target, pull_number: number5, sha: head, merge_method: method });
     if (!data.merged || !data.sha) throw new Error("GitHub did not confirm merge");
     return data.sha;
   }
@@ -73344,16 +73838,24 @@ var GitHubMergePort = class {
     if (!file2 || Array.isArray(file2.data) || file2.data.type !== "file" || !("content" in file2.data)) return false;
     return dispatchTrigger(Buffer.from(file2.data.content, "base64").toString("utf8"));
   }
-  async ready(number4, head) {
-    const { data: pr } = await this.api.pulls.get({ ...this.target, pull_number: number4 });
+  async ready(number5, head) {
+    const { data: pr } = await this.api.pulls.get({ ...this.target, pull_number: number5 });
     if (pr.head.sha !== head || pr.state !== "open") throw new Error("Pull request changed; next run will recheck");
     if (!pr.draft) return;
     await this.api.graphql("mutation($id:ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { isDraft } } }", { id: pr.node_id });
   }
-  async rerunFailed(number4, head, checks) {
+  /** The checks of a base commit, read like those of a head (check runs, else the Actions jobs). */
+  async baseChecks(base) {
+    const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: "latest", per_page: 100 }).then((list2) => list2.map((c) => ({ name: c.name, state: c.status === "completed" ? c.conclusion ?? "unknown" : c.status }))).catch(async (error62) => {
+      if (!forbidden(error62)) throw error62;
+      return (await this.actionJobs(base)).map(({ name, state }) => ({ name, state }));
+    });
+    return runs;
+  }
+  async rerunFailed(number5, head, checks) {
     const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, event: "pull_request", per_page: 100 });
     let count2 = 0;
-    for (const run of runs.filter((r) => r.head_sha === head && r.run_attempt === 1 && r.status === "completed" && ["failure", "timed_out", "cancelled", "startup_failure"].includes(r.conclusion ?? "") && r.pull_requests?.some((p) => p.number === number4))) {
+    for (const run of runs.filter((r) => r.head_sha === head && r.run_attempt === 1 && r.status === "completed" && ["failure", "timed_out", "cancelled", "startup_failure"].includes(r.conclusion ?? "") && r.pull_requests?.some((p) => p.number === number5))) {
       const jobs = await this.api.paginate(this.api.actions.listJobsForWorkflowRun, { ...this.target, run_id: run.id, filter: "latest", per_page: 100 });
       if (!jobs.some((j) => checks.includes(j.name) && j.conclusion !== "success")) continue;
       await this.api.actions.reRunWorkflowFailedJobs({ ...this.target, run_id: run.id });
@@ -73361,18 +73863,18 @@ var GitHubMergePort = class {
     }
     return count2;
   }
-  async riskLabel(number4, label2) {
-    const { data: labels2 } = await this.api.issues.listLabelsOnIssue({ ...this.target, issue_number: number4, per_page: 100 });
+  async riskLabel(number5, label2) {
+    const { data: labels2 } = await this.api.issues.listLabelsOnIssue({ ...this.target, issue_number: number5, per_page: 100 });
     for (const stale of labels2.map((l) => l.name).filter((name) => name.startsWith("sf:risk-") && name !== label2)) {
-      await this.api.issues.removeLabel({ ...this.target, issue_number: number4, name: stale }).catch((error62) => {
+      await this.api.issues.removeLabel({ ...this.target, issue_number: number5, name: stale }).catch((error62) => {
         if (!(error62 && typeof error62 === "object" && "status" in error62 && error62.status === 404)) throw error62;
       });
     }
-    if (!labels2.some((l) => l.name === label2)) await this.api.issues.addLabels({ ...this.target, issue_number: number4, labels: [label2] });
+    if (!labels2.some((l) => l.name === label2)) await this.api.issues.addLabels({ ...this.target, issue_number: number5, labels: [label2] });
   }
-  async predecessor(number4) {
+  async predecessor(number5) {
     try {
-      const { data } = await this.api.issues.get({ ...this.target, issue_number: number4 });
+      const { data } = await this.api.issues.get({ ...this.target, issue_number: number5 });
       const pr = !!data.pull_request;
       return { kind: pr ? "pr" : "issue", state: data.state === "closed" ? "closed" : "open", merged: pr && !!data.pull_request?.merged_at, body: data.body ?? "" };
     } catch (error62) {
@@ -73391,6 +73893,10 @@ var GitHubMergePort = class {
     }
     if (status !== "ahead") return null;
     return commits.map((c) => c.author?.login ?? c.committer?.login ?? "");
+  }
+  async pusherOf(branch, head) {
+    const { data } = await this.api.request("GET /repos/{owner}/{repo}/activity", { ...this.target, ref: `refs/heads/${branch}`, activity_type: "push", per_page: 30 });
+    return data.find((a) => a.after === head)?.actor?.login ?? null;
   }
   async pushHeldBack(facts, data, approver) {
     const api = this.workflowsApi;
@@ -73425,12 +73931,12 @@ ${heldBackTrailer(data.id)}`;
     await api.git.updateRef({ ...this.target, ref: `heads/${facts.headBranch}`, sha: commit, force: false });
     return commit;
   }
-  async needsHuman(number4, on) {
+  async needsHuman(number5, on) {
     if (on) {
-      await this.api.issues.addLabels({ ...this.target, issue_number: number4, labels: [needsHumanLabel] });
+      await this.api.issues.addLabels({ ...this.target, issue_number: number5, labels: [needsHumanLabel] });
       return;
     }
-    await this.api.issues.removeLabel({ ...this.target, issue_number: number4, name: needsHumanLabel }).catch((error62) => {
+    await this.api.issues.removeLabel({ ...this.target, issue_number: number5, name: needsHumanLabel }).catch((error62) => {
       if (!(error62 && typeof error62 === "object" && "status" in error62 && error62.status === 404)) throw error62;
     });
   }
@@ -73460,7 +73966,10 @@ The trustedScope and trustedInstructions from the default branch are project con
 Decide whether these exact head/base commits can be merged. Find concrete correctness, security, regression and operational blockers. Consider current checks, reviews and unresolved threads. The merge manager itself already waits for pending checks and sends red checks and unresolved review threads to rework before you are asked, so do not defer for those. An action_required check means GitHub requires a maintainer to select "Approve workflows to run" on the PR. Explain that step and defer: workflow_dispatch tests do not satisfy native PR required checks. SF must never approve or bypass this gate. Return reason and actionable file-specific findings in German. Never invent tests or facts. For every finding about a changed file, path is that file's path exactly as in untrustedChanges, line is the line number in the head version of the file (the new side of the patch, counted from its @@ hunk header) where the problem is, and excerpt is an exact copy of that line's code (at most 200 characters, no line breaks); the Factory shows such a finding as an inline comment on that line. Use null for line and excerpt when a finding concerns no single changed line (missing tests, files outside the diff, the PR as a whole).
 Choose request_changes for concrete blocking code problems; defer only for insufficient evidence (stub-only tests, facts outside the diff, spec deviations a person must decide) or an action_required workflow, never for pending or failed checks or unresolved review threads; update_branch only if code is acceptable, the only prerequisite is updating a BEHIND branch (with protection "factory": facts.behindBy > 0) and rerunning CI; merge only when code is acceptable and all evidence is sufficient. Any blocking finding prohibits merge/update_branch. Whether a human approves the merge is decided solely by the Factory's risk gate after your review. Critical paths, risk class or "needs human approval" are never a reason to defer; with sound code and sufficient evidence the decision is merge. Human/branch gates remain authoritative for real GitHub gates (e.g. "Approve workflows to run"). Approval is never automatic merely because tests pass.
 A large pull request may be reviewed in parts (reviewPart present): you review part reviewPart.index of reviewPart.total. untrustedChanges holds the full content of this part's files only; reviewPart.otherFiles lists every other changed file of the same head (with its patch where it fit), and the other parts are reviewed separately with the same rules. Judge this part's files completely, use the other files to check cross-file effects, and do not reject merely because other files' full content is absent here. A change with contentScope "excerpt" contains every changed line with wide surrounding context instead of the whole file. A change with contentScope "lockfile" is a generated npm lockfile: its patch lists the packages it adds, changes and removes (version, and the host of any package resolved outside registry.npmjs.org), its content is omitted, and CI installs the exact file with npm ci. Check that the packages fit the package.json change and treat packages resolved outside registry.npmjs.org or unexplained additions as findings. A change with contentScope "generated" is a file the repository regenerates from its sources (its patch names the generating command and the number of changed lines); its content and diff are omitted, and CI regenerates it and fails when the committed output differs from the build of the sources. Judge the source change and do not reject because the generated content is absent.
-A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.`;
+Complete first review: check the WHOLE diff against the task's acceptance criteria (as far as the pull request text and facts state them) and list EVERY blocking finding in this one review, because the next review of a rework only checks the fixes and regressions, so a finding left out now is not found later. Check the acceptance criteria item by item; a criterion that is not met is a blocking finding that names the criterion.
+A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.
+Unchanged files of the base commit are not shown by default: you see the diff and the changed files only. When code the change relies on (a function, migration, test, type or configuration) is not in the change set, do not defer or request changes for missing evidence at once. List the repository paths you need in needsFiles (at most 10, exact paths relative to the repository root, no globs) and set decision to defer without blocking findings; the Factory then loads those files from the base commit and asks you once more with them in untrustedBaseFiles (an entry with "refused" could not be shown, its reason is given). Ask only for files you really need and only once: a second request is treated as a deferral. Use an empty needsFiles when you need nothing.`;
+var withoutEmptyNeeds = ({ needsFiles, ...rest }) => needsFiles.length ? { ...rest, needsFiles } : rest;
 function reviewInput(input2, config2) {
   const { comments: _comments, labels: labels2, ...rest } = input2.facts;
   void _comments;
@@ -73480,6 +73989,7 @@ function reviewInput(input2, config2) {
     untrustedFacts: facts,
     untrustedSourceTask: input2.sourceTask ?? null,
     untrustedChanges: input2.changes,
+    ...input2.baseFiles ? { untrustedBaseFiles: input2.baseFiles } : {},
     ...input2.part ? { reviewPart: input2.part } : {}
   });
 }
@@ -73508,13 +74018,13 @@ var OpenAIMergeReviewer = class {
         text: { format: { type: "json_schema", name: "merge_review", strict: true, schema: external_exports.toJSONSchema(reviewOutputSchema) } }
       })
     });
-    if (!response.ok) throw Object.assign(new Error("Merge review provider unavailable"), { status: response.status });
+    if (!response.ok) throw await openaiFailure(response, "Merge review provider unavailable");
     const body = await response.json();
     recordLlmCall("openai", this.config.merge.review.model, this.config.merge.review.reasoningEffort, openaiTokens(body), body.status === "completed" ? "success" : "failed");
     if (body.status !== "completed") throw new Error("Merge review incomplete or refused");
     const text = body.output?.flatMap((o) => o.content ?? []).filter((c) => c.type === "output_text").map((c) => c.text ?? "").join("") ?? "";
     if (text.length > 5e4) throw new Error("Merge review output too large");
-    return reviewOutputSchema.parse(JSON.parse(text));
+    return withoutEmptyNeeds(reviewOutputSchema.parse(JSON.parse(text)));
   }
 };
 
@@ -73607,6 +74117,10 @@ function combineReviews(reviews, total) {
   return { decision, reason, findings };
 }
 
+// src/runtime/provider-hold.ts
+var holdProbeIntervalMs = 15 * 6e4;
+var reviewPausedText = "KI-Review pausiert: alle Review-Konten ersch\xF6pft";
+
 // src/merge/check-run.ts
 var checkRunName = "Software Factory / Merge";
 var views = {
@@ -73694,6 +74208,8 @@ var threadsReview = (threads) => ({
   reason: clip3(`Es gibt ${threads.length} ungel\xF6ste Review-Diskussion(en) am PR. Arbeite jeden Kommentar im Code ein und pushe einen neuen Commit; die Factory l\xF6st Diskussionen nicht selbst auf.`, 3e3),
   findings: threads.slice(0, 15).map((t, i) => ({ path: `Review-Diskussion ${i + 1}`, severity: "blocking", explanation: clip3(t, 2e3) }))
 });
+var baseRedCache = /* @__PURE__ */ new Map();
+var baseChanged = "Basis hat sich ge\xE4ndert; Branch wird aktualisiert und neu gepr\xFCft";
 var behind = (f, config2) => config2.merge.protection === "factory" ? !!f.behindBy : f.mergeState === "BEHIND";
 var passingStates = /* @__PURE__ */ new Set(["success", "neutral", "skipped"]);
 var permanentContextErrors = /* @__PURE__ */ new Set([
@@ -73704,6 +74220,9 @@ var permanentContextErrors = /* @__PURE__ */ new Set([
   contextLimitError,
   partsLimitError
 ]);
+function changeFingerprint(changes) {
+  return hash2(changes.map((c) => [c.path, c.previousPath ?? null, c.status, c.contentScope === "lockfile" || c.contentScope === "generated" ? c.patch : c.patch.replace(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/gm, "@@")]).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
 var MergeManager = class {
   constructor(api, config2, reviewer, correlationId, tasks, options = {}) {
     this.api = api;
@@ -73756,6 +74275,27 @@ ${safe2(text)}`) : Buffer.alloc(0);
     );
     return { applied: true };
   }
+  /** Names of the checks that are red (failure) on the base commit; one read per base sha. An unreadable base counts as green. */
+  baseRed(base) {
+    const id = `${this.api.repository.toLowerCase()}@${base}`;
+    let known = baseRedCache.get(id);
+    if (!known) {
+      known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then((list2) => new Set(list2.filter((c) => c.state === "failure").map((c) => c.name)), () => {
+        baseRedCache.delete(id);
+        return /* @__PURE__ */ new Set();
+      });
+      baseRedCache.set(id, known);
+      if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value);
+    }
+    return known;
+  }
+  /** Whether the Factory handed this head over because of red or pending checks (not for review, conflict or risk). */
+  handedOverForChecks(f, red) {
+    const repository = this.api.repository.toLowerCase();
+    const keys = [`merge-handover:merge-checks-wait:${hash2({ head: f.head })}`];
+    if (red.length) keys.push(`merge-handover:${hash2({ protocol: "sf-merge-checks-rework-v1", repository, head: f.head, checks: red.map((c) => `${c.name}:${c.state}`).sort() })}`);
+    return this.events(f).some((e) => keys.includes(e.key));
+  }
   async explain(f, reason) {
     await this.event(
       f,
@@ -73790,20 +74330,37 @@ Gepr\xFCfter Head: \`${f.head}\`; Basis: \`${f.base}\`.`
 ${safe2(`Das unabh\xE4ngige KI-Review von #${f.number} verlangt \xC4nderungen. ${next}`)}`);
     await this.api.comment(task.number, journal + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal) - 4)).toString("utf8"));
   }
+  /** A person's approval, counted once per comment (the log's key); it is no intervention. */
+  approved(pr, c, id, approval) {
+    this.intervene({ kind: "approval", pullRequest: pr, key: `${approval}:${c.id}:${id.slice(0, 16)}`, approval, at: c.createdAt });
+  }
+  intervene(i) {
+    try {
+      this.options.intervention?.(i);
+    } catch {
+    }
+  }
   /**
    * Sets or removes `sf:needs-human` on the pull request and, when given, on its task. Only changes what differs, so a
-   * pass that finds the same state touches nothing.
+   * pass that finds the same state touches nothing. Setting it for a hand-over is an escalation for the intervention log;
+   * setting it to ask for a merge approval (`approval`) is not, approvals are their own category. `conflict` is a hand-over
+   * of a merge conflict, so the log names that module.
    */
-  async needsHuman(f, on, task) {
+  async needsHuman(f, on, task, reason = "handover") {
     if (!this.api.needsHuman) return;
+    let changed2 = false;
     if (on !== f.labels.includes(needsHumanLabel)) {
       await this.api.needsHuman(f.number, on);
+      if (on && reason !== "approval") this.intervene({ kind: "escalation", pullRequest: f.number, at: (/* @__PURE__ */ new Date()).toISOString(), ...reason === "conflict" ? { step: "conflict" } : {} });
       f.labels = on ? [...f.labels, needsHumanLabel] : f.labels.filter((l) => l !== needsHumanLabel);
+      changed2 = true;
     }
     if (task && on !== task.labels.includes(needsHumanLabel)) {
       await this.api.needsHuman(task.number, on);
       task.labels = on ? [...task.labels, needsHumanLabel] : task.labels.filter((l) => l !== needsHumanLabel);
+      changed2 = true;
     }
+    if (!on && changed2) this.intervene({ kind: "needs-human-cleared", pullRequest: f.number, issueNumber: task?.number ?? null, at: (/* @__PURE__ */ new Date()).toISOString() });
   }
   /** Tells the task, once per approval request, that its pull request waits for a person, why, and how to approve. */
   async approvalOnTask(task, snapshot2, data) {
@@ -73814,7 +74371,7 @@ ${safe2(`Das unabh\xE4ngige KI-Review von #${f.number} verlangt \xC4nderungen. $
 
 ### Software Factory \u2013 Freigabe n\xF6tig
 
-${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche Freigabe: Risiko ${data.riskClass} liegt \xFCber der Schwelle ${data.autoMergeUpTo} f\xFCr automatisches Mergen. Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}
+${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche Freigabe: ${data.lapsed ? `Die Freigabe von @${data.lapsed.approver} gilt nicht mehr, weil ${data.lapsed.reason}. ` : ""}Risiko ${data.riskClass} liegt \xFCber der Schwelle ${data.autoMergeUpTo} f\xFCr automatisches Mergen. Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}
 
 \`/harness approve ${data.approvalId}\``);
     await this.api.comment(task.number, journal + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal) - 4)).toString("utf8"));
@@ -73836,16 +74393,22 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     return { id, data };
   }
   /** The person whose last approve/revoke comment or check-run click with `id` decides; null when none approves. */
-  async approverOf(comments, id) {
+  async approverOf(comments, id, pr) {
     let by = null;
     for (const c of comments) {
       const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
       if (click?.type === "merge_check_approval") {
-        if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver;
+        if (click.approvalId === id && await this.api.canApprove(click.approver)) {
+          by = click.approver;
+          this.approved(pr, c, id, "monitor-approval");
+        }
         continue;
       }
       const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
-      if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === "approve" ? c.author : null;
+      if (match?.[2] === id && await this.api.canApprove(c.author)) {
+        by = match[1] === "approve" ? c.author : null;
+        if (by) this.approved(pr, c, id, "merge-approval");
+      }
     }
     return by;
   }
@@ -73862,7 +74425,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
       await this.explain(f, why);
       return false;
     }
-    const approver = await this.approverOf(f.comments, id);
+    const approver = await this.approverOf(f.comments, id, f.number);
     if (!approver) {
       const line = `/harness approve ${id}`;
       this.note(f.number, "approval-required", `\xC4nderungen im GitHub-Ordner warten auf Freigabe (critical). Freigeben mit diesem Kommentar am PR: ${line}`, "critical", { id, overrule: false });
@@ -73876,7 +74439,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
         autoMergeUpTo: this.config.merge.risk.autoMergeUpTo
       };
       await this.event(f, `merge-approval-required:${id}`, request2);
-      await this.needsHuman(f, true, task);
+      await this.needsHuman(f, true, task, "approval");
       if (task) await this.approvalOnTask(task, snapshot2, request2);
       await this.explain(f, `\xC4nderungen im GitHub-Ordner warten auf Freigabe (critical): ${data.files.map((x) => `\`${x.path.replaceAll("`", "")}\``).join(", ")}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
       return false;
@@ -73909,11 +74472,19 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     const authors = await this.api.pushedSince(publishedHead, f.head);
     if (!authors?.length) return `${refused} Der Head setzt den ver\xF6ffentlichten Commit nicht fort (umgeschriebene Historie).`;
     const unique = [...new Set(authors)];
+    const foreign = unique.filter((a) => !this.config.manager.trustedActors.includes(a));
+    if (foreign.length) this.intervene({ kind: "foreign-commits", pullRequest: f.number, head: f.head, authors: foreign.map((a) => a || "unbekannt"), at: (/* @__PURE__ */ new Date()).toISOString() });
     const trusted = await Promise.all(unique.map((a) => !!a && (this.config.manager.trustedActors.includes(a) || this.api.canApprove(a))));
     const outsiders = unique.filter((_, i) => !trusted[i]).map((a) => a || "unbekannt");
-    if (outsiders.length) return `${refused} Nachtr\xE4gliche Commits ohne Schreibrecht im Repository: ${outsiders.join(", ")}.`;
+    let who = unique.join(", ");
+    if (outsiders.length) {
+      const pusher = await this.api.pusherOf?.(f.headBranch, f.head).catch(() => null) ?? null;
+      if (!pusher || !(this.config.manager.trustedActors.includes(pusher) || await this.api.canApprove(pusher)))
+        return `${refused} Nachtr\xE4gliche Commits ohne Schreibrecht im Repository: ${outsiders.join(", ")} (gepusht von ${pusher ?? "unbekannt"}).`;
+      who = `${pusher} (Autoren: ${unique.map((a) => a || "unbekannt").join(", ")})`;
+    }
     await this.dispatch(f, this.config.merge.validationWorkflow, f.headBranch, f.head);
-    await this.explain(f, `Nachtr\xE4gliche Commits von ${unique.join(", ")} (Schreibrecht im Repository) werden \xFCbernommen: der neue Head durchl\xE4uft Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
+    await this.explain(f, `Nachtr\xE4gliche Commits von ${who} (Schreibrecht im Repository) werden \xFCbernommen: der neue Head durchl\xE4uft Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
     return null;
   }
   /**
@@ -73948,7 +74519,7 @@ ${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Di
     }
     const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Versuche der Aufgabe sind aufgebraucht (\`execution.maxRetries\`: ${this.config.execution.maxRetries}).` : "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe.";
     await this.event(f, `merge-handover:${conflictKey}`, { type: "merge_handover", prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: "conflict" });
-    if (this.api.needsHuman && !f.labels.includes(needsHumanLabel)) await this.api.needsHuman(f.number, true);
+    await this.needsHuman(f, true, void 0, "conflict");
     await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst aufl\xF6sen; danach folgen Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
   }
   /**
@@ -74083,12 +74654,12 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
   heads = /* @__PURE__ */ new Map();
   risks = /* @__PURE__ */ new Map();
   /** Reads a pull request without the Factory's own check run: it shows the merge pass and must never gate it (issue #208). */
-  async read(number4) {
-    const f = await this.api.facts(number4);
+  async read(number5) {
+    const f = await this.api.facts(number5);
     const own2 = f.checks.some((c) => c.name === checkRunName) || this.config.merge.checkRun !== false && !!this.options.checkRuns?.has?.(f.head);
     f.checks = f.checks.filter((c) => c.name !== checkRunName);
     if (own2 && f.mergeState === "UNSTABLE" && f.checks.every((c) => passingStates.has(c.state))) f.mergeState = "CLEAN";
-    this.heads.set(number4, f.head);
+    this.heads.set(number5, f.head);
     return f;
   }
   owned(f, snapshot2) {
@@ -74159,21 +74730,39 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
   run(snapshot2) {
     return withLlmContext({}, () => this.pass(snapshot2));
   }
+  /** Pull requests the last pass left for lack of review or merge budget; the next pass handles them first (#381). */
+  waitedForBudget = /* @__PURE__ */ new Set();
+  /** Pull requests whose step failed in the last pass; the next pass handles them after all others (#391). */
+  failedLastPass = /* @__PURE__ */ new Set();
   async pass(snapshot2) {
     const report = { reviewed: 0, updated: 0, merged: 0, errors: [] };
     if (!this.config.factory.enabled || !this.config.merge.enabled || this.config.execution.dryRun || this.config.autonomy.profile === "advisory") return report;
     if (permission(this.config, "merge_pr") === "deny") return report;
     await this.stacks(snapshot2, report);
-    for (const number4 of await this.api.candidates()) {
-      setLlmSubject({ repository: this.api.repository, prNumber: number4, issueNumber: snapshot2.prs.find((p) => p.number === number4)?.closingIssues[0] ?? null });
-      if (report.reviewed >= this.config.merge.maxReviewsPerRun || report.updated + report.merged >= this.config.merge.maxActionsPerRun) break;
+    const candidates = await this.api.candidates(), waited = this.waitedForBudget, failed = this.failedLastPass;
+    this.waitedForBudget = /* @__PURE__ */ new Set();
+    this.failedLastPass = /* @__PURE__ */ new Set();
+    const ordered = [
+      ...candidates.filter((n) => waited.has(n) && !failed.has(n)),
+      ...candidates.filter((n) => !waited.has(n) && !failed.has(n)),
+      ...candidates.filter((n) => failed.has(n))
+    ];
+    let paused = false;
+    const hold = this.options.reviewHold;
+    const pause = (number5) => {
+      paused = true;
+      this.waitedForBudget.add(number5);
+      this.note(number5, "waiting", `${reviewPausedText}.`);
+    };
+    for (const number5 of ordered) {
+      setLlmSubject({ repository: this.api.repository, prNumber: number5, issueNumber: snapshot2.prs.find((p) => p.number === number5)?.closingIssues[0] ?? null });
       let f;
       let phase = "GitHub-Zustand lesen";
       try {
-        f = await this.read(number4);
+        f = await this.read(number5);
         if (!this.eligible(f, snapshot2)) continue;
         if (f.state === "closed") {
-          this.note(number4, f.mergeSha ? "merged" : "stopped", f.mergeSha ? null : "PR wurde ohne Merge geschlossen.");
+          this.note(number5, f.mergeSha ? "merged" : "stopped", f.mergeSha ? null : "PR wurde ohne Merge geschlossen.");
           phase = "\xDCbergabe-Label entfernen";
           await this.needsHuman(f, false, this.owned(f, snapshot2));
           if (f.mergeSha && stackBranchOrigin(f.baseBranch) !== null) {
@@ -74181,7 +74770,7 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
             await this.closeStackPart(f, snapshot2);
           }
           if (f.mergeSha && f.mergeActorType === "Bot" && this.events(f).some((e) => e.data.type === "merge_intent" && e.data.head === f.head)) {
-            await this.event(f, `merge-completed:${f.head}`, { type: "merge_completed", prNumber: number4, head: f.head, mergeSha: f.mergeSha });
+            await this.event(f, `merge-completed:${f.head}`, { type: "merge_completed", prNumber: number5, head: f.head, mergeSha: f.mergeSha });
             await this.postMerge(f, f.mergeSha);
           }
           continue;
@@ -74190,16 +74779,16 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         const stackOrigin = stackBranchOrigin(f.baseBranch), member = owner ? stackOf(owner) : null;
         if (member ? stackOrigin !== member.origin : stackOrigin !== null) {
           const why = member ? `Die Aufgabe #${owner.number} ist Teil des Stacks von #${member.origin}: sie geht nur \xFCber den Stack-Branch \`${stackBranch(member.origin)}\` und den gemeinsamen Stack-PR nach ${snapshot2.defaultBranch || "main"}, nie einzeln. Die Factory mergt diesen PR nicht.` : `Der PR zielt auf den Stack-Branch \`${f.baseBranch}\`, geh\xF6rt aber zu keinem Teil dieses Stacks. Die Factory mergt ihn nicht.`;
-          this.note(number4, "stopped", why);
+          this.note(number5, "stopped", why);
           await this.explain(f, why);
           continue;
         }
         phase = "Vorg\xE4nger pr\xFCfen";
         const predecessor = await this.predecessors(f);
         if (predecessor) {
-          this.note(number4, predecessor.step, predecessor.detail);
+          this.note(number5, predecessor.step, predecessor.detail);
           if (predecessor.step === "handover") {
-            await this.event(f, `merge-handover:${hash2({ protocol: "sf-merge-depends-v1", head: f.head, reason: predecessor.detail })}`, { type: "merge_handover", prNumber: number4, head: f.head, base: f.base, reviewKey: hash2(predecessor.detail), decision: "defer" });
+            await this.event(f, `merge-handover:${hash2({ protocol: "sf-merge-depends-v1", head: f.head, reason: predecessor.detail })}`, { type: "merge_handover", prNumber: number5, head: f.head, base: f.base, reviewKey: hash2(predecessor.detail), decision: "defer" });
             await this.needsHuman(f, true);
           } else await this.needsHuman(f, false);
           await this.explain(f, predecessor.detail);
@@ -74208,7 +74797,7 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         phase = "GitHub-Zustand lesen";
         let revalidated = null;
         if (owner && (owner.state === "closed" || owner.labels.includes("harness:blocked"))) {
-          this.note(number4, "stopped", "Die zugeh\xF6rige Aufgabe wurde geschlossen oder blockiert.");
+          this.note(number5, "stopped", "Die zugeh\xF6rige Aufgabe wurde geschlossen oder blockiert.");
           await this.explain(f, "Die zugeh\xF6rige Aufgabe wurde geschlossen oder blockiert.");
           continue;
         }
@@ -74216,7 +74805,7 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         if (ownership && !adopted) {
           const repaired = ownership.status === "blocked" && !!ownership.publishedHead && f.head !== ownership.publishedHead;
           if (ownership.status !== "success" && !repaired) {
-            this.note(number4, "stopped", `Lauf mit Status ${ownership.status} ver\xF6ffentlicht, nicht als erfolgreich validiert.`);
+            this.note(number5, "stopped", `Lauf mit Status ${ownership.status} ver\xF6ffentlicht, nicht als erfolgreich validiert.`);
             await this.explain(f, `Der Lauf wurde mit Status ${ownership.status} ver\xF6ffentlicht, nicht als erfolgreich validiert; die Factory mergt ihn nicht. Ein neuer Commit auf dem Branch (von jemandem mit Schreibrecht) wird erneut validiert und gepr\xFCft.`);
             continue;
           }
@@ -74225,15 +74814,15 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
             phase = "Nachtr\xE4gliche Commits pr\xFCfen";
             const refusal = await this.laterCommits(f, ownership.publishedHead);
             if (refusal) {
-              this.note(number4, "stopped", refusal);
+              this.note(number5, "stopped", refusal);
               await this.explain(f, refusal);
               continue;
             }
           }
           if (f.draft && f.state === "open" && this.api.ready && !f.labels.some((l) => ["sf:blocked", "harness:blocked"].includes(l))) {
             phase = "Entwurf freigeben";
-            await this.api.ready(number4, f.head);
-            this.note(number4, "checks", "Entwurf zur Pr\xFCfung freigegeben.");
+            await this.api.ready(number5, f.head);
+            this.note(number5, "checks", "Entwurf zur Pr\xFCfung freigegeben.");
             await this.explain(f, "Der validierte Entwurf wurde zur Pr\xFCfung freigegeben; Review und Merge folgen im n\xE4chsten Durchlauf.");
             continue;
           }
@@ -74248,17 +74837,37 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
         const heldGate = !!held && f.head !== heldPushed?.head;
         if (f.state === "open" && !f.draft && f.sameRepository && !blockedLabel(f) && f.mergeState === "DIRTY") {
           phase = "Merge-Konflikt behandeln";
-          this.note(number4, "conflict");
+          this.note(number5, "conflict");
           await this.conflict(f, snapshot2, ownership, adopted);
           continue;
         }
         if (f.state === "open" && !f.draft) {
           const required2 = [.../* @__PURE__ */ new Set([...this.config.merge.requiredChecks, ...f.nativeRequiredChecks])];
-          const failed = f.checks.filter((c) => required2.includes(c.name) && failedCheck(c.state));
-          if (failed.length) {
+          const failed2 = f.checks.filter((c) => required2.includes(c.name) && failedCheck(c.state));
+          const checksOpen = failed2.length > 0 || required2.some((name) => !f.checks.some((c) => c.name === name && passingStates.has(c.state)));
+          const updateKey = `branch-update:${hash2({ head: f.head, base: f.base })}`;
+          if (checksOpen && f.sameRepository && !blockedLabel(f) && this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length && !["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(f.reviewDecision ?? "") && !this.events(f).some((e) => e.key === updateKey)) {
+            phase = "Branch-Aktualisierung bei roter Pr\xFCfung";
+            if (f.labels.includes(needsHumanLabel) && this.handedOverForChecks(f, f.checks.filter((c) => failedCheck(c.state)))) await this.needsHuman(f, false);
+            this.note(number5, "branch-update", baseChanged);
+            if (await this.updateBranch(f, snapshot2, ownership, adopted, `${baseChanged}. Pflichtpr\xFCfungen, Validierung und KI-Review folgen f\xFCr den neuen Stand.`)) report.updated++;
+            continue;
+          }
+          if (failed2.length && this.api.baseChecks) {
+            const onBase = await this.baseRed(f.base);
+            const same = failed2.filter((c) => onBase.has(c.name));
+            if (same.length === failed2.length) {
+              phase = "Basis ebenfalls rot";
+              const names = same.map((c) => c.name).join(", ");
+              this.note(number5, "checks", `Basis ist ebenfalls rot (Pr\xFCfung ${names}); wartet auf Korrektur der Basis`);
+              await this.explain(f, `Basis ist ebenfalls rot (Pr\xFCfung ${names}); wartet auf Korrektur der Basis. Kein Rework und keine \xDCbergabe, bis sich die Basis \xE4ndert.`);
+              continue;
+            }
+          }
+          if (failed2.length) {
             phase = "Fehlgeschlagene Pflichtpr\xFCfung wiederholen";
-            if (this.api.rerunFailed && await this.api.rerunFailed(number4, f.head, required2)) {
-              this.note(number4, "checks", `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} wird einmal wiederholt.`);
+            if (this.api.rerunFailed && await this.api.rerunFailed(number5, f.head, required2)) {
+              this.note(number5, "checks", `Pflichtpr\xFCfung ${failed2.map((c) => c.name).join(", ")} wird einmal wiederholt.`);
               await this.explain(f, "Eine Pflichtpr\xFCfung ist fehlgeschlagen und wird einmal wiederholt, falls die Ursache die Ausf\xFChrungsumgebung war (z. B. Netzwerk bei der Installation).");
               continue;
             }
@@ -74279,9 +74888,9 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
             });
             continue;
           }
-          if (failed.length) {
-            this.note(number4, "checks-failed", `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} ist fehlgeschlagen.`);
-            await this.explain(f, `Pflichtpr\xFCfung ${failed.map((c) => c.name).join(", ")} ist fehlgeschlagen; kein Review und kein Merge f\xFCr diesen Stand.`);
+          if (failed2.length) {
+            this.note(number5, "checks-failed", `Pflichtpr\xFCfung ${failed2.map((c) => c.name).join(", ")} ist fehlgeschlagen.`);
+            await this.explain(f, `Pflichtpr\xFCfung ${failed2.map((c) => c.name).join(", ")} ist fehlgeschlagen; kein Review und kein Merge f\xFCr diesen Stand.`);
             continue;
           }
           if (f.unresolvedThreads.length && canRework) {
@@ -74301,26 +74910,26 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
           if (pending.length && !actionRequired) {
             const waitKey = `merge-checks-wait:${hash2({ head: f.head })}`;
             const since = this.events(f).find((e) => e.key === waitKey)?.at;
-            const waited = since ? Date.now() - Date.parse(since) : 0;
-            if (waited > pendingChecksLimitMs) {
+            const waited2 = since ? Date.now() - Date.parse(since) : 0;
+            if (waited2 > pendingChecksLimitMs) {
               phase = "\xDCbergabe wegen wartender Pr\xFCfungen";
               const why = `Die Pr\xFCfung ${pending.join(", ")} l\xE4uft seit mehr als ${Math.round(pendingChecksLimitMs / 36e5)} Stunden oder fehlt weiterhin.`;
               if (owner && !adopted) {
-                await this.event(f, `merge-handover:${waitKey}`, { type: "merge_handover", prNumber: number4, head: f.head, base: f.base, reviewKey: hash2({ waitKey }), decision: "defer" });
+                await this.event(f, `merge-handover:${waitKey}`, { type: "merge_handover", prNumber: number5, head: f.head, base: f.base, reviewKey: hash2({ waitKey }), decision: "defer" });
                 await this.needsHuman(f, true);
-                this.note(number4, "handover", why);
-              } else this.note(number4, "checks", why);
+                this.note(number5, "handover", why);
+              } else this.note(number5, "checks", why);
               await this.explain(f, `${why} Die Factory wartet nicht l\xE4nger; bitte die Pr\xFCfung pr\xFCfen oder neu starten.`);
               continue;
             }
             if (!since) await this.event(f, waitKey, { type: "merge_status", head: f.head, base: f.base, reason: `Wartet auf Pr\xFCfung ${pending.join(", ")}.` });
-            this.note(number4, "checks", `Pr\xFCfung ${pending.join(", ")} fehlt oder l\xE4uft noch.`);
+            this.note(number5, "checks", `Pr\xFCfung ${pending.join(", ")} fehlt oder l\xE4uft noch.`);
             await this.explain(f, `Pr\xFCfung ${pending.join(", ")} fehlt oder l\xE4uft noch; Review und Merge folgen danach.`);
             continue;
           }
         }
         if (f.state !== "open" || f.draft || !f.sameRepository || f.labels.some((l) => ["sf:blocked", "harness:blocked"].includes(l))) {
-          this.note(number4, "stopped", "PR ist nicht offen/freigegeben oder wurde ausdr\xFCcklich blockiert.");
+          this.note(number5, "stopped", "PR ist nicht offen/freigegeben oder wurde ausdr\xFCcklich blockiert.");
           await this.explain(f, "PR ist nicht offen/freigegeben, stammt aus einem Fork/falschen Zielbranch oder wurde ausdr\xFCcklich blockiert.");
           continue;
         }
@@ -74358,7 +74967,7 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
           const earlier = rejected.data;
           const wasBlocked = earlier.review.decision === "request_changes" || earlier.review.findings.some((x) => x.severity === "blocking");
           const wasHandedOver = !!owner && !adopted && (wasBlocked && !this.config.execution.rework || earlier.review.decision === "defer");
-          this.note(number4, wasHandedOver ? "handover" : "review-rejected", `KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}). Ein neues Review folgt erst nach einem neuen Commit, einer ge\xE4nderten Aufgabe oder Konfiguration.`);
+          this.note(number5, wasHandedOver ? "handover" : "review-rejected", `KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}). Ein neues Review folgt erst nach einem neuen Commit, einer ge\xE4nderten Aufgabe oder Konfiguration.`);
           await this.event(
             f,
             `merge-status:${hash2({ head: f.head, verdictKey })}`,
@@ -74376,7 +74985,7 @@ Gepr\xFCfter Head: \`${f.head}\`.`
         }
         if (this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length && !["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(f.reviewDecision ?? "")) {
           phase = "Branch-Aktualisierung";
-          this.note(number4, "branch-update", `Branch lag ${f.behindBy ?? "einige"} Commit(s) hinter der Basis.`);
+          this.note(number5, "branch-update", `Branch lag ${f.behindBy ?? "einige"} Commit(s) hinter der Basis.`);
           if (await this.updateBranch(f, snapshot2, ownership, adopted, `Der Branch enthielt ${f.behindBy ?? "einige"} neuere Commit(s) der Basis nicht und wurde von der Factory aktualisiert. Pflichtpr\xFCfungen, Validierung und KI-Review folgen f\xFCr den neuen Stand.`)) report.updated++;
           continue;
         }
@@ -74402,12 +75011,28 @@ Gepr\xFCfter Head: \`${f.head}\`.`
         });
         let planned;
         const plan = () => planned ??= load2().then((input2) => reviewParts(input2, maxContextBytes, maxParts));
+        if ((!cached2 || riskKey && !cachedRisk) && (paused || await hold?.held().catch(() => false))) {
+          pause(number5);
+          continue;
+        }
+        if (!cached2 && report.reviewed >= this.config.merge.maxReviewsPerRun) {
+          this.waitedForBudget.add(number5);
+          this.note(number5, "waiting", "KI-Review folgt im n\xE4chsten Durchlauf (Review-Kontingent dieses Durchlaufs ausgesch\xF6pft).");
+          continue;
+        }
         let reviewNote = "", riskNote = "";
         const configuredAssessor = this.options.assessor;
+        const calls = { answered: false, riskExhausted: null };
         const assessor = configuredAssessor && { assess: async (i) => {
-          const assessed2 = await configuredAssessor.assess({ ...i, pullRequest: number4 });
-          riskNote = routeNoteDe(routeOutcome(assessed2));
-          return assessed2;
+          try {
+            const assessed2 = await configuredAssessor.assess({ ...i, pullRequest: number5 });
+            riskNote = routeNoteDe(routeOutcome(assessed2));
+            calls.answered = true;
+            return assessed2;
+          } catch (error62) {
+            calls.riskExhausted = exhaustionOf(error62) ?? calls.riskExhausted;
+            throw error62;
+          }
         } };
         let located;
         const reviewing = cached2?.data.type === "merge_review" ? Promise.resolve(cached2.data.review) : (async () => {
@@ -74415,18 +75040,64 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           phase = "Vollst\xE4ndigen \xC4nderungskontext laden";
           const parts = await plan();
           phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : "KI-Review";
-          this.note(number4, "review", parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
-          const reviews = [];
-          for (const part of parts) {
-            const reviewed = await this.reviewer.review(part);
-            reviewNote = routeNoteDe(routeOutcome(reviewed));
-            const parsed = locatedReviewSchema.parse(reviewed);
-            reviews.push(parsed);
-            if (rejects(parsed)) break;
+          this.note(number5, "review", parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
+          const asksOnly = (r) => !!r.needsFiles?.length && r.decision !== "request_changes" && !r.findings.some((x) => x.severity === "blocking");
+          const runParts = async (list2) => {
+            const reviews = [];
+            const wanted = [];
+            for (const part of list2) {
+              const reviewed = await this.reviewer.review(part);
+              reviewNote = routeNoteDe(routeOutcome(reviewed));
+              const parsed = locatedReviewSchema.parse(reviewed);
+              reviews.push(parsed);
+              if (asksOnly(parsed)) {
+                wanted.push(...parsed.needsFiles);
+                continue;
+              }
+              if (rejects(parsed)) break;
+            }
+            return { reviews, wanted: [...new Set(wanted)].slice(0, maxNeedsFiles) };
+          };
+          const combine = (reviews, total2) => total2 > 1 ? locatedReviewSchema.parse(combineReviews(reviews, total2)) : reviews[0];
+          let round = await runParts(parts);
+          let total = parts.length;
+          const blockedElsewhere = round.reviews.some((r) => !asksOnly(r) && rejects(r));
+          if (round.wanted.length && !blockedElsewhere) {
+            phase = "Angeforderte Basisdateien laden";
+            const base = await load2();
+            const asked = round.wanted;
+            const shown = new Set(base.changes.map((c) => c.path));
+            const loaded = await (this.api.baseFiles?.(current, asked.filter((p) => safeRepoPath(p) !== null && !shown.has(safeRepoPath(p))), maxContextBytes / 2) ?? Promise.resolve([]));
+            const baseFiles = asked.map((p) => {
+              const safe3 = safeRepoPath(p);
+              if (!safe3) return { path: p, content: null, refused: "Pfad liegt au\xDFerhalb des Repositorys" };
+              if (shown.has(safe3)) return { path: safe3, content: null, refused: "Datei ist Teil der \xC4nderung und dort enthalten" };
+              return loaded.find((x) => x.path === safe3) ?? { path: safe3, content: null, refused: "nicht verf\xFCgbar" };
+            });
+            let second;
+            try {
+              second = reviewParts({ ...base, baseFiles }, maxContextBytes, maxParts);
+            } catch {
+              second = void 0;
+            }
+            const again = second ? await runParts(second) : { reviews: [], wanted: [] };
+            if (second && again.reviews.length) {
+              round = again;
+              total = second.length;
+            }
+            const missing = second ? again.wanted : asked;
+            if (!second || again.wanted.length && !again.reviews.some((r) => !asksOnly(r) && rejects(r))) {
+              const reason = `KI-Review braucht weitere Dateien der Basis, die nicht bereitgestellt werden konnten: ${missing.join(", ")}. Eine zweite Runde pro Head ist bereits verbraucht.`.slice(0, 3e3);
+              located = { decision: "defer", reason, findings: [] };
+              const result2 = mergeReviewSchema.parse(plainReview(located));
+              recordLlmVerdict("review", result2.decision, true);
+              return result2;
+            }
           }
-          located = parts.length > 1 ? locatedReviewSchema.parse(combineReviews(reviews, parts.length)) : reviews[0];
+          located = combine(round.reviews, total);
           const result = mergeReviewSchema.parse(plainReview(located));
           recordLlmVerdict("review", result.decision, rejects(result));
+          calls.answered = true;
           return result;
         })();
         const assessing = !riskKey ? Promise.resolve(null) : cachedRisk?.data.type === "merge_risk" ? Promise.resolve(cachedRisk.data.risk) : load2().then(
@@ -74453,15 +75124,23 @@ ${reviewNote ? `${reviewNote}
         if (located && this.api.review) {
           phase = "GitHub-Review ver\xF6ffentlichen";
           const { body, comments, fallbackBody } = pullRequestReview(located, (await load2()).changes, f.head, reviewNote);
-          await this.api.review(number4, f.head, body, comments, fallbackBody).catch((error62) => console.warn(JSON.stringify({
+          await this.api.review(number5, f.head, body, comments, fallbackBody).catch((error62) => console.warn(JSON.stringify({
             event: "merge-review-publish-failed",
             repository: this.api.repository,
-            pullRequest: number4,
+            pullRequest: number5,
             status: error62 && typeof error62 === "object" && "status" in error62 ? error62.status : null,
             message: error62 instanceof Error ? error62.message.slice(0, 300) : "unknown"
           })));
         }
-        this.note(number4, "review", null, riskRecord && riskRecord.source !== "error" ? riskRecord.class : null);
+        if (calls.riskExhausted) {
+          await hold?.exhausted(calls.riskExhausted).catch(() => {
+          });
+          pause(number5);
+          continue;
+        }
+        if (calls.answered) await hold?.succeeded().catch(() => {
+        });
+        this.note(number5, "review", null, riskRecord && riskRecord.source !== "error" ? riskRecord.class : null);
         if (riskKey && riskRecord) {
           if (riskRecord.source === "error") await this.explain(f, describeRisk(riskRecord, risk));
           else await this.event(
@@ -74477,11 +75156,11 @@ ${riskNote ? `${riskNote}
           const label2 = `sf:risk-${riskRecord.class}`;
           if (this.api.riskLabel && (!f.labels.includes(label2) || f.labels.some((l) => l.startsWith("sf:risk-") && l !== label2))) {
             phase = "Risiko-Label setzen";
-            await this.api.riskLabel(number4, label2);
+            await this.api.riskLabel(number5, label2);
           }
         }
         if (f.checks.some((c) => c.state === "action_required")) {
-          this.note(number4, "gate", "GitHub verlangt eine Workflow-Freigabe am PR.");
+          this.note(number5, "gate", "GitHub verlangt eine Workflow-Freigabe am PR.");
           await this.explain(f, mergeGate(f, this.config));
           continue;
         }
@@ -74491,7 +75170,7 @@ ${riskNote ? `${riskNote}
         const overridable = deferred && !(riskGate && risk.aboveThreshold === "block");
         const approvalFor = () => hash2({
           repository: this.api.repository,
-          number: number4,
+          number: number5,
           head: f.head,
           base: f.base,
           reviewKey,
@@ -74505,11 +75184,17 @@ ${riskNote ? `${riskNote}
           for (const c of comments) {
             const click = decodeEvent(c, this.config.manager.trustedActors)?.data;
             if (click?.type === "merge_check_approval") {
-              if (click.approvalId === id && await this.api.canApprove(click.approver)) by = click.approver;
+              if (click.approvalId === id && await this.api.canApprove(click.approver)) {
+                by = click.approver;
+                this.approved(number5, c, id, "monitor-approval");
+              }
               continue;
             }
             const match = c.body.trim().match(/^\/harness (approve|revoke) ([a-f0-9]{64})$/);
-            if (match?.[2] === id && await this.api.canApprove(c.author)) by = match[1] === "approve" ? c.author : null;
+            if (match?.[2] === id && await this.api.canApprove(c.author)) {
+              by = match[1] === "approve" ? c.author : null;
+              if (by) this.approved(number5, c, id, "merge-approval");
+            }
           }
           return by;
         };
@@ -74521,7 +75206,7 @@ ${riskNote ? `${riskNote}
         const handOver = !!owner && !adopted && (blocked2 && !this.config.execution.rework || review.decision === "defer" && !overruledBy);
         if (handOver) await this.event(f, `merge-handover:${reviewKey}`, {
           type: "merge_handover",
-          prNumber: number4,
+          prNumber: number5,
           head: f.head,
           base: f.base,
           reviewKey,
@@ -74541,22 +75226,22 @@ ${riskNote ? `${riskNote}
             await this.explain(f, `Die Freigabe wurde ignoriert: nicht \xFCberstimmbar. Das KI-Review hat ${blocked2 ? "\xC4nderungen verlangt oder einen blockierenden Befund gemeldet" : "zur\xFCckgestellt, die Factory mergt diesen PR aber nicht selbst"}; daf\xFCr gibt es keine Freigabe.`);
           }
           const button = overridable && riskRecord?.class !== "critical" ? { id: approvalFor(), overrule: true } : void 0;
-          this.note(number4, handOver ? "handover" : "review-rejected", detail, null, button);
+          this.note(number5, handOver ? "handover" : "review-rejected", detail, null, button);
           continue;
         }
         if (overruledBy) {
           await this.event(f, `merge-defer-overridden:${approvalFor()}`, {
             type: "merge_defer_overridden",
-            prNumber: number4,
+            prNumber: number5,
             head: f.head,
             base: f.base,
             approvalId: approvalFor(),
             approver: overruledBy
           }, `**Zur\xFCckstellung \xFCberstimmt von @${overruledBy}.** Das KI-Review hatte zur\xFCckgestellt (defer), ohne blockierenden Befund; die Freigabe gilt nur f\xFCr diesen Head, diese Basis und dieses Review.`);
         }
-        const live2 = await this.read(number4);
+        const live2 = await this.read(number5);
         if (hash2(factsKey(live2)) !== hash2(factsKey(f)) || !this.eligible(live2, snapshot2) || live2.state !== "open" || live2.draft || !live2.sameRepository || live2.labels.some((l) => ["sf:blocked", "harness:blocked"].includes(l))) {
-          this.note(number4, "review", "Stand hat sich w\xE4hrend der KI-Pr\xFCfung ge\xE4ndert; erneute Pr\xFCfung folgt.");
+          this.note(number5, "review", "Stand hat sich w\xE4hrend der KI-Pr\xFCfung ge\xE4ndert; erneute Pr\xFCfung folgt.");
           await this.explain(live2, "PR, Head, Basis oder Freigabe hat sich w\xE4hrend der KI-Pr\xFCfung ge\xE4ndert; erneute Pr\xFCfung erforderlich.");
           continue;
         }
@@ -74564,7 +75249,7 @@ ${riskNote ? `${riskNote}
         if (owner) {
           liveOwner = this.tasks ? await this.tasks.getIssue(owner.number) : owner;
           if (liveOwner.state !== "open" || liveOwner.labels.includes("harness:blocked") || !liveOwner.labels.includes("harness:managed") || taskVersion(liveOwner) !== taskVersion(owner) || untrustedEdit(liveOwner)) {
-            this.note(number4, "stopped", "Die zugeh\xF6rige Aufgabe wurde w\xE4hrend des Reviews ver\xE4ndert.");
+            this.note(number5, "stopped", "Die zugeh\xF6rige Aufgabe wurde w\xE4hrend des Reviews ver\xE4ndert.");
             await this.explain(live2, "Die zugeh\xF6rige Aufgabe wurde w\xE4hrend des Reviews geschlossen, blockiert, abgemeldet oder fachlich ver\xE4ndert.");
             continue;
           }
@@ -74572,49 +75257,82 @@ ${riskNote ? `${riskNote}
         if (riskGate && risk.aboveThreshold === "block") {
           await this.event(live2, `merge-risk-handover:${hash2({ head: f.head, base: f.base, riskKey })}`, {
             type: "merge_risk_handover",
-            prNumber: number4,
+            prNumber: number5,
             head: f.head,
             base: f.base,
             riskKey,
             riskClass: riskRecord.class,
             autoMergeUpTo: risk.autoMergeUpTo
           });
-          this.note(number4, "handover", `Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo}; bitte selbst mergen.`);
+          this.note(number5, "handover", `Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo}; bitte selbst mergen.`);
           await this.explain(live2, `Risiko ${riskRecord.class} liegt \xFCber der Schwelle ${risk.autoMergeUpTo}; die Factory mergt diesen PR nicht. Bitte selbst pr\xFCfen und mergen.`);
           continue;
         }
         if (permission(this.config, "merge_pr") === "approval" || riskGate || heldGate) {
           const approvalId = approvalFor();
-          const approved = !!heldPushed && f.head === heldPushed.head || !!await approverIn(live2.comments);
+          const held_ = !!heldPushed && f.head === heldPushed.head;
+          const approver = held_ ? null : await approverIn(live2.comments);
+          let approved = held_ || !!approver;
+          let lapsed;
+          if (!held_ && !heldGate) {
+            const fingerprint2 = changeFingerprint((await load2()).changes);
+            const grantClass = riskRecord && riskRecord.source !== "error" ? riskRecord.class : null;
+            const taskNow = liveOwner ? taskVersion(liveOwner) : null;
+            const grantData = { prNumber: number5, head: f.head, base: f.base, approvalId, fingerprint: fingerprint2, riskClass: grantClass, task: taskNow };
+            if (approver) await this.event(live2, `merge-approval-granted:${approvalId}`, { type: "merge_approval_granted", ...grantData, approver });
+            else {
+              const earlier = this.events(live2).flatMap((e) => e.data.type === "merge_approval_granted" ? [e.data] : []).at(-1);
+              const granted = earlier ? earlier.carriedFrom ?? earlier.approvalId : null;
+              const who = earlier && (earlier.approvalId !== approvalId || earlier.carriedFrom) ? await this.approverOf(live2.comments, granted, live2.number) : null;
+              if (earlier?.approvalId === approvalId && earlier.carriedFrom) {
+                if (who) approved = true;
+                else lapsed = { approver: earlier.approver, reason: "die Freigabe widerrufen wurde oder die Person nicht mehr freigeben darf" };
+              } else if (earlier && earlier.approvalId !== approvalId) {
+                const reason = !who ? "die Freigabe widerrufen wurde oder die Person nicht mehr freigeben darf" : earlier.head === f.head && !earlier.carriedFrom ? "Review oder Risikobewertung f\xFCr denselben Head haben sich ge\xE4ndert" : earlier.fingerprint !== fingerprint2 ? "die eigene \xC4nderung des PR (Diff gegen die Basis) sich ge\xE4ndert hat" : earlier.task !== taskNow ? "die Aufgabe \xFCberarbeitet wurde" : earlier.riskClass !== null && (grantClass === null || riskRank(grantClass) > riskRank(earlier.riskClass)) ? `das Risiko von ${earlier.riskClass} auf ${grantClass ?? "unbekannt"} gestiegen ist` : null;
+                if (reason === null) {
+                  approved = true;
+                  await this.event(
+                    live2,
+                    `merge-approval-granted:${approvalId}`,
+                    { type: "merge_approval_granted", ...grantData, approver: who, riskClass: earlier.riskClass, carriedFrom: granted },
+                    `Freigabe von @${who} gilt weiter: eigene \xC4nderung unver\xE4ndert, nur Basis aktualisiert.`
+                  );
+                } else lapsed = { approver: earlier.approver, reason };
+              }
+            }
+          }
           if (!approved) {
+            const lapseText = lapsed ? `Die Freigabe von @${lapsed.approver} gilt nicht mehr, weil ${lapsed.reason}. ` : "";
             this.note(
-              number4,
+              number5,
               "approval-required",
-              `${riskGate ? `Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe n\xF6tig.` : "Menschliche Freigabe n\xF6tig."} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`,
+              `${lapseText}${riskGate ? `Risiko ${riskRecord.class} \xFCber der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe n\xF6tig.` : "Menschliche Freigabe n\xF6tig."} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`,
               null,
               riskRecord?.class !== "critical" ? { id: approvalId, overrule: false } : void 0
             );
             if (riskGate) await this.event(live2, `merge-approval-required:${approvalId}`, {
               type: "merge_approval_required",
-              prNumber: number4,
+              prNumber: number5,
               head: f.head,
               base: f.base,
               approvalId,
               riskClass: riskRecord.class,
-              autoMergeUpTo: risk.autoMergeUpTo
+              autoMergeUpTo: risk.autoMergeUpTo,
+              ...lapsed ? { lapsed } : {}
             });
             phase = "\xDCbergabe-Label setzen";
-            await this.needsHuman(live2, true, liveOwner);
+            await this.needsHuman(live2, true, liveOwner, "approval");
             if (liveOwner && riskGate) await this.approvalOnTask(liveOwner, snapshot2, {
               type: "merge_approval_required",
-              prNumber: number4,
+              prNumber: number5,
               head: f.head,
               base: f.base,
               approvalId,
               riskClass: riskRecord.class,
-              autoMergeUpTo: risk.autoMergeUpTo
+              autoMergeUpTo: risk.autoMergeUpTo,
+              ...lapsed ? { lapsed } : {}
             });
-            await this.explain(live2, `${riskGate ? `Risiko ${riskRecord.class} liegt \xFCber der Schwelle ${risk.autoMergeUpTo}. ` : ""}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`);
+            await this.explain(live2, `${lapseText}${riskGate ? `Risiko ${riskRecord.class} liegt \xFCber der Schwelle ${risk.autoMergeUpTo}. ` : ""}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`);
             continue;
           }
         }
@@ -74622,33 +75340,38 @@ ${riskNote ? `${riskNote}
         await this.needsHuman(live2, false, liveOwner);
         if (review.decision === "update_branch") {
           if (!this.config.merge.updateBranch || !behind(live2, this.config) || live2.unresolvedThreads.length || ["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(live2.reviewDecision ?? "")) {
-            this.note(number4, "gate", "Branch-Aktualisierung ist nicht erlaubt oder durch offene Reviews blockiert.");
+            this.note(number5, "gate", "Branch-Aktualisierung ist nicht erlaubt oder durch offene Reviews blockiert.");
             await this.explain(live2, "Branch-Aktualisierung ist nicht erlaubt oder durch offene Reviews blockiert.");
             continue;
           }
           phase = "Branch-Aktualisierung";
-          this.note(number4, "branch-update", "KI hat eine Branch-Aktualisierung veranlasst.");
+          this.note(number5, "branch-update", "KI hat eine Branch-Aktualisierung veranlasst.");
           if (await this.updateBranch(live2, snapshot2, ownership, adopted, "KI hat eine Branch-Aktualisierung veranlasst. Neue Tests und eine neue KI-Entscheidung sind vor dem Merge erforderlich.")) report.updated++;
           continue;
         }
         const gate = mergeGate(live2, this.config);
         if (gate) {
-          this.note(number4, "gate", gate);
+          this.note(number5, "gate", gate);
           await this.explain(live2, gate);
           continue;
         }
-        await this.event(live2, `merge-intent:${reviewKey}`, { type: "merge_intent", prNumber: number4, head: f.head, base: f.base, reviewKey });
+        if (report.merged >= this.config.merge.maxActionsPerRun) {
+          this.waitedForBudget.add(number5);
+          this.note(number5, "waiting", "Merge folgt im n\xE4chsten Durchlauf gegen die neue Basis (Merge-Kontingent dieses Durchlaufs ausgesch\xF6pft).");
+          continue;
+        }
+        await this.event(live2, `merge-intent:${reviewKey}`, { type: "merge_intent", prNumber: number5, head: f.head, base: f.base, reviewKey });
         phase = "GitHub-Merge";
-        this.note(number4, "merging");
-        const sha6 = await this.api.merge(number4, f.head, this.config.merge.method);
+        this.note(number5, "merging");
+        const sha6 = await this.api.merge(number5, f.head, this.config.merge.method);
         report.merged++;
-        this.note(number4, "merged");
+        this.note(number5, "merged");
         f.state = "closed";
         f.mergeSha = sha6;
         await this.event(
           live2,
           `merge-completed:${f.head}`,
-          { type: "merge_completed", prNumber: number4, head: f.head, mergeSha: sha6 },
+          { type: "merge_completed", prNumber: number5, head: f.head, mergeSha: sha6 },
           `**Gemergt.** Die KI hat den gepr\xFCften Commit freigegeben; GitHub hat den Merge best\xE4tigt: \`${sha6}\`.`
         );
         if (stackOrigin !== null) {
@@ -74659,11 +75382,18 @@ ${riskNote ? `${riskNote}
         phase = "Workflows nach Merge";
         await this.postMerge(live2, sha6);
       } catch (error62) {
-        const status = error62 instanceof Error && "status" in error62 ? String(error62.status) : "unavailable";
+        const exhausted = exhaustionOf(error62);
+        if (exhausted) {
+          await hold?.exhausted(exhausted).catch(() => {
+          });
+          pause(number5);
+          continue;
+        }
+        const status = error62 instanceof Error && "status" in error62 && error62.status !== void 0 ? String(error62.status) : error62 instanceof Error && "code" in error62 && typeof error62.code === "string" ? error62.code : "unavailable";
         const emptyChange = !!f && error62 instanceof Error && error62.message === emptyChangeError && !!this.api.closePullRequest;
         if (!emptyChange) {
-          report.errors.push(`PR #${number4}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
-          this.note(number4, "error", `${phase} konnte nicht best\xE4tigt werden (${status}).`);
+          report.errors.push(`PR #${number5}: review/update/merge not confirmed (${status}); no unreviewed merge performed`);
+          this.note(number5, "error", `${phase} konnte nicht best\xE4tigt werden (${status}).`);
         }
         const reasons = {
           "Change set exceeds review file limit": "Die \xC4nderung \xFCberschreitet das konfigurierte Dateilimit f\xFCr einen vollst\xE4ndigen KI-Review.",
@@ -74682,9 +75412,9 @@ ${riskNote ? `${riskNote}
         const detail = `${reasons[message] ?? ""}${path4 ? ` Betroffene Datei: \`${path4}\`.` : ""}`;
         if (f && emptyChange) {
           const why = `Die \xC4nderungen dieses PR sind bereits auf der Basis (\`${f.baseBranch}\`, Commit \`${f.base}\`); der Head \`${f.head}\` f\xFCgt nichts hinzu. Die Factory schlie\xDFt den PR ohne Merge.`;
-          this.note(number4, "stopped", why);
+          this.note(number5, "stopped", why);
           try {
-            await this.api.closePullRequest(number4, `### Software Factory \u2013 \xC4nderung bereits auf der Basis
+            await this.api.closePullRequest(number5, `### Software Factory \u2013 \xC4nderung bereits auf der Basis
 
 ${safe2(why)}`);
             f.state = "closed";
@@ -74693,27 +75423,30 @@ ${safe2(why)}`);
               const live2 = this.tasks ? await this.tasks.getIssue(task.number) : task;
               if (live2.state === "open") await this.api.closeIssue(task.number, `### Software Factory \u2013 Erledigt
 
-${safe2(`Die \xC4nderung ist bereits auf der Basis (\`${f.baseBranch}\`, Commit \`${f.base}\`); #${number4} wurde ohne Merge geschlossen.`)}`);
+${safe2(`Die \xC4nderung ist bereits auf der Basis (\`${f.baseBranch}\`, Commit \`${f.base}\`); #${number5} wurde ohne Merge geschlossen.`)}`);
             }
             await this.needsHuman(f, false, task).catch(() => {
             });
           } catch {
-            report.errors.push(`PR #${number4}: closing the empty pull request not confirmed`);
+            report.errors.push(`PR #${number5}: closing the empty pull request not confirmed`);
           }
           continue;
         }
         if (f && permanentContextErrors.has(message)) {
           const why = `${phase} ist f\xFCr diesen Stand nicht m\xF6glich. ${detail}`.trim();
-          this.note(number4, "stopped", `${why} Ein neuer Commit startet die Pr\xFCfung neu.`);
+          this.note(number5, "stopped", `${why} Ein neuer Commit startet die Pr\xFCfung neu.`);
           await this.explain(f, `${why} Die Factory pr\xFCft diesen Head nicht erneut und gibt keinen ungepr\xFCften Stand frei. Ein neuer Commit auf dem Branch (etwa ohne die Datei, oder nachdem die Basis sie enth\xE4lt) startet die Pr\xFCfung neu; sonst entscheidet ein Mensch \xFCber den PR.`).catch(() => {
           });
           await this.needsHuman(f, true).catch(() => {
           });
           continue;
         }
-        if (f) await this.explain(f, `${phase} konnte nicht best\xE4tigt werden (${status}). ${detail} Kein ungepr\xFCfter Stand wird freigegeben; vorhandene Intents bleiben zur Wiederaufnahme erhalten.`).catch(() => {
+        const unknown2 = !reasons[message] && error62 instanceof Error && /^[A-Za-z]{1,40}$/.test(error62.name) ? ` Fehlerart: ${error62.name}.` : "";
+        if (f) await this.explain(f, `${phase} konnte nicht best\xE4tigt werden (${status}). ${detail}${unknown2} Kein ungepr\xFCfter Stand wird freigegeben; vorhandene Intents bleiben zur Wiederaufnahme erhalten.`).catch(() => {
         });
-        break;
+        this.failedLastPass.add(number5);
+        if (status === "403" || status === "429") break;
+        continue;
       }
     }
     return report;
@@ -74770,8 +75503,8 @@ var GitHubDeployPort = class {
 };
 
 // src/deploy/index.ts
-var import_node_child_process3 = require("node:child_process");
-var import_promises2 = require("node:fs/promises");
+var import_node_child_process4 = require("node:child_process");
+var import_promises3 = require("node:fs/promises");
 var import_node_stream = require("node:stream");
 
 // src/deploy/remote.ts
@@ -74893,14 +75626,14 @@ function remoteValue(output2, key) {
 }
 
 // src/deploy/transport.ts
-var import_node_child_process2 = require("node:child_process");
-var import_promises = require("node:fs/promises");
-var import_node_os = require("node:os");
-var import_node_path2 = require("node:path");
+var import_node_child_process3 = require("node:child_process");
+var import_promises2 = require("node:fs/promises");
+var import_node_os2 = require("node:os");
+var import_node_path3 = require("node:path");
 var limit2 = (text) => text.length > 2e4 ? text.slice(-2e4) : text;
 function runProcess(command, args, stdin, timeoutMs = 6e5, env) {
   return new Promise((resolve5, reject) => {
-    const child = (0, import_node_child_process2.spawn)(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ?? process.env });
+    const child = (0, import_node_child_process3.spawn)(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ?? process.env });
     let stdout = "", stderr = "";
     child.stdout.on("data", (chunk) => {
       stdout = limit2(stdout + chunk);
@@ -74940,11 +75673,11 @@ var SshTransport = class {
   files;
   prepare() {
     this.files ??= (async () => {
-      const dir = await (0, import_promises.mkdtemp)((0, import_node_path2.join)((0, import_node_os.tmpdir)(), "sf-deploy-"));
-      await (0, import_promises.chmod)(dir, 448);
-      const key = (0, import_node_path2.join)(dir, "id"), hosts = (0, import_node_path2.join)(dir, "known_hosts");
-      await (0, import_promises.writeFile)(key, this.target.privateKey.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
-      await (0, import_promises.writeFile)(hosts, this.target.knownHosts.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
+      const dir = await (0, import_promises2.mkdtemp)((0, import_node_path3.join)((0, import_node_os2.tmpdir)(), "sf-deploy-"));
+      await (0, import_promises2.chmod)(dir, 448);
+      const key = (0, import_node_path3.join)(dir, "id"), hosts = (0, import_node_path3.join)(dir, "known_hosts");
+      await (0, import_promises2.writeFile)(key, this.target.privateKey.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
+      await (0, import_promises2.writeFile)(hosts, this.target.knownHosts.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
       return { dir, key, hosts };
     })();
     return this.files;
@@ -74979,10 +75712,10 @@ var SshTransport = class {
       "--",
       this.target.host,
       bashCommand(script, args)
-    ], stdin, timeoutMs, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? (0, import_node_os.tmpdir)() });
+    ], stdin, timeoutMs, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? (0, import_node_os2.tmpdir)() });
   }
   async close() {
-    if (this.files) await (0, import_promises.rm)((await this.files).dir, { recursive: true, force: true });
+    if (this.files) await (0, import_promises2.rm)((await this.files).dir, { recursive: true, force: true });
   }
 };
 
@@ -74992,7 +75725,7 @@ async function readEvent(env = process.env) {
   let payload = {};
   if (env.GITHUB_EVENT_PATH) {
     try {
-      payload = JSON.parse(await (0, import_promises2.readFile)(env.GITHUB_EVENT_PATH, "utf8"));
+      payload = JSON.parse(await (0, import_promises3.readFile)(env.GITHUB_EVENT_PATH, "utf8"));
     } catch {
       payload = {};
     }
@@ -75058,7 +75791,7 @@ function renderDeployEnvironment(environment) {
 `).join("");
 }
 function archive(sourceDir) {
-  const child = (0, import_node_child_process3.spawn)("git", ["-C", sourceDir, "archive", "--format=tar", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
+  const child = (0, import_node_child_process4.spawn)("git", ["-C", sourceDir, "archive", "--format=tar", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
   const stream2 = new import_node_stream.PassThrough({ highWaterMark: 1 << 20 });
   child.stdout.pipe(stream2);
   const done = new Promise((resolve5) => {
@@ -75253,168 +75986,6 @@ var RuntimeHttpClient = class {
   }
 };
 
-// src/runtime/coding-contract.ts
-var worker = external_exports.enum(["codex", "claude"]);
-var model = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
-var effort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
-var agentValid = (r) => (r.worker === "claude" || r.effort !== "max") && r.worker === "claude" === /^claude-/.test(r.model);
-var credential = external_exports.literal("subscription").optional();
-var codingFallbackSchema = external_exports.strictObject({ worker, model, effort, credential }).refine(agentValid).refine((r) => !r.credential || r.worker === "claude");
-var codingExecutionSchema = external_exports.strictObject({
-  contractVersion: external_exports.literal("3.0"),
-  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
-  worker,
-  task: external_exports.strictObject({
-    id: external_exports.string().min(1).max(200),
-    version: external_exports.string().regex(/^[a-f0-9]{64}$/),
-    description: external_exports.string().min(1).max(2e4),
-    acceptanceCriteria: external_exports.string().min(1).array().min(1).max(20),
-    contextReferences: external_exports.string().max(1e3).array().max(30)
-  }),
-  baseSha: external_exports.string().regex(/^[a-f0-9]{40}$/),
-  allowedActions: external_exports.tuple([external_exports.literal("edit_workspace"), external_exports.literal("run_commands")]),
-  model,
-  effort,
-  limits: external_exports.strictObject({
-    timeoutMinutes: external_exports.number().int().min(1).max(30),
-    maxFiles: external_exports.literal(100),
-    maxPatchBytes: external_exports.literal(5e6),
-    /** Spend cap of the attempt (harness: Claude Code --max-budget-usd); absent for executions dispatched before caps existed. */
-    maxCostUsd: external_exports.number().positive().max(1e3).optional()
-  }),
-  /**
-   * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
-   * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
-   */
-  fallbacks: codingFallbackSchema.array().min(1).max(2).optional()
-}).refine((r) => r.worker === "claude" || r.effort !== "max", { path: ["effort"] }).refine((r) => r.worker === "claude" === /^claude-/.test(r.model), { path: ["model"] });
-
-// src/runtime/agent-selection.ts
-init_sdk();
-var import_node_child_process4 = require("node:child_process");
-var import_promises3 = require("node:fs/promises");
-var import_node_os2 = require("node:os");
-var import_node_path3 = require("node:path");
-var agentSchema = external_exports.strictObject({
-  worker: external_exports.enum(["codex", "claude"]),
-  model: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/),
-  effort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]),
-  /** subscription: Claude Code with the Claude subscription's OAuth token instead of the API key. */
-  credential: external_exports.literal("subscription").optional()
-});
-var agentSelectionSchema = external_exports.strictObject({
-  version: external_exports.literal(1),
-  executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
-  selected: agentSchema.nullable(),
-  skipped: external_exports.strictObject({ ...agentSchema.shape, reason: external_exports.enum(["exhausted", "missing-key", "rejected"]) }).array().max(3)
-});
-async function selectAgent(input2, probe) {
-  const { fallbacks, ...plain } = input2;
-  const candidates = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...fallbacks ?? []];
-  const skipped = [];
-  for (const candidate of candidates) {
-    const outcome = await probe(candidate);
-    if (outcome === "available") {
-      const request2 = codingExecutionSchema.parse({ ...plain, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
-      return { request: request2, selection: { version: 1, executionId: plain.executionId, selected: candidate, skipped } };
-    }
-    skipped.push({ ...candidate, reason: outcome });
-  }
-  return { request: null, selection: { version: 1, executionId: plain.executionId, selected: null, skipped } };
-}
-var probeText = "Reply with OK.";
-var probeTimeout = 2e4;
-async function probeClaude(key, model2, client) {
-  if (!key) return "missing-key";
-  const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0, timeout: probeTimeout });
-  try {
-    await anthropic.messages.create({ model: model2, max_tokens: 16, messages: [{ role: "user", content: probeText }] });
-    return "available";
-  } catch (error62) {
-    if (error62 instanceof Anthropic.EnforcedSpendLimitReachedError) return "exhausted";
-    if (error62 instanceof Anthropic.RateLimitError) return /enforced_spend_limit_reached/.test(JSON.stringify(error62.error ?? null)) ? "exhausted" : "available";
-    if (error62 instanceof Anthropic.AuthenticationError || error62 instanceof Anthropic.PermissionDeniedError) return "rejected";
-    if (error62 instanceof Anthropic.BadRequestError) return /credit balance|reached your specified API usage limits/i.test(error62.message) ? "exhausted" : "available";
-    if (error62 instanceof Anthropic.APIConnectionError) return "available";
-    if (error62 instanceof Anthropic.APIError && error62.status === 402) return "exhausted";
-    return "available";
-  }
-}
-async function probeCodex(key, model2, fetcher = fetch) {
-  if (!key) return "missing-key";
-  let response;
-  try {
-    response = await fetcher("https://api.openai.com/v1/responses", {
-      method: "POST",
-      signal: AbortSignal.timeout(probeTimeout),
-      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
-      body: JSON.stringify({ model: model2, input: probeText, max_output_tokens: 16, store: false })
-    });
-  } catch {
-    return "available";
-  }
-  if (response.ok) return "available";
-  if (response.status === 401 || response.status === 403) return "rejected";
-  let code = "";
-  try {
-    const body = await response.json();
-    code = `${String(body.error?.code ?? "")} ${String(body.error?.type ?? "")}`;
-  } catch {
-  }
-  return response.status === 429 && /insufficient_quota/.test(code) ? "exhausted" : "available";
-}
-var runCommand = (command, args, env, timeoutMs) => new Promise((resolve5) => {
-  const child = (0, import_node_child_process4.execFile)(command, args, { env, timeout: timeoutMs, maxBuffer: 1 << 20 }, (error62, stdout) => {
-    resolve5({ code: error62 ? typeof error62.code === "number" ? error62.code : 1 : 0, stdout: String(stdout) });
-  });
-  child.stdin?.end();
-});
-async function probeClaudeSubscription(token, model2, version2, run = runCommand) {
-  if (!token) return "missing-key";
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version2)) return "available";
-  const home = await (0, import_promises3.mkdtemp)((0, import_node_path3.join)((0, import_node_os2.tmpdir)(), "sf-claude-probe-"));
-  try {
-    const result = await run("npx", [
-      "--yes",
-      `@anthropic-ai/claude-code@${version2}`,
-      "--print",
-      "--model",
-      model2,
-      "--max-turns",
-      "1",
-      "--output-format",
-      "json",
-      "--strict-mcp-config",
-      probeText
-    ], {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      HOME: home,
-      CLAUDE_CODE_OAUTH_TOKEN: token,
-      CLAUDE_CODE_MAX_RETRIES: "0",
-      DISABLE_AUTOUPDATER: "1",
-      DISABLE_TELEMETRY: "1",
-      DISABLE_ERROR_REPORTING: "1",
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      ...process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {},
-      ...process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}
-    }, 18e4);
-    let status = null;
-    try {
-      status = JSON.parse(result.stdout.trim().split("\n").pop() ?? "").api_error_status;
-    } catch {
-      return "available";
-    }
-    if (status === 429) return "exhausted";
-    if (status === 401 || status === 403) return "rejected";
-    return "available";
-  } finally {
-    await (0, import_promises3.rm)(home, { recursive: true, force: true });
-  }
-}
-function providerProbe(env) {
-  return (agent) => agent.credential === "subscription" ? probeClaudeSubscription(env.CLAUDE_CODE_OAUTH_TOKEN, agent.model, env.CLAUDE_CODE_VERSION ?? "") : agent.worker === "claude" ? probeClaude(env.ANTHROPIC_API_KEY, agent.model) : probeCodex(env.OPENAI_API_KEY, agent.model);
-}
-
 // src/runtime/validation.ts
 var import_promises4 = require("node:fs/promises");
 var import_node_path4 = require("node:path");
@@ -75467,6 +76038,17 @@ function hostedWritable(target) {
     }
   };
 }
+var excerptLines = 40;
+var excerptChars = 3e3;
+function outputExcerpt(text, secrets = []) {
+  const escape2 = String.fromCharCode(27), printable = (c) => c === "\n" || c === "	" || c >= " " && c !== String.fromCharCode(127);
+  let plain = [...text.replace(new RegExp(`${escape2}\\[[0-9;?]*[ -/]*[@-~]`, "g"), "").replace(/\r\n?/g, "\n")].filter(printable).join("");
+  for (const secret of secrets) if (secret.length >= 4) plain = plain.split(secret).join("***");
+  plain = plain.replace(/\b(Bearer\s+)\S+/gi, "$1***").replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, "***").replace(/((?:token|secret|password|passwd|api[_-]?key)\w*\s*[=:]\s*)\S+/gi, "$1***");
+  return plain.split("\n").map((line) => line.trimEnd()).join("\n").trim().split("\n").slice(-excerptLines).join("\n").slice(-excerptChars);
+}
+var launchFailure = /Failed to launch|executable doesn't exist|browserType\.launch/i;
+var absolutePath = /^\/[^\n\0]+$/;
 async function fingerprint(root, paths) {
   const entries = [];
   for (const path4 of [...new Set(paths)].sort()) {
@@ -75575,9 +76157,17 @@ async function runCodingValidation(options) {
   const started = Date.now(), budget = plan.timeoutMinutes * 60;
   const check2 = async (name, args, limit3 = 300) => {
     const remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit3, remaining), environment).catch(() => -1) : -1;
-    report.checks.push({ name, status: exitCode === 0 ? "passed" : "failed", exitCode });
+    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit3, remaining), environment, capture(name)).catch(() => -1) : -1;
+    record2(name, exitCode);
     return exitCode === 0;
+  };
+  const outputs = /* @__PURE__ */ new Map();
+  const capture = (name) => (text) => {
+    outputs.set(name, (outputs.get(name) ?? "") + text);
+  };
+  const record2 = (name, exitCode, passed = exitCode === 0) => {
+    const output2 = passed ? "" : outputExcerpt(outputs.get(name) ?? "", Object.values(plan.environment));
+    report.checks.push({ name, status: passed ? "passed" : "failed", exitCode, ...output2 ? { output: output2 } : {} });
   };
   const environment = { ...plan.environment, CI: "true", COMPOSE_PROJECT_NAME: `${plan.composeProjectPrefix}-${options.workflowRunId}` };
   let paths = [], before = "", docker = false, database = "";
@@ -75611,10 +76201,10 @@ async function runCodingValidation(options) {
         database = `${plan.composeProjectPrefix}-${options.workflowRunId}-postgres`;
         const exitCode = await startDatabase(database, plan.services.postgres, environment, (args, limit3) => {
           const remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-          return remaining > 0 ? command("database-start", args, Math.min(limit3, remaining), environment).catch(() => -1) : Promise.resolve(-1);
+          return remaining > 0 ? command("database-start", args, Math.min(limit3, remaining), environment, capture("database-start")).catch(() => -1) : Promise.resolve(-1);
         });
         databaseReady = exitCode === 0;
-        report.checks.push({ name: "database-start", status: databaseReady ? "passed" : "failed", exitCode });
+        record2("database-start", exitCode);
         if (!databaseReady) report.reason = "TEST_INFRASTRUCTURE_FAILED";
       }
       const installed = databaseReady && await check2("install", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
@@ -75623,12 +76213,24 @@ async function runCodingValidation(options) {
         const built = await check2("build", ["npm", "run", "build"]);
         if (packageFile.scripts["test:e2e"]) {
           if (built) {
-            try {
-              await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "node_modules/playwright/cli.js"));
-              await check2("browser-install", ["node", "node_modules/playwright/cli.js", "install", "chromium"], 180);
-            } catch {
+            const playwright = await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "node_modules/playwright/cli.js")).then(() => true, () => false);
+            const browserReady = !playwright || await check2("browser-install", ["node", "node_modules/playwright/cli.js", "install", "chromium"], 180);
+            if (!browserReady) {
+              report.checks.push({ name: "browser", status: "skipped", exitCode: null });
+              report.reason = "TEST_INFRASTRUCTURE_FAILED";
+            } else {
+              if (playwright && !plan.environment.CHROMIUM_PATH) {
+                const seconds = Math.min(60, Math.floor(budget - (Date.now() - started) / 1e3));
+                let printed = "";
+                const resolved = seconds > 0 ? await command("browser-path", ["node", "-e", "process.stdout.write(require('playwright').chromium.executablePath())"], seconds, environment, (text) => {
+                  printed = text;
+                }).catch(() => -1) : -1;
+                const path4 = printed.trim().split("\n").at(-1)?.trim() ?? "";
+                if (resolved === 0 && absolutePath.test(path4)) Object.assign(environment, { CHROMIUM_PATH: path4 });
+              }
+              const browserPassed = await check2("browser", ["npm", "run", "test:e2e"]);
+              if (!browserPassed && launchFailure.test(outputs.get("browser") ?? "")) report.reason = "TEST_INFRASTRUCTURE_FAILED";
             }
-            await check2("browser", ["npm", "run", "test:e2e"]);
           } else report.checks.push({ name: "browser", status: "skipped", exitCode: null });
         } else report.checks.push({ name: "browser", status: "skipped", exitCode: null });
         if (plan.profile === "npm-docker") {
@@ -75645,7 +76247,7 @@ async function runCodingValidation(options) {
       let ok = true;
       for (const entry of plan.generated) {
         const was = await snapshot(root, entry.paths), remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-        const exitCode = remaining > 0 ? await command("generated", entry.command.split(" "), Math.min(600, remaining), environment).catch(() => -1) : -1;
+        const exitCode = remaining > 0 ? await command("generated", entry.command.split(" "), Math.min(600, remaining), environment, capture("generated")).catch(() => -1) : -1;
         const now = await snapshot(root, entry.paths), changed2 = [.../* @__PURE__ */ new Set([...was.keys(), ...now.keys()])].filter((path4) => {
           const a = was.get(path4), b = now.get(path4);
           return !a || !b || !a.data.equals(b.data) || a.mode !== b.mode;
@@ -75659,7 +76261,8 @@ async function runCodingValidation(options) {
         if (exitCode !== 0) messages.push(`generated command \`${entry.command}\` failed with exit code ${exitCode}`);
         if (exitCode !== 0 || changed2.length) ok = false;
       }
-      report.checks.push({ name: "generated", status: ok ? "passed" : "failed", exitCode: ok ? 0 : 1 });
+      if (!ok) outputs.set("generated", (outputs.get("generated") ?? "") + messages.join("\n") + "\n");
+      record2("generated", ok ? 0 : 1);
       if (!ok) await options.note?.("generated", messages.join("\n") + "\n").catch(() => void 0);
     }
   } catch {
@@ -75667,12 +76270,12 @@ async function runCodingValidation(options) {
     report.reason = "UNSUPPORTED_PROJECT";
   } finally {
     if (database) {
-      const exitCode = await command("database-stop", ["docker", "rm", "--force", "--volumes", database], 60, environment).catch(() => -1);
-      report.checks.push({ name: "database-stop", status: exitCode === 0 ? "passed" : "failed", exitCode });
+      const exitCode = await command("database-stop", ["docker", "rm", "--force", "--volumes", database], 60, environment, capture("database-stop")).catch(() => -1);
+      record2("database-stop", exitCode);
     }
     if (docker) {
-      const exitCode = await command("docker-stop", ["docker", "compose", "--file", "compose.yaml", "--project-name", environment.COMPOSE_PROJECT_NAME, "down", "--volumes", "--remove-orphans"], 60, environment).catch(() => -1);
-      report.checks.push({ name: "docker-stop", status: exitCode === 0 ? "passed" : "failed", exitCode });
+      const exitCode = await command("docker-stop", ["docker", "compose", "--file", "compose.yaml", "--project-name", environment.COMPOSE_PROJECT_NAME, "down", "--volumes", "--remove-orphans"], 60, environment, capture("docker-stop")).catch(() => -1);
+      record2("docker-stop", exitCode);
     }
     if (before) {
       try {
@@ -75680,63 +76283,72 @@ async function runCodingValidation(options) {
       } catch {
         report.workspaceUnchanged = false;
       }
-      report.checks.push({ name: "source-integrity", status: report.workspaceUnchanged ? "passed" : "failed", exitCode: report.workspaceUnchanged ? 0 : 1 });
+      record2("source-integrity", report.workspaceUnchanged ? 0 : 1);
       if (!report.workspaceUnchanged) {
         report.status = "failed";
         report.reason = "SOURCE_CHANGED";
       }
     }
   }
+  if (report.reason === "TEST_INFRASTRUCTURE_FAILED" && report.checks.some((c) => c.status === "failed" && !["browser-install", "browser", "database-start", "database-stop", "source-integrity"].includes(c.name))) report.reason = "CHECK_FAILED";
   if (report.status === "failed" && report.workspaceUnchanged && report.checks.length && report.checks.every((c) => c.status !== "failed")) {
     report.status = "passed";
     report.reason = "CHECKS_COMPLETED";
   }
   return validationReportSchema.parse(report);
 }
+function spawnCaptured(file2, args, options) {
+  return new Promise((resolveResult) => {
+    const child = (0, import_node_child_process5.spawn)(file2, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+    let text = "", tail = "", size = 0, done = false;
+    const finish = (code) => {
+      if (!done) {
+        done = true;
+        resolveResult({ code, text, tail: size > 64e3 ? tail : text });
+      }
+    };
+    const consume = (chunk) => {
+      if (size < 64e3) text += chunk.subarray(0, 64e3 - size).toString();
+      size += chunk.length;
+      tail = (tail + chunk.toString()).slice(-16e3);
+    };
+    child.stdout.on("data", consume);
+    child.stderr.on("data", consume);
+    child.once("error", () => finish(-1));
+    child.once("close", (code) => finish(code ?? -1));
+  });
+}
 function runnerDockerHost(env = process.env) {
   return /^tcp:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(env.DOCKER_HOST ?? "") ? env.DOCKER_HOST : void 0;
 }
 function hostedValidationCommand(target, logs) {
-  return async (name, args, seconds, values) => {
+  return async (name, args, seconds, values, capture) => {
     await (0, import_promises4.mkdir)(logs, { recursive: true });
     const docker = runnerDockerHost();
     const tool = (value) => value && /^\/[\w./-]+$/.test(value) && !value.includes("..") ? value : void 0;
     const java = tool(process.env.JAVA_HOME), maven = tool(process.env.SF_MAVEN_HOME);
     const path4 = [java && `${java}/bin`, maven && `${maven}/bin`, (0, import_node_path4.dirname)(process.execPath), "/usr/local/bin", "/usr/bin", "/bin"].filter(Boolean).join(":");
-    return new Promise((resolveExit) => {
-      const child = (0, import_node_child_process5.spawn)(
-        "sudo",
-        [
-          "-n",
-          "-u",
-          "sf-validator",
-          "--",
-          "env",
-          "-i",
-          "HOME=/home/sf-validator",
-          `PATH=${path4}`,
-          ...java ? [`JAVA_HOME=${java}`] : [],
-          ...Object.entries(values).map(([key, value]) => `${key}=${value}`),
-          ...docker ? [`DOCKER_HOST=${docker}`] : [],
-          "timeout",
-          "--kill-after=5s",
-          `${seconds}s`,
-          ...args
-        ],
-        { cwd: target, env: { PATH: process.env.PATH, LANG: "C.UTF-8" }, stdio: ["ignore", "pipe", "pipe"] }
-      );
-      let text = "", size = 0;
-      const consume = (chunk) => {
-        if (size < 64e3) text += chunk.subarray(0, 64e3 - size).toString();
-        size += chunk.length;
-      };
-      child.stdout.on("data", consume);
-      child.stderr.on("data", consume);
-      child.once("error", () => resolveExit(-1));
-      child.once("exit", (code) => {
-        void (0, import_promises4.writeFile)((0, import_node_path4.join)(logs, `${name}.log`), text).finally(() => resolveExit(code ?? -1));
-      });
-    });
+    const argv = [
+      "-n",
+      "-u",
+      "sf-validator",
+      "--",
+      "env",
+      "-i",
+      "HOME=/home/sf-validator",
+      `PATH=${path4}`,
+      ...java ? [`JAVA_HOME=${java}`] : [],
+      ...Object.entries(values).map(([key, value]) => `${key}=${value}`),
+      ...docker ? [`DOCKER_HOST=${docker}`] : [],
+      "timeout",
+      "--kill-after=5s",
+      `${seconds}s`,
+      ...args
+    ];
+    const result = await spawnCaptured("sudo", argv, { cwd: target, env: { PATH: process.env.PATH, LANG: "C.UTF-8" } });
+    await (0, import_promises4.appendFile)((0, import_node_path4.join)(logs, `${name}.log`), result.text).catch(() => void 0);
+    capture?.(result.tail);
+    return result.code;
   };
 }
 
@@ -75863,7 +76475,7 @@ async function main(args = process.argv.slice(2)) {
     let request2 = codingExecutionSchema.parse(JSON.parse(process.env.SF_CODING_REQUEST ?? ""));
     if (Buffer.byteLength(JSON.stringify(request2)) > 6e4 || !process.env.GITHUB_OUTPUT) throw new Error("Invalid coding executor request");
     let credential2 = "api-key";
-    if (request2.fallbacks) {
+    if (request2.fallbacks || request2.probe) {
       const chosen = await selectAgent(request2, providerProbe(process.env));
       await (0, import_promises6.writeFile)(values.output ?? "coding-agent.json", JSON.stringify(chosen.selection));
       const label2 = (a) => `${a.worker}${a.credential === "subscription" ? " subscription" : ""}`;

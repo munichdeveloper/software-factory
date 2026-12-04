@@ -255,7 +255,7 @@ export class World {
       await this.controller.publish(row.snapshot, row.binding, result); this.workflows.set(row.workflowId, 'COMPLETED');
       // A successful coding result is published as a pull request for the task.
       if (status === 'success' && this.options.pullRequests) this.github.state.prs.push({ number: 1000 + this.github.state.prs.length, state: 'open', merged: false,
-        closingIssues: this.options.pullRequests === 'closing' ? [input.issueNumber] : [], referencedIssues: [input.issueNumber] });
+        closingIssues: this.options.pullRequests === 'closing' ? [input.issueNumber] : [], referencedIssues: [input.issueNumber], headRefName: `sf/issue-${input.issueNumber}/${executionId}` });
       return true;
     }
     catch (error) { this.workflows.set(row.workflowId, 'FAILED'); this.log.push(`publish refused: ${error instanceof Error ? error.message : String(error)}`); return false; }

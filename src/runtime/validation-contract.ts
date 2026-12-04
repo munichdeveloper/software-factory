@@ -12,7 +12,12 @@ const generatedEntry = z.strictObject({
    * the changes inside `paths` into the same change (SF #281). No default: plans without it keep their hash.
    */
   regenerate: z.literal(true).optional(),
-}).refine(e => !e.regenerate || !e.paths.some(isProtectedRegeneratedPath), 'Regenerated paths may not name protected files (.github, agent instructions, CODEOWNERS)');
+  /**
+   * Marks the paths of a check-only entry as generated output for the merge review (summarised, not shown in full);
+   * CI still runs the command and fails when the committed files differ. No default: plans without it keep their hash.
+   */
+  summarize: z.boolean().optional(),
+}).refine(e => !(e.regenerate || e.summarize) || !e.paths.some(isProtectedRegeneratedPath), 'Regenerated or summarized paths may not name protected files (.github, agent instructions, CODEOWNERS)');
 const environmentKey = z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/).refine(k => !reserved.test(k), 'Reserved validation environment key');
 /** A disposable, empty Postgres for the tests. Absent by default, so plans without it keep their hash. */
 const postgresService = z.strictObject({ version: z.number().int().min(12).max(18), env: environmentKey });
@@ -36,7 +41,9 @@ export const validationPlanSchema = z.strictObject({
 export type ValidationPlan = z.infer<typeof validationPlanSchema>;
 export const defaultValidationPlan = () => validationPlanSchema.parse({});
 export const validationCheckSchema = z.strictObject({ name: z.enum(['install', 'test', 'build', 'browser-install', 'browser', 'compose-config', 'docker-start', 'docker-smoke', 'docker-stop', 'database-start', 'database-stop', 'generated', 'source-integrity']),
-  status: z.enum(['passed', 'failed', 'skipped']), exitCode: z.number().int().min(-1).max(255).nullable() });
+  status: z.enum(['passed', 'failed', 'skipped']), exitCode: z.number().int().min(-1).max(255).nullable(),
+  /** The last lines of a failed check's output, secrets masked. */
+  output: z.string().max(3000).optional() });
 export const validationReportSchema = z.strictObject({
   version: z.literal(1), executionId: z.string().regex(/^[a-f0-9]{32}$/), taskId: z.string().max(200), taskVersion: digest, baseSha: sha,
   artifactHash: digest, planHash: digest, workflowRunId: z.number().int().positive().safe(), sourceRunId: z.number().int().positive().safe(), runAttempt: z.literal(1),

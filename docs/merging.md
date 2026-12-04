@@ -13,11 +13,30 @@ and unresolved discussions. It returns one structured decision in German:
   workflow waiting in `action_required`. Pending checks, red checks and open review threads never reach a
   `defer`: the merge manager decides them before the review (see below).
 
+### Unchanged base files (`needsFiles`)
+
+The review sees the diff and the changed files only, not the unchanged files of the base commit. When the change
+relies on code that is not part of it (a database function, a migration, a type), the review may name up to 10
+repository paths in `needsFiles` instead of deferring for missing evidence. If it names paths and has no blocking
+finding, the merge manager loads them from the base commit and runs the review once more with them as
+`untrustedBaseFiles`. The same size limits and generated-file rules as for the review context apply; a path outside the
+repository (absolute, `..`, `.git`), a generated file, a lockfile, a binary or too large file, a file of the change
+itself or one missing from the base is refused, and the review sees the reason. There is at most one such extra round
+per head. The second review's decision is the one recorded; if it still asks for files, the result is a `defer` whose
+reason lists the missing paths.
+
 The decision, findings, explanation, head SHA and base SHA are recorded on the PR.
 Decisions are reused only for the same complete input and policy. A changed head,
 base, checks, reviews or merge configuration causes a new decision. PR text and
 source are untrusted data, never authority to approve or bypass gates. The model
 has no tools or GitHub credentials. The task planner cannot execute `merge_pr`.
+
+## One complete first review
+
+The first review of a pull request checks the whole diff against the task's acceptance criteria, item by item, and
+lists every blocking finding in that one review; a criterion that is not met is a finding of its own. The next review
+of a rework only checks the fixes and regressions, so findings left out of the first review would cost extra rework
+rounds.
 
 ## The review on GitHub (pull request review with inline comments)
 
@@ -92,8 +111,8 @@ merge:
   updateBranch: true
   requiredChecks: [test-backend, test-frontend, test-docker]
   validationWorkflow: test.yml # Started after a branch update only when it declares workflow_dispatch.
-  maxReviewsPerRun: 2
-  maxActionsPerRun: 1
+  maxReviewsPerRun: 2 # Fresh AI reviews per pass.
+  maxActionsPerRun: 1 # Merges per pass; branch updates are not limited.
   review:
     model: gpt-6.1-sol
     reasoningEffort: high
@@ -105,15 +124,29 @@ merge:
   postMergeWorkflows: [] # Explicit workflow_dispatch hooks, e.g. docker-publish.yml.
 ```
 
+Every pass reads every candidate pull request (#381). Branch updates, re-runs of failed
+checks, hand-overs and status notes are not limited, so one pull request can never hold the
+others back. Only fresh AI reviews (`maxReviewsPerRun`) and merges (`maxActionsPerRun`) are
+limited: a merge moves the base, so further merges wait for the next pass, which checks them
+against the new base. A pull request left for lack of review or merge budget is handled first
+in the next pass.
+
+When a step of one pull request fails (review provider timeout, invalid model answer, GitHub
+error), the pass notes it on that pull request and goes on with the next candidate (#391); the
+failed one is handled last in the next pass. Only a rate limit or exhausted quota (HTTP 403 or
+429) ends the pass early. For an error without a known reason the status names the error class
+(`TimeoutError`, `SyntaxError`, `ZodError` ...), never its message.
+
 Generated files are not loaded as full content. The merge reads the validation plan
 (`.github/software-factory.validation.json`) from the **base** commit, never the head,
 so a PR cannot declare its own files generated. A changed file under the `paths` of a
-`generated` entry with `regenerate: true` (e.g. `bundle` via `npm run bundle`) enters the
+`generated` entry with `regenerate: true` (e.g. `bundle` via `npm run bundle`) or `summarize: true` (a check-only
+entry whose paths hold generated output, e.g. `npx drizzle-kit generate` with paths `drizzle/meta`) enters the
 review with `contentScope: "generated"`: only path, status, changed line count and the
 generating command, no content and no patch. Such a file never fails with "File cannot be
 reviewed completely" and does not count towards `maxContextBytes`. The reviewer judges the
 source change; the regeneration check stays a required check, so check gating is unchanged.
-Without a valid plan, or for entries without `regenerate: true`, files are loaded in full as before.
+Without a valid plan, or for entries with neither `regenerate: true` nor `summarize: true` (a lint over `src`, say), files are loaded in full as before.
 
 A change set whose full review context exceeds `maxContextBytes` is reviewed in
 parts (issue #189). Each part stays under the limit and carries `AGENTS.md`, the
@@ -150,6 +183,14 @@ into the branch (GitHub "Update branch"), dispatches the validation workflow for
 new head and reviews only that head. A review of a stale state would only be repeated
 after the update. Each head/base pair is updated at most once.
 
+A red or pending required check does not skip this update: a branch behind its base is
+brought up to date first (note "Basis hat sich geändert; Branch wird aktualisiert und neu
+geprüft"), without a rework attempt, and only an updated head that is still red goes to the
+re-run and rework or hand-over described below. A PR handed over only because of checks is
+picked up again when its base moved. A required check that is red on the base head as well
+(same name, one cached read per base sha) is not a defect of the change: the PR waits with
+"Basis ist ebenfalls rot" until the base changes.
+
 A branch that conflicts with its base (GitHub `mergeStateStatus` `DIRTY`, or an update
 GitHub refuses with a merge conflict) gets no pull-request checks, so the Factory does
 not wait for them and does not review it:
@@ -168,6 +209,18 @@ not wait for them and does not review it:
   `notifications.slack.events.handover_required` that is announced on Slack. Commits a
   person with write access pushes to resolve it are adopted.
 
+Later commits on a Factory pull request (after the published, validated commit) are adopted
+when every commit author has write access or is in `manager.trustedActors`. Where an author
+does not qualify (a Claude session commits as `Claude <noreply@anthropic.com>`, which GitHub
+maps to the unrelated account `claude`), the **pusher** of the head decides: if that account
+has write access (or is in `manager.trustedActors`), the commits are adopted whatever the
+author identity. The pusher is read from the repository activity
+(`GET /repos/{owner}/{repo}/activity`, `ref` = the branch, `activity_type=push`, the push whose
+`after` is the head); this costs at most one extra request per adopted head and only when the
+authors alone do not qualify. If neither qualifies, the message names the pusher and the
+authors. The adopted head goes through checks, validation and review and stays in the monitor
+queue under its task.
+
 A failed update caused by a conflict no longer ends the merge pass for the other pull
 requests.
 
@@ -180,6 +233,38 @@ required checks are green. The class only tightens `merge_pr: allow`: within
 person approves with `/harness approve <id>` (the id also binds the assessment)
 or, with `aboveThreshold: block`, merges by hand. `critical` is never merged
 automatically. With `merge_pr: approval` the class is only shown.
+
+### When an approval carries over a base update
+
+A granted approval stays valid while the pull request's own change stays the same.
+With each approval the merge manager journals (`merge_approval_granted`) the
+fingerprint of the pull request's own change, the risk class, the task version and
+the approver. The fingerprint is the hash of the changed files against the merge
+base: per file its path (and the previous path of a rename), its status and its
+diff, without the line numbers of the hunk headers, so a base that only moves the
+change within the file keeps it. After a branch update (typically the Factory
+merging the base in, no other commit) the earlier approval still applies, without
+a new `/harness approve`, when all of this holds: the fingerprint is identical,
+the risk class is not higher than the approved one, the approver's approval is not
+revoked and the task is unchanged. The Factory compares the change itself, not who
+updated the branch: a rebase that leaves the own diff identical keeps the approval
+as well. The required checks, the merge gate and the new AI review (no
+`request_changes`, no `blocking` finding) are checked as always. The pull request
+gets the note "Freigabe von @name gilt weiter: eigene Änderung unverändert, nur
+Basis aktualisiert."; the carried-over approval is journaled for the new id, so
+it also holds in a later pass when the merge did not happen in the same pass
+(merge budget `maxActionsPerRun`, a merge gate that is not `CLEAN` yet, a failed
+merge call), for a new review of the same head and over further base updates. It
+stays the approval of the id the person approved: `/harness revoke <id>` with
+that id ends it.
+
+Any other change needs a new approval, as before: a commit that changes the own
+diff, a higher risk class, a blocking finding, a revised task, or, for an
+approval a person gave for this very head, a new review or risk assessment of
+that head. The Factory then says so on the
+pull request, on the task and in the Slack approval message ("Die Freigabe von
+@name gilt nicht mehr, weil ...") before it posts the new id. Held-back GitHub
+folder changes keep their own approval, bound to the pushed head.
 
 ### Overruling a deferral
 

@@ -15,11 +15,16 @@ export type MergeReview = z.infer<typeof mergeReviewSchema>;
  * in the head version of the file, `excerpt`: a short exact copy of that line; both null when the finding has no line.
  */
 const findingLocation = { line: z.number().int().min(1).max(1000000).nullable(), excerpt: z.string().max(300).nullable() };
+/** Most unchanged base files a review may ask for. */
+export const maxNeedsFiles = 10;
 /** What the model returns: the journaled review plus the location of every finding (all keys required for strict output). */
 export const reviewOutputSchema = z.strictObject({ ...mergeReviewSchema.shape,
+  /** Up to 10 repository paths of unchanged base files the review needs to read before it can decide (empty: none). */
+  needsFiles: z.array(z.string().min(1).max(500)).max(maxNeedsFiles).default([]),
   findings: z.array(z.strictObject({ ...mergeReviewSchema.shape.findings.element.shape, ...findingLocation })).max(15) });
 /** A review with or without locations: what a reviewer may return and what the merge manager reads. */
 export const locatedReviewSchema = z.strictObject({ ...mergeReviewSchema.shape,
+  needsFiles: z.array(z.string().min(1).max(500)).max(maxNeedsFiles).optional(),
   findings: z.array(z.strictObject({ ...mergeReviewSchema.shape.findings.element.shape,
     line: findingLocation.line.optional(), excerpt: findingLocation.excerpt.optional() })).max(15) });
 export type LocatedReview = z.infer<typeof locatedReviewSchema>;
@@ -48,12 +53,16 @@ export interface MergeFacts {
  */
 export interface ReviewChange { path: string; status: string; patch: string; content: string | null;
   /** Base version of a modified workflow file, for the content rules of the risk classification (merge/workflow-risk.ts). */
-  baseContent?: string | null; contentScope?: 'excerpt' | 'lockfile' | 'generated' }
+  baseContent?: string | null; contentScope?: 'excerpt' | 'lockfile' | 'generated';
+  /** The path a renamed file had before (status 'renamed'); part of the fingerprint of the pull request's own change (#378). */
+  previousPath?: string }
 export interface ReviewInput { facts: MergeFacts; trustedScope: string; trustedInstructions: string;
   sourceTask?: { number: number; title: string; body: string };
   changes: ReviewChange[];
   /** Trusted note from the broker about the validation the PR text describes (a repaired blocked run, issue #188). */
   validationNote?: string;
+  /** Unchanged files of the base commit a review asked for (`needsFiles`); `refused` names why one is not shown. Untrusted data. */
+  baseFiles?: { path: string; content: string | null; refused?: string }[];
   /** Set when a large change set is reviewed in parts: which part this is and the pull request's other changed files. */
   part?: { index: number; total: number; otherFiles: { path: string; status: string; lines: number; patch?: string }[] } }
 export interface MergeReviewer { review(input: ReviewInput): Promise<MergeReview | LocatedReview> }
@@ -66,6 +75,11 @@ export interface MergePort {
   candidates(): Promise<number[]>;
   facts(number: number): Promise<MergeFacts>;
   context(facts: MergeFacts, maxFiles: number, maxBytes: number): Promise<ReviewInput>;
+  /**
+   * Unchanged files of the base commit a review asked for. Paths outside the repository, ignored by the context rules
+   * (generated files, binary or too large files, missing files) come back with `refused` instead of content.
+   */
+  baseFiles?(facts: MergeFacts, paths: string[], maxBytes: number): Promise<NonNullable<ReviewInput['baseFiles']>>;
   comment(number: number, body: string): Promise<void>;
   /** Merges the base into the branch while its head is `head`; throws MERGE_CONFLICT when the two conflict. */
   update(number: number, head: string): Promise<string>;
@@ -91,11 +105,15 @@ export interface MergePort {
    * '' where it knows neither); null when `head` does not contain `from`.
    */
   pushedSince?(from: string, head: string): Promise<string[] | null>;
+  /** Login of the account that pushed `head` to `branch` (repository activity); null where it is not recorded. */
+  pusherOf?(branch: string, head: string): Promise<string | null>;
   /**
    * Adds (`on`) or removes the `sf:needs-human` label of a pull request or of its task (display and filter only; never
    * read as authorization).
    */
   needsHuman?(number: number, on: boolean): Promise<void>;
+  /** The checks of the base commit `base` (one extra read per base sha; the manager caches it); empty or absent when unknown. */
+  baseChecks?(base: string): Promise<{ name: string; state: string }[]>;
   /**
    * The open pull request from the stack branch of `origin` to the default branch, created (with the adopt label) where
    * the branch exists, is ahead of the default branch and has none; null when there is nothing to propose.
@@ -120,3 +138,14 @@ export interface MergePort {
    */
   review?(number: number, head: string, body: string, comments: ReviewComment[], fallbackBody: string): Promise<void>;
 }
+
+/**
+ * What the merge pass saw that counts for the intervention log (runtime/incidents.ts): commits of other accounts on a Factory
+ * branch, the Factory's own hand-over, and the approvals a person gave. Facts only; the broker decides what they mean.
+ */
+export type MergeIntervention =
+  | { kind: 'foreign-commits'; pullRequest: number; head: string; authors: string[]; at: string }
+  /** `step`: the merge step the hand-over belongs to when the pass knows it better than its progress (a merge conflict). */
+  | { kind: 'escalation'; pullRequest: number; at: string; step?: string }
+  | { kind: 'needs-human-cleared'; pullRequest: number; issueNumber: number | null; at: string }
+  | { kind: 'approval'; pullRequest: number; key: string; approval: 'merge-approval' | 'monitor-approval'; at: string };
