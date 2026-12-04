@@ -21,8 +21,8 @@ Unknown/legacy block provenance is treated as explicit and requires manual clear
 Why a task is blocked decides how to resume it:
 
 - **Blocked by a person** (`harness:blocked` applied by hand): remove the label.
-- **Specification or dependencies** (missing acceptance criteria, an open `Depends on`): fix the issue text or close
-  the dependency; the block clears on the next reconciliation.
+- **Specification or dependencies** (missing acceptance criteria, an open `Depends on`, a text beyond the coding
+  request limits): fix the issue text or close the dependency; the block clears on the next reconciliation.
 - **Blocked by the worker** (its result was `blocked`, for example because the sandbox could not run a check): removing
   the label is not enough. The journal still holds that result for this task version, so the Manager applies the label
   again. Revise the issue instead: any change to its title or body is a new task version without that result, so the
@@ -51,6 +51,8 @@ validation plan the project's build and tests run in the separate hosted validat
 | Task changed before worker | Publish cancelled result for stale input |
 | Native Issue closed | Done label; never automatically reopen |
 | LLM failure/invalid output | Deterministic reconciliation continues |
+| Task text beyond the harness request limits (`Blocked: Akzeptanzkriterium 6 ist 1214 Zeichen lang (höchstens 1000). Bitte kürzen oder aufteilen.`; also more than 20 criteria or a description over 20000 characters) | Blocked at intake: no run is dispatched and no attempt counted. Shorten the named item or split the task; the edited text is a new task version and starts again (with a ready grant where `autonomy.startGrant` requires one). The limits are `harnessRequestLimits` in `src/runtime/coding-contract.ts`; context references the broker adds are trimmed to 1000 characters and capped at 30 |
+| Harness rejected the request (`Coding request or artifact rejected:` in the run, `HARNESS_REQUEST_REJECTED`; `Blocked: Der Coding-Harness hat die Anfrage abgelehnt (…)`) | Not retried as an infrastructure failure: the task is blocked with the rejection text. Fix what it names in the issue; the edited text is a new task version and starts again (with a ready grant where required) |
 
 Completed runs without a worker callback are recorded as durable terminal
 results by an allowed manager transition, so later Actions-run retention expiry

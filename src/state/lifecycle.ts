@@ -30,7 +30,9 @@ export function dependencies(body: string): number[] {
 export function declaredDependencies(issue: Pick<Issue, 'body' | 'contentEdits' | 'managedAt' | 'createdAt'>): number[] {
   return [...new Set([...dependencies(issue.body), ...issueMeta(issue).meta.dependsOn ?? []])];
 }
-export function acceptanceCriteria(body: string): string[] {
+/** Every acceptance criterion of the task text, uncapped (the request limits are checked against this list). */
+export function acceptanceCriteriaItems(body: string): string[] {
   const section = body.match(/^#{1,3}\s+(?:Acceptance criteria|Akzeptanzkriterien|Abnahmekriterien)\s*\r?\n([\s\S]*?)(?=^#{1,3}\s|$(?![\s\S]))/im)?.[1] ?? '';
-  return section.split(/\r?\n/).map(l => l.replace(/^\s*[-*]\s*(?:\[[ x]\]\s*)?/i, '').trim()).filter(Boolean).slice(0, 20);
+  return section.split(/\r?\n/).map(l => l.replace(/^\s*[-*]\s*(?:\[[ x]\]\s*)?/i, '').trim()).filter(Boolean);
 }
+export const acceptanceCriteria = (body: string): string[] => acceptanceCriteriaItems(body).slice(0, 20);
