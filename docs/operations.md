@@ -167,7 +167,7 @@ Factory's hand-over to a person (escalation):
 - (a) commits of an account other than the Factory's on the branch of a Factory pull request;
 - (b) a Factory task is closed through a pull request the Factory did not create (head branch `sf/issue-<n>/…` or `sf/stack-<n>`);
 - (c) a person closes a Factory pull request without a replacement, removes `harness:failed`, `harness:blocked`, `sf:needs-human` or `sf:blocked`, or edits the issue text while the task is blocked or failed;
-- (d) escalation: the Factory sets `sf:needs-human` on its own pull request to hand it over (not when the label only asks for a merge approval; a merge conflict is no hand-over any more, the ops agent takes it), gives a task up (attempts used up, review rework exhausted, blocked without a pull request) or the worker reports `blocked`.
+- (d) escalation: the Factory sets `sf:needs-human` on its own pull request to hand it over (not when the label only asks for a merge approval), gives a task up (attempts used up, review rework exhausted, blocked without a pull request) or the worker reports `blocked`.
 
 *Not* an incident, but counted separately per repository and day as approvals (`approvals`): the start grant
 (`harness:managed`, `harness:ready`), merge approvals (`/harness approve`, the monitor button) and run approvals above the
@@ -239,16 +239,14 @@ request with `sf:needs-human`, `harness:failed` or `harness:blocked`; a task or 
 2 hours; an open sanity finding. States that wait for a person on purpose are not stuck: a missing start grant, a merge approval
 above `autoMergeUpTo`, a run approval above the subscription limit.
 
-**Approved actions** are a fixed list in the code. It holds one: *resolve a merge conflict*. It starts a conflict run through
-the existing coding executor on the pull request's branch with a fixed short order (merge the current base in, resolve the
-conflicts so that both changes stay, regenerate generated files and lockfiles with the repository's own commands, change
-nothing else). It applies to Factory pull requests and taken-over pull requests of the same repository, whatever
-`execution.rework` and `execution.maxRetries` say, and uses no attempt of the task. Pull requests from forks get an issue
-instead. The new head goes the normal way: required checks, validation, AI review, risk gate. The agent never merges, never
-approves and sets no approval label. Limits in the code: one conflict run per pair of pull request head and base, 2 per pull
-request and day, 10 per repository and day; the cost limit of a run is `workers.coding.maxCostUsd`. A failed run, a conflict
-that stays after a run and a reached limit make the conflict a stuck item without an action. Its model calls are recorded in
-the cost analytics as step `ops-agent`.
+**Approved actions** are a fixed list in the code (`approvedActions`). In this first slice it is empty: every stuck item
+becomes an issue and the agent calls no model. The action *resolve a merge conflict* is prepared (`resolveConflict`: a
+conflict run on the pull request's branch with a fixed short order, without using an attempt of the task, limits in the code:
+one run per pair of head and base, 2 per pull request and day, 10 per repository and day, cost limit
+`workers.coding.maxCostUsd`, model calls recorded as step `ops-agent`), but it is approved only once a runner on the coding
+executor exists. Until then the merge pass keeps its conflict rework (`docs/merging.md`), and a conflict counts as stuck only
+once it was handed over (`sf:needs-human`) or did not change for 2 hours. The agent never merges, never approves and sets no
+approval label.
 
 **Issues.** For every stuck item without a matching action the agent opens an issue in the repository of the item (repository-wide
 items, such as all starts refused, in the factory repository, `FACTORY_OPS_HOME_REPOSITORY`) and does nothing else. The text is
@@ -262,6 +260,6 @@ the rest.
 **Incident log.** Every action and every issue is an incident with actor `ops-agent` (module `merge-conflict` for conflicts, cause
 from the conflicting files: only lockfiles, only generated files, source code). An issue counts as an escalation.
 
-**Decision after the deploy** (3 days or about 30 Factory runs): if the escalations of module `merge-conflict` and the overall
-intervention rate fall, the action stays; otherwise it is taken out of the list and conflicts become issues. Further actions come
-as separate slices under the same rule.
+**Decision after the deploy** (3 days or about 30 Factory runs per action): an approved action stays if the escalations of its
+module and the overall intervention rate fall; otherwise it is taken out of the list. Every action comes as its own slice under
+this rule, the conflict run first.

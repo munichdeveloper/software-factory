@@ -55,10 +55,10 @@ export interface QueueEntry {
 }
 /**
  * One coding attempt. kind: first, retry (after a failed run), rework (after a failed validation), review (after the
- * merge review asked for changes).
+ * merge review asked for changes) or conflict (after the branch conflicted with its base).
  */
 export interface QueueRun {
-  executionId: string; kind: 'first' | 'retry' | 'rework' | 'review'; startedAt: string;
+  executionId: string; kind: 'first' | 'retry' | 'rework' | 'review' | 'conflict'; startedAt: string;
   /** The runtime phase while it runs, else null. */
   phase: string | null; active: boolean;
   outcome: 'success' | 'blocked' | 'failed' | 'cancelled' | 'needs_approval' | null;
@@ -125,7 +125,8 @@ function runKind(task: Task, execution: Execution): QueueRun['kind'] {
   if (!previous) return 'first';
   const source = task.executions.find(e => e.input.executionId === previous);
   if (source?.result?.status !== 'success') return 'rework';
-  return 'review';
+  const requested = task.events.flatMap(e => e.data.type === 'merge_changes_requested' && e.data.executionId === previous ? [e.data] : []).at(-1);
+  return requested?.cause === 'conflict' ? 'conflict' : 'review';
 }
 function runs(task: Task): QueueRun[] {
   return task.executions.filter(e => e.input.taskVersion === task.version && !e.rejected).sort((a, b) => a.attempt - b.attempt).slice(-10).map(e => {

@@ -53,6 +53,12 @@ export function mergeGate(f: MergeFacts, config: Config): string | null {
 const rejects = (review: MergeReview | LocatedReview) => review.findings.some(x => x.severity === 'blocking') || ['request_changes', 'defer'].includes(review.decision);
 const failedCheck = (state: string) => ['failure', 'timed_out', 'cancelled', 'startup_failure', 'error'].includes(state);
 const blockedLabel = (f: MergeFacts) => f.labels.some(l => ['sf:blocked', 'harness:blocked'].includes(l));
+/** What a conflict rework tells the coding worker; the executor leaves the conflicting merge in its workspace. */
+const conflictReview = (f: MergeFacts): MergeReview => ({ decision: 'request_changes', findings: [],
+  reason: `Merge-Konflikt: Der Branch ${f.headBranch} lässt sich nicht konfliktfrei mit ${f.baseBranch} (Basis ${f.base.slice(0, 7)}) zusammenführen. ` +
+    'Setze die bisherigen Änderungen dieses Versuchs auf der aktuellen Basis fort. Wo sie kollidieren, enthält der Arbeitsbereich Konfliktmarker ' +
+    '(<<<<<<<, =======, >>>>>>>). Löse jeden Konflikt so auf, dass die neueren Änderungen der Basis erhalten bleiben und die Aufgabe weiterhin ' +
+    'vollständig erfüllt ist. Baue nichts neu, was schon vorhanden ist, und hinterlasse keine Konfliktmarker.' });
 /** The Factory waits at most this long for checks that stay pending on one head; then a person takes over. */
 export const pendingChecksLimitMs = 6 * 3600000;
 const clip = (s: string, n: number) => s.length > n ? `${s.slice(0, n - 1)}…` : s;
@@ -193,14 +199,15 @@ export class MergeManager {
   /**
    * Sets or removes `sf:needs-human` on the pull request and, when given, on its task. Only changes what differs, so a
    * pass that finds the same state touches nothing. Setting it for a hand-over is an escalation for the intervention log;
-   * setting it to ask for a merge approval (`approval`) is not, approvals are their own category.
+   * setting it to ask for a merge approval (`approval`) is not, approvals are their own category. `conflict` is a hand-over
+   * of a merge conflict, so the log names that module.
    */
-  private async needsHuman(f: MergeFacts, on: boolean, task?: Snapshot['issues'][number], reason: 'handover' | 'approval' = 'handover') {
+  private async needsHuman(f: MergeFacts, on: boolean, task?: Snapshot['issues'][number], reason: 'handover' | 'conflict' | 'approval' = 'handover') {
     if (!this.api.needsHuman) return;
     let changed = false;
     if (on !== f.labels.includes(needsHumanLabel)) {
       await this.api.needsHuman(f.number, on);
-      if (on && reason !== 'approval') this.intervene({ kind: 'escalation', pullRequest: f.number, at: new Date().toISOString() });
+      if (on && reason !== 'approval') this.intervene({ kind: 'escalation', pullRequest: f.number, at: new Date().toISOString(), ...(reason === 'conflict' ? { step: 'conflict' } : {}) });
       f.labels = on ? [...f.labels, needsHumanLabel] : f.labels.filter(l => l !== needsHumanLabel);
       changed = true;
     }
@@ -312,10 +319,35 @@ export class MergeManager {
     return null;
   }
   /**
-   * The branch conflicts with its base: only the status says so and the pull request stays as it is. The Factory does not
-   * resolve the conflict here and does not hand the pull request over; the ops agent (runtime/ops-agent.ts) finds it by itself.
+   * The branch conflicts with its base. A Factory pull request goes back to the coding worker as a rework when
+   * execution.rework allows one (journaled on the task once per head, like review findings); it resolves the conflict on
+   * the current base with the first-attempt agents. Everything else is handed over to a person (sf:needs-human).
    */
-  private async conflict(f: MergeFacts) { await this.explain(f, 'Konflikt mit der Basis.'); }
+  private async conflict(f: MergeFacts, snapshot: Snapshot, ownership: Ownership | undefined, adopted: boolean) {
+    const conflictKey = hash({ protocol: 'sf-merge-conflict-v1', repository: this.api.repository.toLowerCase(), head: f.head });
+    const executionId = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+    const task = ownership && !adopted && executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === ownership.task.number) : undefined;
+    const limit = !!task && task.attemptsUsed > this.config.execution.maxRetries;
+    if (task && executionId && this.config.execution.rework && !limit && task.latest?.input.executionId === executionId) {
+      const key = `merge-changes-requested:${conflictKey}`;
+      if (!(snapshot.comments.get(task.issue.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
+        const journal = encodeEvent({ version: 1, key, at: new Date().toISOString(), correlationId: this.correlationId,
+          data: { type: 'merge_changes_requested', prNumber: f.number, head: f.head, executionId, reviewKey: conflictKey, review: conflictReview(f), cause: 'conflict' } });
+        const summary = `\n\n### Software Factory – Merge-Konflikt\n\n${safe(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst einen weiteren Versuch, der die Änderungen auf der aktuellen Basis fortsetzt und die Konflikte auflöst (bis zur Grenze von \`execution.maxRetries\`).`)}`;
+        await this.api.comment(task.issue.number, journal + summary);
+      }
+      await this.explain(f, 'Der Branch hat Merge-Konflikte mit der Basis. Die Factory löst sie mit einer Nacharbeit auf der aktuellen Basis auf; der neue Stand durchläuft danach Pflichtprüfungen, Validierung und ein neues KI-Review.');
+      return;
+    }
+    const why = !ownership || adopted ? 'Der PR wurde nicht von der Factory für eine Aufgabe erstellt.'
+      : !this.config.execution.rework ? 'Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`).'
+      : limit ? `Die Versuche der Aufgabe sind aufgebraucht (\`execution.maxRetries\`: ${this.config.execution.maxRetries}).`
+      : 'Der PR gehört nicht zum letzten Versuch der Aufgabe.';
+    await this.event(f, `merge-handover:${conflictKey}`, { type: 'merge_handover', prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: 'conflict' });
+    // Through needsHuman(), so the hand-over reaches the intervention log as an escalation (module merge-conflict).
+    await this.needsHuman(f, true, undefined, 'conflict');
+    await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst auflösen; danach folgen Pflichtprüfungen, Validierung und ein neues KI-Review.`);
+  }
   /**
    * Checks or review threads the Factory resolves itself (issue #251): a Factory pull request goes back to the coding worker as
    * a rework (journaled on the task once per cause and head), the new head is reviewed again. Where no rework can start
@@ -359,7 +391,7 @@ export class MergeManager {
     try { head = await this.api.update(f.number, f.head); }
     catch (error) {
       if (!(error instanceof Error && error.message === 'MERGE_CONFLICT')) throw error;
-      await this.conflict(f); return false;
+      await this.conflict(f, snapshot, ownership, adopted); return false;
     }
     const updated = await this.read(f.number);
     if (updated.head !== head) { await this.explain(updated, 'Branch wurde erneut verändert; keine Freigabe für den ungeprüften Stand.'); return true; }
@@ -585,11 +617,11 @@ export class MergeManager {
         }
         // The approval of the held-back files covers exactly the head the broker pushed; any later commit needs a new one.
         const heldGate = !!held && f.head !== heldPushed?.head;
-        // A conflicting branch gets no pull-request checks from GitHub, so it would wait for them forever: report it first.
+        // A conflicting branch gets no pull-request checks from GitHub, so it would wait for them forever: resolve it first.
         if (f.state === 'open' && !f.draft && f.sameRepository && !blockedLabel(f) && f.mergeState === 'DIRTY') {
           phase = 'Merge-Konflikt behandeln';
           this.note(number, 'conflict');
-          await this.conflict(f); continue;
+          await this.conflict(f, snapshot, ownership, adopted); continue;
         }
         if (f.state === 'open' && !f.draft) {
           const required = [...new Set([...this.config.merge.requiredChecks, ...f.nativeRequiredChecks])];

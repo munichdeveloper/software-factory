@@ -11,9 +11,10 @@ import { factoryPullRequest, type Incident, type IncidentModule, type IncidentRe
  * merge pass state, sanity findings and the GitHub API; never a language model). For a stuck item with an approved action
  * it runs that action; for every other stuck item it opens an issue and does nothing else.
  *
- * The approved actions are a fixed list in this file (`approvedActions`). In this slice it holds one: resolve a merge
- * conflict, with the existing coding executor on the pull request's branch. The agent never merges, never approves and
- * sets no approval label; the new head takes the normal way (required checks, validation, review, risk gate).
+ * The approved actions are a fixed list in this file (`approvedActions`). In this slice it is empty: every stuck item
+ * becomes an issue. The action "resolve a merge conflict" (resolveConflict, run through a ConflictRunner on the pull
+ * request's branch) is built but not approved until a runner on the coding executor exists; until then the merge pass
+ * keeps its own conflict rework. The agent never merges, never approves and sets no approval label.
  */
 export const opsIntervalMs = 15 * 60000;
 /** An item whose state did not change for this long is stuck. */
@@ -23,6 +24,9 @@ export const conflictRunLimits = { perHeadAndBase: 1, perPullRequestAndDay: 2, p
 /** At most this many new issues per day over all repositories; beyond it one collective issue lists the rest. */
 export const maxIssuesPerDay = 10;
 export const opsLabel = 'sf:ops';
+export type OpsActionName = 'resolve-conflict';
+/** The approved actions. Empty in this slice: the conflict run needs a runner on the coding executor first. */
+export const approvedActions: readonly OpsActionName[] = [];
 /** Start labels the agent never puts on an issue. */
 export const forbiddenIssueLabels = ['harness:managed', 'harness:ready'] as const;
 const dayMs = 86400000;
@@ -130,7 +134,7 @@ const lineOf = (text: string, max = 200) => [...text].map(c => c < ' ' || c === 
 const age = (since: string, now: Date) => now.getTime() - Date.parse(since);
 
 /** The stuck items of one repository. Deterministic: data only, no model. */
-export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Date): Stuck[] {
+export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Date, conflictsOwned = false): Stuck[] {
   const stuck = new Map<string, Stuck>();
   const add = (s: Omit<Stuck, 'key' | 'repository' | 'maxCostUsd'> & { key?: string }) => {
     const key = s.key ?? (s.scope === 'pull-request' ? `${obs.repository}#pr${s.pullRequest}` : s.scope === 'task' ? `${obs.repository}#${s.task}` : `${obs.repository}:${s.kinds[0]}`);
@@ -153,7 +157,13 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     const waitsForApproval = p.mergeStep === 'approval-required';
     const base = { scope: 'pull-request' as const, task: task?.number ?? null, pullRequest: p.number, title: lineOf(p.title), pull: p, reasons: p.mergeDetail ? [lineOf(p.mergeDetail, 300)] : [] };
     const seenAt = (kind: string, fingerprint: string) => tracker.since(`${obs.repository}#pr${p.number}:${kind}`, fingerprint, now);
-    if (p.mergeState === 'DIRTY') add({ ...base, kinds: ['conflict'], since: seenAt('conflict', `${p.head}:${p.base}`), reasons: ['Konflikt mit der Basis', ...base.reasons] });
+    // Without the approved action the merge pass reworks a conflict of a Factory pull request itself while attempts are left: a
+    // conflict is then stuck only once it was handed over (sf:needs-human) or did not change for 2 hours. With the action
+    // (conflictsOwned) every conflict is the agent's at once.
+    if (p.mergeState === 'DIRTY') {
+      const since = seenAt('conflict', `${p.head}:${p.base}`);
+      if (conflictsOwned || p.labels.includes(needsHumanLabel) || age(since, now) >= stuckAfterMs) add({ ...base, kinds: ['conflict'], since, reasons: ['Konflikt mit der Basis', ...base.reasons] });
+    }
     for (const label of p.labels) {
       const kind: StuckKind | null = label === needsHumanLabel ? (waitsForApproval ? null : 'needs-human') : label === 'harness:failed' ? 'failed' : label === 'harness:blocked' ? 'blocked' : null;
       if (kind) add({ ...base, kinds: [kind], since: seenAt(label, p.head) });
@@ -258,6 +268,8 @@ export interface OpsAgentOptions {
   store: OpsStore; repositories: () => OpsRepository[];
   /** Where issues of repository-wide stuck items go: the factory repository. */
   home: string; now?: () => Date; intervalMs?: number; log?: (line: Record<string, unknown>) => void;
+  /** The approved actions; tests only. The broker always uses `approvedActions`. */
+  actions?: readonly OpsActionName[];
 }
 export class OpsAgent {
   private tracker = new StateTracker();
@@ -289,13 +301,14 @@ export class OpsAgent {
     const report: PassReport = { repositories: 0, stuck: 0, modelCalls: 0, actions: 0, issuesCreated: 0, issuesClosed: 0, skipped: false };
     if (this.running || now.getTime() - this.lastPass < this.intervalMs) return { ...report, skipped: true };
     this.running = true; this.lastPass = now.getTime();
+    const actions = this.options.actions ?? approvedActions;
     try {
       const repositories = this.options.repositories();
       const observed: { port: OpsRepository; stuck: Stuck[] }[] = [];
       const failed = new Set<string>();
       for (const port of repositories) {
         report.repositories++;
-        try { observed.push({ port, stuck: detectStuck(await port.observe(), this.tracker, now) }); }
+        try { observed.push({ port, stuck: detectStuck(await port.observe(), this.tracker, now, actions.includes('resolve-conflict')) }); }
         catch { failed.add(port.repository); this.log({ event: 'factory-ops-agent-failed', repository: port.repository, code: 'OBSERVE_FAILED' }); }
       }
       this.tracker.endPass();
@@ -315,7 +328,7 @@ export class OpsAgent {
         try {
           let attempts: string[] = [];
           let item = stuck;
-          if (stuck.kinds.includes('conflict') && stuck.pull) {
+          if (stuck.kinds.includes('conflict') && stuck.pull && actions.includes('resolve-conflict')) {
             const outcome = await this.resolveConflict(port, stuck, stuck.pull, now, report);
             if (outcome.handled) {
               // The action ran; whatever else holds the item up still gets its issue.
@@ -339,7 +352,11 @@ export class OpsAgent {
           }
         } catch { this.log({ event: 'factory-ops-agent-failed', repository: collectiveTarget.repository, code: 'COLLECTIVE_FAILED' }); }
       }
-      // An issue whose stuck item is gone: comment and close (only where the repository could be read this pass).
+      // An issue whose stuck item is gone: comment and close (only where the repository could be read this pass). Every repository
+      // read this pass is looked at, also one without a stuck item now: its last issue must close too.
+      for (const { port } of observed) {
+        try { await issuesOf(port); } catch { failed.add(port.repository); this.log({ event: 'factory-ops-agent-failed', repository: port.repository, code: 'ISSUES_FAILED' }); }
+      }
       for (const [repository, entry] of open) {
         if (failed.has(repository)) continue;
         for (const issue of entry.issues) {

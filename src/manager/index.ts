@@ -316,9 +316,10 @@ export class Manager {
         const previous = rework ? (task.reworkFrom ?? task.latest)!.input.executionId : release ? release.executionId : retry ? task.latest!.input.executionId : undefined;
         // Escalate to workers.coding.retryAgents only when an earlier attempt failed for a reason the agent owns: a
         // rework, or a failed, blocked or cancelled result other than a runner failure before the agent started.
+        // A conflict with the base is mechanical work and stays on the first-attempt agents (Johannes, 2026-11-19).
         // The rescue attempt (issue #188 step 7) always runs on retryAgents and says so in its context.
         const rescue = !!previous && !!task.rescueDue;
-        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework ||
+        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== 'conflict' ||
           task.executions.some(e => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== 'success' &&
             e.result.error !== infrastructureFailureCode && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         // A missing grant is known before anything durable exists: do not leave an intent that can never start.

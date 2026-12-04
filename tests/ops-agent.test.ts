@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { conflictCause, conflictInstruction, conflictRunLimits, detectStuck, maxIssuesPerDay, OpsAgent, StateTracker, stuckAfterMs,
+import { approvedActions, conflictCause, conflictInstruction, conflictRunLimits, detectStuck, maxIssuesPerDay, OpsAgent, StateTracker, stuckAfterMs,
   type ConflictRunner, type ConflictRunResult, type OpsIssue, type OpsObservation, type OpsPull, type OpsRepository, type OpsStore, type OpsTask } from '../src/runtime/ops-agent.js';
 import { setLlmCallSink, type LlmCallRecord } from '../src/llm/analytics.js';
 import type { Incident } from '../src/runtime/incidents.js';
@@ -34,7 +34,7 @@ const task = (over: Partial<OpsTask> = {}): OpsTask => ({ number: 1, title: 'Auf
 const pull = (over: Partial<OpsPull> = {}): OpsPull => ({ number: 5, title: 'PR', headBranch: 'sf/issue-1/' + 'a'.repeat(32), head: 'a'.repeat(40), base: 'b'.repeat(40), baseBranch: 'main', draft: false,
   sameRepository: true, labels: [], mergeState: 'CLEAN', checks: [{ name: 'ci', state: 'success' }], mergeStep: null, mergeDetail: null, adopted: false, ...over });
 const observation = (over: Partial<OpsObservation> = {}): OpsObservation => ({ repository: 'o/r', repositoryId: 1, tasks: [], pulls: [], findings: [], failure: null, maxCostUsd: 5, ...over });
-const kindsOf = (obs: OpsObservation, when = new Date(clock)) => detectStuck(obs, new StateTracker(), when).map(s => [s.key, s.kinds]);
+const kindsOf = (obs: OpsObservation, when = new Date(clock), owned = true) => detectStuck(obs, new StateTracker(), when, owned).map(s => [s.key, s.kinds]);
 
 describe('detection of stuck work', () => {
   it('finds merge conflicts of Factory and adopted pull requests, not of other pull requests or drafts', () => {
@@ -42,6 +42,9 @@ describe('detection of stuck work', () => {
     expect(kindsOf(observation({ pulls: [pull({ mergeState: 'DIRTY', headBranch: 'claude/x', adopted: true })] }))).toEqual([['o/r#pr5', ['conflict']]]);
     expect(kindsOf(observation({ pulls: [pull({ mergeState: 'DIRTY', headBranch: 'claude/x' })] }))).toEqual([]);
     expect(kindsOf(observation({ pulls: [pull({ mergeState: 'DIRTY', draft: true })] }))).toEqual([]);
+    // Without the approved action a fresh conflict is the merge pass's; a handed-over one is stuck.
+    expect(kindsOf(observation({ pulls: [pull({ mergeState: 'DIRTY' })] }), new Date(clock), false)).toEqual([]);
+    expect(kindsOf(observation({ pulls: [pull({ mergeState: 'DIRTY', labels: ['sf:needs-human'] })] }), new Date(clock), false)).toEqual([['o/r#pr5', ['conflict', 'needs-human']]]);
   });
   it('finds sf:needs-human, harness:failed and harness:blocked on tasks and pull requests', () => {
     const found = kindsOf(observation({
@@ -96,7 +99,7 @@ function world(over: Partial<OpsObservation> = {}, result: ConflictRunResult = {
     issues: { open: async () => issues.filter(i => !closed.includes(i.number)).map(i => ({ ...i })),
       create: async (title, body, labels) => { const i = { number: 100 + issues.length, title, body, url: `https://github.com/${name}/issues/${100 + issues.length}` }; issues.push(i); created.push({ title, labels }); return i; },
       update: async (n, body) => { issues.find(i => i.number === n)!.body = body; }, comment: async (n, body) => { comments.push([n, body]); }, close: async n => { closed.push(n); } } };
-  const agent = new OpsAgent({ store: st, repositories: () => [repo], home: 'o/factory', now: () => new Date(clock), log: l => logs.push(l) });
+  const agent = new OpsAgent({ store: st, repositories: () => [repo], home: 'o/factory', now: () => new Date(clock), log: l => logs.push(l), actions: ['resolve-conflict'] });
   return { agent, st, repo, obs, issues, comments, closed, created, run, logs, async pass() { const r = await agent.pass(); advance(16); return r; } };
 }
 const conflict = (over: Partial<OpsPull> = {}) => ({ tasks: [task({ stage: 'awaiting-pr', pullRequests: [5] })], pulls: [pull({ mergeState: 'DIRTY', ...over })] });
@@ -219,5 +222,25 @@ describe('ops agent', () => {
     await agent.pass();
     expect(factory.created).toEqual([{ title: expect.stringContaining('Starts des Repositories'), labels: ['sf:ops'] }]);
     expect(other.created).toEqual([{ title: expect.stringContaining('o/r#1'), labels: ['sf:ops'] }]);
+  });
+  it('closes the issue of a repository that has no stuck item any more, also when it is not the factory repository', async () => {
+    const factory = world({ tasks: [] }, undefined, false, 'o/factory');
+    const other = world({ tasks: [task({ labels: ['sf:needs-human'], stage: 'failed' })] }, undefined, false, 'o/r');
+    const agent = new OpsAgent({ store: other.st, repositories: () => [factory.repo, other.repo], home: 'o/factory', now: () => new Date(clock), log: () => {} });
+    await agent.pass(); advance(16);
+    expect(other.created).toHaveLength(1);
+    other.obs.tasks[0]!.labels = [];
+    await agent.pass();
+    expect(other.closed).toEqual([100]); expect(factory.closed).toEqual([]);
+  });
+  it('leaves conflicts to the merge pass while the action is not approved: stuck only after a hand-over or 2 hours, then an issue without a run', async () => {
+    expect(approvedActions).toEqual([]);
+    const w = world(conflict());
+    const agent = new OpsAgent({ store: w.st, repositories: () => [w.repo], home: 'o/factory', now: () => new Date(clock), log: () => {} });
+    expect(await agent.pass()).toMatchObject({ stuck: 0, modelCalls: 0 });
+    w.obs.pulls[0]!.labels = ['sf:needs-human']; advance(16);
+    expect(await agent.pass()).toMatchObject({ stuck: 1, modelCalls: 0, actions: 0, issuesCreated: 1 });
+    expect(w.run).not.toHaveBeenCalled();
+    expect(w.st.incidents).toMatchObject([{ actor: 'ops-agent', escalation: true, module: 'merge-conflict' }]);
   });
 });
