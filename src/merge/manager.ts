@@ -6,14 +6,14 @@ import { hash, taskVersion } from '../state/identity.js';
 import type { GitHubPort } from '../github/port.js';
 import { permission, policyVersion } from '../policies/engine.js';
 import { stackBranch, stackBranchOrigin, stackComplete, stackOf } from '../state/stack.js';
-import { locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergeIntervention, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
+import { conflictReasonPrefix, locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergeIntervention, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
 import { pullRequestReview } from './review-comments.js';
 import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, riskRank, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
 import { safeRepoPath } from './base-files.js';
 import { combineReviews, contextLimitError, defaultMaxParts, partsLimitError, reviewParts } from './parts.js';
 import { recordLlmVerdict, setLlmSubject, withLlmContext } from '../llm/analytics.js';
-import { reconstruct } from '../state/reconstruct.js';
+import { maxConflictReworks, reconstruct } from '../state/reconstruct.js';
 import type { MergeObserver } from '../runtime/merge.js';
 import { dependencies } from '../state/lifecycle.js';
 import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
@@ -55,7 +55,7 @@ const failedCheck = (state: string) => ['failure', 'timed_out', 'cancelled', 'st
 const blockedLabel = (f: MergeFacts) => f.labels.some(l => ['sf:blocked', 'harness:blocked'].includes(l));
 /** What a conflict rework tells the coding worker; the executor leaves the conflicting merge in its workspace. */
 const conflictReview = (f: MergeFacts): MergeReview => ({ decision: 'request_changes', findings: [],
-  reason: `Merge-Konflikt: Der Branch ${f.headBranch} lässt sich nicht konfliktfrei mit ${f.baseBranch} (Basis ${f.base.slice(0, 7)}) zusammenführen. ` +
+  reason: `${conflictReasonPrefix} Der Branch ${f.headBranch} lässt sich nicht konfliktfrei mit ${f.baseBranch} (Basis ${f.base.slice(0, 7)}) zusammenführen. ` +
     'Setze die bisherigen Änderungen dieses Versuchs auf der aktuellen Basis fort. Wo sie kollidieren, enthält der Arbeitsbereich Konfliktmarker ' +
     '(<<<<<<<, =======, >>>>>>>). Löse jeden Konflikt so auf, dass die neueren Änderungen der Basis erhalten bleiben und die Aufgabe weiterhin ' +
     'vollständig erfüllt ist. Baue nichts neu, was schon vorhanden ist, und hinterlasse keine Konfliktmarker.' });
@@ -327,13 +327,14 @@ export class MergeManager {
     const conflictKey = hash({ protocol: 'sf-merge-conflict-v1', repository: this.api.repository.toLowerCase(), head: f.head });
     const executionId = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
     const task = ownership && !adopted && executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === ownership.task.number) : undefined;
-    const limit = !!task && task.attemptsUsed > this.config.execution.maxRetries;
+    // A conflict rework uses no attempt of the task; maxConflictReworks bounds it.
+    const limit = !!task && !task.conflictReworkAllowed;
     if (task && executionId && this.config.execution.rework && !limit && task.latest?.input.executionId === executionId) {
       const key = `merge-changes-requested:${conflictKey}`;
       if (!(snapshot.comments.get(task.issue.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
         const journal = encodeEvent({ version: 1, key, at: new Date().toISOString(), correlationId: this.correlationId,
           data: { type: 'merge_changes_requested', prNumber: f.number, head: f.head, executionId, reviewKey: conflictKey, review: conflictReview(f), cause: 'conflict' } });
-        const summary = `\n\n### Software Factory – Merge-Konflikt\n\n${safe(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst einen weiteren Versuch, der die Änderungen auf der aktuellen Basis fortsetzt und die Konflikte auflöst (bis zur Grenze von \`execution.maxRetries\`).`)}`;
+        const summary = `\n\n### Software Factory – Merge-Konflikt\n\n${safe(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst eine Nacharbeit, die die Änderungen auf der aktuellen Basis fortsetzt und die Konflikte auflöst. Sie zählt nicht als Versuch der Aufgabe (höchstens ${maxConflictReworks} je Aufgabe).`)}`;
         await this.api.comment(task.issue.number, journal + summary);
       }
       await this.explain(f, 'Der Branch hat Merge-Konflikte mit der Basis. Die Factory löst sie mit einer Nacharbeit auf der aktuellen Basis auf; der neue Stand durchläuft danach Pflichtprüfungen, Validierung und ein neues KI-Review.');
@@ -341,7 +342,7 @@ export class MergeManager {
     }
     const why = !ownership || adopted ? 'Der PR wurde nicht von der Factory für eine Aufgabe erstellt.'
       : !this.config.execution.rework ? 'Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`).'
-      : limit ? `Die Versuche der Aufgabe sind aufgebraucht (\`execution.maxRetries\`: ${this.config.execution.maxRetries}).`
+      : limit ? `Die Factory hat für diese Aufgabe schon ${maxConflictReworks} Konflikte aufgelöst (Sicherheitsgrenze); den nächsten löst ein Mensch.`
       : 'Der PR gehört nicht zum letzten Versuch der Aufgabe.';
     await this.event(f, `merge-handover:${conflictKey}`, { type: 'merge_handover', prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: 'conflict' });
     // Through needsHuman(), so the hand-over reaches the intervention log as an escalation (module merge-conflict).

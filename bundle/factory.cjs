@@ -70080,7 +70080,7 @@ var actionSchema = external_exports.strictObject({
   taskVersion: external_exports.string().regex(/^[a-f0-9]{64}$/),
   status: statusSchema.nullable(),
   priority: external_exports.enum(["high", "normal", "low"]).nullable(),
-  attempt: external_exports.number().int().min(0).max(5).nullable(),
+  attempt: external_exports.number().int().min(0).max(20).nullable(),
   followup: followupSchema.nullable(),
   reason: external_exports.string().min(1).max(2e3)
 });
@@ -70113,6 +70113,7 @@ var workerResultSchema = external_exports.strictObject({
 });
 
 // src/merge/contract.ts
+var conflictReasonPrefix = "Merge-Konflikt:";
 var needsHumanLabel = "sf:needs-human";
 var mergeReviewSchema = external_exports.strictObject({
   decision: external_exports.enum(["merge", "update_branch", "request_changes", "defer"]),
@@ -70596,7 +70597,7 @@ function evaluate(action, ctx) {
     if (action.kind === "retry_worker") {
       const source = task.latest ?? (rework ? task.reworkFrom : void 0);
       if (!source?.result || !rework && !["failed", "cancelled"].includes(source.result.status)) return deny("No failed execution to retry");
-      if (task.attemptsUsed >= task.attemptLimit) return deny("Maximum retries reached");
+      if (task.attemptsUsed >= task.attemptLimit && !(rework && task.reworkCause === "conflict")) return deny("Maximum retries reached");
       if (action.attempt !== task.nextAttempt) return deny("Retry proposal is not bound to the next concrete attempt");
     } else {
       if (task.latest) return deny("Current task version already executed; use retry for failures or revise the task");
@@ -70629,6 +70630,23 @@ function evaluate(action, ctx) {
   return decide("allow", ctx.approved ? "Concrete action approved by a repository maintainer" : "Permitted by configured autonomy policy");
 }
 
+// src/runtime/coding-context.ts
+var reworkMarker = (previousExecutionId) => `urn:sf-rework:${previousExecutionId}`;
+function reworkOf(input2) {
+  const ids = input2.contextReferences.flatMap((r) => r.match(/^urn:sf-rework:([a-f0-9]{32})$/)?.[1] ?? []);
+  return ids.length === 1 ? ids[0] : null;
+}
+var retryMarker = (previousExecutionId) => `urn:sf-retry:${previousExecutionId}`;
+var escalationMarker = "urn:sf-escalate";
+var conflictReworkMarker = "urn:sf-conflict-rework";
+var conflictRework = (input2) => !!reworkOf(input2) && input2.contextReferences.includes(conflictReworkMarker);
+var label = (value) => value.replace(/[^A-Za-z0-9._/#-]/g, "").slice(0, 200);
+function reviewEntries(review, limit3 = 8) {
+  const inert = (s) => [...s].filter((c) => c === "\n" || c >= " " && c !== String.fromCharCode(127)).join("").replace(/\s+/g, " ").trim();
+  const findings = [...review.findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).slice(0, limit3);
+  return [`sf-context review-changes: ${inert(review.reason)}`, ...findings.map((f) => `sf-context review-finding ${f.severity === "blocking" ? "blocking" : "warning"} ${label(f.path) || "-"}: ${inert(f.explanation)}`)].map((entry) => entry.slice(0, 1e3));
+}
+
 // src/state/reconstruct.ts
 var admissionRejectedSummary = "Runtime admission rejected before start";
 var infrastructureFailureCode = "EXECUTOR_INFRASTRUCTURE_FAILURE";
@@ -70644,6 +70662,7 @@ function harnessRejectedBlockReason(summary2) {
 }
 var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
+var maxConflictReworks = 6;
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 var rescueMarker = "urn:sf-rescue";
 var maxProgressAttempts = 2;
@@ -70722,7 +70741,10 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     });
     const real = currentExecutions.filter((e) => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
-    const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted).length;
+    for (const e of executions) if (conflictRework(e.input)) e.conflictRework = true;
+    const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted && !(e.conflictRework && (!e.result || e.result.status === "success"))).length;
+    const conflictReworks = executions.filter((e) => e.conflictRework && !e.rejected && !e.subscriptionHeld).length;
+    const conflictReworkAllowed = conflictReworks < maxConflictReworks;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
     const refused = currentExecutions.filter((e) => e.rejected && (!latest || e.attempt > latest.attempt));
     const lastRefused = refused.at(-1);
@@ -70772,7 +70794,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
     const rescue = config2.execution.rescue, coding = config2.workers.coding;
     const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
+    const agentOwned = !!source?.result && requestedBy?.cause !== "conflict" && (repairable || source.result.status === "failed" && source.result.error !== infrastructureFailureCode && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
     const baseLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
     const counted = real.filter((e) => !e.infrastructure);
@@ -70786,7 +70808,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
-    const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && attemptsUsed < attemptLimit;
+    const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && (requestedBy?.cause === "conflict" ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     const reworkReview = reworkable && source?.result?.status === "success" ? requested : void 0;
     const reworkFrom = reworkable && !latest ? carried : void 0;
     let desiredStatus = issueStatus(issue2) ?? "backlog";
@@ -70818,6 +70840,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       executions,
       latest,
       attemptsUsed,
+      conflictReworks,
+      conflictReworkAllowed,
       nextAttempt,
       attemptLimit,
       ...rescueAvailable ? { rescueDue: true } : {},
@@ -71798,17 +71822,6 @@ var OpenAIPlanner = class {
   }
 };
 
-// src/runtime/coding-context.ts
-var reworkMarker = (previousExecutionId) => `urn:sf-rework:${previousExecutionId}`;
-var retryMarker = (previousExecutionId) => `urn:sf-retry:${previousExecutionId}`;
-var escalationMarker = "urn:sf-escalate";
-var label = (value) => value.replace(/[^A-Za-z0-9._/#-]/g, "").slice(0, 200);
-function reviewEntries(review, limit3 = 8) {
-  const inert = (s) => [...s].filter((c) => c === "\n" || c >= " " && c !== String.fromCharCode(127)).join("").replace(/\s+/g, " ").trim();
-  const findings = [...review.findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).slice(0, limit3);
-  return [`sf-context review-changes: ${inert(review.reason)}`, ...findings.map((f) => `sf-context review-finding ${f.severity === "blocking" ? "blocking" : "warning"} ${label(f.path) || "-"}: ${inert(f.explanation)}`)].map((entry) => entry.slice(0, 1e3));
-}
-
 // src/manager/plan.ts
 function reconciliationPlan(tasks) {
   return tasks.flatMap((t) => {
@@ -72290,7 +72303,7 @@ function statusView(task, config2, context2) {
     state = [
       conflict ? "Implemented and independently validated, but the pull request branch conflicts with the current base." : "Implemented and independently validated, but the independent merge review asked for changes.",
       "",
-      `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes ${conflict ? "on the current base and resolves the conflicts" : "and receives the review findings"}.`
+      conflict ? "A conflict rework starts on its own; it continues these changes on the current base and resolves the conflicts. It uses no attempt of the task." : `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes and receives the review findings.`
     ];
     if (task.progress && task.progressExtra) state.push("", `Zus\xE4tzlicher Versuch, weil die Reviews konvergieren. Fortschritt: ${task.progress.join(" \u2192 ")} blockierende Funde.`);
     needs = conflict ? "Nothing; the Factory resolves the merge conflicts on its own." : "Nothing; the Factory reworks the review findings on its own.";
@@ -72717,6 +72730,7 @@ ${marker2}`;
           contextReferences: [
             `https://github.com/${this.github.repository}/issues/${live2.number}`,
             ...previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : [],
+            ...previous && rework && task.reworkCause === "conflict" ? [conflictReworkMarker] : [],
             ...escalate ? [escalationMarker] : [],
             ...rescue ? [rescueMarker] : [],
             ...release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live2.number, task.version, release.executionId))] : [],
@@ -74213,7 +74227,7 @@ var blockedLabel = (f) => f.labels.some((l) => ["sf:blocked", "harness:blocked"]
 var conflictReview = (f) => ({
   decision: "request_changes",
   findings: [],
-  reason: `Merge-Konflikt: Der Branch ${f.headBranch} l\xE4sst sich nicht konfliktfrei mit ${f.baseBranch} (Basis ${f.base.slice(0, 7)}) zusammenf\xFChren. Setze die bisherigen \xC4nderungen dieses Versuchs auf der aktuellen Basis fort. Wo sie kollidieren, enth\xE4lt der Arbeitsbereich Konfliktmarker (<<<<<<<, =======, >>>>>>>). L\xF6se jeden Konflikt so auf, dass die neueren \xC4nderungen der Basis erhalten bleiben und die Aufgabe weiterhin vollst\xE4ndig erf\xFCllt ist. Baue nichts neu, was schon vorhanden ist, und hinterlasse keine Konfliktmarker.`
+  reason: `${conflictReasonPrefix} Der Branch ${f.headBranch} l\xE4sst sich nicht konfliktfrei mit ${f.baseBranch} (Basis ${f.base.slice(0, 7)}) zusammenf\xFChren. Setze die bisherigen \xC4nderungen dieses Versuchs auf der aktuellen Basis fort. Wo sie kollidieren, enth\xE4lt der Arbeitsbereich Konfliktmarker (<<<<<<<, =======, >>>>>>>). L\xF6se jeden Konflikt so auf, dass die neueren \xC4nderungen der Basis erhalten bleiben und die Aufgabe weiterhin vollst\xE4ndig erf\xFCllt ist. Baue nichts neu, was schon vorhanden ist, und hinterlasse keine Konfliktmarker.`
 });
 var pendingChecksLimitMs = 6 * 36e5;
 var clip3 = (s, n) => s.length > n ? `${s.slice(0, n - 1)}\u2026` : s;
@@ -74524,7 +74538,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     const conflictKey = hash2({ protocol: "sf-merge-conflict-v1", repository: this.api.repository.toLowerCase(), head: f.head });
     const executionId2 = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
     const task = ownership && !adopted && executionId2 ? reconstruct(snapshot2, this.config).find((t) => t.issue.number === ownership.task.number) : void 0;
-    const limit3 = !!task && task.attemptsUsed > this.config.execution.maxRetries;
+    const limit3 = !!task && !task.conflictReworkAllowed;
     if (task && executionId2 && this.config.execution.rework && !limit3 && task.latest?.input.executionId === executionId2) {
       const key = `merge-changes-requested:${conflictKey}`;
       if (!(snapshot2.comments.get(task.issue.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
@@ -74539,13 +74553,13 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
 
 ### Software Factory \u2013 Merge-Konflikt
 
-${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst einen weiteren Versuch, der die \xC4nderungen auf der aktuellen Basis fortsetzt und die Konflikte aufl\xF6st (bis zur Grenze von \`execution.maxRetries\`).`)}`;
+${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst eine Nacharbeit, die die \xC4nderungen auf der aktuellen Basis fortsetzt und die Konflikte aufl\xF6st. Sie z\xE4hlt nicht als Versuch der Aufgabe (h\xF6chstens ${maxConflictReworks} je Aufgabe).`)}`;
         await this.api.comment(task.issue.number, journal + summary2);
       }
       await this.explain(f, "Der Branch hat Merge-Konflikte mit der Basis. Die Factory l\xF6st sie mit einer Nacharbeit auf der aktuellen Basis auf; der neue Stand durchl\xE4uft danach Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.");
       return;
     }
-    const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Versuche der Aufgabe sind aufgebraucht (\`execution.maxRetries\`: ${this.config.execution.maxRetries}).` : "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe.";
+    const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Factory hat f\xFCr diese Aufgabe schon ${maxConflictReworks} Konflikte aufgel\xF6st (Sicherheitsgrenze); den n\xE4chsten l\xF6st ein Mensch.` : "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe.";
     await this.event(f, `merge-handover:${conflictKey}`, { type: "merge_handover", prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: "conflict" });
     await this.needsHuman(f, true, void 0, "conflict");
     await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst aufl\xF6sen; danach folgen Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
