@@ -70113,6 +70113,7 @@ var workerResultSchema = external_exports.strictObject({
 });
 
 // src/merge/contract.ts
+var conflictReasonPrefix = "Merge-Konflikt:";
 var needsHumanLabel = "sf:needs-human";
 var mergeReviewSchema = external_exports.strictObject({
   decision: external_exports.enum(["merge", "update_branch", "request_changes", "defer"]),
@@ -70660,6 +70661,7 @@ function harnessRejectedBlockReason(summary2) {
 var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
 var maxConflictReworks = 6;
+var conflictContext = `sf-context review-changes: ${conflictReasonPrefix}`;
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 var rescueMarker = "urn:sf-rescue";
 var maxProgressAttempts = 2;
@@ -70738,13 +70740,9 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     });
     const real = currentExecutions.filter((e) => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
-    for (const e of real) {
-      const source2 = reworkOf(e.input);
-      const request2 = source2 ? events.flatMap((x) => x.data.type === "merge_changes_requested" && x.data.executionId === source2 ? [x.data] : []).at(-1) : void 0;
-      if (request2?.cause === "conflict") e.conflictRework = true;
-    }
+    for (const e of executions) if (!!reworkOf(e.input) && e.input.contextReferences.some((r) => r.startsWith(conflictContext))) e.conflictRework = true;
     const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted && !e.conflictRework).length;
-    const conflictReworks = real.filter((e) => e.conflictRework).length;
+    const conflictReworks = executions.filter((e) => e.conflictRework && !e.rejected && !e.subscriptionHeld).length;
     const conflictReworkAllowed = conflictReworks < maxConflictReworks;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
     const refused = currentExecutions.filter((e) => e.rejected && (!latest || e.attempt > latest.attempt));
@@ -74227,7 +74225,7 @@ var blockedLabel = (f) => f.labels.some((l) => ["sf:blocked", "harness:blocked"]
 var conflictReview = (f) => ({
   decision: "request_changes",
   findings: [],
-  reason: `Merge-Konflikt: Der Branch ${f.headBranch} l\xE4sst sich nicht konfliktfrei mit ${f.baseBranch} (Basis ${f.base.slice(0, 7)}) zusammenf\xFChren. Setze die bisherigen \xC4nderungen dieses Versuchs auf der aktuellen Basis fort. Wo sie kollidieren, enth\xE4lt der Arbeitsbereich Konfliktmarker (<<<<<<<, =======, >>>>>>>). L\xF6se jeden Konflikt so auf, dass die neueren \xC4nderungen der Basis erhalten bleiben und die Aufgabe weiterhin vollst\xE4ndig erf\xFCllt ist. Baue nichts neu, was schon vorhanden ist, und hinterlasse keine Konfliktmarker.`
+  reason: `${conflictReasonPrefix} Der Branch ${f.headBranch} l\xE4sst sich nicht konfliktfrei mit ${f.baseBranch} (Basis ${f.base.slice(0, 7)}) zusammenf\xFChren. Setze die bisherigen \xC4nderungen dieses Versuchs auf der aktuellen Basis fort. Wo sie kollidieren, enth\xE4lt der Arbeitsbereich Konfliktmarker (<<<<<<<, =======, >>>>>>>). L\xF6se jeden Konflikt so auf, dass die neueren \xC4nderungen der Basis erhalten bleiben und die Aufgabe weiterhin vollst\xE4ndig erf\xFCllt ist. Baue nichts neu, was schon vorhanden ist, und hinterlasse keine Konfliktmarker.`
 });
 var pendingChecksLimitMs = 6 * 36e5;
 var clip3 = (s, n) => s.length > n ? `${s.slice(0, n - 1)}\u2026` : s;
@@ -74553,13 +74551,13 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
 
 ### Software Factory \u2013 Merge-Konflikt
 
-${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst eine Nacharbeit, die die \xC4nderungen auf der aktuellen Basis fortsetzt und die Konflikte aufl\xF6st. Sie z\xE4hlt nicht als Versuch der Aufgabe (h\xF6chstens ${maxConflictReworks} je Aufgabentext).`)}`;
+${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst eine Nacharbeit, die die \xC4nderungen auf der aktuellen Basis fortsetzt und die Konflikte aufl\xF6st. Sie z\xE4hlt nicht als Versuch der Aufgabe (h\xF6chstens ${maxConflictReworks} je Aufgabe).`)}`;
         await this.api.comment(task.issue.number, journal + summary2);
       }
       await this.explain(f, "Der Branch hat Merge-Konflikte mit der Basis. Die Factory l\xF6st sie mit einer Nacharbeit auf der aktuellen Basis auf; der neue Stand durchl\xE4uft danach Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.");
       return;
     }
-    const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Factory hat f\xFCr diesen Aufgabentext schon ${maxConflictReworks} Konflikte aufgel\xF6st (Sicherheitsgrenze); weiter geht es nach einer \xDCberarbeitung des Aufgabentexts oder von Hand.` : "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe.";
+    const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Factory hat f\xFCr diese Aufgabe schon ${maxConflictReworks} Konflikte aufgel\xF6st (Sicherheitsgrenze); den n\xE4chsten l\xF6st ein Mensch.` : "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe.";
     await this.event(f, `merge-handover:${conflictKey}`, { type: "merge_handover", prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: "conflict" });
     await this.needsHuman(f, true, void 0, "conflict");
     await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst aufl\xF6sen; danach folgen Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
@@ -74572,8 +74570,8 @@ ${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Di
   async reworkOrHandOver(f, snapshot2, ownership, adopted, spec) {
     const executionId2 = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
     const task = ownership && !adopted && executionId2 ? reconstruct(snapshot2, this.config).find((t) => t.issue.number === ownership.task.number) : void 0;
-    const limit3 = !!task && !task.conflictReworkAllowed;
-    const blocker = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Factory hat f\xFCr diesen Aufgabentext schon ${maxConflictReworks} Konflikte aufgel\xF6st (Sicherheitsgrenze); weiter geht es nach einer \xDCberarbeitung des Aufgabentexts oder von Hand.` : !task || task.latest?.input.executionId !== executionId2 ? "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe." : null;
+    const limit3 = !!task && task.attemptsUsed > this.config.execution.maxRetries;
+    const blocker = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Versuche der Aufgabe sind aufgebraucht (\`execution.maxRetries\`: ${this.config.execution.maxRetries}).` : !task || task.latest?.input.executionId !== executionId2 ? "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe." : null;
     if (!blocker && task && executionId2) {
       const key = `merge-changes-requested:${spec.key}`;
       if (!(snapshot2.comments.get(task.issue.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {

@@ -12,7 +12,7 @@ import { issueMeta } from './meta.js';
 import { stackOf } from './stack.js';
 import { subscriptionApprovalCode, subscriptionApprovalUsage } from './subscription-approval.js';
 import { policyVersion } from '../policies/engine.js';
-import type { MergeReview } from '../merge/contract.js';
+import { conflictReasonPrefix, type MergeReview } from '../merge/contract.js';
 import { reworkOf } from '../runtime/coding-context.js';
 
 /** Summary of the cancelled result the Manager writes when the runtime definitely refused a start. */
@@ -53,11 +53,12 @@ export const admissionBackoffMinutes = (refusals: number) => Math.min(15 * 2 ** 
 export const clearableRefusals = ['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'UNKNOWN_WORKER_DEPLOYMENT_VERSION'];
 
 /**
- * Conflict reworks per task text, a safety net against cost: they use no attempt of the task (see reconstruct). Each one
+ * Conflict reworks per task (all versions of its text), a safety net against cost: they use no attempt of the task (see reconstruct). Each one
  * needs a new reason by nature (new commits on the base, since a rework's result merges cleanly on the base it was built
  * on) and a successful, validated previous attempt; a failed conflict rework ends the series.
  */
 export const maxConflictReworks = 6;
+const conflictContext = `sf-context review-changes: ${conflictReasonPrefix}`;
 export interface Execution { input: WorkerInput; attempt: number; actionId: string; at: string; run?: WorkflowRun; runtime?: import('../runtime/contract.js').RuntimeObservation; result?: WorkerResult; active: boolean; ambiguous: boolean; timedOut: boolean;
   /** A Temporal run whose task was closed or revised underneath it: its result can no longer be published. */
   orphaned: boolean;
@@ -88,7 +89,7 @@ export interface Task {
   latest?: Execution;
   /** Real attempts of the current task version (refused starts and free infrastructure failures excluded): what counts against execution.maxRetries. */
   attemptsUsed: number;
-  /** Conflict reworks of the current task text; at maxConflictReworks the merge pass hands a conflict over. */
+  /** Conflict reworks of the task over all versions of its text; at maxConflictReworks the merge pass hands a conflict over. */
   conflictReworks: number;
   /** Whether a further conflict rework is within maxConflictReworks. */
   conflictReworkAllowed: boolean;
@@ -201,13 +202,11 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // it uses no attempt. Every merge into main can make the other open pull requests conflict, so counting it used up the
     // attempts of tasks whose work was fine (2026-12-04). maxConflictReworks bounds it; beyond that the merge pass
     // hands the pull request over and the ops agent reports it.
-    for (const e of real) {
-      const source = reworkOf(e.input);
-      const request = source ? events.flatMap(x => x.data.type === 'merge_changes_requested' && x.data.executionId === source ? [x.data] : []).at(-1) : undefined;
-      if (request?.cause === 'conflict') e.conflictRework = true;
-    }
+    // The intent keeps the review it reworks (sf-context review-changes), so the cause is bound to it and later events
+    // on the old pull request cannot change it. All task versions count: a revised text does not reset the safety net.
+    for (const e of executions) if (!!reworkOf(e.input) && e.input.contextReferences.some(r => r.startsWith(conflictContext))) e.conflictRework = true;
     const attemptsUsed = real.filter(e => !e.infrastructure && !e.exhausted && !e.conflictRework).length;
-    const conflictReworks = real.filter(e => e.conflictRework).length;
+    const conflictReworks = executions.filter(e => e.conflictRework && !e.rejected && !e.subscriptionHeld).length;
     const conflictReworkAllowed = conflictReworks < maxConflictReworks;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
     // Refused starts after the latest real attempt: the next start waits for a changed condition or the backoff.

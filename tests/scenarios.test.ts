@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { World, bot, type Tick, type WorldOptions } from './scenario-world.js';
 import type { NotificationSink } from '../src/notifications/slack.js';
 import { maxConflictReworks, reconstruct } from '../src/state/reconstruct.js';
+import type { HarnessEvent } from '../src/state/events.js';
 
 /**
  * Rules that must hold once the surroundings are healthy again and the Manager had time to reconcile.
@@ -551,6 +552,27 @@ describe('the broker merges validated pull requests', () => {
     expect(reworks).toHaveLength(maxConflictReworks);
     const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
     expect(task).toMatchObject({ attemptsUsed: 1, conflictReworks: maxConflictReworks, conflictReworkAllowed: false });
+  });
+  it('keeps a conflict rework a conflict rework when the old pull request gets a review request later, and counts it across text revisions', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number;
+    await w.mergePass(); w.moveBase(); w.conflictingHeads.add(w.pulls.get(pr)!.head);
+    await w.mergePass(); await w.mergePass();
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    // A later review request for the same source (its conflict went away meanwhile) must not reclassify the running rework.
+    const request = w.events(1).find(e => e.type === 'merge_changes_requested')!;
+    await w.github.writeEvent(1, { version: 1, key: 'merge-changes-requested:later-review', at: w.now.toISOString(), correlationId: 'test',
+      data: { ...request, review: { decision: 'request_changes', reason: 'Später: Befund', findings: [] }, reviewKey: 'b'.repeat(64), cause: 'review' } } as HarnessEvent);
+    let [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
+    expect(task!.executions.find(e => e.input.executionId === second)!.conflictRework).toBe(true);
+    expect(task).toMatchObject({ attemptsUsed: 1, conflictReworks: 1 });
+    // A revised text does not reset the safety net.
+    w.revise(1);
+    [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
+    expect(task!.conflictReworks).toBe(1);
   });
   it('ends the series when a conflict rework fails: no further conflict rework, and the failure uses the attempt it is', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();

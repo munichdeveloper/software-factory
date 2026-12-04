@@ -196,7 +196,7 @@ GitHub refuses with a merge conflict) gets no pull-request checks, so the Factor
 not wait for them and does not review it:
 
 - A Factory pull request of the task's latest attempt, with `execution.rework: true` and
-  fewer than 6 conflict reworks for its current text (`maxConflictReworks`, a safety net against cost): the broker journals a
+  fewer than 6 conflict reworks of the task over all versions of its text (`maxConflictReworks`, a safety net against cost): the broker journals a
   `merge_changes_requested` event with `cause: conflict` on the task, once per head. The
   Manager starts a rework. The executor applies the previous attempt to the current
   base and leaves git's conflict markers in the files where it collides; the worker
