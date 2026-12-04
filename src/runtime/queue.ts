@@ -22,6 +22,8 @@ export interface QueueEntry {
   issueNumber: number; title: string; url: string; stage: QueueStage;
   /** The lifecycle label the Factory keeps on the issue. */
   status: Status;
+  /** The labels the issue carries (the ops agent reads sf:needs-human, harness:failed and harness:blocked from them). */
+  labels: string[];
   priority: 'high' | 'normal' | 'low' | null;
   attempts: { used: number; max: number };
   /** Since when the task is in its current position: the active run's start, the grant, or the last issue change. */
@@ -162,7 +164,7 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     : null;
   return {
     issueNumber: task.issue.number, title: task.issue.title, url: `https://github.com/${repository}/issues/${task.issue.number}`, stage,
-    status: task.desiredStatus, priority: label ? label.replace('harness:priority-', '') as QueueEntry['priority'] : null,
+    status: task.desiredStatus, labels: task.issue.labels, priority: label ? label.replace('harness:priority-', '') as QueueEntry['priority'] : null,
     attempts: { used: task.attemptsUsed, max: task.attemptLimit },
     since: startedAt ?? (stage === 'closed' ? merged?.mergedAt ?? task.issue.updatedAt : stage === 'queued' || stage === 'awaiting-grant' ? task.issue.readyAt ?? task.issue.updatedAt : task.latest?.at ?? task.issue.updatedAt),
     run: active && startedAt ? { executionId: active.input.executionId, phase: active.runtime?.phase ?? null, startedAt } : null,

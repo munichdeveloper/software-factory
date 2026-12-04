@@ -13,6 +13,18 @@ and unresolved discussions. It returns one structured decision in German:
   workflow waiting in `action_required`. Pending checks, red checks and open review threads never reach a
   `defer`: the merge manager decides them before the review (see below).
 
+### Unchanged base files (`needsFiles`)
+
+The review sees the diff and the changed files only, not the unchanged files of the base commit. When the change
+relies on code that is not part of it (a database function, a migration, a type), the review may name up to 10
+repository paths in `needsFiles` instead of deferring for missing evidence. If it names paths and has no blocking
+finding, the merge manager loads them from the base commit and runs the review once more with them as
+`untrustedBaseFiles`. The same size limits and generated-file rules as for the review context apply; a path outside the
+repository (absolute, `..`, `.git`), a generated file, a lockfile, a binary or too large file, a file of the change
+itself or one missing from the base is refused, and the review sees the reason. There is at most one such extra round
+per head. The second review's decision is the one recorded; if it still asks for files, the result is a `defer` whose
+reason lists the missing paths.
+
 The decision, findings, explanation, head SHA and base SHA are recorded on the PR.
 Decisions are reused only for the same complete input and policy. A changed head,
 base, checks, reviews or merge configuration causes a new decision. PR text and
@@ -231,6 +243,38 @@ required checks are green. The class only tightens `merge_pr: allow`: within
 person approves with `/harness approve <id>` (the id also binds the assessment)
 or, with `aboveThreshold: block`, merges by hand. `critical` is never merged
 automatically. With `merge_pr: approval` the class is only shown.
+
+### When an approval carries over a base update
+
+A granted approval stays valid while the pull request's own change stays the same.
+With each approval the merge manager journals (`merge_approval_granted`) the
+fingerprint of the pull request's own change, the risk class, the task version and
+the approver. The fingerprint is the hash of the changed files against the merge
+base: per file its path (and the previous path of a rename), its status and its
+diff, without the line numbers of the hunk headers, so a base that only moves the
+change within the file keeps it. After a branch update (typically the Factory
+merging the base in, no other commit) the earlier approval still applies, without
+a new `/harness approve`, when all of this holds: the fingerprint is identical,
+the risk class is not higher than the approved one, the approver's approval is not
+revoked and the task is unchanged. The Factory compares the change itself, not who
+updated the branch: a rebase that leaves the own diff identical keeps the approval
+as well. The required checks, the merge gate and the new AI review (no
+`request_changes`, no `blocking` finding) are checked as always. The pull request
+gets the note "Freigabe von @name gilt weiter: eigene Änderung unverändert, nur
+Basis aktualisiert."; the carried-over approval is journaled for the new id, so
+it also holds in a later pass when the merge did not happen in the same pass
+(merge budget `maxActionsPerRun`, a merge gate that is not `CLEAN` yet, a failed
+merge call), for a new review of the same head and over further base updates. It
+stays the approval of the id the person approved: `/harness revoke <id>` with
+that id ends it.
+
+Any other change needs a new approval, as before: a commit that changes the own
+diff, a higher risk class, a blocking finding, a revised task, or, for an
+approval a person gave for this very head, a new review or risk assessment of
+that head. The Factory then says so on the
+pull request, on the task and in the Slack approval message ("Die Freigabe von
+@name gilt nicht mehr, weil ...") before it posts the new id. Held-back GitHub
+folder changes keep their own approval, bound to the pushed head.
 
 ### Overruling a deferral
 
