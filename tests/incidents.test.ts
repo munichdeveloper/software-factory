@@ -156,9 +156,20 @@ describe('intervention rate', () => {
     expect(view.total.series.find(s => s.start === '2026-11-05')).toMatchObject({ incidents: 0, interventionRate: null });
     expect(interventionRate({ incidents: [incident(1)], issues: [merged(1, 10, at(20))], calls: [], approvals: [] }, { ...options, bucket: 'week' }).total.series.map(s => s.start)).toEqual(['2026-10-26', '2026-11-02']);
   });
+  it('counts an incident on the day its task completed, not the day it was reported', () => {
+    const day = (d: number) => new Date(clock.getTime() + d * 86400000).toISOString();
+    // Tasks 1 and 3 merged two and one days before; their hangs are reported late (today). Task 2 is still open.
+    const view = interventionRate({ incidents: [incident(1, { occurredAt: day(0) }), incident(2, { occurredAt: day(0) }), incident(3, { occurredAt: day(0) })],
+      issues: [merged(1, 10, day(-2)), merged(3, 11, day(-1))], calls: [], approvals: [] }, options);
+    expect(view.total).toMatchObject({ incidents: 2, completedTasks: 2, interventionRate: 1, openIncidents: 1 });
+    const bucket = (d: number) => view.total.series.find(s => s.start === day(d).slice(0, 10))!;
+    expect(bucket(-2)).toMatchObject({ incidents: 1, completedTasks: 1, interventionRate: 1 });
+    expect(bucket(-1)).toMatchObject({ incidents: 1, completedTasks: 1 });
+    expect(bucket(0)).toMatchObject({ incidents: 0, completedTasks: 0, interventionRate: null, openIncidents: 1 });
+  });
   it('is null without completed tasks, not 0 and no error', () => {
     const view = interventionRate({ incidents: [incident(1)], issues: [], calls: [], approvals: [] }, options);
-    expect(view.total).toMatchObject({ incidents: 1, completedTasks: 0, interventionRate: null, tasksWithIncidentShare: null, incidentsPerCodingRun: null });
+    expect(view.total).toMatchObject({ incidents: 0, openIncidents: 1, completedTasks: 0, interventionRate: null, tasksWithIncidentShare: null, incidentsPerCodingRun: null });
     expect(interventionRate({ incidents: [], issues: [], calls: [], approvals: [] }, options).total.interventionRate).toBeNull();
   });
   it('is served from the store with defaults of 7 days and day buckets, and the incident list newest first', async () => {
@@ -170,7 +181,7 @@ describe('intervention rate', () => {
     expect(list.incidents[0]).toMatchObject({ cause: 'unklar', actor: 'factory', result: 'offen', module: 'coding', escalation: true, effort: { actions: 1, durationMs: null, costUsd: null } });
     const rate = await loadInterventionRate(store, new URLSearchParams(), clockNow);
     expect(rate).toMatchObject({ bucket: 'day', days: 7 });
-    expect(rate.total).toMatchObject({ incidents: 2, completedTasks: 1, interventionRate: 2 });
+    expect(rate.total).toMatchObject({ incidents: 1, openIncidents: 1, completedTasks: 1, interventionRate: 1 });
     await expect(loadInterventionRate(store, new URLSearchParams('repository=bad'), clockNow)).rejects.toThrow('INVALID_REPOSITORY');
   });
 });

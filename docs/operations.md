@@ -199,7 +199,9 @@ Factory's hand-over to a person (escalation):
 subscription limit. Actions on the same task with the same trigger within 24 hours are one incident (`actions` counts them);
 a person's later action on an escalated incident sets it to `gelöst`. A *completed task* is a Factory issue whose pull
 request was merged (a stack pull request into the default branch counts once) or that was given up. The rate is
-incidents ÷ completed tasks in the window; an incident counts at its time, a task at its completion.
+incidents ÷ completed tasks in the window. Both count on the day the task completed: an incident reported late (an old
+hang the ops agent finds) lands on its task's day, not on the day it was reported. Incidents of tasks not completed yet are left out of the rate and reported as `openIncidents` until the task
+completes.
 
 **Detection** uses what each reconciliation reads anyway, plus what the merge pass sees; it needs no extra GitHub request.
 Label removals are found by comparing with the previous reconciliation, kept in memory: after a broker restart the first
@@ -220,7 +222,7 @@ Factory state before the intervention (merge step, validation, attempts used); n
 - `GET /v1/incidents?days=&repository=` – the incidents with all fields, newest first (default 7 days).
 - `GET /v1/intervention-rate?days=&bucket=day|week&repository=` – per repository and in total (`total`, `repositories[]`):
   `incidents`, `escalations`, `completedTasks`, `interventionRate`, `tasksWithIncidentShare`, `codingRuns` and
-  `incidentsPerCodingRun` (every coding run, rework included), `approvals`, as the sum over the window and as `series`
+  `incidentsPerCodingRun` (every coding run, rework included), `approvals`, `openIncidents`, as the sum over the window and as `series`
   per day or week, plus `modules` (incidents per module). Default: 7 days, per day. Without completed tasks
   `interventionRate` is `null`, not 0.
 
