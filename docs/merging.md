@@ -206,7 +206,8 @@ not wait for them and does not review it:
   conflict, and counting that used up the attempts of tasks whose work was fine. Each one has a
   new reason by nature (new commits on the base: a rework's result merges cleanly on the base
   it was built on), and a failed conflict rework ends the series (no conflict rework follows a
-  failed attempt). The
+  failed attempt). The Manager marks such a rework in its intent with
+  `urn:sf-conflict-rework`; only that marker, never the wording of a review, makes it a conflict rework. The
   rework's pull request replaces the old one and goes through checks, validation and review.
 - Everything else (rework off, the conflict limit reached, a pull request adopted with
   `sf:automerge`): a `merge_handover` event with `decision: conflict` and the label

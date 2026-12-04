@@ -12,8 +12,8 @@ import { issueMeta } from './meta.js';
 import { stackOf } from './stack.js';
 import { subscriptionApprovalCode, subscriptionApprovalUsage } from './subscription-approval.js';
 import { policyVersion } from '../policies/engine.js';
-import { conflictReasonPrefix, type MergeReview } from '../merge/contract.js';
-import { reworkOf } from '../runtime/coding-context.js';
+import type { MergeReview } from '../merge/contract.js';
+import { conflictRework } from '../runtime/coding-context.js';
 
 /** Summary of the cancelled result the Manager writes when the runtime definitely refused a start. */
 export const admissionRejectedSummary = 'Runtime admission rejected before start';
@@ -58,7 +58,6 @@ export const clearableRefusals = ['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'UNKNOWN_
  * on) and a successful, validated previous attempt; a failed conflict rework ends the series.
  */
 export const maxConflictReworks = 6;
-const conflictContext = `sf-context review-changes: ${conflictReasonPrefix}`;
 export interface Execution { input: WorkerInput; attempt: number; actionId: string; at: string; run?: WorkflowRun; runtime?: import('../runtime/contract.js').RuntimeObservation; result?: WorkerResult; active: boolean; ambiguous: boolean; timedOut: boolean;
   /** A Temporal run whose task was closed or revised underneath it: its result can no longer be published. */
   orphaned: boolean;
@@ -204,7 +203,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // hands the pull request over and the ops agent reports it.
     // The intent keeps the review it reworks (sf-context review-changes), so the cause is bound to it and later events
     // on the old pull request cannot change it. All task versions count: a revised text does not reset the safety net.
-    for (const e of executions) if (!!reworkOf(e.input) && e.input.contextReferences.some(r => r.startsWith(conflictContext))) e.conflictRework = true;
+    for (const e of executions) if (conflictRework(e.input)) e.conflictRework = true;
     const attemptsUsed = real.filter(e => !e.infrastructure && !e.exhausted && !e.conflictRework).length;
     const conflictReworks = executions.filter(e => e.conflictRework && !e.rejected && !e.subscriptionHeld).length;
     const conflictReworkAllowed = conflictReworks < maxConflictReworks;

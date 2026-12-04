@@ -70638,6 +70638,8 @@ function reworkOf(input2) {
 }
 var retryMarker = (previousExecutionId) => `urn:sf-retry:${previousExecutionId}`;
 var escalationMarker = "urn:sf-escalate";
+var conflictReworkMarker = "urn:sf-conflict-rework";
+var conflictRework = (input2) => !!reworkOf(input2) && input2.contextReferences.includes(conflictReworkMarker);
 var label = (value) => value.replace(/[^A-Za-z0-9._/#-]/g, "").slice(0, 200);
 function reviewEntries(review, limit3 = 8) {
   const inert = (s) => [...s].filter((c) => c === "\n" || c >= " " && c !== String.fromCharCode(127)).join("").replace(/\s+/g, " ").trim();
@@ -70661,7 +70663,6 @@ function harnessRejectedBlockReason(summary2) {
 var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
 var maxConflictReworks = 6;
-var conflictContext = `sf-context review-changes: ${conflictReasonPrefix}`;
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 var rescueMarker = "urn:sf-rescue";
 var maxProgressAttempts = 2;
@@ -70740,7 +70741,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     });
     const real = currentExecutions.filter((e) => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
-    for (const e of executions) if (!!reworkOf(e.input) && e.input.contextReferences.some((r) => r.startsWith(conflictContext))) e.conflictRework = true;
+    for (const e of executions) if (conflictRework(e.input)) e.conflictRework = true;
     const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted && !e.conflictRework).length;
     const conflictReworks = executions.filter((e) => e.conflictRework && !e.rejected && !e.subscriptionHeld).length;
     const conflictReworkAllowed = conflictReworks < maxConflictReworks;
@@ -72729,6 +72730,7 @@ ${marker2}`;
           contextReferences: [
             `https://github.com/${this.github.repository}/issues/${live2.number}`,
             ...previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : [],
+            ...previous && rework && task.reworkCause === "conflict" ? [conflictReworkMarker] : [],
             ...escalate ? [escalationMarker] : [],
             ...rescue ? [rescueMarker] : [],
             ...release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live2.number, task.version, release.executionId))] : [],

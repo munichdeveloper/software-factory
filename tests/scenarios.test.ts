@@ -523,6 +523,7 @@ describe('the broker merges validated pull requests', () => {
     const references = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input.contextReferences;
     expect(references).toContain(`urn:sf-rework:${first}`); expect(references).not.toContain('urn:sf-escalate');
     expect(references.some(r => r.startsWith('sf-context review-changes: Merge-Konflikt'))).toBe(true);
+    expect(references).toContain('urn:sf-conflict-rework');
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
     await w.mergePass(); await w.mergePass();
     expect(w.factoryMerges.map(m => m.pr)).toEqual([prs(w)[1]!.number]);
@@ -573,6 +574,24 @@ describe('the broker merges validated pull requests', () => {
     w.revise(1);
     [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
     expect(task!.conflictReworks).toBe(1);
+  });
+  it('counts a review rework as an attempt even when its reason reads like a merge conflict', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 1 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    w.refusalReason = 'Merge-Konflikt: steht nur im Text, Ursache ist der Review.';
+    w.refusedHeads.add(w.pulls.get(prs(w)[0]!.number)!.head);
+    await w.mergePass(); await w.mergePass();
+    const requests = w.events(1).flatMap(e => e.type === 'merge_changes_requested' ? [e] : []);
+    expect(requests).toHaveLength(1); expect(requests[0]!.cause).not.toBe('conflict');
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    const references = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input.contextReferences;
+    expect(references).toContain('sf-context review-changes: Merge-Konflikt: steht nur im Text, Ursache ist der Review.');
+    expect(references).not.toContain('urn:sf-conflict-rework');
+    const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
+    expect(task!.executions.find(e => e.input.executionId === second)!.conflictRework).toBeFalsy();
+    expect(task).toMatchObject({ attemptsUsed: 2, conflictReworks: 0 });
   });
   it('ends the series when a conflict rework fails: no further conflict rework, and the failure uses the attempt it is', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
