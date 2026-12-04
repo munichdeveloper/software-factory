@@ -266,3 +266,32 @@ from the conflicting files: only lockfiles, only generated files, source code). 
 **Decision after the deploy** (3 days or about 30 Factory runs per action): an approved action stays if the escalations of its
 module and the overall intervention rate fall; otherwise it is taken out of the list. Every action comes as its own slice under
 this rule, the conflict run first.
+
+**Where it runs.** The agent is no service, container or workflow of its own. It runs inside the broker process
+(`npm run runtime:serve`, in production the Compose service `runtime-broker` in
+`operations/temporal-runtime/compose.production.yaml` on the runtime host) and ships with every broker deploy from `main`; no
+rollout to the target repositories is needed. It looks only at repositories with `execution.engine: temporal`. It talks to
+GitHub with each repository's App installation token, the same client the reconciliation uses. Settings:
+
+- `FACTORY_OPS_AGENT=off` turns it off (default: on).
+- `FACTORY_OPS_HOME_REPOSITORY` is the repository for repository-wide issues and the collective issue (default
+  `munichdeveloper/software-factory`).
+
+**Files.**
+
+| File | Role |
+| --- | --- |
+| `src/runtime/ops-agent.ts` | Core: detection (`detectStuck`), issue text, daily limits, `approvedActions`, `resolveConflict`, the `OpsAgent` timer |
+| `src/runtime/ops-agent-github.ts` | One repository as the agent sees it: queue view, merge pass steps, open pull requests, sanity findings, the `sf:ops` issue calls |
+| `src/runtime/main.ts` | Builds one such repository view per binding and starts the agent next to the reconcile schedule |
+| `src/runtime/store.ts` | Table `factory_ops_actions` (runtime PostgreSQL): every action and issue once per key, the counts behind the limits |
+| `src/runtime/incidents.ts` | Incident log and intervention rate (software-factory#437) it writes into |
+| `tests/ops-agent.test.ts` | Tests |
+
+**What it keeps in memory.** When a state was first seen unchanged lives only in the broker process. After a broker restart a
+"state unchanged for 2 hours" item is found up to 2 hours later; labels, conflicts and sanity findings are found in the first pass.
+Its actions, limits and issues survive a restart (`factory_ops_actions` and the marker in each issue).
+
+**Conflict run not wired yet.** `resolveConflict` needs a `ConflictRunner` on the repository view. `main.ts` passes none yet, so
+even with the action in `approvedActions` a conflict would become an issue with the note that the broker cannot start a coding
+run here. Approving the action therefore needs two changes: the runner and the entry in `approvedActions`.
