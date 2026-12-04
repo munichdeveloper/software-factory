@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { World, bot, type Tick, type WorldOptions } from './scenario-world.js';
 import type { NotificationSink } from '../src/notifications/slack.js';
-import { maxConflictReworksPerDay, reconstruct } from '../src/state/reconstruct.js';
+import { maxConflictReworks, reconstruct } from '../src/state/reconstruct.js';
 
 /**
  * Rules that must hold once the surroundings are healthy again and the Manager had time to reconcile.
@@ -527,18 +527,17 @@ describe('the broker merges validated pull requests', () => {
     expect(w.factoryMerges.map(m => m.pr)).toEqual([prs(w)[1]!.number]);
     await w.tick(); await healthy(w);
   });
-  it('resolves merge conflicts without using attempts of the task, up to maxConflictReworksPerDay, then hands the next one over', async () => {
-    // The merge pass counts the day on the wall clock.
-    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.github.now = new Date(); w.open(1); await w.tick();
+  it('resolves merge conflicts without using attempts of the task, up to maxConflictReworks, then hands the next one over', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     let current = execution(w, 1);
     await w.finishCoding(current, 'passed'); await w.tick(); await w.tick();
     const reworks: string[] = [];
-    for (let round = 0; round <= maxConflictReworksPerDay; round++) {
+    for (let round = 0; round <= maxConflictReworks; round++) {
       const pr = prs(w).filter(p => p.state === 'open').at(-1)!.number;
       await w.mergePass(); w.moveBase(); w.conflictingHeads.add(w.pulls.get(pr)!.head);
       await w.mergePass(); await w.mergePass();
-      if (round === maxConflictReworksPerDay) {
-        // The limit of the day is reached: this conflict goes to a person (and to the ops agent), no further run starts.
+      if (round === maxConflictReworks) {
+        // The safety net is reached: this conflict goes to a person (and to the ops agent), no further run starts.
         expect(w.pulls.get(pr)!.comments.some(c => c.body.includes('"decision": "conflict"') && c.body.includes('merge_handover'))).toBe(true);
         await w.tick(); await w.tick(); expect(w.running()).toEqual([]);
         break;
@@ -549,9 +548,22 @@ describe('the broker merges validated pull requests', () => {
       reworks.push(next); current = next;
       await w.finishCoding(current, 'passed'); await w.tick(); await w.tick();
     }
-    expect(reworks).toHaveLength(maxConflictReworksPerDay);
+    expect(reworks).toHaveLength(maxConflictReworks);
     const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
-    expect(task).toMatchObject({ attemptsUsed: 1, conflictReworksToday: maxConflictReworksPerDay });
+    expect(task).toMatchObject({ attemptsUsed: 1, conflictReworks: maxConflictReworks, conflictReworkAllowed: false });
+  });
+  it('ends the series when a conflict rework fails: no further conflict rework, and the failure uses the attempt it is', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number;
+    await w.mergePass(); w.moveBase(); w.conflictingHeads.add(w.pulls.get(pr)!.head);
+    await w.mergePass(); await w.mergePass();
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    await w.finishCoding(second, 'failed'); await w.tick(); await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    expect(w.events(1).filter(e => e.type === 'merge_changes_requested')).toHaveLength(1);
   });
   it('leaves a pull request the review asked to change to a person when rework is off, or its attempts are used up', async () => {
     for (const options of [{ merging: true }, { merging: true, rework: true, maxRetries: 0 }]) {

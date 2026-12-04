@@ -246,7 +246,7 @@ becomes an issue and the agent calls no model. The action *resolve a merge confl
 conflict run on the pull request's branch with a fixed short order, without using an attempt of the task, limits in the code:
 one run per pair of head and base, 2 per pull request and day, 10 per repository and day, cost limit
 `workers.coding.maxCostUsd`, model calls recorded as step `ops-agent`), but it is approved only once a runner on the coding
-executor exists. Until then the merge pass keeps its conflict rework (`docs/merging.md`; it uses no attempt of the task, at most 2 per task and day), and a conflict counts as stuck only
+executor exists. Until then the merge pass keeps its conflict rework (`docs/merging.md`; it uses no attempt of the task, at most 6 per task text), and a conflict counts as stuck only
 once it was handed over (`sf:needs-human`) or did not change for 2 hours. The agent never merges, never approves and sets no
 approval label.
 

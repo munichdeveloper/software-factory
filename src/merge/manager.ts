@@ -13,7 +13,7 @@ import { routeNoteDe, routeOutcome } from '../llm/router.js';
 import { safeRepoPath } from './base-files.js';
 import { combineReviews, contextLimitError, defaultMaxParts, partsLimitError, reviewParts } from './parts.js';
 import { recordLlmVerdict, setLlmSubject, withLlmContext } from '../llm/analytics.js';
-import { maxConflictReworksPerDay, reconstruct } from '../state/reconstruct.js';
+import { maxConflictReworks, reconstruct } from '../state/reconstruct.js';
 import type { MergeObserver } from '../runtime/merge.js';
 import { dependencies } from '../state/lifecycle.js';
 import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
@@ -327,14 +327,14 @@ export class MergeManager {
     const conflictKey = hash({ protocol: 'sf-merge-conflict-v1', repository: this.api.repository.toLowerCase(), head: f.head });
     const executionId = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
     const task = ownership && !adopted && executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === ownership.task.number) : undefined;
-    // A conflict rework uses no attempt of the task; maxConflictReworksPerDay bounds it.
-    const limit = !!task && task.conflictReworksToday >= maxConflictReworksPerDay;
+    // A conflict rework uses no attempt of the task; maxConflictReworks bounds it.
+    const limit = !!task && !task.conflictReworkAllowed;
     if (task && executionId && this.config.execution.rework && !limit && task.latest?.input.executionId === executionId) {
       const key = `merge-changes-requested:${conflictKey}`;
       if (!(snapshot.comments.get(task.issue.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
         const journal = encodeEvent({ version: 1, key, at: new Date().toISOString(), correlationId: this.correlationId,
           data: { type: 'merge_changes_requested', prNumber: f.number, head: f.head, executionId, reviewKey: conflictKey, review: conflictReview(f), cause: 'conflict' } });
-        const summary = `\n\n### Software Factory – Merge-Konflikt\n\n${safe(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst eine Nacharbeit, die die Änderungen auf der aktuellen Basis fortsetzt und die Konflikte auflöst. Sie zählt nicht als Versuch der Aufgabe (höchstens ${maxConflictReworksPerDay} je Tag).`)}`;
+        const summary = `\n\n### Software Factory – Merge-Konflikt\n\n${safe(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst eine Nacharbeit, die die Änderungen auf der aktuellen Basis fortsetzt und die Konflikte auflöst. Sie zählt nicht als Versuch der Aufgabe (höchstens ${maxConflictReworks} je Aufgabentext).`)}`;
         await this.api.comment(task.issue.number, journal + summary);
       }
       await this.explain(f, 'Der Branch hat Merge-Konflikte mit der Basis. Die Factory löst sie mit einer Nacharbeit auf der aktuellen Basis auf; der neue Stand durchläuft danach Pflichtprüfungen, Validierung und ein neues KI-Review.');
@@ -342,7 +342,7 @@ export class MergeManager {
     }
     const why = !ownership || adopted ? 'Der PR wurde nicht von der Factory für eine Aufgabe erstellt.'
       : !this.config.execution.rework ? 'Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`).'
-      : limit ? `Die Factory hat in den letzten 24 Stunden schon ${maxConflictReworksPerDay} Konflikte dieser Aufgabe aufgelöst (Grenze je Tag).`
+      : limit ? `Die Factory hat für diesen Aufgabentext schon ${maxConflictReworks} Konflikte aufgelöst (Sicherheitsgrenze); weiter geht es nach einer Überarbeitung des Aufgabentexts oder von Hand.`
       : 'Der PR gehört nicht zum letzten Versuch der Aufgabe.';
     await this.event(f, `merge-handover:${conflictKey}`, { type: 'merge_handover', prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: 'conflict' });
     // Through needsHuman(), so the hand-over reaches the intervention log as an escalation (module merge-conflict).
@@ -358,11 +358,11 @@ export class MergeManager {
     spec: { cause: 'checks' | 'threads'; key: string; review: MergeReview; step: 'checks-failed' | 'review-rejected'; what: string}) {
     const executionId = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
     const task = ownership && !adopted && executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === ownership.task.number) : undefined;
-    // A conflict rework uses no attempt of the task; maxConflictReworksPerDay bounds it.
-    const limit = !!task && task.conflictReworksToday >= maxConflictReworksPerDay;
+    // A conflict rework uses no attempt of the task; maxConflictReworks bounds it.
+    const limit = !!task && !task.conflictReworkAllowed;
     const blocker = (!ownership || adopted ? 'Der PR wurde nicht von der Factory für eine Aufgabe erstellt.'
       : !this.config.execution.rework ? 'Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`).'
-      : limit ? `Die Factory hat in den letzten 24 Stunden schon ${maxConflictReworksPerDay} Konflikte dieser Aufgabe aufgelöst (Grenze je Tag).`
+      : limit ? `Die Factory hat für diesen Aufgabentext schon ${maxConflictReworks} Konflikte aufgelöst (Sicherheitsgrenze); weiter geht es nach einer Überarbeitung des Aufgabentexts oder von Hand.`
       : !task || task.latest?.input.executionId !== executionId ? 'Der PR gehört nicht zum letzten Versuch der Aufgabe.' : null);
     if (!blocker && task && executionId) {
       const key = `merge-changes-requested:${spec.key}`;

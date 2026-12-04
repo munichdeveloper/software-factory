@@ -70080,7 +70080,7 @@ var actionSchema = external_exports.strictObject({
   taskVersion: external_exports.string().regex(/^[a-f0-9]{64}$/),
   status: statusSchema.nullable(),
   priority: external_exports.enum(["high", "normal", "low"]).nullable(),
-  attempt: external_exports.number().int().min(0).max(5).nullable(),
+  attempt: external_exports.number().int().min(0).max(20).nullable(),
   followup: followupSchema.nullable(),
   reason: external_exports.string().min(1).max(2e3)
 });
@@ -70659,7 +70659,7 @@ function harnessRejectedBlockReason(summary2) {
 }
 var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
-var maxConflictReworksPerDay = 2;
+var maxConflictReworks = 6;
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 var rescueMarker = "urn:sf-rescue";
 var maxProgressAttempts = 2;
@@ -70744,7 +70744,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       if (request2?.cause === "conflict") e.conflictRework = true;
     }
     const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted && !e.conflictRework).length;
-    const conflictReworksToday = real.filter((e) => e.conflictRework && now.getTime() - new Date(e.at).getTime() < 864e5).length;
+    const conflictReworks = real.filter((e) => e.conflictRework).length;
+    const conflictReworkAllowed = conflictReworks < maxConflictReworks;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
     const refused = currentExecutions.filter((e) => e.rejected && (!latest || e.attempt > latest.attempt));
     const lastRefused = refused.at(-1);
@@ -70808,7 +70809,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
-    const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && (requestedBy?.cause === "conflict" ? conflictReworksToday < maxConflictReworksPerDay : attemptsUsed < attemptLimit);
+    const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && repairable && (requestedBy?.cause === "conflict" ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     const reworkReview = reworkable && source?.result?.status === "success" ? requested : void 0;
     const reworkFrom = reworkable && !latest ? carried : void 0;
     let desiredStatus = issueStatus(issue2) ?? "backlog";
@@ -70840,7 +70841,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       executions,
       latest,
       attemptsUsed,
-      conflictReworksToday,
+      conflictReworks,
+      conflictReworkAllowed,
       nextAttempt,
       attemptLimit,
       ...rescueAvailable ? { rescueDue: true } : {},
@@ -74536,7 +74538,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     const conflictKey = hash2({ protocol: "sf-merge-conflict-v1", repository: this.api.repository.toLowerCase(), head: f.head });
     const executionId2 = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
     const task = ownership && !adopted && executionId2 ? reconstruct(snapshot2, this.config).find((t) => t.issue.number === ownership.task.number) : void 0;
-    const limit3 = !!task && task.conflictReworksToday >= maxConflictReworksPerDay;
+    const limit3 = !!task && !task.conflictReworkAllowed;
     if (task && executionId2 && this.config.execution.rework && !limit3 && task.latest?.input.executionId === executionId2) {
       const key = `merge-changes-requested:${conflictKey}`;
       if (!(snapshot2.comments.get(task.issue.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
@@ -74551,13 +74553,13 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
 
 ### Software Factory \u2013 Merge-Konflikt
 
-${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst eine Nacharbeit, die die \xC4nderungen auf der aktuellen Basis fortsetzt und die Konflikte aufl\xF6st. Sie z\xE4hlt nicht als Versuch der Aufgabe (h\xF6chstens ${maxConflictReworksPerDay} je Tag).`)}`;
+${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst eine Nacharbeit, die die \xC4nderungen auf der aktuellen Basis fortsetzt und die Konflikte aufl\xF6st. Sie z\xE4hlt nicht als Versuch der Aufgabe (h\xF6chstens ${maxConflictReworks} je Aufgabentext).`)}`;
         await this.api.comment(task.issue.number, journal + summary2);
       }
       await this.explain(f, "Der Branch hat Merge-Konflikte mit der Basis. Die Factory l\xF6st sie mit einer Nacharbeit auf der aktuellen Basis auf; der neue Stand durchl\xE4uft danach Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.");
       return;
     }
-    const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Factory hat in den letzten 24 Stunden schon ${maxConflictReworksPerDay} Konflikte dieser Aufgabe aufgel\xF6st (Grenze je Tag).` : "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe.";
+    const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Factory hat f\xFCr diesen Aufgabentext schon ${maxConflictReworks} Konflikte aufgel\xF6st (Sicherheitsgrenze); weiter geht es nach einer \xDCberarbeitung des Aufgabentexts oder von Hand.` : "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe.";
     await this.event(f, `merge-handover:${conflictKey}`, { type: "merge_handover", prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: "conflict" });
     await this.needsHuman(f, true, void 0, "conflict");
     await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst aufl\xF6sen; danach folgen Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
@@ -74570,8 +74572,8 @@ ${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Di
   async reworkOrHandOver(f, snapshot2, ownership, adopted, spec) {
     const executionId2 = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
     const task = ownership && !adopted && executionId2 ? reconstruct(snapshot2, this.config).find((t) => t.issue.number === ownership.task.number) : void 0;
-    const limit3 = !!task && task.conflictReworksToday >= maxConflictReworksPerDay;
-    const blocker = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Factory hat in den letzten 24 Stunden schon ${maxConflictReworksPerDay} Konflikte dieser Aufgabe aufgel\xF6st (Grenze je Tag).` : !task || task.latest?.input.executionId !== executionId2 ? "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe." : null;
+    const limit3 = !!task && !task.conflictReworkAllowed;
+    const blocker = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Factory hat f\xFCr diesen Aufgabentext schon ${maxConflictReworks} Konflikte aufgel\xF6st (Sicherheitsgrenze); weiter geht es nach einer \xDCberarbeitung des Aufgabentexts oder von Hand.` : !task || task.latest?.input.executionId !== executionId2 ? "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe." : null;
     if (!blocker && task && executionId2) {
       const key = `merge-changes-requested:${spec.key}`;
       if (!(snapshot2.comments.get(task.issue.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
