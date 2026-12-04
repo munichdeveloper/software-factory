@@ -337,7 +337,8 @@ export class Manager {
         // A missing grant is known before anything durable exists: do not leave an intent that can never start.
         if (this.config.execution.engine === 'temporal' && this.options.workerRuntime?.preflight) {
           // escalate and release name the agents the start would use, for the provider hold (SF #393).
-          try { await this.options.workerRuntime.preflight(live.number, previous, { escalate, released: !!release }); }
+          // After a failed rework of revised text, the grant comes from that attempt, not from the earlier text's (SF #355).
+          try { await this.options.workerRuntime.preflight(live.number, rework && task.reworkBridge ? task.reworkBridge.input.executionId : previous, { escalate, released: !!release }); }
           catch (error) {
             if (!(error instanceof RuntimeAdmissionRejected)) throw error;
             this.rejections.push({ issueNumber: live.number, code: error.code, recorded: false, ...(error.detail ? { detail: error.detail } : {}) }); return false;
@@ -346,7 +347,7 @@ export class Manager {
         // Intent first. If dispatch or subsequent writes fail, a future run observes this intent AND actual runs.
         const input = workerInputSchema.parse({ contractVersion: '1.0', repository: this.github.repository,
           issueNumber: live.number, taskVersion: action.taskVersion, description: live.body, acceptanceCriteria: task.criteria,
-          contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(previous && rework && task.reworkCause === 'conflict' ? [conflictReworkMarker] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
+          contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(previous && rework && task.reworkCause === 'conflict' ? [conflictReworkMarker] : []), ...(rework && task.reworkBridge ? [retryMarker(task.reworkBridge.input.executionId)] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
             ...(release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live.number, task.version, release.executionId))] : []),
             // A rework after a merge review hands the worker what the review asked to change.
             ...(rework && task.reworkReview ? reviewEntries(task.reworkReview) : [])], executionId: id,

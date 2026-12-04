@@ -113,7 +113,12 @@ export class RuntimeController implements WorkerRuntimePort {
     // The ready grant of that attempt was for the earlier text: it does not carry over, the revised text needs its own.
     if (previous.snapshot.admission.input.taskVersion !== input.taskVersion) {
       const { readyApproval: _grant, ...snapshot } = previous.snapshot; void _grant;
-      return { ...previous, snapshot };
+      // A further rework after a failed rework at the current text names that attempt too (software-factory#355): its
+      // grant was for the current text, so it carries over.
+      const bridgeId = retryOf(input), bridge = bridgeId ? await this.store.get(this.repo.repositoryId, bridgeId) : null;
+      if (bridgeId && (!bridge || bridge.snapshot.admission.input.issueNumber !== input.issueNumber || bridge.snapshot.admission.input.taskVersion !== input.taskVersion ||
+        reworkOf(bridge.snapshot.admission.input) !== previousId || bridge.cancelled || !bridge.terminal || bridge.result?.status === 'success')) throw new Error('REWORK_SOURCE_INVALID');
+      return { ...previous, snapshot: { ...snapshot, ...(bridge?.snapshot.readyApproval ? { readyApproval: bridge.snapshot.readyApproval } : {}) } };
     }
     return previous;
   }

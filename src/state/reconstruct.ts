@@ -122,6 +122,8 @@ export interface Task {
    * attempt at the earlier text still waited for its rework (issue #188 step 5, variant A).
    */
   reworkFrom?: Execution;
+  /** The failed attempt at the current text that reworked `reworkFrom`, an attempt at an earlier text; its grant carries the next rework. */
+  reworkBridge?: Execution;
   /** Real attempts this task version may use: maxRetries + 1, plus a rescue attempt while one is due or used (issue #188 step 7). */
   attemptLimit: number;
   /** Blocking findings of the merge review of each attempt of this task version that got one, oldest first (the trace of the progress). */
@@ -294,12 +296,22 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // start is that rework again (a conflict rework stays a conflict rework) instead of a retry from scratch.
     const lostReworkOf = latest?.infrastructure && latest.result?.error === lostRunCode ? reworkOf(latest.input) : null;
     const lostReworkSource = lostReworkOf ? executions.find(e => e.input.executionId === lostReworkOf && e.result?.status === 'success') : undefined;
+    // The latest attempt failed (not for infrastructure) while the task's own pull request is still open: the rework
+    // that pull request waits for is proposed again from the attempt that published it, instead of deadlocking.
+    const failedLatest = !!latest?.result && ['failed', 'cancelled'].includes(latest.result.status) && !latest.infrastructure && !infrastructureFailure(latest.result.error);
+    // An attempt at an earlier text counts when an attempt at the current text already reworked it (issue #188 step 5,
+    // variant A): that rework failed, and its grant for the current text carries the next one (software-factory#355).
+    const bridges = (e: Execution) => executions.some(x => x.input.taskVersion === version && reworkOf(x.input) === e.input.executionId);
+    const publisher = failedLatest && hasOpenPR ? executions.filter(e => e !== latest && (e.input.taskVersion === version || bridges(e)) && !e.rejected && e.result?.status === 'success' &&
+      linked.some(p => p.state === 'open' && ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`) &&
+      events.some(ev => ev.data.type === 'merge_changes_requested' && ev.data.executionId === e.input.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
     const source = lostReworkSource ?? latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     // The broker's merge review asked for changes to the pull request this very attempt published (and it is still open).
     // Or its branch conflicts with the base (cause conflict): the same rework, which resolves the conflict on the current base.
-    const requestedBy = source?.result?.status === 'success' && hasOpenPR ? events.flatMap(e => e.data.type === 'merge_changes_requested' &&
-      e.data.executionId === source.input.executionId ? [e.data] : []).at(-1) : undefined;
+    const requestedFor = source?.result?.status === 'success' ? source : publisher;
+    const requestedBy = requestedFor && hasOpenPR ? events.flatMap(e => e.data.type === 'merge_changes_requested' &&
+      e.data.executionId === requestedFor.input.executionId ? [e.data] : []).at(-1) : undefined;
     const requested = requestedBy?.review;
     const repairable = source?.result?.status === 'blocked' && failedValidation?.status === 'failed' && failedValidation.reason === 'CHECK_FAILED' || !!requested;
     // Tier 3 (issue #188 step 7): after maxRetries, one rescue attempt on retryAgents when the agent owns the failure.
@@ -326,9 +338,13 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
     const reworkable = config.execution.rework && issue.state === 'open' && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
-      repairable && (requestedBy?.cause === 'conflict' ? conflictReworkAllowed : attemptsUsed < attemptLimit);
-    const reworkReview = reworkable && source?.result?.status === 'success' ? requested : undefined;
-    const reworkFrom = reworkable ? lostReworkSource ?? (!latest ? carried : undefined) : undefined;
+      // A further rework after a failed one counts against the attempt limit, a conflict rework included.
+      repairable && (requestedBy?.cause === 'conflict' ? conflictReworkAllowed && (!publisher || attemptsUsed < attemptLimit) : attemptsUsed < attemptLimit);
+    const reworkReview = reworkable && (source?.result?.status === 'success' || publisher) ? requested : undefined;
+    const reworkFrom = reworkable ? lostReworkSource ?? (!latest ? carried : publisher) : undefined;
+    // The failed attempt at the current text that reworked an attempt at an earlier text: the next rework names it, so
+    // the runtime keeps its grant for the current text instead of the earlier attempt's grant (software-factory#355).
+    const reworkBridge = reworkFrom && reworkFrom === publisher && latest && reworkFrom.input.taskVersion !== version ? latest : undefined;
     let desiredStatus: Status = issueStatus(issue) ?? 'backlog';
     if (issue.state === 'closed') desiredStatus = 'done';
     else if (explicitBlock) desiredStatus = 'blocked';
@@ -341,7 +357,9 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     else if (blockReason && unresolvedNames.length && snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && !latest) desiredStatus = 'ready';
     else if (blockReason) desiredStatus = 'blocked';
     // A rework of revised text runs on a grant for that text (issue #188 step 5): the label stays until the rework started.
-    else if (reworkable) desiredStatus = reworkFrom && snapshot.readyIsGrant ? 'ready' : 'failed';
+    // A rework from the attempt that published the open pull request (same task version) is covered by that attempt's
+    // grant: it never moves the task to ready, so the Manager does not grant it itself (software-factory#355).
+    else if (reworkable) desiredStatus = reworkFrom && reworkFrom !== publisher && snapshot.readyIsGrant ? 'ready' : 'failed';
     // Where ready is a person's grant, a fresh grant on a task whose last attempt failed is what admits the retry.
     // The Manager must leave that label alone until the retry has started; replacing it with `failed` would
     // consume the grant it is waiting for.
@@ -364,7 +382,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
       blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
-      ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}),
+      ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}), ...(reworkBridge ? { reworkBridge } : {}),
       ...(member ? { stack: member.origin } : {}) };
   });
   // One part of a stack at a time: the stack branch never moves under a run, and each part builds on the ones before it.
