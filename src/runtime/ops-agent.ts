@@ -520,8 +520,10 @@ export class OpsAgent {
     const task = stuck.task === null ? undefined : obs.tasks.find(t => t.number === stuck.task);
     // A task item (harness:failed) whose pull request is open still has that pull request as its facts.
     const p = stuck.pull ?? obs.pulls.find(x => !!task?.pullRequests.includes(x.number));
-    const fingerprint = createHash('sha256').update(JSON.stringify([stuck.kinds, p ? [p.head, p.base, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep] : null,
+    const fingerprint = createHash('sha256').update(JSON.stringify([stuck.kinds.filter(k => k !== 'stalled'), p ? [p.head, p.base, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep] : null,
       task ? [task.stage, task.status, [...task.labels].sort()] : null])).digest('hex').slice(0, 16);
+    // 'stalled' only says the state has not changed for stuckAfterMs; it is no new state, so it leaves the fingerprint alone
+    // (otherwise a wait would be asked again instead of turning into an issue).
     const key = `${stuck.key}@${fingerprint}`;
     const known = await store.opsFind(port.repository, 'decision', key);
     // The same state is not decided twice, and an earlier escalation keeps its text in the issue. A wait holds only for
