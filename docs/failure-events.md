@@ -6,7 +6,8 @@ Status: **in Umsetzung** (Issue #188, verwandt: #189). Alle Entscheidungen sind 
   Zustand ab (nur offene Issues, nur die aktuelle Task-Version) und speichert sie idempotent in
   `factory_runtime_events`. `start_resumed.trigger` ist bis Schritt 3 `manual` (Start vor Ablauf des Backoffs, also nach
   geänderter Freigabe oder Policy) oder `backoff`. `attention_required.reason` kennt `retries_exhausted`,
-  `rework_exhausted` und `blocked_without_pr`. Lesen: `GET /v1/repositories/{id}/events?since=<ISO>` (Manager-Token)
+  `rework_exhausted`, `blocked_without_pr` und `review_rejected` (Merge-Review hat den eigenen offenen PR abgelehnt, keine
+  Nacharbeit übrig; einmal je Task-Version und Head). Lesen: `GET /v1/repositories/{id}/events?since=<ISO>` (Manager-Token)
   und `GET /v1/events?since=<ISO>` (Manager- oder Monitor-Token); ohne `since` die letzten 24 Stunden, höchstens
   30 Tage zurück, höchstens 500 Ereignisse, älteste zuerst.
 - Schritt 2 (Slack) umgesetzt: `notifications.slack.events.{validation_failed,start_refused,attention_required}`
@@ -107,7 +108,7 @@ Wie bei der Laufüberwachung kosten sie **keine zusätzlichen GitHub-Aufrufe**.
 | `start_refused` | Admission lehnt ab | Code (z. B. `EXECUTOR_WRAPPER_RELEASE_MISMATCH`), Anzahl Ablehnungen, `retryAt`, ob der Grund repo-weit ist |
 | `start_resumed` | ein abgelehnter Start läuft wieder an | Code der Ablehnung, Auslöser (`cause_cleared` / `backoff` / `manual`) |
 | `run_failed` | Ergebnis `failed` / `cancelled` | Fehlercode, Infrastrukturfehler ja/nein, verbleibende Versuche |
-| `attention_required` | kein automatischer Schritt mehr möglich | Grund: `retries_exhausted`, `rework_exhausted`, `blocked_without_pr`, `awaiting_pr_without_progress` |
+| `attention_required` | kein automatischer Schritt mehr möglich | Grund: `retries_exhausted`, `rework_exhausted`, `blocked_without_pr`, `review_rejected`, `awaiting_pr_without_progress` |
 | `start_held` | freigegebene, startbereite Aufgabe wird im Abgleich nicht gestartet, obwohl ein Slot frei ist (SF #313) | Code (`PLANNER_NOT_PROPOSED`, `PLANNER_HELD`, `PLANNING_<Code>`, `POLICY_DENIED`, `STALE_PROPOSAL`, `ACTION_LIMIT_REACHED`, `APPROVAL_REQUIRED`, `START_NOT_EXECUTED`, `START_FAILED`, `TASK_CHANGED_DURING_START`, `RECONCILIATION_ABORTED`), `since` (seit wann derselbe Grund gilt). Der Code steht auch als `reason` im Queue-Eintrag (`GET /v1/queue`, Stufe `queued`) und im Statuskommentar. Hält derselbe Grund 30 Minuten, geht einmal je Task-Version und Code eine Meldung über die Regel `attention_required` an Slack. |
 
 Regeln:
