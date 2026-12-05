@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, basename, resolve, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
-import { materializeCodingArtifact, runCodingValidation, runnerDockerHost, spawnCaptured } from '../src/runtime/validation.js';
-import { bindValidation, defaultValidationPlan, validationPlanSchema } from '../src/runtime/validation-contract.js';
+import { capturedLog, materializeCodingArtifact, runCodingValidation, runnerDockerHost, spawnCaptured } from '../src/runtime/validation.js';
+import { bindValidation, defaultValidationPlan, logCutMarker, validationPlanSchema } from '../src/runtime/validation-contract.js';
 import type { CodingArtifact } from '../src/workers/coding.js';
 import { reportFor } from './validation-fixtures.js';
 const directories: string[] = [];
@@ -207,4 +207,16 @@ it('keeps the last 40 lines of a failed check with secrets masked, and none for 
 it('captures output that arrives after the process exited', async () => {
   const result = await spawnCaptured('sh', ['-c', `node -e "setTimeout(() => console.log('late launch error'), 300)" & exit 3`], { cwd: tmpdir(), env: { PATH: process.env.PATH } });
   expect(result.code).toBe(3); expect(result.tail).toContain('late launch error');
+});
+it('reports whether the captured start of the output was cut', async () => {
+  const run = (bytes: number) => spawnCaptured('node', ['-e', `process.stdout.write('x'.repeat(${bytes}) + 'END')`], { cwd: tmpdir(), env: { PATH: process.env.PATH } });
+  const short = await run(100), long = await run(70000);
+  expect(short.cut).toBe(false); expect(long.cut).toBe(true);
+  expect(long.text.endsWith('END')).toBe(false); expect(long.tail.endsWith('END')).toBe(true);
+});
+it('marks a log file whose output went on past the stored start', async () => {
+  const run = (bytes: number) => spawnCaptured('node', ['-e', `process.stdout.write('x'.repeat(${bytes}) + 'END')`], { cwd: tmpdir(), env: { PATH: process.env.PATH } });
+  const short = capturedLog(await run(100)), long = capturedLog(await run(70000));
+  expect(short).toBe(`${'x'.repeat(100)}END`); expect(short).not.toContain(logCutMarker);
+  expect(long.startsWith('x'.repeat(64000))).toBe(true); expect(long.endsWith(`\n${logCutMarker}\n`)).toBe(true);
 });

@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { codingArtifactSchema, validateChanges, type CodingArtifact } from '../workers/coding.js';
 import { codingExecutionSchema } from './coding-contract.js';
 import { hash } from '../state/identity.js';
-import { validationPlanSchema, validationReportSchema, type ValidationPlan, type ValidationReport } from './validation-contract.js';
+import { validationPlanSchema, logCutMarker, validationReportSchema, type ValidationPlan, type ValidationReport } from './validation-contract.js';
 
 async function regularPath(root: string, path: string) {
   const full = resolve(root, path), part = relative(root, full);
@@ -249,11 +249,11 @@ export async function runCodingValidation(options: { target: string; artifact: C
  * Runs a child process and resolves when it has exited and every pipe is drained (`close`, not `exit`: output the child
  * wrote last may still be unread at `exit`). `text` is the start of the output (log file), `tail` its end (excerpt).
  */
-export function spawnCaptured(file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }): Promise<{ code: number; text: string; tail: string }> {
+export function spawnCaptured(file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }): Promise<{ code: number; text: string; tail: string; cut: boolean }> {
   return new Promise(resolveResult => {
     const child = spawn(file, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
     let text = '', tail = '', size = 0, done = false;
-    const finish = (code: number) => { if (!done) { done = true; resolveResult({ code, text, tail: size > 64000 ? tail : text }); } };
+    const finish = (code: number) => { if (!done) { done = true; resolveResult({ code, text, tail: size > 64000 ? tail : text, cut: size > 64000 }); } };
     const consume = (chunk: Buffer) => { if (size < 64000) text += chunk.subarray(0, 64000 - size).toString(); size += chunk.length; tail = (tail + chunk.toString()).slice(-16000); };
     child.stdout.on('data', consume); child.stderr.on('data', consume);
     child.once('error', () => finish(-1));
@@ -267,6 +267,10 @@ export function spawnCaptured(file: string, args: string[], options: { cwd: stri
 export function runnerDockerHost(env: NodeJS.ProcessEnv = process.env): string | undefined {
   return /^tcp:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(env.DOCKER_HOST ?? '') ? env.DOCKER_HOST : undefined;
 }
+/** What `<check>.log` receives from one command: the stored start, and the cut marker when the output went on past it. */
+export function capturedLog(result: { text: string; cut: boolean }): string {
+  return result.cut ? `${result.text}\n${logCutMarker}\n` : result.text;
+}
 export function hostedValidationCommand(target: string, logs: string): ValidationCommand {
   return async (name, args, seconds, values, capture) => {
     await mkdir(logs, { recursive: true });
@@ -278,7 +282,7 @@ export function hostedValidationCommand(target: string, logs: string): Validatio
     const argv = ['-n', '-u', 'sf-validator', '--', 'env', '-i', 'HOME=/home/sf-validator', `PATH=${path}`, ...(java ? [`JAVA_HOME=${java}`] : []),
       ...Object.entries(values).map(([key, value]) => `${key}=${value}`), ...(docker ? [`DOCKER_HOST=${docker}`] : []), 'timeout', '--kill-after=5s', `${seconds}s`, ...args];
     const result = await spawnCaptured('sudo', argv, { cwd: target, env: { PATH: process.env.PATH, LANG: 'C.UTF-8' } });
-    await appendFile(join(logs, `${name}.log`), result.text).catch(() => undefined);
+    await appendFile(join(logs, `${name}.log`), capturedLog(result)).catch(() => undefined);
     capture?.(result.tail);
     return result.code;
   };
