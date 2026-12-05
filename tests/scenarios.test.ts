@@ -743,6 +743,61 @@ describe('the broker merges validated pull requests', () => {
     expect(references).toEqual(expect.arrayContaining([`urn:sf-rework:${second}`, 'urn:sf-ops-rework']));
     expect(references).not.toContain('urn:sf-rescue');
   });
+  /**
+   * The snapshot as the Manager reads it: with the runtime's observations, which carry a blocked attempt's validation outcome
+   * (the journal alone does not).
+   */
+  const observed = async (w: World) => {
+    const snapshot = await w.github.snapshot();
+    snapshot.runtimeExecutions = await w.controller.observations([...w.store.rows.keys()]);
+    return snapshot;
+  };
+  /** An order of the ops agent for the pull request of an attempt blocked by its failed validation (SF #489), or another cause's event for it. */
+  const orderChecksRework = (w: World, pr: number, executionId: string, cause: 'ops' | 'review' | 'conflict' = 'ops') => {
+    const rows = w.github.state.comments.get(1) ?? [];
+    rows.push({ id: 900 + rows.length, author: bot, createdAt: w.now.toISOString(), body: encodeEvent({ version: 1, key: `merge-changes-requested:${cause}-${rows.length}`, at: w.now.toISOString(),
+      correlationId: cause === 'ops' ? 'ops-agent' : 'test', data: { type: 'merge_changes_requested', prNumber: pr, head: 'e'.repeat(40), executionId, reviewKey: 'f'.repeat(64), cause,
+        review: { decision: 'request_changes', reason: 'Anweisung des Ops-Agenten: Den Test reparieren. Fehlgeschlagene Prüfungen: test',
+          findings: [{ path: 'Prüfung: test', severity: 'blocking', explanation: 'Die unabhängige Validierung ist fehlgeschlagen. expected 1 to be 2' }] } } }) });
+    w.github.state.comments.set(1, rows);
+  };
+  it('reworks an attempt blocked by its failed validation without attempts left once on the ops agent\'s order, and only on that order (SF #489)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'failed'); await w.tick(); await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    const open = prs(w).filter(p => p.state === 'open');
+    expect(open.map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
+    const pr = open[0]!.number;
+    expect(reconstruct(await observed(w), w.cfg, w.now)[0]).toMatchObject({ attemptsUsed: 1, reworkable: false });
+    // Another cause's event for the blocked attempt starts nothing: only the ops agent's order counts for it.
+    orderChecksRework(w, pr, first, 'review'); orderChecksRework(w, pr, first, 'conflict');
+    await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    expect(reconstruct(await observed(w), w.cfg, w.now)[0]).toMatchObject({ reworkable: false });
+    expect(reconstruct(await observed(w), w.cfg, w.now)[0]!.rejectedNoRework).toBeFalsy();
+    orderChecksRework(w, pr, first);
+    const [ordered] = reconstruct(await observed(w), w.cfg, w.now);
+    expect(ordered).toMatchObject({ reworkable: true, reworkCause: 'ops', attemptsUsed: 1 });
+    expect(ordered!.reworkFrom).toBeUndefined();
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    // It continues the blocked attempt's branch: the runtime admitted it as a rework of that attempt, whose failed validation
+    // (checks and output) the executor hands to the worker, with the agent's instruction and the failed checks as findings.
+    const references = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input.contextReferences;
+    expect(references).toEqual(expect.arrayContaining([`urn:sf-rework:${first}`, 'urn:sf-ops-rework',
+      'sf-context review-changes: Anweisung des Ops-Agenten: Den Test reparieren. Fehlgeschlagene Prüfungen: test']));
+    expect(references.some(r => r.startsWith('sf-context review-finding blocking ') && r.endsWith(': Die unabhängige Validierung ist fehlgeschlagen. expected 1 to be 2'))).toBe(true);
+    expect(references).not.toContain('urn:sf-rescue'); expect(references).not.toContain('urn:sf-escalate');
+    expect(w.store.rows.get(second)!.snapshot.admission.input.contextReferences).toContain(`urn:sf-rework:${first}`);
+    // The order is spent: a further failed validation starts nothing by itself.
+    await w.finishCoding(second, 'failed'); await w.tick(); await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    const [task] = reconstruct(await observed(w), w.cfg, w.now);
+    expect(task).toMatchObject({ opsReworks: 1, reworkable: false });
+    expect(task!.rejectedNoRework).toBeFalsy();
+    expect(task!.executions.find(e => e.input.executionId === second)).toMatchObject({ opsRework: true });
+  });
   it('starts a conflict rework again when the runtime lost it, without using an attempt (SF #458)', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);

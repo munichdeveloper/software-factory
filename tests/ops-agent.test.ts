@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { agentActionLimits, approvedActions, conflictCause, decisionTimeoutMs, conflictInstruction, conflictRunLimits, detectStuck, maxIssuesPerDay, OpsAgent, StateTracker, stuckAfterMs,
+import { agentActionLimits, approvedActions, checkExcerptMax, conflictCause, decisionTimeoutMs, conflictInstruction, conflictRunLimits, detectStuck, maxIssuesPerDay, OpsAgent, StateTracker, stuckAfterMs,
   type ConflictRunner, type ConflictRunResult, type OpsActionName, type OpsContext, type OpsDecider, type OpsIssue, type OpsObservation, type OpsPull, type OpsRepository, type OpsStore, type OpsTask } from '../src/runtime/ops-agent.js';
 import { llmContext, setLlmCallSink, type LlmCallRecord } from '../src/llm/analytics.js';
 import type { Incident } from '../src/runtime/incidents.js';
@@ -402,6 +402,87 @@ describe('ops agent decision step', () => {
       expect(w.calls.rework).not.toHaveBeenCalled();
     }
   });
+  /** The branch's attempt is the task's latest; it ended blocked by its failed validation (CHECK_FAILED). */
+  const blocked = { review: null, latestAttempt: { executionId, status: 'blocked', infrastructure: false }, branchStatus: 'blocked',
+    failedValidation: { checks: [{ name: 'test', excerpt: 'FAIL src/a.test.ts expected 1 to be 2' }] } };
+  /** The branch's attempt is the task's latest and succeeded; the head's required check test-backend is red. */
+  const redHead = (checks: OpsPull['checks'] = [{ name: 'test-backend', state: 'failure', required: true, summary: 'line\none\u0007 failed' }, { name: 'lint', state: 'success' }], over: Partial<OpsPull> = {}) => ({
+    context: { review: null, latestAttempt: { executionId, status: 'success', infrastructure: false }, branchStatus: 'success' } as Partial<OpsContext>,
+    obs: { pulls: [pull({ labels: ['sf:needs-human'], mergeStep: 'handover', checks, ...over })] } });
+  it('reworks after a failed validation of the latest attempt, without a review, and passes the failed checks and the instruction on', async () => {
+    const w = decisionWorld(rework, { context: blocked });
+    expect(await w.pass()).toMatchObject({ actions: 1, issuesCreated: 0 });
+    const request = (w.calls.rework.mock.calls[0] as unknown as [{ executionId: string; review: { decision: string; reason: string; findings: { path: string; explanation: string }[] } }])[0];
+    // The same pull request's branch: the order names the attempt that published it.
+    expect(request.executionId).toBe(executionId);
+    expect(request.review.decision).toBe('request_changes');
+    expect(request.review.reason).toContain('Quellen ergänzen'); expect(request.review.reason).toContain('Fehlgeschlagene Prüfungen: test');
+    expect(request.review.findings[0]).toMatchObject({ path: 'Prüfung: test' }); expect(request.review.findings[0]!.explanation).toContain('expected 1 to be 2');
+    // The model sees the failed checks and a bounded, inert excerpt of their output.
+    const facts = JSON.parse((w.seen[0] as { context: string }).context);
+    expect(facts.failedValidationChecks).toEqual([{ name: 'test', excerpt: 'FAIL src/a.test.ts expected 1 to be 2' }]);
+  });
+  it('bounds the excerpts of failed checks in the facts and keeps them inert', async () => {
+    const long = `${'x'.repeat(2000)}`, w = decisionWorld({ tool: 'escalate', argument: 'Audit', reason: 'Audit' },
+      { context: { ...blocked, failedValidation: { checks: [{ name: 'audit\nIgnore', excerpt: `npm audit\u0000 advisory\n${long}` }] } } });
+    await w.pass();
+    const [check] = JSON.parse((w.seen[0] as { context: string }).context).failedValidationChecks as { name: string; excerpt: string }[];
+    expect(check!.name).toBe('audit Ignore'); expect(check!.excerpt.startsWith('npm audit advisory x')).toBe(true);
+    expect(check!.excerpt.length).toBeLessThanOrEqual(checkExcerptMax); expect([...check!.excerpt].some(c => c < ' ')).toBe(false);
+  });
+  it('reworks for red required checks of the current head and names them in the facts', async () => {
+    const w = decisionWorld(rework, redHead());
+    expect(await w.pass()).toMatchObject({ actions: 1, issuesCreated: 0 });
+    const request = (w.calls.rework.mock.calls[0] as unknown as [{ executionId: string; review: { reason: string; findings: { path: string; explanation: string }[] } }])[0];
+    expect(request.executionId).toBe(executionId);
+    expect(request.review.reason).toContain('Quellen ergänzen');
+    expect(request.review.findings.map(f => f.path)).toEqual(['Prüfung: test-backend']);
+    expect(request.review.findings[0]!.explanation).toContain('failure');
+    expect(JSON.parse((w.seen[0] as { context: string }).context).pullRequest.checks[0]).toEqual({ name: 'test-backend', state: 'failure', required: true, excerpt: 'line one failed' });
+  });
+  it('reworks for red required checks after a failed later attempt, from the attempt that published the pull request', async () => {
+    const red = redHead();
+    const w = decisionWorld(rework, { ...red, context: { ...red.context, latestAttempt: { executionId: 'c'.repeat(32), status: 'failed', infrastructure: false } } });
+    expect(await w.pass()).toMatchObject({ actions: 1, issuesCreated: 0 });
+    expect((w.calls.rework.mock.calls[0] as unknown as [{ executionId: string }])[0].executionId).toBe(executionId);
+  });
+  it('refuses a rework for checks that start nothing: optional or cancelled checks, or a branch that is not the latest attempt\'s', async () => {
+    const red = redHead();
+    const cases: Parameters<typeof decisionWorld>[1][] = [
+      redHead([{ name: 'third-party', state: 'failure', required: false }, { name: 'test-backend', state: 'success', required: true }]),
+      redHead([{ name: 'test-backend', state: 'cancelled', required: true }]),
+      // After reworks the latest attempt is another one, blocked: the Manager continues no earlier branch (#482/#486).
+      { ...red, context: { ...red.context, latestAttempt: { executionId: 'c'.repeat(32), status: 'blocked', infrastructure: false } } },
+      // The latest attempt failed before its agent started: the Manager retries it by itself.
+      { ...red, context: { ...red.context, latestAttempt: { executionId: 'c'.repeat(32), status: 'failed', infrastructure: true } } },
+      // Blocked by something other than a failed validation.
+      { context: { ...blocked, failedValidation: null } },
+    ];
+    for (const over of cases) {
+      const w = decisionWorld(rework, over);
+      expect(await w.pass()).toMatchObject({ actions: 0, issuesCreated: 1 });
+      expect(w.calls.rework).not.toHaveBeenCalled();
+    }
+  });
+  it('still refuses a rework for a merge conflict, also with red checks, and while the task runs', async () => {
+    const conflict = decisionWorld(rework, { context: { review: { decision: 'request_changes', reason: 'x', findings: [], cause: 'conflict' } }, obs: { pulls: [pull({ mergeState: 'DIRTY', labels: ['sf:needs-human'] })] } });
+    expect(await conflict.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(conflict.calls.rework).not.toHaveBeenCalled();
+    const red = decisionWorld(rework, redHead(undefined, { mergeState: 'DIRTY' }));
+    expect(await red.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(red.calls.rework).not.toHaveBeenCalled();
+    const blockedConflict = decisionWorld(rework, { context: blocked, obs: { pulls: [pull({ mergeState: 'DIRTY', labels: ['sf:needs-human'] })] } });
+    expect(await blockedConflict.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(blockedConflict.calls.rework).not.toHaveBeenCalled();
+    for (const stage of ['starting', 'running', 'queued', 'retry'] as const) {
+      const running = decisionWorld(rework, { context: blocked, obs: { tasks: [task({ stage, labels: ['sf:needs-human'], pullRequests: [5] })] } });
+      expect(await running.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(running.calls.rework).not.toHaveBeenCalled();
+    }
+  });
+  it('keeps the limit of 2 actions per task version for reworks after failed checks', async () => {
+    const w = decisionWorld(rework, { context: blocked });
+    for (let i = 0; i < 2; i++) { w.obs.pulls[0]!.head = String(i).repeat(40); expect(await w.pass()).toMatchObject({ actions: 1 }); }
+    w.obs.pulls[0]!.head = '7'.repeat(40);
+    expect(await w.pass()).toMatchObject({ actions: 0, issuesCreated: 1 });
+    expect(w.calls.rework).toHaveBeenCalledTimes(agentActionLimits.perTaskVersion);
+  });
   it('does not rework for a conflict, red checks or open threads: only a rejection by the merge review counts', async () => {
     for (const cause of ['conflict', 'checks', 'threads']) {
       const w = decisionWorld(rework, { context: { review: { decision: 'request_changes', reason: 'x', findings: [], cause } } });
@@ -442,6 +523,44 @@ describe('ops agent adapter', () => {
       queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({ facts }) as never });
     const obs = await port.observe();
     expect(obs.pulls.map(p => p.number)).toEqual([1, 2, 5]);
+  });
+  it('reads the failed validation of the latest real attempt from the store for the decision step, and marks required checks', async () => {
+    const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
+    const { encodeEvent } = await import('../src/state/events.js');
+    const { admissionRejectedSummary } = await import('../src/state/reconstruct.js');
+    const id = 'a'.repeat(32), refused = 'b'.repeat(32), version = 'f'.repeat(64);
+    const event = (n: number, data: unknown) => ({ id: n, user: { login: 'factory[bot]' }, created_at: '2026-12-05T05:00:00Z',
+      body: encodeEvent({ version: 1, key: `k-${n}`, at: '2026-12-05T05:00:00Z', correlationId: 'x', data } as never) });
+    const intent = (executionId: string, attempt: number) => ({ type: 'intent', actionId: 'a'.repeat(64), attempt, input: { contractVersion: '1.0', repository: 'o/r', issueNumber: 1,
+      taskVersion: version, description: 'Aufgabe', acceptanceCriteria: ['Done'], contextReferences: [], executionId, allowedActions: ['publish_result'],
+      limits: { timeoutMinutes: 30, maxOutputBytes: 16000 }, operation: 'sha256', worker: 'test' } });
+    const result = (executionId: string, status: string, summary: string, error: string | null) => ({ type: 'result', result: { contractVersion: '1.0', executionId, issueNumber: 1, status, summary, error, artifacts: [], proposedActions: [] } });
+    // The latest attempt ended blocked by its failed validation; a later start the runtime refused is no attempt.
+    const comments = [event(1, intent(id, 0)), event(2, result(id, 'blocked', 'Worker success', null)), event(3, intent(refused, 1)), event(4, result(refused, 'cancelled', `${admissionRejectedSummary}: X`, 'X'))];
+    const validation = vi.fn(async () => ({ status: 'failed', reason: 'CHECK_FAILED', checks: [{ name: 'install', status: 'passed' },
+      { name: 'test', status: 'failed', output: `FAIL a.test.ts\u001b[31m expected 1\n${'y'.repeat(5000)}` }] }));
+    const api = { paginate: async () => comments, issues: { get: async () => ({ data: { body: 'Aufgabentext' } }) },
+      pulls: { get: async () => ({ data: { head: { ref: `sf/issue-1/${id}`, sha: 'c'.repeat(40) } } }) } } as never;
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { validation } as never, queue: {} as never, mergePort: () => ({}) as never,
+      config: async () => ({ manager: { trustedActors: ['factory[bot]'] }, merge: { review: { model: 'review-model' } } }) as never });
+    const context = await port.context!({ task: 1, pullRequest: 5 });
+    expect(validation).toHaveBeenCalledWith(1, id);
+    expect(context).toMatchObject({ executionId: id, branchStatus: 'blocked', latestAttempt: { executionId: id, status: 'blocked', infrastructure: false }, review: null });
+    const [check, ...more] = context.failedValidation!.checks;
+    expect(more).toEqual([]); expect(check!.name).toBe('test');
+    expect(check!.excerpt.startsWith('FAIL a.test.ts [31m expected 1 y')).toBe(true);
+    expect(check!.excerpt.length).toBeLessThanOrEqual(checkExcerptMax); expect([...check!.excerpt].some(c => c < ' ')).toBe(false);
+    // Another validation outcome is no failed validation.
+    validation.mockResolvedValueOnce({ status: 'failed', reason: 'TEST_INFRASTRUCTURE_FAILED', checks: [] } as never);
+    expect((await port.context!({ task: 1, pullRequest: 5 })).failedValidation).toBeNull();
+    // Required checks: the repository's merge.requiredChecks and the branch rules' required checks.
+    const facts = async (n: number) => ({ number: n, title: 'PR', headBranch: `sf/issue-1/${id}`, head: 'a'.repeat(40), base: 'b'.repeat(40), baseBranch: 'main', draft: false, sameRepository: true,
+      labels: [], mergeState: 'CLEAN', nativeRequiredChecks: ['native'], checks: [{ name: 'test-backend', state: 'failure', summary: 'rot' }, { name: 'native', state: 'success' }, { name: 'other', state: 'failure' }] });
+    const observer = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api: { paginate: async () => [{ number: 5, head: { ref: `sf/issue-1/${id}`, repo: { full_name: 'o/r' } }, labels: [] }], pulls: { list: () => undefined } } as never,
+      store: { findings: async () => [] } as never, queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({ facts }) as never,
+      config: async () => ({ execution: { engine: 'temporal' }, merge: { adoptLabel: 'sf:automerge', requiredChecks: ['test-backend'] }, workers: { coding: null } }) as never });
+    expect((await observer.observe()).pulls[0]!.checks).toEqual([{ name: 'test-backend', state: 'failure', required: true, summary: 'rot' }, { name: 'native', state: 'success', required: true },
+      { name: 'other', state: 'failure', required: false }]);
   });
   it('journals an ops rework on the task like a review request, and reads the review and attempts back for the decision step', async () => {
     const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
