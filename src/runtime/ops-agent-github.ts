@@ -7,7 +7,9 @@ import type { QueueBoard } from './queue.js';
 import type { RuntimeMerge } from './merge.js';
 import type { RuntimeStore } from './store.js';
 import { factoryPullRequest } from './incidents.js';
-import { opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
+import { admissionRejectedSummary, infrastructureFailure } from '../state/reconstruct.js';
+import { subscriptionApprovalCode } from '../state/subscription-approval.js';
+import { checkExcerptMax, opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
 
 /**
  * The ops agent's view of one repository, from data the broker already has: the queue view, the merge pass's last steps,
@@ -16,6 +18,8 @@ import { opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type Ops
 export function githubOpsRepository(a: { repositoryId: number; repository: string; api: Octokit; config(): Promise<Config>; queue: QueueBoard; merge?: RuntimeMerge;
   store: RuntimeStore; mergePort(config: Config): MergePort; conflictRun?: ConflictRunner }): OpsRepository {
   const [owner, repo] = a.repository.split('/') as [string, string];
+  /** Output of a check is data: no control characters, one line, bounded. */
+  const inert = (text: string, max: number) => [...text].map(c => c < ' ' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\s+/g, ' ').trim().slice(0, max);
   const issue = (i: { number: number; title: string; body?: string | null; html_url: string }): OpsIssue => ({ number: i.number, title: i.title, body: i.body ?? '', url: i.html_url });
   return {
     repository: a.repository, repositoryId: a.repositoryId, ...(a.conflictRun ? { conflictRun: a.conflictRun } : {}),
@@ -38,7 +42,28 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const requested = events.flatMap(e => e.data.type === 'merge_changes_requested' && !!executionId && e.data.executionId === executionId &&
         (e.data.cause ?? 'review') === 'review' && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
       const handover = events.flatMap(e => e.data.type === 'merge_handover' && e.data.prNumber === pullRequest && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
-      return { taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+      // The latest real attempt at the latest attempt's text, as the Manager sees it: a start the runtime refused or one held for the
+      // subscription approval is none (reconstruct).
+      const version = intents.at(-1)?.input.taskVersion;
+      const real = intents.filter(i => {
+        const r = results.get(i.input.executionId);
+        return i.input.taskVersion === version && !(r?.status === 'cancelled' && r.summary.startsWith(admissionRejectedSummary)) && !(r?.status === 'failed' && r.error === subscriptionApprovalCode);
+      }).sort((x, y) => x.attempt - y.attempt).at(-1);
+      const latestResult = real ? results.get(real.input.executionId) : undefined;
+      const latestAttempt = real ? { executionId: real.input.executionId, status: latestResult?.status ?? 'running',
+        infrastructure: latestResult?.status === 'failed' && infrastructureFailure(latestResult.error) } : null;
+      // The latest attempt ended blocked by a failed independent validation and its branch is this pull request's: the failed checks and their output.
+      const latest = latestAttempt?.executionId;
+      let failedValidation: OpsContext['failedValidation'] = null;
+      if (latest && latest === executionId && latestAttempt?.status === 'blocked') {
+        try {
+          const report = await a.store.validation(a.repositoryId, latest);
+          if (report?.status === 'failed' && report.reason === 'CHECK_FAILED') {
+            failedValidation = { checks: report.checks.filter(c => c.status === 'failed').slice(0, 5).map(c => ({ name: c.name, excerpt: inert(c.output ?? '', checkExcerptMax) })) };
+          }
+        } catch { failedValidation = null; }
+      }
+      return { failedValidation, latestAttempt, branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
         review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null, deferred: handover?.decision === 'defer', reviewModel: config.merge.review.model };
     },
     /**
@@ -77,9 +102,9 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         const adopted = p.labels.some(l => l.name === config.merge.adoptLabel);
         // Factory pull requests (sf/issue-<n>/… and sf/stack-<n>) and the ones taken over with the adopt label.
         if (!adopted && !factoryPullRequest({ headRefName: p.head.ref, foreignHead: p.head.repo?.full_name.toLowerCase() !== a.repository.toLowerCase() })) continue;
-        const f = await port.facts(p.number), step = progress?.get(p.number);
+        const f = await port.facts(p.number), step = progress?.get(p.number), required = new Set([...config.merge.requiredChecks ?? [], ...f.nativeRequiredChecks ?? []]);
         pulls.push({ number: f.number, title: f.title, headBranch: f.headBranch, head: f.head, base: f.base, baseBranch: f.baseBranch, draft: f.draft, sameRepository: f.sameRepository,
-          labels: f.labels, mergeState: f.mergeState, checks: f.checks.map(c => ({ name: c.name, state: c.state })), mergeStep: step?.step ?? null, mergeDetail: step?.detail ?? null, adopted });
+          labels: f.labels, mergeState: f.mergeState, checks: f.checks.map(c => ({ name: c.name, state: c.state, required: required.has(c.name), ...(c.summary ? { summary: inert(c.summary, checkExcerptMax) } : {}) })), mergeStep: step?.step ?? null, mergeDetail: step?.detail ?? null, adopted });
       }
       const findings = (await a.store.findings(a.repositoryId)).filter(f => !f.resolvedAt)
         .map(f => ({ key: f.key, kind: f.kind, issueNumber: f.issueNumber, detail: f.detail, firstSeen: f.firstSeen }));
