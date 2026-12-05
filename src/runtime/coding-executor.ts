@@ -12,7 +12,7 @@ import { codingRouteSchema, type RunSnapshot } from './contract.js';
 import type { EffectPort } from './effects.js';
 import { hash } from '../state/identity.js';
 import { subscriptionApprovalId, subscriptionApprovalOf } from '../state/subscription-approval.js';
-import { bindValidation, validationReportSchema, type ValidationReport } from './validation-contract.js';
+import { bindValidation, logCutMarker, validationReportSchema, type ValidationReport } from './validation-contract.js';
 import { defaultCodingBudgetUsd, usageEntry, type UsageEntry, type UsageRecord } from './usage.js';
 import type { Reconciler } from './reconcile.js';
 import { failedChecksEntry, escalated, loopbackEntry, maxContextRefs, namedRefs, outputEntries, refEntry, reworkEntry, reworkOf, unavailableEntry } from './coding-context.js';
@@ -263,7 +263,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
           if (logs.length === 1) {
             const wanted = failed.slice(0, 3).map(c => `${c.name}.log`);
             const files = unzipSync(await this.download(target, logs[0]!.id, 2000000, 'VALIDATION_LOG_LIMIT'), { filter: entry => wanted.includes(entry.name) && entry.originalSize <= 70000 });
-            for (const name of wanted) if (files[name]) { const found = outputEntries(name.slice(0, -4), new TextDecoder().decode(files[name])); if (found.length) { entries.push(...found); logged.add(name.slice(0, -4)); } }
+            for (const name of wanted) if (files[name]) { const text = new TextDecoder().decode(files[name]); if (text.includes(logCutMarker)) continue; const found = outputEntries(name.slice(0, -4), text); if (found.length) { entries.push(...found); logged.add(name.slice(0, -4)); } }
           }
         } catch { /* The check names above stand on their own; their output is an aid, not a precondition. */ }
         for (const check of failed.slice(0, 3)) if (!logged.has(check.name) && check.output) entries.push(...outputEntries(check.name, check.output));

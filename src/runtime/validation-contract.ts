@@ -65,3 +65,6 @@ export function bindValidation(report: ValidationReport, artifact: CodingArtifac
   }
   return report;
 }
+
+/** Last line of a check's log file when the output was longer than the stored start: the end is only in the report's excerpt. */
+export const logCutMarker = '[sf-log-cut: output exceeded the stored start; the end is in the report excerpt]';
