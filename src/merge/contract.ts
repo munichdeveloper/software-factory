@@ -59,11 +59,18 @@ export interface ReviewChange { path: string; status: string; patch: string; con
   baseContent?: string | null; contentScope?: 'excerpt' | 'lockfile' | 'generated';
   /** The path a renamed file had before (status 'renamed'); part of the fingerprint of the pull request's own change (#378). */
   previousPath?: string }
+/** The diff from an earlier reviewed head to the current one; `incomplete` lists files whose patch is cut off or missing. */
+export interface ChangesSince { files: { path: string; status: string; patch: string }[]; incomplete: string[] }
 export interface ReviewInput { facts: MergeFacts; trustedScope: string; trustedInstructions: string;
   sourceTask?: { number: number; title: string; body: string };
   changes: ReviewChange[];
   /** Trusted note from the broker about the validation the PR text describes (a repaired blocked run, issue #188). */
   validationNote?: string;
+  /**
+   * Set for the review of a rework attempt: the findings of the task's earlier `merge_changes_requested` review and the diff
+   * from the head that review judged to the current head (null where GitHub cannot compare the two).
+   */
+  rework?: { reviewedHead: string; findings: MergeReview['findings']; changesSince: ChangesSince | null };
   /** Unchanged files of the base commit a review asked for (`needsFiles`); `refused` names why one is not shown. Untrusted data. */
   baseFiles?: { path: string; content: string | null; refused?: string }[];
   /** Set when a large change set is reviewed in parts: which part this is and the pull request's other changed files. */
@@ -78,6 +85,8 @@ export interface MergePort {
   candidates(): Promise<number[]>;
   facts(number: number): Promise<MergeFacts>;
   context(facts: MergeFacts, maxFiles: number, maxBytes: number): Promise<ReviewInput>;
+  /** The files changed from commit `from` to commit `to` (patches clipped; `incomplete` names files cut off or without patch); null when `from` is no ancestor of `to` or GitHub cannot compare. */
+  changesSince?(from: string, to: string): Promise<ChangesSince | null>;
   /**
    * Unchanged files of the base commit a review asked for. Paths outside the repository, ignored by the context rules
    * (generated files, binary or too large files, missing files) come back with `refused` instead of content.

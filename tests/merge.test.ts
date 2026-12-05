@@ -995,3 +995,44 @@ describe('merge pass budget (#381)', () => {
     expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(report.errors).toHaveLength(1);
   });
 });
+
+// Issue #352: a rework review sees the earlier findings and the diff since the earlier reviewed head.
+function afterEarlierReview() {
+  const x = reworking(); const exec = 'e'.repeat(32), earlierHead = 'f'.repeat(40);
+  const earlier: MergeReview = { decision: 'request_changes', reason: 'Fehler.', findings: [{ path: 'file.txt', severity: 'blocking', explanation: 'Alter Befund' }] };
+  x.snapshot.comments.get(7)!.push({ id: 9, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: encodeEvent({ version: 1, key: 'merge-changes-requested:old',
+    at: clock.toISOString(), correlationId: 'c', data: { type: 'merge_changes_requested', prNumber: 52, head: earlierHead, executionId: exec, reviewKey: 'd'.repeat(64), review: earlier } }) });
+  const changesSince = vi.fn(async () => ({ files: [{ path: 'file.txt', status: 'modified', patch: '-old\n+new' }], incomplete: [] as string[] }));
+  Object.assign(x.api, { changesSince });
+  return { ...x, changesSince, earlierHead };
+}
+it('a rework review gets the earlier findings and the diff since the earlier head; a new problem in untouched code is a follow-up warning and merges', async () => {
+  const x = afterEarlierReview();
+  x.review.findings = [{ path: 'other.ts', severity: 'warning', explanation: 'Folgeaufgabe: Alte Race Condition' }];
+  expect((await x.owned()).merged).toBe(1);
+  expect(x.changesSince).toHaveBeenCalledWith(x.earlierHead, 'a'.repeat(40));
+  const input = vi.mocked(x.reviewer.review).mock.calls[0]![0];
+  expect(input.rework).toEqual({ reviewedHead: x.earlierHead, findings: [{ path: 'file.txt', severity: 'blocking', explanation: 'Alter Befund' }],
+    changesSince: { files: [{ path: 'file.txt', status: 'modified', patch: '-old\n+new' }], incomplete: [] } });
+  expect(x.f.comments.some(c => c.body.includes('Folgeaufgaben') && c.body.includes('Alte Race Condition'))).toBe(true);
+});
+it('a rework review where the earlier blocking finding is still present requests changes', async () => {
+  const x = afterEarlierReview();
+  x.review.decision = 'request_changes'; x.review.findings = [{ path: 'file.txt', severity: 'blocking', explanation: 'Alter Befund besteht fort' }];
+  expect((await x.owned()).merged).toBe(0); expect(x.api.merge).not.toHaveBeenCalled();
+  expect(x.journaled()).toEqual([expect.objectContaining({ type: 'merge_changes_requested', head: 'a'.repeat(40) })]);
+});
+it('a first review has no rework input and no follow-up section', async () => {
+  const x = reworking(); x.review.findings = [{ path: 'other.ts', severity: 'warning', explanation: 'Folgeaufgabe: Etwas' }];
+  Object.assign(x.api, { changesSince: vi.fn() });
+  expect((await x.owned()).merged).toBe(1);
+  expect(vi.mocked(x.reviewer.review).mock.calls[0]![0].rework).toBeUndefined(); expect(x.api.changesSince).not.toHaveBeenCalled();
+  expect(x.f.comments.some(c => c.body.includes('Folgeaufgaben'))).toBe(false);
+});
+it('the review cache key depends on the earlier findings', async () => {
+  const a = afterEarlierReview(); await a.owned();
+  const b = afterEarlierReview(); const e = b.snapshot.comments.get(7)!.find(c => c.id === 9)!;
+  e.body = e.body.replace('Alter Befund', 'Anderer Befund'); await b.owned();
+  const key = (x: { f: MergeFacts; cfg: ReturnType<typeof config> }) => x.f.comments.flatMap(c => { const d = decodeEvent(c, x.cfg.manager.trustedActors)?.data; return d?.type === 'merge_review' ? [d.reviewKey] : []; })[0];
+  expect(key(a)).toBeDefined(); expect(key(a)).not.toEqual(key(b));
+});
