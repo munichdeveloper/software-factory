@@ -97,6 +97,11 @@ export interface Task {
   executions: Execution[];
   /** The latest real attempt of the current task version; a start the runtime refused is none. */
   latest?: Execution;
+  /**
+   * A start the runtime admitted, but whose executor run it refused to dispatch (observation `dispatchRefused`), after `latest`. It is
+   * no attempt, yet the grant that admitted it was taken with it: the next start names it, so that grant carries over.
+   */
+  refusedRun?: Execution;
   /** Real attempts of the current task version (refused starts and free infrastructure failures excluded): what counts against execution.maxRetries. */
   attemptsUsed: number;
   /** Conflict reworks of the task over all versions of its text; at maxConflictReworks the merge pass hands a conflict over. */
@@ -213,7 +218,11 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       // A result cannot release a slot while the corresponding workflow is still running.
       const active = runtime ? runtime.status === 'running' : run ? run.status !== 'completed' : !result;
       const rejection = events.find(e => e.data.type === 'admission_rejected' && e.data.executionId === input.executionId);
-      const rejected = result?.status === 'cancelled' && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? 'UNKNOWN' : undefined;
+      // A dispatch refused before any Actions run exists is a refused start as well: it is no attempt and backs off. Only the
+      // broker's own mark says so (a failed workflow without a committed result, with a fixed not-dispatched code), never the
+      // text or code of a result a worker handed in (software-factory#368).
+      const rejected = result?.status === 'cancelled' && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? 'UNKNOWN'
+        : result?.status === 'failed' && !run && runtime?.dispatchRefused === true && runtime.status === 'failed' ? result.error ?? 'UNKNOWN' : undefined;
       executions.push({ input, attempt, actionId, at: event.at, run, runtime, result, active,
         ...(!rejected && result?.status === 'failed' && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {}),
         ...(!rejected && result?.status === 'failed' && result.error === providerExhaustedCode ? { exhausted: true } : {}),
@@ -244,6 +253,8 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // Refused starts after the latest real attempt: the next start waits for a changed condition or the backoff.
     const refused = currentExecutions.filter(e => e.rejected && (!latest || e.attempt > latest.attempt));
     const lastRefused = refused.at(-1);
+    // Admission rejections are cancelled before Temporal accepts the start; a dispatch refusal fails after it.
+    const refusedRun = refused.filter(e => e.result?.status === 'failed').at(-1);
     let refusal: AdmissionRefusal | undefined;
     if (lastRefused) {
       const at = (events.find(e => e.data.type === 'result' && e.data.result.executionId === lastRefused.input.executionId) ?? { at: lastRefused.at }).at;
@@ -383,6 +394,10 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // consume the grant it is waiting for.
     else if (snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && latest?.result &&
       ['failed', 'cancelled'].includes(latest.result.status) && attemptsUsed < attemptLimit) desiredStatus = 'ready';
+    // The refused dispatch took the status `running` (and, where ready is a person's grant, that grant) with it: instead of a
+    // stale `running` the task waits for its next start. Where ready is a grant it rests in `failed`, as after a failed run
+    // whose grant carries over, and a fresh grant is left alone; otherwise a runnable task rests in ready.
+    else if (!latest && refusedRun && !hasOpenPR) desiredStatus = !snapshot.readyIsGrant || issue.labels.includes('harness:ready') ? 'ready' : 'failed';
     else if (latest?.result) desiredStatus = ({ success: 'awaiting-pr', failed: 'failed', cancelled: 'failed', blocked: 'blocked', needs_approval: 'awaiting-approval' } as const)[latest.result.status];
     else if (hasOpenPR) desiredStatus = 'awaiting-pr';
     // A runnable task rests in ready. Where ready is a person's grant, the Manager leaves the label to that
@@ -397,7 +412,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, conflictReworks, conflictReworkAllowed, opsReworks, ...(rejectedNoRework ? { rejectedNoRework } : {}), nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
       ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
-      ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
+      ...(refusal ? { refusal } : {}), ...(refusedRun ? { refusedRun } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
       blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
       ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review' } : {}), ...(reworkFrom ? { reworkFrom } : {}), ...(reworkBridge ? { reworkBridge } : {}),

@@ -59,6 +59,12 @@ export const observationSchema = z.strictObject({
   route: z.strictObject({ record: routeRecordSchema, agent: routedAgentSchema.nullable() }).optional(),
   /** Token usage and cost of this execution's agent run, once recorded; broker-internal like route. */
   usage: usageRecordSchema.optional(),
+  /**
+   * Set by the broker itself when the workflow failed before an executor run was dispatched (a fixed code such as
+   * EXECUTOR_WRAPPER_RELEASE_MISMATCH, no committed result): a refused start, no attempt (software-factory#368). Never taken
+   * from a worker's result. Broker-internal like route.
+   */
+  dispatchRefused: z.literal(true).optional(),
 });
 export type RuntimeObservation = z.infer<typeof observationSchema>;
 /**

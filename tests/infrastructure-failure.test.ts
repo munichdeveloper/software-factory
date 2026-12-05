@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { dependenciesStep, failedBeforeAgent, failedDependencies } from '../src/runtime/coding-executor.js';
 import { statusComment } from '../src/manager/status.js';
 import { dependenciesFailureCode, freeInfrastructureFailures, infrastructureFailureCode, infrastructureFailureSummary, reconstruct } from '../src/state/reconstruct.js';
+import { retryMarker } from '../src/runtime/coding-context.js';
 import { World } from './scenario-world.js';
 
 const step = (name: string, conclusion: string | null) => ({ name, conclusion });
@@ -117,5 +118,74 @@ describe('escalation to workers.coding.retryAgents', () => {
     const w = new World({ readyLabel: true, coding: true }); w.open(1); w.grant(1); await w.tick();
     await fail(w, 'Inspect the scoped executor run');
     expect(intents(w)[1]).not.toContain('urn:sf-escalate');
+  });
+});
+
+describe('a dispatch refused before an Actions run exists', () => {
+  const code = 'EXECUTOR_WRAPPER_RELEASE_MISMATCH';
+  const observe = async (w: World, readyIsGrant = true, now = w.now) => reconstruct({ ...structuredClone(w.github.state),
+    runtimeExecutions: await w.controller.observations([...w.store.rows.keys()]), readyIsGrant }, w.cfg, now)[0]!;
+  it('is a refused start: no attempt is used, and the backoff of refused starts applies', async () => {
+    const w = new World({ readyLabel: true }); w.open(1); w.grant(1); await w.tick();
+    const id = w.running()[0]!.snapshot.admission.input.executionId;
+    // The workflow fails with the executor's fixed code; no result was committed.
+    w.fail(id, code); await w.tick();
+    expect((await w.controller.observations([id]))[0]).toMatchObject({ status: 'failed', dispatchRefused: true, result: { status: 'failed', error: code } });
+    const task = await observe(w);
+    expect(task.attemptsUsed).toBe(0);
+    expect(task.executions[0]).toMatchObject({ rejected: code });
+    expect(task.refusal).toMatchObject({ code, refusals: 1, waiting: true });
+    // The backoff of refused starts: 15 minutes after the refusal, the task may start again.
+    expect(Date.parse(task.refusal!.until) - Date.parse(task.refusal!.at)).toBe(15 * 60000);
+    const later = await observe(w, true, new Date(Date.parse(task.refusal!.until) + 60000));
+    expect(later.refusal?.waiting).toBe(false); expect(later.attemptsUsed).toBe(0);
+  });
+  it('keeps the ready grant of the refused start: after the backoff the retry starts without a new label', async () => {
+    const w = new World({ readyLabel: true }); w.open(1); w.grant(1); await w.tick();
+    expect(w.status(1)).toEqual(['running']);
+    const first = w.running()[0]!.snapshot.admission.input.executionId;
+    w.fail(first, code); await w.tick(); await w.tick();
+    // The stale run status is replaced; during the backoff nothing starts.
+    expect(w.status(1)).toEqual(['failed']);
+    expect(w.running()).toHaveLength(0);
+    w.advance(16); await w.tick();
+    const retry = w.running()[0];
+    expect(retry?.snapshot.admission.input.contextReferences).toContain(retryMarker(first));
+    // The grant that admitted the refused start carries over: nobody applied harness:ready again.
+    expect(retry!.snapshot.readyApproval).toEqual(w.store.rows.get(first)!.snapshot.readyApproval);
+    expect(w.github.readyFor(1).filter(e => e.event === 'labeled')).toHaveLength(1);
+    expect(w.status(1)).toEqual(['running']);
+    // Only the run now started is an attempt.
+    expect((await observe(w)).attemptsUsed).toBe(1);
+  });
+  it('starts again after the backoff where no ready label is the grant (startGrant managed-label or none)', async () => {
+    for (const startGrant of ['managed-label', 'none'] as const) {
+      const w = new World({ readyLabel: true }); w.cfg.autonomy.startGrant = startGrant; w.open(1);
+      await w.tick(); await w.tick();
+      expect(w.status(1)).toEqual(['running']);
+      const first = w.running()[0]!.snapshot.admission.input.executionId;
+      w.fail(first, code); await w.tick(); await w.tick();
+      // No real attempt failed: the task rests in ready, and nothing starts during the backoff.
+      expect(w.status(1)).toEqual(['ready']);
+      expect(w.running()).toHaveLength(0);
+      expect((await observe(w, false)).attemptsUsed).toBe(0);
+      w.advance(16); await w.tick(); await w.tick();
+      const retry = w.running()[0];
+      expect(retry?.snapshot.admission.input.contextReferences).toContain(retryMarker(first));
+      expect(w.status(1)).toEqual(['running']);
+      expect((await observe(w, false)).attemptsUsed).toBe(1);
+    }
+  });
+  it('is never read from a worker\'s result: a result that only claims a refused dispatch is a real attempt', async () => {
+    const w = new World({ readyLabel: true }); w.open(1); w.grant(1); await w.tick();
+    const id = w.running()[0]!.snapshot.admission.input.executionId;
+    // The agent's output names the code and the summary of a refused dispatch, and the broker commits it as the result.
+    await w.finish(id, 'failed', code, `dispatch_failed: the executor run was not dispatched (${code}).`); await w.tick();
+    expect((await w.controller.observations([id]))[0]!.dispatchRefused).toBeUndefined();
+    const task = await observe(w);
+    expect(task.attemptsUsed).toBe(1);
+    expect(task.executions[0]!.rejected).toBeUndefined();
+    expect(task.refusal).toBeUndefined(); expect(task.refusedRun).toBeUndefined();
+    expect(task.latest?.input.executionId).toBe(id);
   });
 });

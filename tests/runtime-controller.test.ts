@@ -4,11 +4,13 @@ import { WorkflowExecutionAlreadyStartedError, type Client } from '@temporalio/c
 import { RuntimeController, workflowFailure, type RuntimeRepository } from '../src/runtime/controller.js';
 import { executorWrapper } from '../src/runtime/coding-executor.js';
 import { RuntimeStore, type StoredRun } from '../src/runtime/store.js';
-import { type Admission, type RuntimeRelease } from '../src/runtime/contract.js';
+import { RuntimeAdmissionRejected, type Admission, type RuntimeRelease } from '../src/runtime/contract.js';
+import { mergeBaseIntoStack } from '../src/runtime/stack-update.js';
 import { Manager } from '../src/manager/index.js';
 import { StaticPlanner } from '../src/llm/provider.js';
 import { clock, config, issue, MemoryGitHub } from './helpers.js';
 import { hash } from '../src/state/identity.js';
+import { decodeEvent } from '../src/state/events.js';
 import type { WorkerResult } from '../src/workers/contract.js';
 import { createActivities } from '../src/runtime/worker.js';
 import type { CodingArtifact } from '../src/workers/coding.js';
@@ -111,6 +113,59 @@ describe('Temporal admission, identity and approval', () => {
     await expect(f.controller.gate(f.result.executionId, f.store.row!.binding, 'maintainer', true)).rejects.toThrow('STALE_SNAPSHOT');
     const plain = await fixture(); plain.repo.stackRef = vi.fn(async () => stack);
     await plain.controller.start(plain.admission); expect(plain.store.row!.snapshot.baseRef).toBeUndefined();
+  });
+  it('brings a stack branch with an old executor pin up to date before the part is dispatched', async () => {
+    const f = await fixture(true, true, '\nStack: #60 (2/2)\n'); const current = executorWrapper(release.factorySha, release.harnessSha, false);
+    let pin = 'old wrapper', head = '9'.repeat(40);
+    f.repo.coding = {} as never; f.repo.stackRef = async () => head; f.repo.executorWrapper = async ref => ref ? pin : current;
+    const updateStack = vi.fn(async () => { pin = current; head = '7'.repeat(40); return 'updated' as const; }); f.repo.updateStack = updateStack;
+    await f.controller.start(f.admission);
+    expect(updateStack).toHaveBeenCalledWith('sf/stack-60'); expect(f.store.row!.snapshot.baseSha).toBe('7'.repeat(40));
+    updateStack.mockClear(); await f.controller.start(f.admission); expect(updateStack).not.toHaveBeenCalled();
+  });
+  it('hands a stack branch that conflicts with the base over to a person, without a start', async () => {
+    const f = await fixture(true, true, '\nStack: #60 (2/2)\n');
+    f.github.state.issues.push({ ...issue(), number: 60, labels: ['harness:managed'] });
+    f.repo.coding = {} as never; f.repo.stackRef = async () => '9'.repeat(40); f.repo.executorWrapper = async ref => ref ? 'old wrapper' : executorWrapper(release.factorySha, release.harnessSha, false);
+    f.repo.updateStack = async () => 'conflict';
+    const refused = f.controller.start(f.admission);
+    await expect(refused).rejects.toBeInstanceOf(RuntimeAdmissionRejected); await expect(refused).rejects.toMatchObject({ code: 'STACK_BRANCH_CONFLICT' });
+    expect(f.store.row).toBeNull(); expect(f.start).not.toHaveBeenCalled();
+    expect(f.github.state.issues.find(i => i.number === 1)!.labels).toContain('sf:needs-human');
+    expect(f.github.state.issues.find(i => i.number === 60)!.labels).toContain('sf:needs-human');
+    const handovers = () => (f.github.state.comments.get(1) ?? []).map(c => decodeEvent(c, f.cfg.manager.trustedActors)?.data).filter(e => e?.type === 'stack_handover');
+    expect(handovers()).toEqual([{ type: 'stack_handover', origin: 60, branch: 'sf/stack-60', base: 'd'.repeat(40), reason: 'conflict' }]);
+    // The conflict lasts over the backoff and the base did not move: the hand-over is journaled once.
+    await expect(f.controller.start(f.admission)).rejects.toMatchObject({ code: 'STACK_BRANCH_CONFLICT' });
+    expect(handovers()).toHaveLength(1);
+  });
+  it('merges the base into the stack branch with the workflow token and hands a declined merge (403, 422) over to a person', async () => {
+    for (const status of [403, 422]) {
+      const f = await fixture(true, true, '\nStack: #60 (2/2)\n');
+      f.github.state.issues.push({ ...issue(), number: 60, labels: ['harness:managed'] });
+      f.repo.coding = {} as never; f.repo.stackRef = async () => '9'.repeat(40); f.repo.executorWrapper = async ref => ref ? 'old wrapper' : executorWrapper(release.factorySha, release.harnessSha, false);
+      // GitHub declines the merge, as it does where the token may not change workflow files.
+      const merge = vi.fn(async () => { throw Object.assign(new Error('Resource not accessible by integration'), { status }); });
+      f.repo.updateStack = branch => mergeBaseIntoStack({ repos: { merge } } as never, { owner: 'acme', repo: 'widgets' }, branch, 'main');
+      const refused = f.controller.start(f.admission);
+      await expect(refused).rejects.toBeInstanceOf(RuntimeAdmissionRejected); await expect(refused).rejects.toMatchObject({ code: 'STACK_BRANCH_UPDATE_REFUSED' });
+      expect(merge).toHaveBeenCalledWith(expect.objectContaining({ owner: 'acme', repo: 'widgets', base: 'sf/stack-60', head: 'main' }));
+      expect(f.store.row).toBeNull(); expect(f.start).not.toHaveBeenCalled();
+      expect(f.github.state.issues.find(i => i.number === 1)!.labels).toContain('sf:needs-human');
+      expect(f.github.state.issues.find(i => i.number === 60)!.labels).toContain('sf:needs-human');
+      const events = (f.github.state.comments.get(1) ?? []).map(c => decodeEvent(c, f.cfg.manager.trustedActors)?.data).filter(e => e?.type === 'stack_handover');
+      expect(events).toEqual([expect.objectContaining({ branch: 'sf/stack-60', reason: 'refused' })]);
+    }
+  });
+  it('maps the answers of the merge API to the outcome of a stack update', async () => {
+    const answer = (value: { status: number } | Error) => ({ repos: { merge: async () => { if (value instanceof Error) throw value; return value; } } }) as never;
+    const target = { owner: 'acme', repo: 'widgets' };
+    expect(await mergeBaseIntoStack(answer({ status: 201 }), target, 'sf/stack-60', 'main')).toBe('updated');
+    expect(await mergeBaseIntoStack(answer({ status: 204 }), target, 'sf/stack-60', 'main')).toBe('current');
+    expect(await mergeBaseIntoStack(answer(Object.assign(new Error('Merge conflict'), { status: 409 })), target, 'sf/stack-60', 'main')).toBe('conflict');
+    expect(await mergeBaseIntoStack(answer(Object.assign(new Error('Forbidden'), { status: 403 })), target, 'sf/stack-60', 'main')).toBe('refused');
+    expect(await mergeBaseIntoStack(answer(Object.assign(new Error('Validation failed'), { status: 422 })), target, 'sf/stack-60', 'main')).toBe('refused');
+    await expect(mergeBaseIntoStack(answer(Object.assign(new Error('Server error'), { status: 502 })), target, 'sf/stack-60', 'main')).rejects.toThrow('Server error');
   });
   it('cannot cancel, observe or approve unrelated persisted runs through a canary binding', async () => {
     const f = await fixture(); await f.controller.start(f.admission); f.repo.issueNumbers = [2];
