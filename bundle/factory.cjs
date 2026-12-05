@@ -70268,7 +70268,7 @@ var eventSchema = external_exports.strictObject({
       executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
       reviewKey: external_exports.string().length(64),
       review: mergeReviewSchema,
-      cause: external_exports.enum(["review", "conflict", "checks", "threads"]).optional()
+      cause: external_exports.enum(["review", "conflict", "checks", "threads", "ops"]).optional()
     }),
     // Written once per review that hands a Factory pull request over to a person; the Slack notice handover_required reads it.
     external_exports.strictObject({
@@ -70619,7 +70619,7 @@ function evaluate(action, ctx) {
     if (action.kind === "retry_worker") {
       const source = task.latest ?? (rework ? task.reworkFrom : void 0);
       if (!source?.result || !rework && !["failed", "cancelled"].includes(source.result.status)) return deny("No failed execution to retry");
-      if (task.attemptsUsed >= task.attemptLimit && !(rework && task.reworkCause === "conflict")) return deny("Maximum retries reached");
+      if (task.attemptsUsed >= task.attemptLimit && !(rework && (task.reworkCause === "conflict" || task.reworkCause === "ops"))) return deny("Maximum retries reached");
       if (action.attempt !== task.nextAttempt) return deny("Retry proposal is not bound to the next concrete attempt");
     } else {
       if (task.latest) return deny("Current task version already executed; use retry for failures or revise the task");
@@ -70662,6 +70662,8 @@ var retryMarker = (previousExecutionId) => `urn:sf-retry:${previousExecutionId}`
 var escalationMarker = "urn:sf-escalate";
 var conflictReworkMarker = "urn:sf-conflict-rework";
 var conflictRework = (input2) => !!reworkOf(input2) && input2.contextReferences.includes(conflictReworkMarker);
+var opsReworkMarker = "urn:sf-ops-rework";
+var opsRework = (input2) => !!reworkOf(input2) && input2.contextReferences.includes(opsReworkMarker);
 var label = (value) => value.replace(/[^A-Za-z0-9._/#-]/g, "").slice(0, 200);
 function reviewEntries(review, limit3 = 8) {
   const inert = (s) => [...s].filter((c) => c === "\n" || c >= " " && c !== String.fromCharCode(127)).join("").replace(/\s+/g, " ").trim();
@@ -70687,6 +70689,7 @@ function harnessRejectedBlockReason(summary2) {
 var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
 var maxConflictReworks = 6;
+var maxOpsReworks = 2;
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 var rescueMarker = "urn:sf-rescue";
 var maxProgressAttempts = 2;
@@ -70782,8 +70785,12 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     });
     const real = currentExecutions.filter((e) => !e.rejected && !e.subscriptionHeld);
     const latest = real.at(-1);
-    for (const e of executions) if (conflictRework(e.input)) e.conflictRework = true;
-    const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted && !(e.conflictRework && (!e.result || e.result.status === "success"))).length;
+    for (const e of executions) {
+      if (conflictRework(e.input)) e.conflictRework = true;
+      if (opsRework(e.input)) e.opsRework = true;
+    }
+    const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted && !((e.conflictRework || e.opsRework) && (!e.result || e.result.status === "success"))).length;
+    const opsReworks = currentExecutions.filter((e) => e.opsRework && !e.rejected && !e.subscriptionHeld).length;
     const conflictReworks = executions.filter((e) => e.conflictRework && !e.rejected && !e.subscriptionHeld).length;
     const conflictReworkAllowed = conflictReworks < maxConflictReworks;
     const nextAttempt = (currentExecutions.at(-1)?.attempt ?? -1) + 1;
@@ -70841,7 +70848,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
     const rescue = config2.execution.rescue, coding = config2.workers.coding;
     const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && requestedBy?.cause !== "conflict" && (repairable || source.result.status === "failed" && !infrastructureFailure(source.result.error) && source.result.error !== providerExhaustedCode);
+    const agentOwned = !!source?.result && requestedBy?.cause !== "conflict" && requestedBy?.cause !== "ops" && (repairable || source.result.status === "failed" && !infrastructureFailure(source.result.error) && source.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
     const baseLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
     const counted = real.filter((e) => !e.infrastructure);
@@ -70856,7 +70863,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
     const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && // A further rework after a failed one counts against the attempt limit, a conflict rework included.
-    repairable && (requestedBy?.cause === "conflict" ? conflictReworkAllowed && (!publisher || attemptsUsed < attemptLimit) : attemptsUsed < attemptLimit);
+    repairable && (requestedBy?.cause === "ops" ? opsReworks < maxOpsReworks : requestedBy?.cause === "conflict" ? conflictReworkAllowed && (!publisher || attemptsUsed < attemptLimit) : attemptsUsed < attemptLimit);
+    const rejectedNoRework = issue2.state === "open" && !!requested && ["review", "ops"].includes(requestedBy?.cause ?? "review") && !reworkable && !blockReason && !executions.some((e) => e.active);
     const reworkReview = reworkable && (source?.result?.status === "success" || publisher) ? requested : void 0;
     const reworkFrom = reworkable ? lostReworkSource ?? (!latest ? carried : publisher) : void 0;
     const reworkBridge = reworkFrom && reworkFrom === publisher && latest && reworkFrom.input.taskVersion !== version2 ? latest : void 0;
@@ -70891,6 +70899,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       attemptsUsed,
       conflictReworks,
       conflictReworkAllowed,
+      opsReworks,
+      ...rejectedNoRework ? { rejectedNoRework } : {},
       nextAttempt,
       attemptLimit,
       ...rescueAvailable ? { rescueDue: true } : {},
@@ -72357,6 +72367,11 @@ function statusView(task, config2, context2) {
     ];
     if (task.progress && task.progressExtra) state.push("", `Zus\xE4tzlicher Versuch, weil die Reviews konvergieren. Fortschritt: ${task.progress.join(" \u2192 ")} blockierende Funde.`);
     needs = conflict ? "Nothing; the Factory resolves the merge conflicts on its own." : "Nothing; the Factory reworks the review findings on its own.";
+  } else if (result?.status === "success" && task.rejectedNoRework) {
+    stage = "failed";
+    reason = "REVIEW_REJECTED_NO_REWORK";
+    state = ["**The independent merge review rejected the pull request and no rework is left.** It will not be merged as it is."];
+    needs = "Nothing is merging. A person decides: rework the pull request by hand, close it, or revise the task text to start over. The ops agent has been notified.";
   } else if (result?.status === "success") {
     stage = "awaiting-pr";
     state = ["Implemented and independently validated."];
@@ -72382,6 +72397,11 @@ function statusView(task, config2, context2) {
       stage = "retry";
       state.push("", `The pull request of an earlier attempt is still open and waits for a rework (${task.reworkCause === "conflict" ? "merge conflict with the base" : "review findings"}). A further attempt starts on its own and continues that pull request.`);
       needs = "Nothing; the Factory reworks that pull request on its own.";
+    } else if (task.rejectedNoRework) {
+      stage = "failed";
+      reason = "REVIEW_REJECTED_NO_REWORK";
+      state.push("", "**The independent merge review rejected the open pull request of this task and no rework is left.** It will not be merged as it is.");
+      needs = "A person decides: rework the pull request by hand, close it, or revise the task text to start over. The ops agent has been notified.";
     } else if (left && task.hasOpenPR && !task.reworkable) {
       stage = "failed";
       reason = "RETRY_BLOCKED_BY_OPEN_PR";
@@ -72785,7 +72805,7 @@ ${marker2}`;
         const release = !rework && task.subscriptionApproval?.approved && this.config.execution.engine === "temporal" ? task.subscriptionApproval : void 0;
         const previous = rework ? (task.reworkFrom ?? task.latest).input.executionId : release ? release.executionId : retry ? task.latest.input.executionId : void 0;
         const rescue = !!previous && !!task.rescueDue;
-        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && !infrastructureFailure(e.result.error) && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
+        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" && task.reworkCause !== "ops" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && !infrastructureFailure(e.result.error) && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         if (this.config.execution.engine === "temporal" && this.options.workerRuntime?.preflight) {
           try {
             await this.options.workerRuntime.preflight(live2.number, rework && task.reworkBridge ? task.reworkBridge.input.executionId : previous, { escalate, released: !!release });
@@ -72806,6 +72826,7 @@ ${marker2}`;
             `https://github.com/${this.github.repository}/issues/${live2.number}`,
             ...previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : [],
             ...previous && rework && task.reworkCause === "conflict" ? [conflictReworkMarker] : [],
+            ...previous && rework && task.reworkCause === "ops" ? [opsReworkMarker] : [],
             ...rework && task.reworkBridge ? [retryMarker(task.reworkBridge.input.executionId)] : [],
             ...escalate ? [escalationMarker] : [],
             ...rescue ? [rescueMarker] : [],

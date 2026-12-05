@@ -33,6 +33,12 @@ export const escalated = (input: { contextReferences: string[] }) => input.conte
  */
 export const conflictReworkMarker = 'urn:sf-conflict-rework';
 export const conflictRework = (input: { contextReferences: string[] }) => !!reworkOf(input) && input.contextReferences.includes(conflictReworkMarker);
+/**
+ * Written by the Manager into the intent of a rework the ops agent ordered for a pull request the merge review rejected
+ * (software-factory#467). Like a conflict rework it uses no attempt and never becomes the rescue attempt.
+ */
+export const opsReworkMarker = 'urn:sf-ops-rework';
+export const opsRework = (input: { contextReferences: string[] }) => !!reworkOf(input) && input.contextReferences.includes(opsReworkMarker);
 
 // Ref and branch names are echoed into a prompt and a shell-free git call: keep them to an inert alphabet.
 const label = (value: string) => value.replace(/[^A-Za-z0-9._/#-]/g, '').slice(0, 200);
