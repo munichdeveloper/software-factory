@@ -210,8 +210,9 @@ export function detect(o: Observation): Detected {
     }
 
     // (d) escalation: all attempts used up, worker reports blocked, a task no automatic step can move.
+    // A rejection by the merge review is the ops agent's to decide on: its own incident covers it.
     const reason = attention(task);
-    if (issue.state === 'open' && reason) {
+    if (issue.state === 'open' && reason && reason !== 'review_rejected') {
       const at = (latest && (task.events.find(x => x.data.type === 'result' && x.data.result.executionId === latest.input.executionId)?.at ?? latest.at)) ?? issue.updatedAt;
       add(task, n, { key: `attention:${n}:${reason}:${task.version.slice(0, 16)}`, at, trigger: 'escalation', symptom: `Factory kommt nicht weiter (${reason})`,
         measure: 'Aufgabe endgültig als fehlgeschlagen markiert und an einen Menschen übergeben', actor: 'factory', escalation: true,

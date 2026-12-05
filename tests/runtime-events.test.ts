@@ -66,6 +66,41 @@ it('requires attention only when no automatic step is left', () => {
   expect(event).toMatchObject({ key: `attention_required:${id(1)}:retries_exhausted`, data: { reason: 'retries_exhausted', attempts: 2, error: 'X_FAILED' } });
 });
 
+describe('review_rejected', () => {
+  const head = 'c'.repeat(40);
+  const rejected = (over: Partial<Task> = {}) => task([execution(0, { result: result(0, 'success', null) })], { hasOpenPR: true, rejectedNoRework: true, rejectedHead: head, ...over });
+  it('requires attention for an own pull request the review rejected when no rework is left, once per task version and head', () => {
+    expect(attention(rejected())).toBe('review_rejected');
+    const [event] = deriveEvents([rejected()]).filter(e => e.type === 'attention_required');
+    expect(event).toMatchObject({ key: `attention_required:1:${version.slice(0, 16)}:review_rejected:${head}`, issueNumber: 1, taskVersion: version, data: { reason: 'review_rejected', head } });
+    expect(deriveEvents([rejected()])[0]!.key).toBe(event!.key);
+    expect(deriveEvents([rejected({ rejectedHead: 'd'.repeat(40) })])[0]!.key).not.toBe(event!.key);
+  });
+  it('requires nothing while a rework is possible or running, or without an open pull request', () => {
+    expect(attention(task([execution(0, { result: result(0, 'success', null) })], { hasOpenPR: true, reworkable: true }))).toBeNull();
+    expect(attention(rejected({ executions: [execution(0, { active: true })] }))).toBeNull();
+    expect(attention(rejected({ hasOpenPR: false }))).toBeNull();
+    expect(deriveEvents([rejected({ executions: [execution(0, { active: true })] })])).toEqual([]);
+  });
+  it('hands newly recorded attention events, and only those, to the ops agent inbox', async () => {
+    const { MemoryGitHub } = await import('./helpers.js');
+    const github = new MemoryGitHub();
+    github.state.issues = [{ ...issue(1), body: 'No criteria here.' }];
+    const wake: RuntimeEvent = { key: 'attention_required:x', type: 'attention_required', issueNumber: 1, taskVersion: version, executionId: null, at: clock.toISOString(), data: { reason: 'review_rejected' } };
+    // The store reports a refusal (derived from the preflight) and an attention event as newly recorded.
+    const store = { recordEvents: vi.fn(async (_id: number, _repo: string, events: RuntimeEvent[]) => [...events, wake]), opsInboxAdd: vi.fn(async () => {}) };
+    const refused = new Map([[1, 'POLICY_MISMATCH']]);
+    const added = await new RuntimeEvents(store, () => clock).observed({ repositoryId: 1, repository: 'owner/target' }, config(), github.state, refused);
+    expect(added.map(e => e.type)).toEqual(['start_refused', 'attention_required']);
+    expect(store.opsInboxAdd).toHaveBeenCalledOnce();
+    expect(store.opsInboxAdd).toHaveBeenCalledWith(1, 'owner/target', [wake]);
+    // An inbox that fails never blocks the events.
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    store.opsInboxAdd.mockRejectedValueOnce(new Error('db down'));
+    await expect(new RuntimeEvents(store, () => clock).observed({ repositoryId: 1, repository: 'owner/target' }, config(), github.state, refused)).resolves.toHaveLength(added.length);
+  });
+});
+
 it('ignores closed issues and earlier task versions', () => {
   const old = execution(0, { result: result(0, 'failed', 'X_FAILED'), input: { executionId: id(0), taskVersion: 'b'.repeat(64) } as Execution['input'] });
   expect(deriveEvents([task([old])])).toEqual([]);
