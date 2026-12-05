@@ -208,3 +208,9 @@ it('captures output that arrives after the process exited', async () => {
   const result = await spawnCaptured('sh', ['-c', `node -e "setTimeout(() => console.log('late launch error'), 300)" & exit 3`], { cwd: tmpdir(), env: { PATH: process.env.PATH } });
   expect(result.code).toBe(3); expect(result.tail).toContain('late launch error');
 });
+it('reports whether the captured start of the output was cut', async () => {
+  const run = (bytes: number) => spawnCaptured('node', ['-e', `process.stdout.write('x'.repeat(${bytes}) + 'END')`], { cwd: tmpdir(), env: { PATH: process.env.PATH } });
+  const short = await run(100), long = await run(70000);
+  expect(short.cut).toBe(false); expect(long.cut).toBe(true);
+  expect(long.text.endsWith('END')).toBe(false); expect(long.tail.endsWith('END')).toBe(true);
+});

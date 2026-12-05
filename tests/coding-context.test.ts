@@ -34,6 +34,17 @@ describe('context the broker adds to a coding request', () => {
     expect(outputEntries('browser', ' \n ')).toEqual([]);
     expect(outputEntries('not a check', 'text')).toEqual([]);
   });
+  it('keeps short output whole', () => {
+    expect(outputEntries('test', 'all good').join('')).toBe('sf-context validation-output test 1/1: all good');
+  });
+  it('prefers vitest FAIL blocks over the plain tail of a long summary', () => {
+    const output = `${'ok line\n'.repeat(200)}\n⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n\n FAIL  tests/a.test.ts > a > works\nAssertionError: expected 1 to be 2\n ❯ tests/a.test.ts:3:5\n\n⎯⎯⎯⎯⎯⎯⎯ [1/1] ⎯⎯⎯\n\n${'summary line\n'.repeat(400)}\n Test Files  1 failed\n Tests  1 failed`;
+    const joined = outputEntries('test', output).map(e => e.replace(/^[^:]*: /, '')).join('');
+    expect(joined).toContain('FAIL  tests/a.test.ts > a > works');
+    expect(joined).toContain('AssertionError: expected 1 to be 2');
+    expect(joined).not.toContain('summary line');
+    expect(joined.length).toBeLessThanOrEqual(2700);
+  });
 });
 
 describe('review findings for a rework', () => {

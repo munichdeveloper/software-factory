@@ -97,6 +97,16 @@ export function outputEntries(check: string, output: string, limit = 2700): stri
   const plain = [...output.replace(new RegExp(`${escape}\\[[0-9;?]*[ -/]*[@-~]`, 'g'), '').replace(/\r\n?/g, '\n')].filter(printable).join('')
     .split('\n').map(line => line.trimEnd()).filter((line, index, lines) => line || lines[index - 1]).join('\n').trim();
   if (!plain || !/^[a-z-]{1,30}$/.test(check)) return [];
-  const tail = plain.slice(-limit), size = 900, count = Math.ceil(tail.length / size);
+  // Vitest's FAIL blocks (the failure details) come before a long summary: prefer them over a plain tail.
+  const blocks: string[] = [];
+  let open: string[] | null = null;
+  for (const line of plain.split('\n')) {
+    if (/^\s*FAIL {2,}\S/.test(line)) { if (open) blocks.push(open.join('\n')); open = [line]; }
+    else if (open && /^\s*(⎯{3,}|Test Files\s|Tests\s)/.test(line)) { blocks.push(open.join('\n')); open = null; }
+    else open?.push(line);
+  }
+  if (open) blocks.push(open.join('\n'));
+  const failures = blocks.map(b => b.trim()).filter(Boolean).join('\n\n');
+  const tail = failures ? failures.slice(0, limit) : plain.slice(-limit), size = 900, count = Math.ceil(tail.length / size);
   return Array.from({ length: count }, (_, i) => `sf-context validation-output ${check} ${i + 1}/${count}: ${tail.slice(i * size, (i + 1) * size)}`);
 }

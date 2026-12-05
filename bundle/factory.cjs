@@ -71209,6 +71209,7 @@ var validationReportSchema = external_exports.strictObject({
   modelSecretPresent: external_exports.literal(false),
   workspaceUnchanged: external_exports.boolean()
 });
+var logCutMarker = "[sf-log-cut: output exceeded the stored start; the end is in the report excerpt]";
 
 // src/llm/router.ts
 var routeRecordSchema = external_exports.discriminatedUnion("used", [
@@ -76555,7 +76556,7 @@ function spawnCaptured(file2, args, options) {
     const finish = (code) => {
       if (!done) {
         done = true;
-        resolveResult({ code, text, tail: size > 64e3 ? tail : text });
+        resolveResult({ code, text, tail: size > 64e3 ? tail : text, cut: size > 64e3 });
       }
     };
     const consume = (chunk) => {
@@ -76597,7 +76598,9 @@ function hostedValidationCommand(target, logs) {
       ...args
     ];
     const result = await spawnCaptured("sudo", argv, { cwd: target, env: { PATH: process.env.PATH, LANG: "C.UTF-8" } });
-    await (0, import_promises4.appendFile)((0, import_node_path4.join)(logs, `${name}.log`), result.text).catch(() => void 0);
+    await (0, import_promises4.appendFile)((0, import_node_path4.join)(logs, `${name}.log`), result.cut ? `${result.text}
+${logCutMarker}
+` : result.text).catch(() => void 0);
     capture?.(result.tail);
     return result.code;
   };
