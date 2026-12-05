@@ -266,6 +266,25 @@ request with `sf:needs-human`, `harness:failed` or `harness:blocked`; a task or 
 2 hours; an open sanity finding. States that wait for a person on purpose are not stuck: a missing start grant, a merge approval
 above `autoMergeUpTo`, a run approval above the subscription limit.
 
+**Inbox and wake-up** (software-factory#482). The core modules still never call the agent. After every reconciliation the broker
+derives its task events (`src/runtime/events.ts`); the newly recorded `attention_required` events (reasons `retries_exhausted`,
+`rework_exhausted`, `blocked_without_pr` and the new `review_rejected`: the merge review rejected the task's own open pull request
+for its current head and no rework is left or running, once per task version and head) are also put into the agent's inbox, the
+table `factory_ops_inbox` in the runtime PostgreSQL. It is durable, so a restart loses no event, and each event is consumed once.
+Conflicts handed over are not events yet; they stay with the 15-minute pass. Every minute the agent looks into the inbox (a database
+read: with an empty inbox there is no GitHub request and no model call) and runs a pass for the affected repository at once, at most once
+per repository and minute (events of a pause wait in the inbox). The event becomes the stuck item (kind from the reason, task, pull
+request) with the same context, decision step, tools, limits and fingerprints as any other item; an item decided at this state is not
+decided again. An event whose pull request has moved on (other head) or whose task is gone gives no item. A pass for one repository
+leaves the issues of other repositories and the collective issue to the full pass. The full 15-minute pass stays as the safety net, and
+"unchanged for 2 hours" is only for hangs without an event: its first-seen time of a state is stored in `factory_ops_seen`, so a broker
+restart does not start the clock again, and the base commit is not part of the pull request's state, so a moved base alone is no progress.
+
+**No decision while work runs.** An item whose task has an active run gets neither a model call nor an issue (from an event as from the
+`stalled` check): the task is starting or running, its latest run has no result yet, or a rework ordered by the ops agent or the merge
+pass (cause `ops` or `conflict`) has not finished. The item is looked at again on the next event or pass. A run or order older than
+6 hours no longer counts, so a lost run cannot silence an item for ever.
+
 **Decision step** (software-factory#467). Detection stays deterministic and cheap. For each stuck item of a task or pull request
 (new, or whose state fingerprint changed since the last decision) the agent asks a language model **once** what to do: the broker's
 text model with the same provider chain as the merge review (Claude API key, OpenAI with the repository's `merge.review.model`, Claude

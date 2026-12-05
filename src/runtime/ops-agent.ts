@@ -4,6 +4,7 @@ import type { QueueStage } from '../manager/status.js';
 import { needsHumanLabel, type MergeReview } from '../merge/contract.js';
 import type { Status } from '../types.js';
 import { recordLlmCall, withLlmContext, type LlmTokens } from '../llm/analytics.js';
+import type { OpsInboxEvent } from './events.js';
 import { factoryPullRequest, type Incident, type IncidentModule, type IncidentResult, type IncidentStore } from './incidents.js';
 
 /**
@@ -18,6 +19,10 @@ import { factoryPullRequest, type Incident, type IncidentModule, type IncidentRe
  * keeps its own conflict rework. The agent never merges, never approves and sets no approval label.
  */
 export const opsIntervalMs = 15 * 60000;
+/** How often the agent looks into its inbox (a database read; GitHub is only asked when an event is there), and the pause between two wake-ups of one repository. */
+export const inboxIntervalMs = 60000;
+/** An unfinished run or an ordered rework older than this is no active run any more (the agent decides again). */
+export const activeRunMaxAgeMs = 6 * 3600000;
 /** An item whose state did not change for this long is stuck. */
 export const stuckAfterMs = 2 * 3600000;
 /** Limits of the action "resolve a merge conflict", fixed here and not in the task text. */
@@ -51,16 +56,17 @@ const collectiveKey = 'collective';
 export const conflictInstruction = 'Merge the current base branch into this branch. Resolve the conflicts so that both changes are kept. '
   + 'Regenerate generated files and lockfiles with the repository\'s own commands. Change nothing else.';
 
-export type StuckKind = 'conflict' | 'needs-human' | 'failed' | 'blocked' | 'stalled' | 'sanity' | 'starts-refused' | 'reconcile-failing';
-const kindOrder: StuckKind[] = ['conflict', 'needs-human', 'failed', 'blocked', 'sanity', 'starts-refused', 'reconcile-failing', 'stalled'];
+export type StuckKind = 'conflict' | 'needs-human' | 'review-rejected' | 'failed' | 'blocked' | 'stalled' | 'sanity' | 'starts-refused' | 'reconcile-failing';
+const kindOrder: StuckKind[] = ['conflict', 'needs-human', 'review-rejected', 'failed', 'blocked', 'sanity', 'starts-refused', 'reconcile-failing', 'stalled'];
 const kindText: Record<StuckKind, string> = {
-  conflict: 'Merge-Konflikt mit der Basis', 'needs-human': 'Übergabe an einen Menschen (sf:needs-human)', failed: 'Aufgabe fehlgeschlagen (harness:failed)',
+  conflict: 'Merge-Konflikt mit der Basis', 'needs-human': 'Übergabe an einen Menschen (sf:needs-human)', 'review-rejected': 'Merge-Review hat den PR abgelehnt, keine Nacharbeit übrig', failed: 'Aufgabe fehlgeschlagen (harness:failed)',
   blocked: 'Aufgabe blockiert (harness:blocked)', stalled: 'Zustand seit mindestens 2 Stunden unverändert', sanity: 'Auffälligkeit der Sanity-Prüfung',
   'starts-refused': 'Starts des Repositories werden verweigert', 'reconcile-failing': 'Abgleich des Repositories schlägt fehl',
 };
 const nextStep: Record<StuckKind, string> = {
   conflict: 'Den Konflikt von Hand auflösen (Basis in den Branch mergen, Konflikte lösen, pushen); danach durchläuft der PR wieder Pflichtprüfungen, Validierung und Review.',
   'needs-human': 'Den Grund im Status des PR oder der Aufgabe lesen, die Blockade beheben und `sf:needs-human` entfernen.',
+  'review-rejected': 'Die Befunde des Merge-Reviews im Status des PR lesen; den PR von Hand nachbessern oder schließen und die Aufgabe neu beginnen lassen.',
   failed: 'Die Fehlerursache im Status der Aufgabe prüfen; Aufgabentext überarbeiten oder das Label `harness:failed` nach der Korrektur entfernen.',
   blocked: 'Den Blockadegrund im Status der Aufgabe prüfen und beheben (Aufgabentext, Abhängigkeiten) oder das Label `harness:blocked` entfernen.',
   stalled: 'Prüfen, worauf der Stand wartet (Prüfungen, Runner, Review) und die Blockade lösen oder die Aufgabe abbrechen.',
@@ -99,6 +105,8 @@ export interface OpsContext {
   executionId: string | null;
   /** The merge review deferred this head to a person: it waits for one on purpose. */
   deferred: boolean;
+  /** A run of the task is unfinished, or a rework the ops agent or the merge pass ordered (cause ops or conflict) has not finished: the Factory is already working on it. */
+  activeRun?: boolean;
   /** The repository's merge review model (`merge.review.model`): the decision step's OpenAI link uses it like the merge review. */
   reviewModel?: string;
 }
@@ -148,7 +156,7 @@ export interface Stuck {
   /** The Factory's own status or error reasons (fixed codes and its own texts). */
   reasons: string[]; title: string; pull?: OpsPull; maxCostUsd: number | null;
 }
-/** What the agent remembers between passes (in memory: a restart only delays a stall finding by up to 2 hours). */
+/** What the agent remembers between passes: in memory, and in the database (OpsStore.opsSeenSave) so that a restart does not restart the clock of a state. */
 export class StateTracker {
   private seen = new Map<string, { fingerprint: string; since: string }>();
   private active = new Set<string>();
@@ -160,8 +168,14 @@ export class StateTracker {
     this.seen.set(key, { fingerprint, since: now.toISOString() });
     return now.toISOString();
   }
-  /** Forgets what the pass did not touch. */
-  endPass() { for (const key of [...this.seen.keys()]) if (!this.active.has(key)) this.seen.delete(key); this.active.clear(); }
+  /** Takes stored first-seen times in; what this process already saw stays. */
+  hydrate(rows: { key: string; fingerprint: string; since: string }[]) { for (const r of rows) if (!this.seen.has(r.key)) this.seen.set(r.key, { fingerprint: r.fingerprint, since: r.since }); }
+  entries() { return [...this.seen].map(([key, v]) => ({ key, ...v })); }
+  /** Forgets what the pass did not touch; a pass over some repositories only forgets the keys of those (they start with `<repository>#`). */
+  endPass(repositories?: string[]) {
+    for (const key of [...this.seen.keys()]) if (!this.active.has(key) && (!repositories || repositories.some(r => key.startsWith(`${r}#`)))) this.seen.delete(key);
+    this.active.clear();
+  }
 }
 
 const waitsForPerson: ReadonlySet<QueueStage> = new Set(['awaiting-grant', 'awaiting-approval', 'awaiting-subscription-approval', 'closed']);
@@ -206,7 +220,8 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
       if (kind) add({ ...base, kinds: [kind], since: seenAt(label, p.head) });
     }
     if (!waitsForApproval) {
-      const fingerprint = JSON.stringify([p.head, p.base, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep]);
+      // The base commit is no part of it: a moved base alone is no progress.
+      const fingerprint = JSON.stringify([p.head, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep]);
       const since = tracker.since(`${obs.repository}#pr${p.number}:state`, fingerprint, now);
       if (age(since, now) >= stuckAfterMs) add({ ...base, kinds: ['stalled'], since });
     }
@@ -249,6 +264,38 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
   return [...stuck.values()].map(s => ({ ...s, kinds: [...s.kinds].sort((a, b) => kindOrder.indexOf(a) - kindOrder.indexOf(b)) }));
 }
 
+// ---------------- Items from events ----------------
+
+const reasonKinds: Record<string, StuckKind> = { retries_exhausted: 'failed', rework_exhausted: 'failed', blocked_without_pr: 'blocked', review_rejected: 'review-rejected' };
+/** The stuck items that inbox events name, built from the event and the observation. An event the observation no longer shows (task gone, pull request moved on) gives none. */
+export function eventItems(obs: OpsObservation, events: OpsInboxEvent[]): Stuck[] {
+  const items: Stuck[] = [];
+  for (const e of events) {
+    const kind = e.type === 'attention_required' ? reasonKinds[String(e.data.reason)] : undefined;
+    const task = obs.tasks.find(t => t.number === e.issueNumber);
+    if (!kind || !task || waitsForPerson.has(task.stage)) continue;
+    const own = obs.pulls.filter(p => task.pullRequests.includes(p.number));
+    const p = kind === 'review-rejected' ? own.find(x => x.head === e.data.head) : own[0];
+    if (kind === 'review-rejected' && !p) continue;
+    const reasons = [`attention_required: ${String(e.data.reason)}`, ...(task.reason ? [lineOf(task.reason, 300)] : [])];
+    items.push(p ? { key: `${obs.repository}#pr${p.number}`, repository: obs.repository, scope: 'pull-request', task: task.number, pullRequest: p.number, kinds: [kind], since: e.at, reasons, title: lineOf(p.title), pull: p, maxCostUsd: obs.maxCostUsd }
+      : { key: `${obs.repository}#${task.number}`, repository: obs.repository, scope: 'task', task: task.number, pullRequest: null, kinds: [kind], since: e.at, reasons, title: lineOf(task.title), maxCostUsd: obs.maxCostUsd });
+  }
+  return items;
+}
+/** Adds `extra` items to the detected ones; an item with the same key gets the kinds and reasons of both. */
+function mergeItems(found: Stuck[], extra: Stuck[]): Stuck[] {
+  const byKey = new Map(found.map(s => [s.key, s]));
+  for (const s of extra) {
+    const existing = byKey.get(s.key);
+    if (!existing) { byKey.set(s.key, s); continue; }
+    existing.kinds = [...new Set([...existing.kinds, ...s.kinds])]; existing.reasons = [...new Set([...existing.reasons, ...s.reasons])];
+    if (s.since < existing.since) existing.since = s.since;
+    existing.task ??= s.task; if (!existing.pull && s.pull) existing.pull = s.pull;
+  }
+  return [...byKey.values()].map(s => ({ ...s, kinds: [...s.kinds].sort((a, b) => kindOrder.indexOf(a) - kindOrder.indexOf(b)) }));
+}
+
 // ---------------- Cause of a conflict ----------------
 
 const lockfile = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|poetry\.lock|Pipfile\.lock|composer\.lock|Gemfile\.lock|go\.sum)$/;
@@ -271,6 +318,11 @@ export interface OpsStore extends IncidentStore {
   opsFind(repository: string, kind: OpsActionKind, key: string): Promise<{ at: string; result: string | null } | null>;
   /** Number of actions of this kind since `since`, in one repository, one pull request or all repositories. */
   opsCount(kind: OpsActionKind, since: Date, filter?: { repository?: string; pullRequest?: number }): Promise<number>;
+  /** Removes and returns the events in the inbox (oldest first) of every repository not named in `except` (lower case): each event once. */
+  opsInboxTake(except: string[]): Promise<OpsInboxEvent[]>;
+  /** The stored first-seen times of states, and replacing them. */
+  opsSeenLoad(): Promise<{ key: string; fingerprint: string; since: string }[]>;
+  opsSeenSave(rows: { key: string; fingerprint: string; since: string }[]): Promise<void>;
 }
 
 // ---------------- Issue text ----------------
@@ -350,9 +402,13 @@ export interface OpsAgentOptions {
 }
 export class OpsAgent {
   private tracker = new StateTracker();
+  private hydrated = false;
+  /** When the inbox last woke a repository (lower case name), for the once-per-minute limit. */
+  private lastWake = new Map<string, number>();
   private lastPass = -Infinity;
   private running = false;
   private timer?: NodeJS.Timeout;
+  private inboxTimer?: NodeJS.Timeout;
   private stopped = false;
   private now: () => Date;
   private intervalMs: number;
@@ -369,8 +425,33 @@ export class OpsAgent {
       this.timer.unref();
     };
     plan(initialDelayMs);
+    const planInbox = () => {
+      if (this.stopped) return;
+      this.inboxTimer = setTimeout(() => { void this.checkInbox().catch(() => undefined).finally(() => planInbox()); }, inboxIntervalMs);
+      this.inboxTimer.unref();
+    };
+    planInbox();
   }
-  stop() { this.stopped = true; if (this.timer) clearTimeout(this.timer); }
+  stop() { this.stopped = true; if (this.timer) clearTimeout(this.timer); if (this.inboxTimer) clearTimeout(this.inboxTimer); }
+
+  /**
+   * The wake-up: looks into the inbox (no GitHub request and no model call while it is empty) and runs a pass for the repositories that
+   * have events, at once, at most once per repository and minute. Each event is consumed once; the full pass stays the safety net.
+   */
+  async checkInbox(): Promise<PassReport | null> {
+    if (this.running) return null;
+    this.running = true;
+    let events: OpsInboxEvent[];
+    const now = this.now();
+    try {
+      const held = [...this.lastWake].filter(([, at]) => now.getTime() - at < inboxIntervalMs).map(([r]) => r);
+      events = await this.options.store.opsInboxTake(held);
+    } catch { this.running = false; this.log({ event: 'factory-ops-agent-failed', code: 'INBOX_FAILED' }); return null; }
+    if (!events.length) { this.running = false; return null; }
+    const scope = new Map<string, OpsInboxEvent[]>();
+    for (const e of events) { const r = e.repository.toLowerCase(); scope.set(r, [...(scope.get(r) ?? []), e]); this.lastWake.set(r, now.getTime()); }
+    return this.execute(now, scope);
+  }
 
   /** One pass over all repositories. Never earlier than 15 minutes after the previous one, never two at once. */
   async pass(): Promise<PassReport> {
@@ -378,17 +459,28 @@ export class OpsAgent {
     const report: PassReport = { repositories: 0, stuck: 0, modelCalls: 0, actions: 0, issuesCreated: 0, issuesClosed: 0, skipped: false };
     if (this.running || now.getTime() - this.lastPass < this.intervalMs) return { ...report, skipped: true };
     this.running = true; this.lastPass = now.getTime();
+    return this.execute(now, null);
+  }
+
+  /** The work of a pass; `running` is already set. `scope`: only these repositories (lower case) with the inbox events that woke them, else all. */
+  private async execute(now: Date, scope: Map<string, OpsInboxEvent[]> | null): Promise<PassReport> {
+    const report: PassReport = { repositories: 0, stuck: 0, modelCalls: 0, actions: 0, issuesCreated: 0, issuesClosed: 0, skipped: false };
     const actions = this.options.actions ?? approvedActions;
     try {
-      const repositories = this.options.repositories();
+      const repositories = this.options.repositories().filter(r => !scope || scope.has(r.repository.toLowerCase()));
+      await this.hydrate();
       const observed: { port: OpsRepository; stuck: Stuck[]; obs: OpsObservation }[] = [];
       const failed = new Set<string>();
       for (const port of repositories) {
         report.repositories++;
-        try { const obs = await port.observe(); observed.push({ port, obs, stuck: detectStuck(obs, this.tracker, now, actions.includes('resolve-conflict')) }); }
+        try {
+          const obs = await port.observe(), found = detectStuck(obs, this.tracker, now, actions.includes('resolve-conflict'));
+          observed.push({ port, obs, stuck: scope ? mergeItems(found, eventItems(obs, scope.get(port.repository.toLowerCase()) ?? [])) : found });
+        }
         catch { failed.add(port.repository); this.log({ event: 'factory-ops-agent-failed', repository: port.repository, code: 'OBSERVE_FAILED' }); }
       }
-      this.tracker.endPass();
+      this.tracker.endPass(scope ? repositories.map(r => r.repository) : undefined);
+      try { await this.options.store.opsSeenSave(this.tracker.entries()); } catch { this.log({ event: 'factory-ops-agent-failed', code: 'SEEN_NOT_SAVED' }); }
       const open = new Map<string, { port: OpsRepository; issues: OpsIssue[] }>();
       const issuesOf = async (port: OpsRepository) => {
         let entry = open.get(port.repository);
@@ -420,6 +512,8 @@ export class OpsAgent {
           // The decision step: the model chooses one tool for the item (once per item and state). Only `escalate` goes on to the issue.
           const decision = this.options.decider && (item.scope === 'task' || item.scope === 'pull-request') && actions.some(a => (opsTools as readonly string[]).includes(a))
             ? await this.decide(port, item, obs, actions, now, report) : null;
+          // A task with an active run gets neither a decision nor an issue now; it is looked at again on the next event or pass.
+          if (decision === 'active') continue;
           if (decision && decision.tool !== 'escalate') continue;
           if (decision?.text) attempts = [...attempts, decision.text];
           await this.ensureIssue(target, item, attempts, now, report, await issuesOf(target), overflow, !!decision?.fresh);
@@ -428,7 +522,8 @@ export class OpsAgent {
       // The collective issue (daily limit reached) lists the stuck items without an issue of their own.
       const collectiveTarget = home;
       if (!collectiveTarget && overflow.length) this.log({ event: 'factory-ops-agent-failed', repository: this.options.home, code: 'HOME_NOT_REGISTERED' });
-      if (collectiveTarget && !failed.has(collectiveTarget.repository)) {
+      // A pass for some repositories only does not touch the collective issue: it lists the items of all of them.
+      if (collectiveTarget && !scope && !failed.has(collectiveTarget.repository)) {
         try {
           const entry = await issuesOf(collectiveTarget);
           if (overflow.length) {
@@ -447,6 +542,8 @@ export class OpsAgent {
         for (const issue of entry.issues) {
           const m = markerPattern.exec(issue.body);
           if (!m) continue;
+          // A pass for some repositories only knows the items of those: other issues, and the collective one, are for the full pass.
+          if (scope && (!scope.has(m[3]!.toLowerCase()) || m[1] === keyHash(collectiveKey))) continue;
           if ([...wanted].some(w => w.startsWith(`${repository}\n`) && keyHash(w.slice(repository.length + 1)) === m[1])) continue;
           // The stuck item of a repository that could not be read this pass may still exist: the agent cannot tell that it is gone.
           if (failed.has(m[3]!)) continue;
@@ -458,6 +555,11 @@ export class OpsAgent {
     this.log({ event: 'factory-ops-agent', repositories: report.repositories, stuck: report.stuck, modelCalls: report.modelCalls, actions: report.actions,
       issuesCreated: report.issuesCreated, issuesClosed: report.issuesClosed });
     return report;
+  }
+
+  private async hydrate() {
+    if (this.hydrated) return;
+    try { this.tracker.hydrate(await this.options.store.opsSeenLoad()); this.hydrated = true; } catch { this.log({ event: 'factory-ops-agent-failed', code: 'SEEN_NOT_LOADED' }); }
   }
 
   /** The approved action for a merge conflict. `handled`: the action ran and the pull request goes the normal way; else the attempts that led to an issue. */
@@ -515,7 +617,7 @@ export class OpsAgent {
    * tool. Every guardrail is code: a tool that is not approved, not applicable, over a limit or already used for this state is not
    * executed and becomes `escalate`. Returns what to do next (`escalate` goes on to the issue), null where a decision is already running.
    */
-  private async decide(port: OpsRepository, stuck: Stuck, obs: OpsObservation, actions: readonly OpsActionName[], now: Date, report: PassReport): Promise<Decision | null> {
+  private async decide(port: OpsRepository, stuck: Stuck, obs: OpsObservation, actions: readonly OpsActionName[], now: Date, report: PassReport): Promise<Decision | 'active' | null> {
     const { store, decider } = this.options;
     const task = stuck.task === null ? undefined : obs.tasks.find(t => t.number === stuck.task);
     // A task item (harness:failed) whose pull request is open still has that pull request as its facts.
@@ -533,10 +635,12 @@ export class OpsAgent {
       if (old.tool === 'wait' && now.getTime() - Date.parse(known.at) >= stuckAfterMs) return { tool: 'escalate', text: `Ops-Agent (wait): ${old.text ? `${old.text} – ` : ''}seit über ${stuckAfterMs / 3600000} Stunden unverändert, eskaliert`, fresh: false };
       return { tool: old.tool, text: old.text ? `Ops-Agent (${old.tool}): ${old.text}` : '', fresh: false };
     }
-    if (!await store.opsClaim({ repository: port.repository, kind: 'decision', key, pullRequest: p?.number ?? stuck.pullRequest, at: now.toISOString() })) return null;
-
+    // No decision while work runs: nothing is claimed and no model is asked, so the state is decided on once the run is over.
+    if (task && ['starting', 'running'].includes(task.stage)) return 'active';
     let context: OpsContext | null = null;
     try { context = await port.context?.({ task: stuck.task, pullRequest: p?.number ?? null }) ?? null; } catch { context = null; }
+    if (context?.activeRun) return 'active';
+    if (!await store.opsClaim({ repository: port.repository, kind: 'decision', key, pullRequest: p?.number ?? stuck.pullRequest, at: now.toISOString() })) return null;
     const version = context?.taskVersion ?? '-';
     const slotKey = (n: number) => `${stuck.repository}#${stuck.task}@${version}#${n}`;
     const earlier: string[] = [];

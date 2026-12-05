@@ -7,7 +7,7 @@ import type { QueueBoard } from './queue.js';
 import type { RuntimeMerge } from './merge.js';
 import type { RuntimeStore } from './store.js';
 import { factoryPullRequest } from './incidents.js';
-import { opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
+import { activeRunMaxAgeMs, opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
 
 /**
  * The ops agent's view of one repository, from data the broker already has: the queue view, the merge pass's last steps,
@@ -38,7 +38,12 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const requested = events.flatMap(e => e.data.type === 'merge_changes_requested' && !!executionId && e.data.executionId === executionId &&
         (e.data.cause ?? 'review') === 'review' && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
       const handover = events.flatMap(e => e.data.type === 'merge_handover' && e.data.prNumber === pullRequest && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
-      return { taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+      // Work in progress: the latest run has no result yet, or a rework (ops or conflict) was ordered after it and has not started. Both end after activeRunMaxAgeMs.
+      const lastIntent = events.findLastIndex(e => e.data.type === 'intent'), recent = (i: number) => i >= 0 && Date.now() - Date.parse(events[i]!.at) < activeRunMaxAgeMs;
+      const running = lastIntent >= 0 && recent(lastIntent) && !results.has((events[lastIntent]!.data as { input: { executionId: string } }).input.executionId);
+      const orderedAt = events.findLastIndex(e => e.data.type === 'merge_changes_requested' && ['ops', 'conflict'].includes(e.data.cause ?? 'review'));
+      const activeRun = running || orderedAt > lastIntent && recent(orderedAt);
+      return { taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId, activeRun,
         review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null, deferred: handover?.decision === 'defer', reviewModel: config.merge.review.model };
     },
     /**
