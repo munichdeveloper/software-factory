@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { agentActionLimits, approvedActions, conflictCause, decisionTimeoutMs, conflictInstruction, conflictRunLimits, detectStuck, maxIssuesPerDay, OpsAgent, StateTracker, stuckAfterMs,
+import { activeRunMaxAgeMs, agentActionLimits, approvedActions, conflictCause, decisionTimeoutMs, eventKind, conflictInstruction, conflictRunLimits, detectStuck, maxIssuesPerDay, OpsAgent, StateTracker, stuckAfterMs,
   type ConflictRunner, type ConflictRunResult, type OpsActionName, type OpsContext, type OpsDecider, type OpsIssue, type OpsObservation, type OpsPull, type OpsRepository, type OpsStore, type OpsTask } from '../src/runtime/ops-agent.js';
 import { llmContext, setLlmCallSink, type LlmCallRecord } from '../src/llm/analytics.js';
 import type { Incident } from '../src/runtime/incidents.js';
+import type { OpsInboxEvent } from '../src/runtime/events.js';
 
 const start = new Date('2026-12-03T10:00:00Z');
 let clock = start.getTime();
@@ -11,6 +12,17 @@ const at = (minutesAgo: number) => new Date(clock - minutesAgo * 60000).toISOStr
 afterEach(() => { setLlmCallSink(undefined); clock = start.getTime(); });
 
 class MemoryStore implements OpsStore {
+  inbox: OpsInboxEvent[] = []; seen: { key: string; fingerprint: string; since: string }[] = []; private nextId = 1;
+  /** What RuntimeEvents.observed puts into the inbox. */
+  queue(...events: Omit<OpsInboxEvent, 'id' | 'consumedAt'>[]) { for (const e of events) this.inbox.push({ ...e, id: this.nextId++, consumedAt: null }); }
+  async opsInboxPending(except: string[]) { return this.inbox.filter(e => !e.consumedAt && !except.includes(e.repository.toLowerCase())).map(e => ({ ...e })); }
+  async opsInboxEvents(repositories: string[] | null) { return this.inbox.filter(e => !repositories || repositories.includes(e.repository.toLowerCase())).map(e => ({ ...e })); }
+  async opsInboxDone(consumed: number[], dropped: number[]) {
+    this.inbox = this.inbox.filter(e => !dropped.includes(e.id));
+    for (const e of this.inbox) if (consumed.includes(e.id) && !e.consumedAt) e.consumedAt = new Date(clock).toISOString();
+  }
+  async opsSeenLoad() { return this.seen.map(x => ({ ...x })); }
+  async opsSeenSave(rows: { key: string; fingerprint: string; since: string }[]) { this.seen = rows.map(x => ({ ...x })); }
   incidents: Incident[] = []; actions: { repository: string; kind: string; key: string; pr: number | null; at: string; result: string | null }[] = [];
   async incidentsOfIssue(repository: string, n: number) { return this.incidents.filter(i => i.repository === repository && i.issueNumber === n); }
   async openIncidents(repository: string) { return this.incidents.filter(i => i.repository === repository && ['offen', 'eskaliert'].includes(i.result)); }
@@ -61,6 +73,11 @@ describe('detection of stuck work', () => {
     expect(detectStuck(obs, tracker, new Date(clock + stuckAfterMs))).toMatchObject([{ key: 'o/r#pr5', kinds: ['stalled'] }]);
     // Any change restarts the clock.
     expect(detectStuck(observation({ pulls: [pull({ head: 'd'.repeat(40) })] }), tracker, new Date(clock + stuckAfterMs + 60000))).toEqual([]);
+  });
+  it('does not restart the stalled clock when only the base commit moves', () => {
+    const tracker = new StateTracker();
+    detectStuck(observation({ pulls: [pull()] }), tracker, new Date(clock));
+    expect(detectStuck(observation({ pulls: [pull({ base: 'f'.repeat(40) })] }), tracker, new Date(clock + stuckAfterMs))).toMatchObject([{ key: 'o/r#pr5', kinds: ['stalled'] }]);
   });
   it('does not count states that wait for a person on purpose', () => {
     const old = at(600);
@@ -260,7 +277,7 @@ describe('ops agent decision step', () => {
     pulls: [pull({ labels: ['sf:needs-human'], mergeStep: 'handover', mergeDetail: 'Review hat den Stand abgelehnt', ...over })] });
   const rework = { tool: 'rework_pull_request', argument: 'Quellen ergänzen', reason: 'Die Befunde sind klein.' };
   function decisionWorld(answer: unknown | (() => unknown), over: { actions?: readonly OpsActionName[]; context?: Partial<OpsContext>; obs?: Partial<OpsObservation>; withTools?: boolean } = {}) {
-    const st = store(), issues: OpsIssue[] = [], created: string[] = [], logs: Record<string, unknown>[] = [], contexts: unknown[] = [], seen: unknown[] = [];
+    const st = store(), issues: OpsIssue[] = [], created: string[] = [], logs: Record<string, unknown>[] = [], contexts: unknown[] = [], seen: unknown[] = [], closed: number[] = [];
     const obs = observation({ ...rejected(), ...over.obs });
     const decide = vi.fn(async (request: Parameters<OpsDecider['decide']>[0]) => { seen.push(request); contexts.push(llmContext()); return typeof answer === 'function' ? (answer as () => unknown)() : answer; });
     const review = { decision: 'request_changes' as const, reason: 'Ungeprüfte Rechtsaussage.', findings: [{ severity: 'blocking' as const, path: 'src/a.ts', explanation: 'AVV-Angabe ohne Quelle.' }], cause: 'review' };
@@ -268,10 +285,155 @@ describe('ops agent decision step', () => {
     const calls = { rework: vi.fn(async () => undefined), closePull: vi.fn(async () => undefined), restartTask: vi.fn(async () => undefined) };
     const repo: OpsRepository = { repository: 'o/r', repositoryId: 1, observe: async () => structuredClone(obs), context: async () => context, ...(over.withTools === false ? {} : calls),
       issues: { open: async () => issues.map(i => ({ ...i })), create: async (title, body) => { const i = { number: 100 + issues.length, title, body, url: '' }; issues.push(i); created.push(body); return i; },
-        update: async (n, body) => { issues.find(i => i.number === n)!.body = body; }, comment: async () => undefined, close: async () => undefined } };
+        update: async (n, body) => { issues.find(i => i.number === n)!.body = body; }, comment: async () => undefined, close: async n => { closed.push(n); } } };
     const agent = new OpsAgent({ store: st, repositories: () => [repo], home: 'o/r', now: () => new Date(clock), log: l => logs.push(l), actions: over.actions ?? approvedActions, decider: { decide } });
-    return { st, obs, decide, created, calls, logs, contexts, seen, async pass() { const r = await agent.pass(); advance(16); return r; } };
+    const observe = vi.spyOn(repo, 'observe');
+    return { st, obs, decide, created, closed, calls, logs, contexts, seen, context, repo, observe, agent, async pass() { const r = await agent.pass(); advance(16); return r; } };
   }
+
+  /** The item of a pull request that no detection finds yet (fresh, no label): only an inbox event names it. */
+  const quietReject = { tasks: [task({ stage: 'awaiting-pr', pullRequests: [5] })], pulls: [pull({ mergeStep: 'review-rejected' })] };
+  const inboxEvent = (over: Partial<OpsInboxEvent> = {}): Omit<OpsInboxEvent, 'id' | 'consumedAt'> => ({ key: 'attention_required:1:x:review_rejected:' + 'a'.repeat(40), type: 'attention_required',
+    issueNumber: 1, taskVersion: 'v1', executionId: null, at: at(1), data: { reason: 'review_rejected', attempts: 1, error: null, head: 'a'.repeat(40) }, repositoryId: 1, repository: 'o/r', ...over });
+  const escalate = { tool: 'escalate', argument: 'Eine Person muss entscheiden', reason: 'Eine Person muss entscheiden' };
+  const pending = (st: OpsStore & MemoryStore) => st.inbox.filter(e => !e.consumedAt);
+
+  describe('inbox and wake-up', () => {
+    it('makes no GitHub request and no model call while the inbox is empty', async () => {
+      const w = decisionWorld(rework, { obs: quietReject });
+      expect(await w.agent.checkInbox()).toBeNull();
+      advance(1);
+      expect(await w.agent.checkInbox()).toBeNull();
+      expect(w.observe).not.toHaveBeenCalled(); expect(w.decide).not.toHaveBeenCalled();
+    });
+    it('decides on the item named by an event within one inbox check, consumes it once, and does not decide twice', async () => {
+      const w = decisionWorld(rework, { obs: quietReject });
+      expect(await w.agent.pass()).toMatchObject({ stuck: 0, modelCalls: 0 });
+      advance(1);
+      w.st.queue(inboxEvent());
+      expect(await w.agent.checkInbox()).toMatchObject({ repositories: 1, stuck: 1, modelCalls: 1, actions: 1, issuesCreated: 0 });
+      expect(w.calls.rework).toHaveBeenCalledOnce();
+      expect(JSON.parse((w.seen[0] as { context: string }).context)).toMatchObject({ hang: ['Merge-Review hat den PR abgelehnt, keine Nacharbeit übrig'], pullRequest: { number: 5 }, task: { number: 1 } });
+      expect(pending(w.st)).toEqual([]);
+      advance(2);
+      expect(await w.agent.checkInbox()).toBeNull();
+      expect(w.observe).toHaveBeenCalledTimes(2);
+      // The same state delivered again (another event) is not decided again.
+      w.st.queue(inboxEvent({ key: 'again' }));
+      expect(await w.agent.checkInbox()).toMatchObject({ stuck: 1, modelCalls: 0 });
+      expect(w.decide).toHaveBeenCalledOnce();
+    });
+    it('keeps the item of an event in later passes while its state lasts: the issue stays open and the state is not decided again', async () => {
+      const w = decisionWorld(escalate, { obs: quietReject });
+      w.st.queue(inboxEvent());
+      expect(await w.agent.checkInbox()).toMatchObject({ stuck: 1, modelCalls: 1, issuesCreated: 1 });
+      // The full pass finds the same item from the stored event, before any detection would.
+      expect(await w.pass()).toMatchObject({ stuck: 1, modelCalls: 0, issuesCreated: 0, issuesClosed: 0 });
+      // After 2 hours the state is stalled as well: still the same item and state, no second decision and no second issue.
+      advance(130);
+      expect(await w.pass()).toMatchObject({ stuck: 1, modelCalls: 0, issuesCreated: 0, issuesClosed: 0 });
+      expect(w.closed).toEqual([]); expect(w.created).toHaveLength(1); expect(w.decide).toHaveBeenCalledOnce();
+      // A new head ends it: the event is dropped and the issue closed.
+      w.obs.pulls[0]!.head = 'e'.repeat(40);
+      expect(await w.pass()).toMatchObject({ stuck: 0, issuesClosed: 1 });
+      expect(w.st.inbox).toEqual([]);
+    });
+    it('loses no event over a restart of the agent, also where the pass that read it ended early', async () => {
+      const w = decisionWorld(rework, { obs: quietReject });
+      w.st.queue(inboxEvent());
+      // The repository cannot be read: the event stays new.
+      w.observe.mockRejectedValueOnce(new Error('boom'));
+      expect(await w.agent.checkInbox()).toMatchObject({ repositories: 1, modelCalls: 0 });
+      expect(pending(w.st)).toHaveLength(1);
+      // A new agent on the same store (broker restart) takes it, once.
+      advance(1);
+      const restarted = new OpsAgent({ store: w.st, repositories: () => [w.repo], home: 'o/r', now: () => new Date(clock), log: () => undefined, decider: { decide: w.decide } });
+      expect(await restarted.checkInbox()).toMatchObject({ modelCalls: 1, actions: 1 });
+      expect(pending(w.st)).toEqual([]);
+      advance(1);
+      expect(await restarted.checkInbox()).toBeNull();
+      expect(w.calls.rework).toHaveBeenCalledOnce();
+    });
+    it('wakes a repository at most once per minute and keeps the events of the pause', async () => {
+      const w = decisionWorld({ tool: 'wait', argument: 'x', reason: 'x' }, { obs: quietReject });
+      w.st.queue(inboxEvent());
+      await w.agent.checkInbox();
+      w.st.queue(inboxEvent({ key: 'second' }));
+      advance(0.5);
+      expect(await w.agent.checkInbox()).toBeNull();
+      expect(pending(w.st)).toHaveLength(1);
+      advance(1);
+      expect(await w.agent.checkInbox()).toMatchObject({ repositories: 1 });
+      expect(pending(w.st)).toEqual([]);
+    });
+    it('drops an event whose pull request moved on (another head) and one of a repository that is not registered', async () => {
+      const w = decisionWorld(rework, { obs: quietReject });
+      w.st.queue(inboxEvent({ data: { reason: 'review_rejected', attempts: 1, error: null, head: 'e'.repeat(40) } }), inboxEvent({ key: 'other', repository: 'o/unknown' }));
+      expect(await w.agent.checkInbox()).toMatchObject({ repositories: 1, stuck: 0, modelCalls: 0 });
+      expect(w.decide).not.toHaveBeenCalled(); expect(w.st.inbox).toEqual([]);
+    });
+    it('leaves the issues of other repositories and the collective issue to the full pass', async () => {
+      const w = decisionWorld(escalate, { obs: quietReject });
+      w.st.queue(inboxEvent());
+      expect(await w.agent.checkInbox()).toMatchObject({ issuesCreated: 1, issuesClosed: 0 });
+    });
+    it('names a failed task under the key the detection gives it, also with an open pull request', () => {
+      const failed = { ...inboxEvent({ key: 'f', data: { reason: 'retries_exhausted', attempts: 3, error: 'X_FAILED' } }), id: 1, consumedAt: null };
+      const labeled = observation({ tasks: [task({ stage: 'failed', status: 'failed', labels: ['harness:failed'], pullRequests: [5] })], pulls: [pull()] });
+      const withEvent = detectStuck(labeled, new StateTracker(), new Date(clock), false, [failed]);
+      expect(withEvent.map(s => [s.key, s.kinds])).toEqual(detectStuck(labeled, new StateTracker(), new Date(clock)).map(s => [s.key, s.kinds]));
+      expect(withEvent).toMatchObject([{ key: 'o/r#1', kinds: ['failed'], reasons: ['attention_required: retries_exhausted'] }]);
+      // Before the label is there the event alone names the task; once the task runs again it no longer applies.
+      const unlabeled = observation({ tasks: [task({ stage: 'failed', status: 'failed', pullRequests: [5] })], pulls: [pull()] });
+      expect(detectStuck(unlabeled, new StateTracker(), new Date(clock), false, [failed]).map(s => [s.key, s.kinds])).toEqual([['o/r#1', ['failed']]]);
+      expect(eventKind(observation({ tasks: [task({ pullRequests: [5] })], pulls: [pull()] }), failed)).toBeNull();
+    });
+  });
+
+  describe('no decision while work runs', () => {
+    const stale = { tasks: [task({ stage: 'awaiting-pr', pullRequests: [5] })], pulls: [pull({ mergeStep: 'review-rejected' })] };
+    it('gives a stalled pull request no decision and no issue while an ops rework runs (#478), and decides once it is over', async () => {
+      const w = decisionWorld(rework, { obs: stale, context: { activeRun: true } });
+      await w.agent.pass(); advance(130);
+      expect(await w.agent.pass()).toMatchObject({ stuck: 1, modelCalls: 0, actions: 0, issuesCreated: 0 });
+      expect(w.decide).not.toHaveBeenCalled(); expect(w.st.actions.some(a => a.kind === 'decision')).toBe(false);
+      w.context.activeRun = false; advance(16);
+      expect(await w.agent.pass()).toMatchObject({ modelCalls: 1 });
+    });
+    it('holds back the issue without a decision step as well', async () => {
+      const w = decisionWorld(rework, { obs: stale, context: { activeRun: true } });
+      const agent = new OpsAgent({ store: w.st, repositories: () => [w.repo], home: 'o/r', now: () => new Date(clock), log: () => undefined });
+      await agent.pass(); advance(130);
+      expect(await agent.pass()).toMatchObject({ stuck: 1, modelCalls: 0, issuesCreated: 0 });
+      w.context.activeRun = false; advance(16);
+      expect(await agent.pass()).toMatchObject({ stuck: 1, issuesCreated: 1 });
+    });
+    it('does the same for a task whose run is starting or running, and for an event, which stays the item', async () => {
+      const running = decisionWorld(rework, { obs: { tasks: [task({ stage: 'running', labels: ['harness:failed'], pullRequests: [5] })], pulls: [pull()] } });
+      expect(await running.agent.pass()).toMatchObject({ stuck: 1, modelCalls: 0, issuesCreated: 0 });
+      // A run that hangs for longer than activeRunMaxAgeMs no longer holds the item back.
+      const hanging = decisionWorld(rework, { obs: { tasks: [task({ stage: 'running', since: at(activeRunMaxAgeMs / 60000 + 1), labels: ['harness:failed'], pullRequests: [5] })], pulls: [pull()] } });
+      expect(await hanging.agent.pass()).toMatchObject({ stuck: 1, modelCalls: 1 });
+      const event = decisionWorld(rework, { obs: quietReject, context: { activeRun: true } });
+      event.st.queue(inboxEvent());
+      expect(await event.agent.checkInbox()).toMatchObject({ stuck: 1, modelCalls: 0, issuesCreated: 0 });
+      expect(event.decide).not.toHaveBeenCalled();
+      event.context.activeRun = false;
+      expect(await event.pass()).toMatchObject({ stuck: 1, modelCalls: 1 });
+    });
+  });
+
+  describe('first-seen time of a state', () => {
+    it('survives a restart of the agent, and a moved base alone does not restart it', async () => {
+      const w = decisionWorld({ tool: 'wait', argument: 'x', reason: 'x' }, { obs: { tasks: [task({ stage: 'awaiting-pr', pullRequests: [5] })], pulls: [pull()] } });
+      expect(await w.agent.pass()).toMatchObject({ stuck: 0 });
+      expect(w.st.seen.length).toBeGreaterThan(0);
+      advance(125);
+      w.obs.pulls[0]!.base = 'f'.repeat(40);
+      const restarted = new OpsAgent({ store: w.st, repositories: () => [w.repo], home: 'o/r', now: () => new Date(clock), log: () => undefined, decider: { decide: w.decide } });
+      expect(await restarted.pass()).toMatchObject({ stuck: 1 });
+    });
+  });
 
   it('asks the model once per stuck item and state, never without a stuck item or with an unchanged state', async () => {
     const quiet = decisionWorld(rework, { obs: { tasks: [], pulls: [] } });

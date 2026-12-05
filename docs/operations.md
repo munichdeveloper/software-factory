@@ -266,6 +266,35 @@ request with `sf:needs-human`, `harness:failed` or `harness:blocked`; a task or 
 2 hours; an open sanity finding. States that wait for a person on purpose are not stuck: a missing start grant, a merge approval
 above `autoMergeUpTo`, a run approval above the subscription limit.
 
+**Inbox and wake-up** (software-factory#482). The core modules still never call the agent. After every reconciliation the broker
+derives its task events (`src/runtime/events.ts`); the newly recorded `attention_required` events (reasons `retries_exhausted`,
+`rework_exhausted`, `blocked_without_pr` and `review_rejected`: the merge review rejected the task's own open pull request for its
+current head and no rework is left or running, once per task version and head) also go into the agent's inbox, the table
+`factory_ops_inbox` in the runtime PostgreSQL. Conflicts handed over are no events yet; they stay with the 15-minute pass.
+- **Wake-up.** Every minute the agent looks into the inbox, a database read: with no new event there is no GitHub request and no
+  model call. For each repository with a new event it runs a pass for that repository at once, at most once per repository and
+  minute (events of the pause wait). A pass for one repository leaves the issues of other repositories and the collective issue to
+  the full pass. The full 15-minute pass stays the safety net; it also takes new events and is tried again a minute later when an
+  inbox pass was running at its time.
+- **Consumed once, after the pass.** A new event is marked consumed only after the pass that read it has looked at its repository.
+  A restart or a failed read of the repository before that leaves it new, so the next inbox check takes it; no event is lost.
+- **The event becomes the stuck item.** The detection builds the item from the event (kind from the reason: `review-rejected`,
+  `failed`, `blocked`; task; pull request) under the key the rest of the detection gives that task or pull request, with the same
+  context, decision step, tools, limits and fingerprints; an item decided at this state is not decided again. A consumed event stays
+  the item in every later pass (full or inbox) as long as the observation still shows it: the pull request is open at the event's
+  head, the task is there and not closed or waiting for a person, and for `failed`/`blocked` the task is still failed or blocked.
+  Then the event is removed and its issue closes like any other. So an issue opened from an event is not closed by the next pass,
+  and the same state found as `stalled` after 2 hours is the same item and state, with no second decision.
+- **Stalled clock.** "Unchanged for 2 hours" stays only for hangs without an event. The first-seen time of a state is stored in
+  `factory_ops_seen`, so a broker restart does not start the clock again, and the base commit is no part of the pull request's
+  state, so a moved base alone is no progress.
+
+**No decision while work runs.** An item whose task has an active run gets neither a model call nor an issue, whether it comes from
+an event, from `stalled` or from any other detection, and with or without the decision step: the task is starting or running, its
+latest run has no result yet, or a rework ordered by the ops agent or the merge pass (cause `ops` or `conflict`) has not started.
+An issue it already has stays open. The item is looked at again on the next event or pass (an event item stays in the inbox for
+that). A run or order older than 6 hours no longer counts, so a hung run is still reported, after 6 instead of 2 hours.
+
 **Decision step** (software-factory#467). Detection stays deterministic and cheap. For each stuck item of a task or pull request
 (new, or whose state fingerprint changed since the last decision) the agent asks a language model **once** what to do: the broker's
 text model with the same provider chain as the merge review (Claude API key, OpenAI with the repository's `merge.review.model`, Claude
@@ -344,19 +373,20 @@ reconciliation uses. Settings:
 
 | File | Role |
 | --- | --- |
-| `src/runtime/ops-agent.ts` | Core: detection (`detectStuck`), issue text, daily limits, `approvedActions`, `resolveConflict`, the `OpsAgent` timer |
+| `src/runtime/ops-agent.ts` | Core: detection (`detectStuck`, inbox events through `eventKind`), issue text, daily limits, `approvedActions`, `resolveConflict`, the `OpsAgent` timers (full pass, inbox check) |
 | `src/runtime/ops-agent-model.ts` | The decision step's model call (Claude, OpenAI, subscription) |
 | `src/runtime/ops-agent-github.ts` | One repository as the agent sees it: queue view, merge pass steps, open pull requests, sanity findings, the `sf:ops` issue calls |
 | `src/runtime/main.ts` | Builds one such repository view per binding and starts the agent next to the reconcile schedule |
-| `src/runtime/store.ts` | Table `factory_ops_actions` (runtime PostgreSQL): every action and issue once per key, the counts behind the limits |
+| `src/runtime/store.ts` | Tables (runtime PostgreSQL) `factory_ops_actions`: every action and issue once per key, the counts behind the limits; `factory_ops_inbox`: the agent's inbox of events; `factory_ops_seen`: the first-seen time of each state (stalled clock) |
 | `src/runtime/incidents.ts` | Incident log and intervention rate (software-factory#437) it writes into |
 | `tests/ops-agent.test.ts` | Tests |
 
-**What it keeps in memory.** When a state was first seen unchanged lives only in the broker process. After a broker restart a
-"state unchanged for 2 hours" item is found up to 2 hours later, and so is a conflict without `sf:needs-human` (while the
-conflict action is not approved, a conflict counts only after 2 hours unchanged). Labels (`sf:needs-human`, `harness:failed`,
-`harness:blocked`) and sanity findings are found in the first pass.
-Its actions, limits and issues survive a restart (`factory_ops_actions` and the marker in each issue).
+**What survives a restart.** When a state was first seen unchanged is kept in the broker process and stored after every pass in
+`factory_ops_seen`; a restarted broker reads it back, so a "state unchanged for 2 hours" item and a conflict without
+`sf:needs-human` (while the conflict action is not approved, a conflict counts only after 2 hours unchanged) keep their clock.
+Labels (`sf:needs-human`, `harness:failed`, `harness:blocked`) and sanity findings are found in the first pass, inbox events in
+the first inbox check. Its actions, limits and issues survive a restart as well (`factory_ops_actions`, `factory_ops_inbox` and
+the marker in each issue). Only the once-per-minute pause of the wake-up is kept in memory.
 
 **Conflict run not wired yet.** `resolveConflict` needs a `ConflictRunner` on the repository view. `main.ts` passes none yet, so
 even with the action in `approvedActions` a conflict would become an issue with the note that the broker cannot start a coding
