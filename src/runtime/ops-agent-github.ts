@@ -1,11 +1,13 @@
+import { createHash } from 'node:crypto';
 import type { Octokit } from '@octokit/rest';
+import { decodeEvent, encodeEvent, type HarnessEvent } from '../state/events.js';
 import type { Config } from '../config/index.js';
 import type { MergePort } from '../merge/contract.js';
 import type { QueueBoard } from './queue.js';
 import type { RuntimeMerge } from './merge.js';
 import type { RuntimeStore } from './store.js';
 import { factoryPullRequest } from './incidents.js';
-import { opsLabel, type ConflictRunner, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
+import { opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
 
 /**
  * The ops agent's view of one repository, from data the broker already has: the queue view, the merge pass's last steps,
@@ -17,6 +19,48 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
   const issue = (i: { number: number; title: string; body?: string | null; html_url: string }): OpsIssue => ({ number: i.number, title: i.title, body: i.body ?? '', url: i.html_url });
   return {
     repository: a.repository, repositoryId: a.repositoryId, ...(a.conflictRun ? { conflictRun: a.conflictRun } : {}),
+    /** What the decision step reads about one item: the task text, its attempts and the latest review, from the task's own comment log. */
+    async context({ task, pullRequest }): Promise<OpsContext> {
+      const config = await a.config();
+      const head = pullRequest === null ? null : (await a.api.pulls.get({ owner, repo, pull_number: pullRequest })).data;
+      const executionId = head ? /^sf\/issue-\d+\/([a-f0-9]{32})$/.exec(head.head.ref)?.[1] ?? null : null;
+      const events: HarnessEvent[] = [];
+      let taskText = '';
+      if (task !== null) {
+        taskText = (await a.api.issues.get({ owner, repo, issue_number: task })).data.body ?? '';
+        const comments = await a.api.paginate(a.api.issues.listComments, { owner, repo, issue_number: task, per_page: 100 });
+        for (const c of comments) { const e = decodeEvent({ id: c.id, body: c.body ?? '', author: c.user?.login ?? '', createdAt: c.created_at }, config.manager.trustedActors); if (e) events.push(e); }
+      }
+      const intents = events.flatMap(e => e.data.type === 'intent' ? [e.data] : []);
+      const results = new Map(events.flatMap(e => e.data.type === 'result' ? [[e.data.result.executionId, e.data.result] as const] : []));
+      const attempts = intents.slice(-6).map(i => ({ attempt: i.attempt, status: results.get(i.input.executionId)?.status ?? 'running', summary: (results.get(i.input.executionId)?.summary ?? '').slice(0, 300) }));
+      const requested = events.flatMap(e => e.data.type === 'merge_changes_requested' && !!executionId && e.data.executionId === executionId && e.data.cause !== 'ops' ? [e.data] : []).at(-1);
+      const handover = events.flatMap(e => e.data.type === 'merge_handover' && e.data.prNumber === pullRequest && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
+      return { taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+        review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null, deferred: handover?.decision === 'defer' };
+    },
+    /**
+     * Journals the rework on the task, like the merge pass does for a review: a `merge_changes_requested` event with cause `ops` for the
+     * execution that published the branch. The Manager's next reconciliation starts the rework from it (no attempt, no rescue, no new grant).
+     */
+    async rework({ task, pullRequest, head, executionId, review, key }) {
+      const reviewKey = createHash('sha256').update(`ops-rework:${a.repository.toLowerCase()}:${key}`).digest('hex');
+      const journal = encodeEvent({ version: 1, key: `merge-changes-requested:${reviewKey}`, at: new Date().toISOString(), correlationId: 'ops-agent',
+        data: { type: 'merge_changes_requested', prNumber: pullRequest, head, executionId, reviewKey, review, cause: 'ops' } });
+      const summary = `\n\n### Software Factory – Nacharbeit durch den Ops-Agenten\n\nDer Ops-Agent hat für #${pullRequest} eine Nacharbeit angeordnet. Sie setzt die Änderungen des PR fort, erhält die Befunde des Reviews und die Anweisung des Agenten und verbraucht keinen Versuch der Aufgabe.`;
+      await a.api.issues.createComment({ owner, repo, issue_number: task, body: journal + summary });
+    },
+    async closePull({ pullRequest, reason }) {
+      await a.api.issues.createComment({ owner, repo, issue_number: pullRequest, body: `Der Ops-Agent schließt diesen PR: ${reason}` });
+      await a.api.pulls.update({ owner, repo, pull_number: pullRequest, state: 'closed' });
+    },
+    async restartTask({ task, pullRequest, instruction }) {
+      if (pullRequest !== null) {
+        await a.api.issues.createComment({ owner, repo, issue_number: pullRequest, body: `Der Ops-Agent schließt diesen PR und lässt die Aufgabe #${task} neu beginnen: ${instruction}` });
+        await a.api.pulls.update({ owner, repo, pull_number: pullRequest, state: 'closed' });
+      }
+      await a.api.issues.createComment({ owner, repo, issue_number: task, body: `Der Ops-Agent hat einen Neustart der Aufgabe von der Hauptlinie angeordnet. Anweisung (Zitat): > ${instruction.replace(/\s+/g, ' ')}` });
+    },
     async observe(): Promise<OpsObservation> {
       const config = await a.config();
       const empty = { repository: a.repository, repositoryId: a.repositoryId, tasks: [], pulls: [], findings: [], failure: null, maxCostUsd: null };

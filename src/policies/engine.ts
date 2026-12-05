@@ -72,7 +72,7 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
       const source = task.latest ?? (rework ? task.reworkFrom : undefined);
       if (!source?.result || !rework && !['failed', 'cancelled'].includes(source.result.status)) return deny('No failed execution to retry');
       // A conflict rework uses no attempt; reconstruct bounds it by maxConflictReworks.
-      if (task.attemptsUsed >= task.attemptLimit && !(rework && task.reworkCause === 'conflict')) return deny('Maximum retries reached');
+      if (task.attemptsUsed >= task.attemptLimit && !(rework && (task.reworkCause === 'conflict' || task.reworkCause === 'ops'))) return deny('Maximum retries reached');
       if (action.attempt !== task.nextAttempt) return deny('Retry proposal is not bound to the next concrete attempt');
     } else {
       if (task.latest) return deny('Current task version already executed; use retry for failures or revise the task');
