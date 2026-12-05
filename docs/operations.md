@@ -245,6 +245,14 @@ Factory state before the intervention (merge step, validation, attempts used); n
   wrapper and available compatible OpenAI model/secrets are installation
   dependencies. Mock mode requires no paid API access.
 
+## Stacks
+
+The parts of a split task are built on the stack branch `sf/stack-<origin>`. That branch is created once and moves only with its own parts, so it falls behind the default branch, and the executor workflow it contains keeps pinning the Factory release of its creation. The runtime dispatches only an executor workflow that pins its own release.
+
+- **The stack branch is brought up to date before a part starts.** Where the executor workflow on the stack branch differs from the one the runtime release expects, the broker merges the default branch into `sf/stack-<origin>` (a merge commit, like the update of a pull request that is behind) and builds the part on the new head. A stack branch with the current pin is left alone.
+- **A conflict hands the stack over to a person.** The merge is not forced: the broker sets `sf:needs-human` on the part and on the stack's origin task, journals a `stack_handover` event and sends the Slack notice `handover_required`. The start is refused (`STACK_BRANCH_CONFLICT`) and costs no attempt. Resolve the conflict in the stack branch; the start is offered again after the backoff.
+- **A refused dispatch is no attempt.** A run that fails with `dispatch_failed:` before any Actions run exists (for example `EXECUTOR_WRAPPER_RELEASE_MISMATCH`) is recorded as a refused start like a refusal by the runtime. It does not count against `execution.maxRetries`, and the backoff of refused starts (15 minutes, doubling per refusal in a row, at most 6 hours) applies. Such a run was admitted, so the Manager had already replaced `harness:ready` with `harness:running`: the task moves to `failed`, and the start after the backoff names the refused run (`urn:sf-retry:<id>`), so the grant that admitted it carries over and no new `harness:ready` is needed.
+
 ## Releases
 
 After review, merge and tag the intended commit `v0.1.0` through normal repository

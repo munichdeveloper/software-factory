@@ -78,7 +78,8 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
       if (task.latest) return deny('Current task version already executed; use retry for failures or revise the task');
       // Where ready is a person's grant, a start without the label is refused by the runtime every time (SF #319): don't propose it.
       // An approved run beyond the subscription cap continues the held execution, whose grant carries over (SF #330).
-      if (ctx.readyIsGrant && !task.subscriptionApproval?.approved && !task.issue.labels.includes('harness:ready')) return deny('Awaiting a person\'s grant: harness:ready is missing');
+      // A start whose dispatch was refused after its admission names that run, whose grant carries over (software-factory#368).
+      if (ctx.readyIsGrant && !task.subscriptionApproval?.approved && !task.refusedRun && !task.issue.labels.includes('harness:ready')) return deny('Awaiting a person\'s grant: harness:ready is missing');
       // Zero, unless starts of this task version were refused before: their numbers stay taken.
       if (action.attempt !== task.nextAttempt) return deny('Initial execution must use the next free attempt number');
     }

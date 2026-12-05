@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { dependenciesStep, failedBeforeAgent, failedDependencies } from '../src/runtime/coding-executor.js';
 import { statusComment } from '../src/manager/status.js';
-import { dependenciesFailureCode, freeInfrastructureFailures, infrastructureFailureCode, infrastructureFailureSummary, reconstruct } from '../src/state/reconstruct.js';
+import { dependenciesFailureCode, dispatchFailedSummary, freeInfrastructureFailures, infrastructureFailureCode, infrastructureFailureSummary, reconstruct } from '../src/state/reconstruct.js';
+import { retryMarker } from '../src/runtime/coding-context.js';
 import { World } from './scenario-world.js';
 
 const step = (name: string, conclusion: string | null) => ({ name, conclusion });
@@ -117,5 +118,46 @@ describe('escalation to workers.coding.retryAgents', () => {
     const w = new World({ readyLabel: true, coding: true }); w.open(1); w.grant(1); await w.tick();
     await fail(w, 'Inspect the scoped executor run');
     expect(intents(w)[1]).not.toContain('urn:sf-escalate');
+  });
+});
+
+describe('a dispatch refused before an Actions run exists', () => {
+  it('is a refused start: no attempt is used, and the backoff of refused starts applies', async () => {
+    const code = 'EXECUTOR_WRAPPER_RELEASE_MISMATCH';
+    const w = new World({ readyLabel: true }); w.open(1); w.grant(1); await w.tick();
+    const id = w.running()[0]!.snapshot.admission.input.executionId;
+    await w.finish(id, 'failed', code, `${dispatchFailedSummary} the executor run was not dispatched (${code}).`);
+    const observations = await w.controller.observations([...w.store.rows.keys()]);
+    const task = reconstruct({ ...structuredClone(w.github.state), runtimeExecutions: observations, readyIsGrant: true }, w.cfg, w.now)[0]!;
+    expect(task.attemptsUsed).toBe(0);
+    expect(task.executions[0]).toMatchObject({ rejected: code });
+    expect(task.refusal).toMatchObject({ code, refusals: 1, waiting: true });
+    // The backoff of refused starts: 15 minutes after the refusal, the task may start again.
+    expect(Date.parse(task.refusal!.until) - Date.parse(task.refusal!.at)).toBe(15 * 60000);
+    const later = reconstruct({ ...structuredClone(w.github.state), runtimeExecutions: observations, readyIsGrant: true }, w.cfg, new Date(Date.parse(task.refusal!.until) + 60000))[0]!;
+    expect(later.refusal?.waiting).toBe(false); expect(later.attemptsUsed).toBe(0);
+  });
+  it('keeps the ready grant of the refused start: after the backoff the retry starts without a new label', async () => {
+    const code = 'EXECUTOR_WRAPPER_RELEASE_MISMATCH';
+    const w = new World({ readyLabel: true }); w.open(1); w.grant(1); await w.tick();
+    expect(w.status(1)).toEqual(['running']);
+    const first = w.running()[0]!.snapshot.admission.input.executionId;
+    // The broker journals the result at its own clock: hold it at the World's, so the backoff runs on the World's time.
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(w.now);
+    try { await w.finish(first, 'failed', code, `${dispatchFailedSummary} the executor run was not dispatched (${code}).`); } finally { vi.useRealTimers(); }
+    await w.tick(); await w.tick();
+    // The stale run status is replaced; during the backoff nothing starts.
+    expect(w.status(1)).toEqual(['failed']);
+    expect(w.running()).toHaveLength(0);
+    w.advance(16); await w.tick();
+    const retry = w.running()[0];
+    expect(retry?.snapshot.admission.input.contextReferences).toContain(retryMarker(first));
+    // The grant that admitted the refused start carries over: nobody applied harness:ready again.
+    expect(retry!.snapshot.readyApproval).toEqual(w.store.rows.get(first)!.snapshot.readyApproval);
+    expect(w.github.readyFor(1).filter(e => e.event === 'labeled')).toHaveLength(1);
+    expect(w.status(1)).toEqual(['running']);
+    const task = reconstruct({ ...structuredClone(w.github.state), runtimeExecutions: await w.controller.observations([...w.store.rows.keys()]), readyIsGrant: true }, w.cfg, w.now)[0]!;
+    // Only the run now started is an attempt.
+    expect(task.attemptsUsed).toBe(1);
   });
 });
