@@ -19,6 +19,7 @@ import { dependenciesFailureCode, dependenciesFailureSummary, harnessRejectedCod
 import { blockedOnProtectedPath } from '../state/protected-paths.js';
 import { stackBranch, stackBranchOrigin, stackOf } from '../state/stack.js';
 import { accountOf, providerHoldCode, type AccountMark, type HoldDecision } from './provider-hold.js';
+import { needsHumanLabel } from '../merge/contract.js';
 
 export interface RuntimeRepository {
   repositoryId: number; repository: string; release: RuntimeRelease; retainedReleases?: RuntimeRelease[]; requireHumanGate: boolean;
@@ -36,7 +37,12 @@ export interface RuntimeRepository {
    */
   stackRef?(branch: string): Promise<string>;
   /** The executor workflow file at the current base, or null where it is missing. */
-  executorWrapper?(): Promise<string | null>;
+  executorWrapper?(ref?: string): Promise<string | null>;
+  /**
+   * Merges the default branch into the stack branch (as GitHub's branch update does for a pull request that is behind).
+   * `conflict` and `refused` (GitHub declined the merge, for example for missing permissions) leave the branch untouched.
+   */
+  updateStack?(branch: string): Promise<StackUpdate>;
   /** Whether the current base still contains `sha`, i.e. the base only moved forward. Without it any move is stale. */
   baseContains?(sha: string): Promise<boolean>;
   /**
@@ -49,6 +55,8 @@ export interface RuntimeRepository {
   coding?: { executor: CodingExecutionPort; publish(snapshot: RunSnapshot, binding: string, artifact: CodingArtifact, createdAt: string, validation?: ValidationReport): Promise<{ url: string }> };
 }
 export const retainedExpired = 'RETAINED_RELEASE_EXPIRED';
+/** The outcome of merging the default branch into a stack branch. */
+export type StackUpdate = 'current' | 'updated' | 'conflict' | 'refused';
 /** Codes raised before the executor run was dispatched: nothing ran in the repository. */
 const notDispatched = ['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'CODING_NOT_AUTHORIZED', 'REPOSITORY_ID_MISMATCH', 'EXECUTOR_REF_CONFLICT',
   'EXECUTOR_REQUEST_LIMIT', 'EXECUTOR_RUN_SCAN_LIMIT', 'MULTIPLE_EXECUTOR_RUNS', 'EXECUTOR_RUN_CONFLICT', 'CODING_EXECUTOR_UNAVAILABLE'];
@@ -195,6 +203,34 @@ export class RuntimeController implements WorkerRuntimePort {
       deploymentVersion: { deploymentName, buildId } })).workerDeploymentVersionInfo;
     return info?.deploymentVersion?.deploymentName === deploymentName && info.deploymentVersion.buildId === buildId;
   }
+  /**
+   * A stack branch is created once and moves only with its own parts, so it falls behind the default branch, and its
+   * executor workflow pins the runtime release of its creation. Before a part is dispatched the default branch is merged
+   * into it where its wrapper differs from the runtime's. A conflict hands the stack over to a person; no attempt is used.
+   */
+  private async syncStack(branch: string, issueNumber: number): Promise<void> {
+    if (!this.repo.updateStack || !this.repo.executorWrapper || !this.repo.coding) return;
+    const coding = (await this.repo.config()).workers.coding;
+    if (!coding || !coding.enabled) return;
+    const expected = executorWrapper(this.repo.release.factorySha, this.repo.release.harnessSha, !!this.repo.validationPlan);
+    if (await this.repo.executorWrapper(branch) === expected) return;
+    const outcome = await this.repo.updateStack(branch);
+    if (outcome !== 'conflict' && outcome !== 'refused') return;
+    // A conflict, or a merge GitHub declined: a person brings the stack branch up to date. The start is refused with a
+    // fixed code, so it costs no attempt and is offered again only after the backoff of refused starts.
+    const origin = stackBranchOrigin(branch)!, label = needsHumanLabel, base = await this.repo.baseSha();
+    const mark = async (number: number) => { const i = await this.repo.github.getIssue(number); if (!i.labels.includes(label)) await this.repo.github.updateIssue(number, { labels: [...i.labels, label] }); };
+    await mark(issueNumber);
+    // The origin issue may lie outside the scope of this binding; the part carries the hand-over then.
+    if (origin !== issueNumber) await mark(origin).catch(() => {});
+    // Once per stack branch, base and outcome: a conflict that lasts over several backoffs is journaled (and announced) once.
+    const key = `stack-handover:${branch}:${base}:${outcome}`, trusted = (await this.repo.config()).manager.trustedActors;
+    if (!(await this.repo.github.comments(issueNumber)).some(c => decodeEvent(c, trusted)?.key === key)) {
+      await this.repo.github.writeEvent(issueNumber, { version: 1, key, at: new Date().toISOString(), correlationId: branch,
+        data: { type: 'stack_handover', origin, branch, base, reason: outcome } });
+    }
+    throw new Error(outcome === 'conflict' ? 'STACK_BRANCH_CONFLICT' : 'STACK_BRANCH_UPDATE_REFUSED');
+  }
   async executorWrapperCurrent(): Promise<boolean> {
     const coding = this.repo.coding && this.repo.executorWrapper ? (await this.repo.config()).workers.coding : false;
     return !(coding && coding.enabled && this.repo.executorWrapper &&
@@ -249,6 +285,7 @@ export class RuntimeController implements WorkerRuntimePort {
         await this.reworked(admission.input);
         const baseRef = await this.base(admission.input.issueNumber);
         const stacked = !!baseRef && baseRef !== this.repo.baseRef && !!this.repo.stackRef;
+        if (stacked) { await this.repo.stackRef!(baseRef); await this.syncStack(baseRef, admission.input.issueNumber); }
         const snapshot = snapshotSchema.parse({ version: 1, repositoryId: this.repo.repositoryId, repository: this.repo.repository,
           release: this.repo.release, admission, baseSha: stacked ? await this.repo.stackRef!(baseRef) : await this.repo.baseSha(), specHash: admission.input.taskVersion,
           ...(baseRef ? { baseRef } : {}), ...(this.repo.executorWorkflow ? { executorWorkflow: this.repo.executorWorkflow } : {}),
@@ -309,6 +346,8 @@ export class RuntimeController implements WorkerRuntimePort {
       const stopped = !row.result && (status === 'failed' || status === 'timed_out') ? failedResult(row.snapshot, await workflowFailure(handle, status)) : null;
       const route = await this.route(id), usage = await this.usage(id);
       result.push({ issueNumber: row.snapshot.admission.input.issueNumber, executionId: id, workflowId: row.workflowId, runId: row.runId, status, phase: state.phase, binding: row.binding, createdAt: row.createdAt, result: row.result ?? stopped,
+        // Failed with a fixed code before an executor run existed: a refused start, no attempt (software-factory#368).
+        ...(stopped && status === 'failed' && notDispatched.includes(stopped.error ?? '') ? { dispatchRefused: true as const } : {}),
         ...(report ? { validation: { status: report.status, reason: report.reason, runId: report.workflowRunId,
           failed: report.checks.filter(c => c.status === 'failed').map(c => ({ name: c.name, exitCode: c.exitCode })),
           ...(report.checks.some(c => c.status === 'failed' && c.output) ? { outputs: report.checks.flatMap(c => c.status === 'failed' && c.output ? [{ name: c.name, output: c.output }] : []).slice(0, 10) } : {}) } } : {}),

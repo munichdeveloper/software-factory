@@ -130,6 +130,8 @@ export class World {
   /** The native label timeline cannot be read. */
   timelineDown = false;
   private workflows = new Map<string, string>(); private runs = 0;
+  /** The fixed code a failed workflow ended with. */
+  private failures = new Map<string, string>();
   private outcomes = new Map<string, { artifact: CodingArtifact; validation: ValidationReport }>();
   /** The default branch's head commit; a person's merge elsewhere moves it. */
   base = 'b'.repeat(40);
@@ -154,7 +156,9 @@ export class World {
       return { describe: async () => { down(); return { runId: row().runId, status: { name: this.workflows.get(workflowId) ?? 'RUNNING' } }; },
         query: async () => { down(); const r = row(); return { phase: r.snapshot.requireHumanGate && !r.approved ? 'awaiting-approval' : 'running', binding: r.binding, result: null }; },
         // Temporal delivers the cancellation; the workflow ends as cancelled.
-        signal: async (name: string) => { down(); if (name === 'cancelRequested') this.workflows.set(workflowId, 'CANCELLED'); } };
+        signal: async (name: string) => { down(); if (name === 'cancelRequested') this.workflows.set(workflowId, 'CANCELLED'); },
+        // A failed workflow ends with the fixed code of its failure (see fail).
+        result: async () => { const code = this.failures.get(workflowId); if (code) throw new Error(code); return undefined; } };
     };
     const client = { options: { namespace: 'test' },
       workflowService: { describeWorkerDeploymentVersion: async () => { down(); return { workerDeploymentVersionInfo: { deploymentVersion: { deploymentName: release.deploymentName, buildId: release.buildId } } }; } },
@@ -245,6 +249,14 @@ export class World {
   // The worker.
   /** Executions Temporal is running right now. */
   running() { return [...this.store.rows.values()].filter(r => r.runId && !r.terminal && this.workflows.get(r.workflowId) === 'RUNNING'); }
+  /**
+   * The workflow fails with a fixed code before any result was committed, e.g. the executor refused the dispatch
+   * (EXECUTOR_WRAPPER_RELEASE_MISMATCH) before an Actions run existed.
+   */
+  fail(executionId: string, code: string) {
+    const row = this.store.rows.get(executionId)!;
+    this.failures.set(row.workflowId, code); this.workflows.set(row.workflowId, 'FAILED'); this.log.push(`fail ${executionId} ${code}`);
+  }
   /**
    * The worker finishes and publishes through the broker. When the broker refuses the publication
    * (grant revoked, task changed, closed), the workflow ends without a committed result.

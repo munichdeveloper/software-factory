@@ -187,7 +187,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
       needs = 'Merge or close the open pull request of this task, then the Factory retries on its own; or revise the task text to start over.';
     }
   } else if (task.hasOpenPR) { stage = 'awaiting-pr'; state = ['A pull request for this task is open.']; needs = 'Review and merge the pull request.'; }
-  else if (context.readyIsGrant && !task.issue.labels.includes('harness:ready')) { state = ['Ready to run. **Waiting only for the grant.**']; needs = grant; awaitsGrant = true; stage = 'awaiting-grant'; }
+  else if (context.readyIsGrant && !task.issue.labels.includes('harness:ready') && !task.refusedRun) { state = ['Ready to run. **Waiting only for the grant.**']; needs = grant; awaitsGrant = true; stage = 'awaiting-grant'; }
   else if (context.hold && !context.queued) {
     const why = holdReasons[context.hold] ?? (context.hold.startsWith('PLANNING_') ? 'planning failed' : 'see the code');
     state = [`Startable, but **not started in the last reconciliation** (\`${context.hold}\`: ${why}). The Factory tries again on every reconciliation.`];

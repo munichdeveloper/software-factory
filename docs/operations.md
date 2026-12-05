@@ -245,6 +245,14 @@ Factory state before the intervention (merge step, validation, attempts used); n
   wrapper and available compatible OpenAI model/secrets are installation
   dependencies. Mock mode requires no paid API access.
 
+## Stacks
+
+The parts of a split task are built on the stack branch `sf/stack-<origin>`. That branch is created once and moves only with its own parts, so it falls behind the default branch, and the executor workflow it contains keeps pinning the Factory release of its creation. The runtime dispatches only an executor workflow that pins its own release.
+
+- **The stack branch is brought up to date before a part starts.** Where the executor workflow on the stack branch differs from the one the runtime release expects, the broker merges the default branch into `sf/stack-<origin>` (a merge commit, like the update of a pull request that is behind) and builds the part on the new head. A stack branch with the current pin is left alone. The merge brings the default branch's executor workflow along, so the broker makes it with its own token that may write workflow files (`contents: write`, `workflows: write`), the one it also uses for held-back GitHub folder files.
+- **A conflict, or a merge GitHub declines, hands the stack over to a person.** The merge is not forced: the broker sets `sf:needs-human` on the part and on the stack's origin task, journals one `stack_handover` event per stack branch, base and reason (`conflict`, or `refused` where GitHub answers 403 or 422, for example for a missing workflow permission) and sends the Slack notice `handover_required`. The start is refused (`STACK_BRANCH_CONFLICT` or `STACK_BRANCH_UPDATE_REFUSED`) and costs no attempt. Merge the default branch into the stack branch by hand and remove `sf:needs-human`; the start is offered again after the backoff.
+- **A refused dispatch is no attempt.** A run whose workflow fails before any Actions run exists, with one of the broker's fixed not-dispatched codes (for example `EXECUTOR_WRAPPER_RELEASE_MISMATCH`) and without a result the worker committed, is recorded as a refused start like a refusal by the runtime. Only the broker marks it so (`dispatchRefused` in its observation); the text or code of a result a worker handed in never does. It does not count against `execution.maxRetries`, and the backoff of refused starts (15 minutes, doubling per refusal in a row, at most 6 hours) applies. The next start names the refused run (`urn:sf-retry:<id>`). Where `harness:ready` is a person's grant, the Manager had already replaced it with `harness:running`: the task moves to `failed`, and the grant that admitted the refused run carries over, so no new `harness:ready` is needed. With `autonomy.startGrant` `managed-label` or `none` the task rests in `ready` until the backoff ends.
+
 ## Releases
 
 After review, merge and tag the intended commit `v0.1.0` through normal repository

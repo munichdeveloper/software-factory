@@ -82,8 +82,10 @@ const send = (response: ServerResponse, code: number, body: unknown) => { respon
  * One reconciliation of a repository: picks up ready tasks, starts and advances runs, then the merge pass. Callers are the
  * broker's own schedule and, while it still sends them, the SF Manager. The actor of a Manager call never grants execution.
  */
-/** Observations as the HTTP API answers them: without the broker-internal routing decision (see observationSchema). */
-const wire = <T extends { route?: unknown; usage?: unknown }>(observation: T): Omit<T, 'route' | 'usage'> => { const { route: _route, usage: _usage, ...rest } = observation; void _route; void _usage; return rest; };
+/** Observations as the HTTP API answers them: without the broker-internal fields (routing decision, usage, dispatch refusal; see observationSchema). */
+const wire = <T extends { route?: unknown; usage?: unknown; dispatchRefused?: unknown }>(observation: T): Omit<T, 'route' | 'usage' | 'dispatchRefused'> => {
+  const { route: _route, usage: _usage, dispatchRefused: _refused, ...rest } = observation; void _route; void _usage; void _refused; return rest;
+};
 export async function reconcileBinding(binding: RuntimeBinding, options: Pick<ServerOptions, 'store' | 'notifications' | 'monitor' | 'queue' | 'analytics' | 'events' | 'incidents'>) {
   const config = await binding.repository.config();
   if (config.execution.engine !== 'temporal') throw new Error('TEMPORAL_NOT_ENABLED');

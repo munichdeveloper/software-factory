@@ -325,7 +325,10 @@ export class Manager {
         // An approved run beyond the Claude subscription's daily cap (SF #330) continues the held execution, which carries its
         // grant over, and names the approval: the executor then takes the subscription although the cap is reached.
         const release = !rework && task.subscriptionApproval?.approved && this.config.execution.engine === 'temporal' ? task.subscriptionApproval : undefined;
-        const previous = rework ? (task.reworkFrom ?? task.latest)!.input.executionId : release ? release.executionId : retry ? task.latest!.input.executionId : undefined;
+        // A start whose dispatch the runtime refused after admitting it is no attempt, but it took the grant (the ready label)
+        // with it: the next start names it, so that grant carries over without a new label (software-factory#368).
+        const refusedRun = !rework && !release && this.config.execution.engine === 'temporal' ? task.refusedRun : undefined;
+        const previous = rework ? (task.reworkFrom ?? task.latest)!.input.executionId : release ? release.executionId : refusedRun ? refusedRun.input.executionId : retry ? task.latest!.input.executionId : undefined;
         // Escalate to workers.coding.retryAgents only when an earlier attempt failed for a reason the agent owns: a
         // rework, or a failed, blocked or cancelled result other than a runner failure before the agent started.
         // A conflict with the base is mechanical work and stays on the first-attempt agents (Johannes, 2026-11-19).
@@ -564,7 +567,7 @@ export class Manager {
 /** A first start the Factory would make now: open, unblocked, not run in this version, nothing pending, grant present. */
 function startable(t: Task, readyIsGrant: boolean): boolean {
   return t.issue.state === 'open' && !t.blocked && !t.latest && !t.hasOpenPR && !t.hasClosingMerge && !t.executions.some(e => e.active) &&
-    !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes('harness:ready'));
+    !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes('harness:ready') || !!t.refusedRun);
 }
 /** The fixed code of a start the policy did not allow; a full slot is a normal wait, not a hold. */
 function deniedCode(reason: string): string {

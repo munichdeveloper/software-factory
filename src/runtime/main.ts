@@ -26,6 +26,7 @@ import { hash } from '../state/identity.js';
 import { releaseSchema, baseRefSchema, executorWorkflowSchema } from './contract.js';
 import { RuntimeStore, type Registration } from './store.js';
 import { RuntimeController, type RuntimeRepository } from './controller.js';
+import { mergeBaseIntoStack } from './stack-update.js';
 import { startReconcileSchedule, type ReconcileSchedule } from './schedule.js';
 import { QueueBoard } from './queue.js';
 import { AnalyticsIssueSync } from './analytics.js';
@@ -256,9 +257,17 @@ export async function main(args = process.argv.slice(2)) {
       holdConfigs.set(item.repositoryId, repository.config);
       repository.providerHold = marks => providerHolds.coding(item, marks);
       repository.subscriptionCapped = () => subscriptionCap.capped();
-      repository.executorWrapper = async () => {
+      // Its own token that may also write workflow files: for held-back GitHub folder files pushed after a person's
+      // approval (software-factory#320) and for the merge of the default branch into a stack branch, which brings the
+      // default branch's executor workflow along (software-factory#368). Every other call keeps the narrower runtime permissions.
+      const workflowsApi = item.githubInstallationId ? scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
+        privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '', installationId: item.githubInstallationId, repositoryId: item.repositoryId,
+        permissions: { contents: 'write', workflows: 'write' } }) : undefined;
+      repository.updateStack = async branch =>
+        mergeBaseIntoStack(workflowsApi ?? api, { owner, repo }, branch, (await new CodingRepository(item.repository, token, fetch, api).base()).branch);
+      repository.executorWrapper = async ref => {
         try {
-          const data = (await api.repos.getContent({ owner, repo, path: `.github/workflows/${item.executorWorkflow ?? codingWorkflow}`, ref: await repository.baseSha() })).data;
+          const data = (await api.repos.getContent({ owner, repo, path: `.github/workflows/${item.executorWorkflow ?? codingWorkflow}`, ref: ref ?? await repository.baseSha() })).data;
           return 'content' in data && data.encoding === 'base64' ? Buffer.from(data.content, 'base64').toString('utf8') : null;
         } catch (error) { if (error && typeof error === 'object' && 'status' in error && error.status === 404) return null; throw error; }
       };
@@ -340,11 +349,6 @@ export async function main(args = process.argv.slice(2)) {
         permissions: { checks: 'write' } })) : undefined;
       // Only pull requests the Factory published for its tasks in an issue-scoped registry entry; closed ones while a merge's follow-up may be open.
       const approvals = new CheckApprovals();
-      // Its own token that may also write workflow files, created only when held-back GitHub folder files are pushed after
-      // a person's approval (software-factory#320); every other call keeps the narrower runtime permissions.
-      const workflowsApi = item.githubInstallationId ? scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
-        privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '', installationId: item.githubInstallationId, repositoryId: item.repositoryId,
-        permissions: { contents: 'write', workflows: 'write' } }) : undefined;
       const mergeManager = (config: Config, observe?: MergeObserver, intervention?: (i: MergeIntervention) => void) => new MergeManager(
         new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi),
         config, reviewer(config), `temporal-merge:${item.repositoryId}`, github,
