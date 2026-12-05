@@ -402,6 +402,40 @@ describe('ops agent decision step', () => {
       expect(w.calls.rework).not.toHaveBeenCalled();
     }
   });
+  it('reworks after a failed validation of the latest attempt, without a review, and passes the failed checks and the instruction on', async () => {
+    const failedValidation = { checks: [{ name: 'test', excerpt: 'FAIL src/a.test.ts expected 1 to be 2' }] };
+    const w = decisionWorld(rework, { context: { review: null, failedValidation } });
+    expect(await w.pass()).toMatchObject({ actions: 1, issuesCreated: 0 });
+    const request = (w.calls.rework.mock.calls[0] as unknown as [{ executionId: string; review: { reason: string; findings: { explanation: string }[] } }])[0];
+    expect(request.executionId).toBe(executionId);
+    expect(request.review.reason).toContain('Quellen ergänzen'); expect(request.review.reason).toContain('test');
+    expect(request.review.findings[0]!.explanation).toContain('expected 1 to be 2');
+    // The model sees the failed checks and a bounded, inert excerpt of their output.
+    const facts = JSON.parse((w.seen[0] as { context: string }).context);
+    expect(facts.failedValidationChecks).toEqual([{ name: 'test', excerpt: 'FAIL src/a.test.ts expected 1 to be 2' }]);
+  });
+  it('reworks for red required checks of the current head and names them in the facts', async () => {
+    const w = decisionWorld(rework, { context: { review: null }, obs: { pulls: [pull({ labels: ['sf:needs-human'], mergeStep: 'handover', checks: [{ name: 'test-backend', state: 'failure', summary: 'line\none\u0007 failed' }, { name: 'lint', state: 'success' }] })] } });
+    expect(await w.pass()).toMatchObject({ actions: 1, issuesCreated: 0 });
+    const request = (w.calls.rework.mock.calls[0] as unknown as [{ review: { findings: { path: string; explanation: string }[] } }])[0];
+    expect(request.review.findings.map(f => f.path)).toEqual(['Prüfung: test-backend']);
+    expect(JSON.parse((w.seen[0] as { context: string }).context).pullRequest.checks[0]).toMatchObject({ name: 'test-backend', state: 'failure', excerpt: 'line one failed' });
+  });
+  it('still refuses a rework for a merge conflict, also with a conflicting pull request, and while the task runs', async () => {
+    const conflict = decisionWorld(rework, { context: { review: { decision: 'request_changes', reason: 'x', findings: [], cause: 'conflict' } }, obs: { pulls: [pull({ mergeState: 'DIRTY', labels: ['sf:needs-human'] })] } });
+    expect(await conflict.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(conflict.calls.rework).not.toHaveBeenCalled();
+    const red = decisionWorld(rework, { context: { review: null }, obs: { pulls: [pull({ mergeState: 'DIRTY', labels: ['sf:needs-human'], checks: [{ name: 'test', state: 'failure' }] })] } });
+    expect(await red.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(red.calls.rework).not.toHaveBeenCalled();
+    const running = decisionWorld(rework, { context: { review: null, failedValidation: { checks: [{ name: 'test', excerpt: 'x' }] } }, obs: { tasks: [task({ stage: 'running', labels: ['sf:needs-human'], pullRequests: [5] })] } });
+    expect(await running.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(running.calls.rework).not.toHaveBeenCalled();
+  });
+  it('keeps the limit of 2 actions per task version for reworks after failed checks', async () => {
+    const w = decisionWorld(rework, { context: { review: null, failedValidation: { checks: [{ name: 'test', excerpt: 'x' }] } } });
+    for (let i = 0; i < 2; i++) { w.obs.pulls[0]!.head = String(i).repeat(40); expect(await w.pass()).toMatchObject({ actions: 1 }); }
+    w.obs.pulls[0]!.head = '7'.repeat(40);
+    expect(await w.pass()).toMatchObject({ actions: 0, issuesCreated: 1 });
+    expect(w.calls.rework).toHaveBeenCalledTimes(agentActionLimits.perTaskVersion);
+  });
   it('does not rework for a conflict, red checks or open threads: only a rejection by the merge review counts', async () => {
     for (const cause of ['conflict', 'checks', 'threads']) {
       const w = decisionWorld(rework, { context: { review: { decision: 'request_changes', reason: 'x', findings: [], cause } } });

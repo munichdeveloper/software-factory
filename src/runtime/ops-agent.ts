@@ -74,7 +74,9 @@ const nextStep: Record<StuckKind, string> = {
 export interface OpsTask { number: number; title: string; stage: QueueStage; status: Status; labels: string[]; since: string; reason: string | null; pullRequests: number[] }
 export interface OpsPull {
   number: number; title: string; headBranch: string; head: string; base: string; baseBranch: string; draft: boolean; sameRepository: boolean;
-  labels: string[]; mergeState: string; checks: { name: string; state: string }[];
+  labels: string[]; mergeState: string;
+  /** The checks of the head; `summary` is a short inert excerpt of what a failed one reports. */
+  checks: { name: string; state: string; summary?: string }[];
   /** The step the merge pass last left it at and its own reason (the Factory's text), where it knows the pull request. */
   mergeStep: string | null; mergeDetail: string | null;
   /** Whether the pull request carries the adopt label (sf:automerge). */
@@ -101,6 +103,11 @@ export interface OpsContext {
   deferred: boolean;
   /** The repository's merge review model (`merge.review.model`): the decision step's OpenAI link uses it like the merge review. */
   reviewModel?: string;
+  /**
+   * The latest attempt of the task ended blocked by a failed independent validation (CHECK_FAILED) and published the pull
+   * request's branch (the branch's execution): its failed checks with a short excerpt of their output. Null otherwise.
+   */
+  failedValidation?: { checks: { name: string; excerpt: string }[] } | null;
 }
 export interface OpsDecider {
   /** One structured model call; the answer is validated by the agent. */
@@ -168,6 +175,9 @@ const waitsForPerson: ReadonlySet<QueueStage> = new Set(['awaiting-grant', 'awai
 /** Stages in which a task is expected to change; a task that stays in one for 2 hours is stuck. awaiting-pr is judged through its pull request. */
 const movingStages: ReadonlySet<QueueStage> = new Set(['starting', 'running', 'queued', 'retry', 'refused']);
 const lineOf = (text: string, max = 200) => [...text].map(c => c < ' ' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\s+/g, ' ').trim().slice(0, max);
+/** A failed check's output reaches the model as an inert excerpt of at most this many characters. */
+export const checkExcerptMax = 600;
+const failedCheckStates = ['failure', 'timed_out', 'cancelled', 'startup_failure', 'error'];
 const age = (since: string, now: Date) => now.getTime() - Date.parse(since);
 
 /** The stuck items of one repository. Deterministic: data only, no model. */
@@ -314,7 +324,7 @@ const withTimeout = <T>(work: Promise<T>, ms: number): Promise<T> => {
   return Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('TIMEOUT')), ms); timer.unref(); })]).finally(() => clearTimeout(timer));
 };
 const toolText: Record<OpsToolName, string> = {
-  rework_pull_request: '`rework_pull_request(argument = instruction)`: one rework of the open pull request on its own branch, continuing its work with your instruction and the review findings. Cheap; keeps the existing work.',
+  rework_pull_request: '`rework_pull_request(argument = instruction)`: one rework of the open pull request on its own branch, continuing its work with your instruction and what is wrong with it: the findings of a merge review that asked for changes, or the failed checks (failed validation of the latest attempt, red required checks). Cheap; keeps the existing work. Not for a merge conflict, and it cannot fix what is no fault of the code (for example an advisory in a dependency audit): escalate then.',
   close_pull_request: '`close_pull_request(argument = reason)`: close the pull request with a comment, for work that cannot be saved.',
   restart_task: '`restart_task(argument = instruction)`: one fresh run of the task from the default branch. This costs the most; only when the pull request\'s work is not worth keeping.',
   escalate: '`escalate(argument = summary)`: open or update an issue for a person. Use it when a person is needed or nothing else fits.',
@@ -332,8 +342,10 @@ export const decisionPrompt = (tools: readonly OpsToolName[]) => [
 function decisionFacts(stuck: Stuck, p: OpsPull | undefined, task: OpsTask | undefined, context: OpsContext | null, earlier: string[], onPurpose: boolean) {
   return { hang: stuck.kinds.map(k => kindText[k]), reasons: stuck.reasons, stuckSince: stuck.since, waitsForPersonOnPurpose: onPurpose,
     task: stuck.task === null ? null : { number: stuck.task, title: stuck.title, stage: task?.stage ?? null, labels: task?.labels ?? [], text: context?.taskText.slice(0, 3000) ?? null, attempts: context?.attempts ?? [] },
-    pullRequest: p ? { number: p.number, branch: p.headBranch, mergeState: p.mergeState, labels: p.labels, checks: p.checks, mergeStep: p.mergeStep, mergeDetail: p.mergeDetail } : null,
-    latestReview: context?.review ?? null, earlierActionsOfTheAgent: earlier, maxCostUsdPerRun: stuck.maxCostUsd };
+    pullRequest: p ? { number: p.number, branch: p.headBranch, mergeState: p.mergeState, labels: p.labels, checks: p.checks.map(c => ({ name: c.name, state: c.state, ...(c.summary ? { excerpt: lineOf(c.summary, checkExcerptMax) } : {}) })), mergeStep: p.mergeStep, mergeDetail: p.mergeDetail } : null,
+    latestReview: context?.review ?? null,
+    // Failed checks of the latest attempt's validation (inert excerpts): whether a rework can fix them is for the model to judge.
+    failedValidationChecks: context?.failedValidation?.checks.slice(0, 5).map(c => ({ name: lineOf(c.name, 60), excerpt: lineOf(c.excerpt, checkExcerptMax) })) ?? null, earlierActionsOfTheAgent: earlier, maxCostUsdPerRun: stuck.maxCostUsd };
 }
 
 // ---------------- The agent ----------------
@@ -575,7 +587,13 @@ export class OpsAgent {
           report.actions++;
           try {
             if (tool === 'rework_pull_request') {
-              const review: MergeReview = { decision: 'request_changes', reason: `Anweisung des Ops-Agenten: ${choice.argument}. Review: ${context!.review!.reason}`.slice(0, 3000), findings: context!.review!.findings };
+              const asked = context!.review?.cause === 'review' ? context!.review : null;
+              const red = p!.checks.filter(c => failedCheckStates.includes(c.state)), validation = context!.failedValidation?.checks ?? [];
+              const findings: MergeReview['findings'] = asked ? [...asked.findings] : [
+                ...validation.map(c => ({ severity: 'blocking' as const, path: `Prüfung: ${c.name}`.slice(0, 500), explanation: `Die unabhängige Validierung ist fehlgeschlagen. ${c.excerpt}`.slice(0, 2000) })),
+                ...red.map(c => ({ severity: 'blocking' as const, path: `Prüfung: ${c.name}`.slice(0, 500), explanation: `Status ${c.state}.${c.summary ? ` ${c.summary}` : ''}`.slice(0, 2000) }))].slice(0, 15);
+              const what = asked ? `Review: ${asked.reason}` : `Fehlgeschlagene Prüfungen: ${[...validation.map(c => c.name), ...red.map(c => c.name)].join(', ')}`;
+              const review: MergeReview = { decision: 'request_changes', reason: `Anweisung des Ops-Agenten: ${choice.argument}. ${what}`.slice(0, 3000), findings };
               await port.rework!({ task: stuck.task!, pullRequest: p!.number, head: p!.head, executionId: context!.executionId!, review, key });
             } else if (tool === 'close_pull_request') await port.closePull!({ pullRequest: p!.number, reason: choice.argument });
             else await port.restartTask!({ task: stuck.task!, pullRequest: p?.number ?? null, instruction: choice.argument });
@@ -602,8 +620,12 @@ export class OpsAgent {
     if (tool === 'close_pull_request') return port.closePull ? null : 'Der PR kann in diesem Repository nicht geschlossen werden.';
     const branch = /^sf\/issue-(\d+)\/([a-f0-9]{32})$/.exec(p.headBranch);
     if (!port.rework || !branch || Number(branch[1]) !== stuck.task || !context || context.executionId !== branch[2]) return 'Keine Nacharbeit möglich: der PR gehört nicht zu einem Versuch dieser Aufgabe.';
-    // Only the merge review's rejection of the current head is a reason for a rework (a conflict, red checks or open threads are not).
-    if (!context.review || context.review.cause !== 'review') return 'Keine Nacharbeit möglich: es gibt kein Review, das Änderungen verlangt.';
+    // A reason for a rework: the merge review's rejection of the current head, a failed validation of the latest attempt (this
+    // branch's), or a required check of the current head that failed. A merge conflict is none of them.
+    const asked = context.review?.cause === 'review';
+    const failedChecks = !!context.failedValidation || p.checks.some(c => failedCheckStates.includes(c.state));
+    if (!asked && !failedChecks) return 'Keine Nacharbeit möglich: es gibt weder ein Review, das Änderungen verlangt, noch fehlgeschlagene Prüfungen.';
+    if (!asked && (stuck.kinds.includes('conflict') || p.mergeState === 'DIRTY')) return 'Keine Nacharbeit möglich: ein Merge-Konflikt ist kein Grund für diese Nacharbeit.';
     if (task && ['starting', 'running', 'queued', 'retry'].includes(task.stage)) return 'Die Aufgabe läuft oder startet selbst eine Nacharbeit.';
     return null;
   }

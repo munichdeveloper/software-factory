@@ -70842,8 +70842,9 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const publisher = failedLatest && hasOpenPR ? executions.filter((e) => e !== latest && (e.input.taskVersion === version2 || bridges(e)) && !e.rejected && e.result?.status === "success" && linked.some((p) => p.state === "open" && ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`) && events.some((ev) => ev.data.type === "merge_changes_requested" && ev.data.executionId === e.input.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
     const source = lostReworkSource ?? latest ?? carried;
     const failedValidation = source?.runtime?.validation;
-    const requestedFor = source?.result?.status === "success" ? source : publisher;
-    const requestedAt = requestedFor && hasOpenPR ? events.findLastIndex((e) => e.data.type === "merge_changes_requested" && e.data.executionId === requestedFor.input.executionId) : -1;
+    const blockedByChecks = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED";
+    const requestedFor = source?.result?.status === "success" ? source : publisher ?? (blockedByChecks ? source : void 0);
+    const requestedAt = requestedFor && hasOpenPR ? events.findLastIndex((e) => e.data.type === "merge_changes_requested" && e.data.executionId === requestedFor.input.executionId && (requestedFor !== source || source?.result?.status === "success" || e.data.cause === "ops")) : -1;
     const requestedEvent = events[requestedAt]?.data;
     const requestedBy = requestedEvent?.type === "merge_changes_requested" ? requestedEvent : void 0;
     const requested = requestedBy?.review;
@@ -70868,7 +70869,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && // A further rework after a failed one counts against the attempt limit, a conflict rework included.
     repairable && (requestedBy?.cause === "ops" ? !opsOrderSpent && opsReworks < maxOpsReworks : requestedBy?.cause === "conflict" ? conflictReworkAllowed && (!publisher || attemptsUsed < attemptLimit) : attemptsUsed < attemptLimit);
     const rejectedNoRework = issue2.state === "open" && !!requested && ["review", "ops"].includes(requestedBy?.cause ?? "review") && !reworkable && !blockReason && !executions.some((e) => e.active);
-    const reworkReview = reworkable && (source?.result?.status === "success" || publisher) ? requested : void 0;
+    const reworkReview = reworkable && (source?.result?.status === "success" || publisher || requestedBy?.cause === "ops") ? requested : void 0;
     const reworkFrom = reworkable ? lostReworkSource ?? (!latest ? carried : publisher) : void 0;
     const reworkBridge = reworkFrom && reworkFrom === publisher && latest && reworkFrom.input.taskVersion !== version2 ? latest : void 0;
     let desiredStatus = issueStatus(issue2) ?? "backlog";
