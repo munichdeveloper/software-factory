@@ -266,16 +266,52 @@ request with `sf:needs-human`, `harness:failed` or `harness:blocked`; a task or 
 2 hours; an open sanity finding. States that wait for a person on purpose are not stuck: a missing start grant, a merge approval
 above `autoMergeUpTo`, a run approval above the subscription limit.
 
-**Approved actions** are a fixed list in the code (`approvedActions`). In this first slice it is empty: every stuck item
-becomes an issue and the agent calls no model. The action *resolve a merge conflict* is prepared (`resolveConflict`: a
+**Decision step** (software-factory#467). Detection stays deterministic and cheap. For each stuck item of a task or pull request
+(new, or whose state fingerprint changed since the last decision) the agent asks a language model **once** what to do: the broker's
+text model with the same provider chain as the merge review (Claude API key, OpenAI with the repository's `merge.review.model`, Claude
+subscription; `src/runtime/ops-agent-model.ts`), recorded as step `ops-agent`. It gets the facts the broker already has (kind of hang, task text, the task's attempts and results, the latest
+merge review with its findings, check state, labels incl. the risk label, the agent's earlier actions on this task version) and a system
+prompt with the goal (get the work merged, spend as few tokens as possible, keep existing work, escalate when a person is needed) and the
+list of approved tools. The answer is structured: one tool, its argument and a short reason. The state fingerprint is the kinds of hang
+plus the pull request's head, base, merge state, labels, checks and merge step and the task's stage and labels; the same state is never
+decided twice, so a pass without a stuck item or without a changed state makes no model call.
+
+**Tools:**
+
+| Tool | Effect |
+| --- | --- |
+| `rework_pull_request(instruction)` | One rework on the open pull request's branch, from the attempt that published it, with the instruction and the review's findings as context. The agent journals a `merge_changes_requested` event with cause `ops` on the task; the Manager starts the rework from it like any review rework (`reworkFrom`, `reworkReview`), marks the intent with `urn:sf-ops-rework`. It needs no new grant, uses no attempt of the task (like a conflict rework; a failed one counts) and never becomes the rescue attempt. One order starts exactly one rework: when it fails, the Manager starts no further one by itself, the decision step runs again. Only a rejection of the current head by the merge review counts (not a conflict, red checks or open threads). It works for a task with no rework left and for a `harness:failed` task with an open rejected pull request. |
+| `close_pull_request(reason)` | Closes the pull request with a comment, for work that cannot be saved. |
+| `restart_task(instruction)` | Closes the open pull request and records a fresh run from the default branch with the instruction on the task. This costs the most; the prompt says so. |
+| `escalate(summary)` | Opens or updates the `sf:ops` issue as before, with the model's summary added. |
+| `wait(reason)` | Does nothing, for example when something is already running. A wait holds for at most 2 hours of an unchanged state; then the item becomes an issue. |
+
+**Guardrails** are code, not prompt: at most one action per item and state fingerprint; at most 2 reworks or restarts per task version
+(`agentActionLimits.perTaskVersion`); at most 6 actions per repository and 15 over all repositories per day
+(`perRepositoryAndDay`, `perDay`); the cost limit `workers.coding.maxCostUsd` applies to the coding run a rework or restart starts. The
+agent never merges, never approves, never sets a start or approval label, never changes repository configuration, workflow files or
+servers. Items that wait for a person on purpose (merge approval, start grant, a review that deferred) only ever get `escalate` or
+`wait`. A tool that is not approved, not applicable (not the task's own attempt, no review that asked for changes, the task runs by
+itself, port missing) or over a limit is not executed and becomes `escalate`. Model error, timeout (2 minutes), unparsable answer and
+unknown tool become `escalate` as well. A second rejection or failure after an action changes the state, so the decision step runs again
+with the earlier actions in its context; the limits keep that bounded.
+
+**Switch.** A tool is used only when it is in `approvedActions` (`src/runtime/ops-agent.ts`): this slice approves `rework_pull_request`,
+`escalate` and `wait`. `close_pull_request` and `restart_task` are built and tested but not approved; the model is not offered them and an
+answer naming them becomes `escalate`. Without any model key in the broker's environment the agent makes no decision and opens issues as
+before. `FACTORY_OPS_AGENT=off` turns everything off.
+
+**Resolve a merge conflict** is prepared (`resolveConflict`: a
 conflict run on the pull request's branch with a fixed short order, without using an attempt of the task, limits in the code:
 one run per pair of head and base, 2 per pull request and day, 10 per repository and day, cost limit
 `workers.coding.maxCostUsd`, model calls recorded as step `ops-agent`), but it is approved only once a runner on the coding
 executor exists. Until then the merge pass keeps its conflict rework (`docs/merging.md`; it uses no attempt of the task, at most 6 per task over all versions of its text), and a conflict counts as stuck only
-once it was handed over (`sf:needs-human`) or did not change for 2 hours. The agent never merges, never approves and sets no
-approval label.
+once it was handed over (`sf:needs-human`) or did not change for 2 hours.
 
-**Issues.** For every stuck item without a matching action the agent opens an issue in the repository of the item (repository-wide
+**Status comment.** A task whose own pull request the merge review rejected and which cannot rework any more says so ("the independent
+merge review rejected the pull request and no rework is left") instead of "implemented and validated, waiting for a merge".
+
+**Issues.** For every stuck item without a matching action (or whose decision is `escalate`) the agent opens an issue in the repository of the item (repository-wide
 items, such as all starts refused, only in the factory repository, `FACTORY_OPS_HOME_REPOSITORY`; when that repository is not
 registered the agent logs `HOME_NOT_REGISTERED` and opens no issue for them) and does nothing else. The text is
 built from facts: task and pull request as links, kind, since when, the Factory's last status or error reason, what the agent
@@ -285,8 +321,9 @@ issue per stuck item (recognized by a marker in its text); a changed state is ad
 agent comments and closes the issue. At most 10 new issues a day over all repositories; beyond that one collective issue lists
 the rest.
 
-**Incident log.** Every action and every issue is an incident with actor `ops-agent` (module `merge-conflict` for conflicts, cause
-from the conflicting files: only lockfiles, only generated files, source code). An issue counts as an escalation.
+**Incident log.** Every action, every decision and every issue is an incident with actor `ops-agent` (module `merge-conflict` for conflicts, cause
+from the conflicting files: only lockfiles, only generated files, source code; module from the kind of hang for a decision, `measure` = tool and
+reason, `result` open, escalated or failed). An issue and an `escalate` decision count as an escalation, once.
 
 **Decision after the deploy** (3 days or about 30 Factory runs per action): an approved action stays if the escalations of its
 module and the overall intervention rate fall; otherwise it is taken out of the list. Every action comes as its own slice under
@@ -308,6 +345,7 @@ reconciliation uses. Settings:
 | File | Role |
 | --- | --- |
 | `src/runtime/ops-agent.ts` | Core: detection (`detectStuck`), issue text, daily limits, `approvedActions`, `resolveConflict`, the `OpsAgent` timer |
+| `src/runtime/ops-agent-model.ts` | The decision step's model call (Claude, OpenAI, subscription) |
 | `src/runtime/ops-agent-github.ts` | One repository as the agent sees it: queue view, merge pass steps, open pull requests, sanity findings, the `sf:ops` issue calls |
 | `src/runtime/main.ts` | Builds one such repository view per binding and starts the agent next to the reconcile schedule |
 | `src/runtime/store.ts` | Table `factory_ops_actions` (runtime PostgreSQL): every action and issue once per key, the counts behind the limits |

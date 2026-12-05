@@ -148,6 +148,11 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
         : `Attempt ${task.attemptsUsed} of ${task.attemptLimit}. A further attempt starts on its own; it continues these changes and receives the review findings.`];
     if (task.progress && task.progressExtra) state.push('', `Zusätzlicher Versuch, weil die Reviews konvergieren. Fortschritt: ${task.progress.join(' → ')} blockierende Funde.`);
     needs = conflict ? 'Nothing; the Factory resolves the merge conflicts on its own.' : 'Nothing; the Factory reworks the review findings on its own.';
+  } else if (result?.status === 'success' && task.rejectedNoRework) {
+    // The merge review rejected this task's own pull request and no rework is left: it does not merely wait for a merge.
+    stage = 'failed'; reason = 'REVIEW_REJECTED_NO_REWORK';
+    state = ['**The independent merge review rejected the pull request and no rework is left.** It will not be merged as it is.'];
+    needs = 'Nothing is merging. A person decides: rework the pull request by hand, close it, or revise the task text to start over. The ops agent has been notified.';
   } else if (result?.status === 'success') { stage = 'awaiting-pr'; state = ['Implemented and independently validated.']; needs = 'Review and merge the pull request. The Factory does not merge on its own in this installation.'; }
   else if (result?.status === 'blocked') {
     ({ state, needs } = blocked(task, context.repository, context.readyIsGrant, config)); stage = 'blocked';
@@ -171,6 +176,10 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
       stage = 'retry';
       state.push('', `The pull request of an earlier attempt is still open and waits for a rework (${task.reworkCause === 'conflict' ? 'merge conflict with the base' : 'review findings'}). A further attempt starts on its own and continues that pull request.`);
       needs = 'Nothing; the Factory reworks that pull request on its own.';
+    } else if (task.rejectedNoRework) {
+      stage = 'failed'; reason = 'REVIEW_REJECTED_NO_REWORK';
+      state.push('', '**The independent merge review rejected the open pull request of this task and no rework is left.** It will not be merged as it is.');
+      needs = 'A person decides: rework the pull request by hand, close it, or revise the task text to start over. The ops agent has been notified.';
     } else if (left && task.hasOpenPR && !task.reworkable) {
       // A plain retry never starts while a pull request of the task is open, and no rework applies.
       stage = 'failed'; reason = 'RETRY_BLOCKED_BY_OPEN_PR';
