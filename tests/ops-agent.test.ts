@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { approvedActions, conflictCause, conflictInstruction, conflictRunLimits, detectStuck, maxIssuesPerDay, OpsAgent, StateTracker, stuckAfterMs,
-  type ConflictRunner, type ConflictRunResult, type OpsIssue, type OpsObservation, type OpsPull, type OpsRepository, type OpsStore, type OpsTask } from '../src/runtime/ops-agent.js';
-import { setLlmCallSink, type LlmCallRecord } from '../src/llm/analytics.js';
+import { agentActionLimits, approvedActions, conflictCause, decisionTimeoutMs, conflictInstruction, conflictRunLimits, detectStuck, maxIssuesPerDay, OpsAgent, StateTracker, stuckAfterMs,
+  type ConflictRunner, type ConflictRunResult, type OpsActionName, type OpsContext, type OpsDecider, type OpsIssue, type OpsObservation, type OpsPull, type OpsRepository, type OpsStore, type OpsTask } from '../src/runtime/ops-agent.js';
+import { llmContext, setLlmCallSink, type LlmCallRecord } from '../src/llm/analytics.js';
 import type { Incident } from '../src/runtime/incidents.js';
 
 const start = new Date('2026-12-03T10:00:00Z');
@@ -242,7 +242,7 @@ describe('ops agent', () => {
     expect(other.closed).toEqual([100]); expect(factory.closed).toEqual([]);
   });
   it('leaves conflicts to the merge pass while the action is not approved: stuck only after a hand-over or 2 hours, then an issue without a run', async () => {
-    expect(approvedActions).toEqual([]);
+    expect(approvedActions).toEqual(['rework_pull_request', 'escalate', 'wait']);
     const w = world(conflict());
     const agent = new OpsAgent({ store: w.st, repositories: () => [w.repo], home: 'o/factory', now: () => new Date(clock), log: () => {} });
     expect(await agent.pass()).toMatchObject({ stuck: 0, modelCalls: 0 });
@@ -250,6 +250,182 @@ describe('ops agent', () => {
     expect(await agent.pass()).toMatchObject({ stuck: 1, modelCalls: 0, actions: 0, issuesCreated: 1 });
     expect(w.run).not.toHaveBeenCalled();
     expect(w.st.incidents).toMatchObject([{ actor: 'ops-agent', escalation: true, module: 'merge-conflict' }]);
+  });
+});
+
+describe('ops agent decision step', () => {
+  const executionId = 'a'.repeat(32);
+  /** An own pull request the merge review rejected: handed over (sf:needs-human), its task without rework left. */
+  const rejected = (over: Partial<OpsPull> = {}) => ({ tasks: [task({ stage: 'awaiting-pr', labels: ['sf:needs-human'], pullRequests: [5] })],
+    pulls: [pull({ labels: ['sf:needs-human'], mergeStep: 'handover', mergeDetail: 'Review hat den Stand abgelehnt', ...over })] });
+  const rework = { tool: 'rework_pull_request', argument: 'Quellen ergänzen', reason: 'Die Befunde sind klein.' };
+  function decisionWorld(answer: unknown | (() => unknown), over: { actions?: readonly OpsActionName[]; context?: Partial<OpsContext>; obs?: Partial<OpsObservation>; withTools?: boolean } = {}) {
+    const st = store(), issues: OpsIssue[] = [], created: string[] = [], logs: Record<string, unknown>[] = [], contexts: unknown[] = [], seen: unknown[] = [];
+    const obs = observation({ ...rejected(), ...over.obs });
+    const decide = vi.fn(async (request: Parameters<OpsDecider['decide']>[0]) => { seen.push(request); contexts.push(llmContext()); return typeof answer === 'function' ? (answer as () => unknown)() : answer; });
+    const review = { decision: 'request_changes' as const, reason: 'Ungeprüfte Rechtsaussage.', findings: [{ severity: 'blocking' as const, path: 'src/a.ts', explanation: 'AVV-Angabe ohne Quelle.' }], cause: 'review' };
+    const context: OpsContext = { taskVersion: 'v1', taskText: 'Aufgabentext', attempts: [{ attempt: 0, status: 'success', summary: 'ok' }], review, executionId, deferred: false, ...over.context };
+    const calls = { rework: vi.fn(async () => undefined), closePull: vi.fn(async () => undefined), restartTask: vi.fn(async () => undefined) };
+    const repo: OpsRepository = { repository: 'o/r', repositoryId: 1, observe: async () => structuredClone(obs), context: async () => context, ...(over.withTools === false ? {} : calls),
+      issues: { open: async () => issues.map(i => ({ ...i })), create: async (title, body) => { const i = { number: 100 + issues.length, title, body, url: '' }; issues.push(i); created.push(body); return i; },
+        update: async (n, body) => { issues.find(i => i.number === n)!.body = body; }, comment: async () => undefined, close: async () => undefined } };
+    const agent = new OpsAgent({ store: st, repositories: () => [repo], home: 'o/r', now: () => new Date(clock), log: l => logs.push(l), actions: over.actions ?? approvedActions, decider: { decide } });
+    return { st, obs, decide, created, calls, logs, contexts, seen, async pass() { const r = await agent.pass(); advance(16); return r; } };
+  }
+
+  it('asks the model once per stuck item and state, never without a stuck item or with an unchanged state', async () => {
+    const quiet = decisionWorld(rework, { obs: { tasks: [], pulls: [] } });
+    await quiet.pass(); expect(quiet.decide).not.toHaveBeenCalled();
+    const w = decisionWorld({ tool: 'wait', argument: 'Läuft noch', reason: 'Läuft noch' });
+    expect(await w.pass()).toMatchObject({ stuck: 1, modelCalls: 1 });
+    expect(await w.pass()).toMatchObject({ stuck: 1, modelCalls: 0 });
+    await w.pass(); expect(w.decide).toHaveBeenCalledTimes(1);
+    // A changed state is decided again.
+    w.obs.pulls[0]!.head = 'd'.repeat(40);
+    expect(await w.pass()).toMatchObject({ modelCalls: 1 }); expect(w.decide).toHaveBeenCalledTimes(2);
+    // The model's call is recorded as step ops-agent and sees the item's facts, the tools and the goal.
+    expect(w.contexts[0]).toMatchObject({ step: 'ops-agent', repository: 'o/r', prNumber: 5, issueNumber: 1 });
+    const request = w.seen[0] as { system: string; context: string };
+    expect(request.system).toContain('rework_pull_request'); expect(request.system).not.toContain('restart_task');
+    expect(request.system).toContain('as few tokens as possible');
+    expect(JSON.parse(request.context)).toMatchObject({ task: { number: 1, text: 'Aufgabentext' }, pullRequest: { number: 5, mergeStep: 'handover' }, latestReview: { decision: 'request_changes', cause: 'review' } });
+  });
+  it('orders exactly one rework from the publishing attempt, with the instruction and the findings, and opens no issue', async () => {
+    const w = decisionWorld(rework);
+    expect(await w.pass()).toMatchObject({ modelCalls: 1, actions: 1, issuesCreated: 0 });
+    expect(w.calls.rework).toHaveBeenCalledTimes(1);
+    const request = (w.calls.rework.mock.calls[0] as unknown as [{ task: number; pullRequest: number; head: string; executionId: string; review: { reason: string; findings: unknown[] } }])[0];
+    expect(request).toMatchObject({ task: 1, pullRequest: 5, head: 'a'.repeat(40), executionId });
+    expect(request.review.reason).toContain('Quellen ergänzen'); expect(request.review.reason).toContain('Ungeprüfte Rechtsaussage.');
+    expect(request.review.findings).toEqual([{ severity: 'blocking', path: 'src/a.ts', explanation: 'AVV-Angabe ohne Quelle.' }]);
+    await w.pass(); await w.pass();
+    expect(w.calls.rework).toHaveBeenCalledTimes(1); expect(w.decide).toHaveBeenCalledTimes(1);
+    // Every decision is an incident with the tool and the reason.
+    expect(w.st.incidents).toMatchObject([{ actor: 'ops-agent', module: 'merge-review', issueNumber: 1, prNumber: 5, result: 'offen', escalation: false, actions: 1,
+      measure: expect.stringContaining('rework_pull_request: Die Befunde sind klein.') }]);
+  });
+  it('does the same for a task with harness:failed that has an open rejected pull request', async () => {
+    const w = decisionWorld(rework, { obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'], pullRequests: [5] })], pulls: [pull({ mergeStep: 'review-rejected' })] } });
+    expect(await w.pass()).toMatchObject({ stuck: 1, actions: 1 });
+    expect(w.calls.rework).toHaveBeenCalledTimes(1);
+  });
+  it('writes an incident for wait and for escalate, and escalate opens the issue with the model\'s summary', async () => {
+    const w = decisionWorld({ tool: 'wait', argument: 'Ein Lauf ist unterwegs', reason: 'Ein Lauf ist unterwegs' });
+    expect(await w.pass()).toMatchObject({ actions: 0, issuesCreated: 0 });
+    expect(w.st.incidents).toMatchObject([{ actor: 'ops-agent', result: 'offen', escalation: false, measure: expect.stringContaining('wait: Ein Lauf ist unterwegs') }]);
+    const e = decisionWorld({ tool: 'escalate', argument: 'Eine Person muss entscheiden', reason: 'Eine Person muss entscheiden' });
+    expect(await e.pass()).toMatchObject({ issuesCreated: 1 });
+    expect(e.created[0]).toContain('Eine Person muss entscheiden');
+    expect(e.st.incidents).toMatchObject([{ actor: 'ops-agent', result: 'eskaliert', escalation: true, measure: expect.stringContaining('escalate: Eine Person muss entscheiden') }]);
+    await e.pass(); expect(e.created).toHaveLength(1); expect(e.st.incidents).toHaveLength(1);
+  });
+  it('turns model errors, timeouts, unparsable answers and unknown tools into an escalation', async () => {
+    const failing: unknown[] = [() => { throw new Error('PROVIDER_DOWN'); }, 'kein JSON', { tool: 5 }, { tool: 'delete_repository', argument: 'x', reason: 'x' }, null];
+    for (const answer of failing) {
+      const w = decisionWorld(answer);
+      expect(await w.pass()).toMatchObject({ issuesCreated: 1, actions: 0 });
+      expect(w.calls.rework).not.toHaveBeenCalled();
+      expect(w.st.incidents).toMatchObject([{ actor: 'ops-agent', result: 'eskaliert', escalation: true }]);
+    }
+    vi.useFakeTimers();
+    try {
+      const w = decisionWorld(() => new Promise(() => undefined));
+      const pending = w.pass();
+      for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(decisionTimeoutMs);
+      expect(await pending).toMatchObject({ issuesCreated: 1, actions: 0 });
+    } finally { vi.useRealTimers(); }
+  });
+  it('does not execute a tool that is not approved: close_pull_request and restart_task fall back to escalate, also with the approved list', async () => {
+    for (const tool of ['close_pull_request', 'restart_task']) {
+      const w = decisionWorld({ tool, argument: 'weg damit', reason: 'nicht zu retten' });
+      expect(await w.pass()).toMatchObject({ issuesCreated: 1, actions: 0 });
+      expect(w.calls.closePull).not.toHaveBeenCalled(); expect(w.calls.restartTask).not.toHaveBeenCalled(); expect(w.calls.rework).not.toHaveBeenCalled();
+      expect(w.created[0]).toContain('nicht freigegeben');
+    }
+    const w = decisionWorld(rework, { actions: ['escalate', 'wait'] });
+    expect(await w.pass()).toMatchObject({ issuesCreated: 1, actions: 0 }); expect(w.calls.rework).not.toHaveBeenCalled();
+    // The prompt offers only the approved tools.
+    expect((w.seen[0] as { system: string }).system).not.toContain('rework_pull_request');
+  });
+  it('runs close_pull_request and restart_task once they are approved', async () => {
+    const approved: readonly OpsActionName[] = [...approvedActions, 'close_pull_request', 'restart_task'];
+    const close = decisionWorld({ tool: 'close_pull_request', argument: 'Der Ansatz taugt nicht', reason: 'nicht zu retten' }, { actions: approved });
+    expect(await close.pass()).toMatchObject({ actions: 1, issuesCreated: 0 });
+    expect(close.calls.closePull).toHaveBeenCalledWith({ pullRequest: 5, reason: 'Der Ansatz taugt nicht' });
+    const restart = decisionWorld({ tool: 'restart_task', argument: 'Von vorn, ohne die AVV-Angabe', reason: 'teuer, aber nötig' }, { actions: approved });
+    expect(await restart.pass()).toMatchObject({ actions: 1 });
+    expect(restart.calls.restartTask).toHaveBeenCalledWith({ task: 1, pullRequest: 5, instruction: 'Von vorn, ohne die AVV-Angabe' });
+  });
+  it('allows at most 2 reworks or restarts per task version and escalates the third', async () => {
+    const w = decisionWorld(rework);
+    for (let i = 0; i < 2; i++) { w.obs.pulls[0]!.head = String(i).repeat(40); expect(await w.pass()).toMatchObject({ actions: 1 }); }
+    w.obs.pulls[0]!.head = '7'.repeat(40);
+    expect(await w.pass()).toMatchObject({ actions: 0, issuesCreated: 1 });
+    expect(w.calls.rework).toHaveBeenCalledTimes(agentActionLimits.perTaskVersion);
+    expect(w.created[0]).toContain('Grenze');
+    // The history of the earlier actions goes to the model.
+    expect(JSON.parse((w.seen[2] as { context: string }).context).earlierActionsOfTheAgent).toHaveLength(2);
+  });
+  it('stops at the daily limits per repository and over all repositories', async () => {
+    const w = decisionWorld(rework);
+    for (let i = 0; i < agentActionLimits.perRepositoryAndDay; i++) await w.st.opsClaim({ repository: 'o/r', kind: 'agent-action', key: `x${i}`, pullRequest: 90 + i, at: new Date(clock).toISOString() });
+    expect(await w.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(w.created[0]).toContain('Tagesgrenze');
+    const all = decisionWorld(rework);
+    for (let i = 0; i < agentActionLimits.perDay; i++) await all.st.opsClaim({ repository: `other/r${i}`, kind: 'agent-action', key: `x${i}`, pullRequest: null, at: new Date(clock).toISOString() });
+    expect(await all.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(all.calls.rework).not.toHaveBeenCalled();
+    // A day later the limit is free again.
+    const later = decisionWorld(rework);
+    await later.st.opsClaim({ repository: 'o/r', kind: 'agent-action', key: 'old', pullRequest: 90, at: new Date(clock - 25 * 3600000).toISOString() });
+    expect(await later.pass()).toMatchObject({ actions: 1 });
+  });
+  it('lets items that wait for a person on purpose only get escalate or wait, whatever the model answers', async () => {
+    for (const tool of ['rework_pull_request', 'close_pull_request', 'restart_task']) {
+      const deferred = decisionWorld({ tool, argument: 'trotzdem', reason: 'trotzdem' }, { actions: [...approvedActions, 'close_pull_request', 'restart_task'], context: { deferred: true } });
+      expect(await deferred.pass()).toMatchObject({ actions: 0, issuesCreated: 1 });
+      expect(deferred.calls.rework).not.toHaveBeenCalled(); expect(deferred.calls.closePull).not.toHaveBeenCalled(); expect(deferred.calls.restartTask).not.toHaveBeenCalled();
+      expect(deferred.created[0]).toContain('wartet bewusst');
+    }
+    const waiting = decisionWorld({ tool: 'wait', argument: 'Die Person entscheidet', reason: 'Die Person entscheidet' }, { context: { deferred: true } });
+    expect(await waiting.pass()).toMatchObject({ actions: 0, issuesCreated: 0 });
+  });
+  it('does not rework a pull request that is not the task\'s own attempt, or while the task runs by itself, and without a review that asked for changes', async () => {
+    const cases: { over: Parameters<typeof decisionWorld>[1] }[] = [
+      { over: { obs: { pulls: [pull({ labels: ['sf:needs-human'], headBranch: `sf/issue-2/${executionId}` })] } } },
+      { over: { context: { executionId: 'b'.repeat(32) } } },
+      { over: { context: { review: null } } },
+      { over: { obs: { tasks: [task({ stage: 'retry', labels: ['sf:needs-human'], pullRequests: [5] })] } } },
+      { over: { withTools: false } },
+    ];
+    for (const { over } of cases) {
+      const w = decisionWorld(rework, over);
+      expect(await w.pass()).toMatchObject({ actions: 0, issuesCreated: 1 });
+      expect(w.calls.rework).not.toHaveBeenCalled();
+    }
+  });
+  it('does not rework for a conflict, red checks or open threads: only a rejection by the merge review counts', async () => {
+    for (const cause of ['conflict', 'checks', 'threads']) {
+      const w = decisionWorld(rework, { context: { review: { decision: 'request_changes', reason: 'x', findings: [], cause } } });
+      expect(await w.pass()).toMatchObject({ actions: 0, issuesCreated: 1 });
+      expect(w.calls.rework).not.toHaveBeenCalled();
+    }
+  });
+  it('hands the repository\'s merge review model to the decider', async () => {
+    const w = decisionWorld({ tool: 'wait', argument: 'läuft', reason: 'läuft' }, { context: { reviewModel: 'review-model' } });
+    await w.pass();
+    expect(w.seen[0]).toMatchObject({ openaiModel: 'review-model' });
+  });
+  it('lets a wait hold for 2 hours of an unchanged state at most; then the item becomes an issue without a further model call', async () => {
+    const w = decisionWorld({ tool: 'wait', argument: 'Ein Lauf ist unterwegs', reason: 'Ein Lauf ist unterwegs' });
+    expect(await w.pass()).toMatchObject({ modelCalls: 1, issuesCreated: 0 });
+    for (let i = 0; i < 6; i++) expect(await w.pass()).toMatchObject({ modelCalls: 0, issuesCreated: 0 });
+    advance(stuckAfterMs / 60000);
+    expect(await w.pass()).toMatchObject({ modelCalls: 0, issuesCreated: 1 });
+    expect(w.created[0]).toContain('Ein Lauf ist unterwegs');
+    await w.pass(); expect(w.created).toHaveLength(1); expect(w.decide).toHaveBeenCalledTimes(1);
+  });
+  it('makes no model call without a decider or without an approved tool', async () => {
+    const w = decisionWorld(rework, { actions: [] });
+    expect(await w.pass()).toMatchObject({ modelCalls: 0, issuesCreated: 1 }); expect(w.decide).not.toHaveBeenCalled();
   });
 });
 
@@ -266,5 +442,51 @@ describe('ops agent adapter', () => {
       queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({ facts }) as never });
     const obs = await port.observe();
     expect(obs.pulls.map(p => p.number)).toEqual([1, 2, 5]);
+  });
+  it('journals an ops rework on the task like a review request, and reads the review and attempts back for the decision step', async () => {
+    const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
+    const { decodeEvent } = await import('../src/state/events.js');
+    const id = 'a'.repeat(32), head = 'c'.repeat(40);
+    const comments: { id: number; body: string; user: { login: string }; created_at: string }[] = [];
+    const created: { issue_number: number; body: string }[] = [];
+    const api = { paginate: async () => comments, issues: { get: async () => ({ data: { body: 'Aufgabentext' } }),
+      createComment: async (c: { issue_number: number; body: string }) => { created.push(c); comments.push({ id: 100 + comments.length, body: c.body, user: { login: 'factory[bot]' }, created_at: '2026-12-03T10:00:00Z' }); } },
+      pulls: { get: async () => ({ data: { head: { ref: `sf/issue-1/${id}`, sha: head } } }), update: async () => undefined } } as never;
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: {} as never, queue: {} as never, mergePort: () => ({}) as never,
+      config: async () => ({ manager: { trustedActors: ['factory[bot]'] }, merge: { review: { model: 'review-model' } } }) as never });
+    const review = { decision: 'request_changes' as const, reason: 'Ungeprüfte Rechtsaussage.', findings: [{ path: 'a.ts', severity: 'blocking' as const, explanation: 'Quelle fehlt.' }] };
+    // Before the order: only the merge pass's own request is known.
+    const { encodeEvent } = await import('../src/state/events.js');
+    comments.push({ id: 1, user: { login: 'factory[bot]' }, created_at: '2026-12-03T09:00:00Z', body: encodeEvent({ version: 1, key: 'merge-changes-requested:r', at: '2026-12-03T09:00:00Z', correlationId: 'x',
+      data: { type: 'merge_changes_requested', prNumber: 5, head, executionId: id, reviewKey: 'e'.repeat(64), review } }) });
+    expect(await port.context!({ task: 1, pullRequest: 5 })).toMatchObject({ executionId: id, taskText: 'Aufgabentext', deferred: false, reviewModel: 'review-model',
+      review: { reason: 'Ungeprüfte Rechtsaussage.', cause: 'review' } });
+    await port.rework!({ task: 1, pullRequest: 5, head, executionId: id, key: 'decision-key', review: { ...review, reason: 'Anweisung des Ops-Agenten: x' } });
+    expect(created).toHaveLength(1); expect(created[0]!.issue_number).toBe(1);
+    const event = decodeEvent({ id: 9, body: created[0]!.body, author: 'factory[bot]', createdAt: '2026-12-03T10:00:00Z' }, ['factory[bot]']);
+    expect(event?.data).toMatchObject({ type: 'merge_changes_requested', cause: 'ops', prNumber: 5, head, executionId: id });
+    // The decision step keeps reading the merge review, not its own order.
+    expect(await port.context!({ task: 1, pullRequest: 5 })).toMatchObject({ review: { reason: 'Ungeprüfte Rechtsaussage.', cause: 'review' } });
+    // A conflict, red checks or open threads are no rejection by the review, and neither is a review of an older head.
+    comments.push({ id: 2, user: { login: 'factory[bot]' }, created_at: '2026-12-03T11:00:00Z', body: encodeEvent({ version: 1, key: 'merge-changes-requested:c', at: '2026-12-03T11:00:00Z', correlationId: 'x',
+      data: { type: 'merge_changes_requested', prNumber: 5, head, executionId: id, reviewKey: 'd'.repeat(64), review: { ...review, reason: 'Konflikt' }, cause: 'conflict' } }) });
+    expect(await port.context!({ task: 1, pullRequest: 5 })).toMatchObject({ review: { reason: 'Ungeprüfte Rechtsaussage.', cause: 'review' } });
+    comments.splice(0, comments.length, { id: 3, user: { login: 'factory[bot]' }, created_at: '2026-12-03T11:00:00Z', body: encodeEvent({ version: 1, key: 'merge-changes-requested:o', at: '2026-12-03T11:00:00Z',
+      correlationId: 'x', data: { type: 'merge_changes_requested', prNumber: 5, head: 'f'.repeat(40), executionId: id, reviewKey: 'b'.repeat(64), review } }) });
+    expect(await port.context!({ task: 1, pullRequest: 5 })).toMatchObject({ review: null });
+  });
+  it('asks OpenAI with the repository\'s merge review model and falls back along the chain', async () => {
+    const { opsDecider } = await import('../src/runtime/ops-agent-model.js');
+    const bodies: { model: string }[] = [];
+    const answer = { tool: 'wait', argument: 'läuft', reason: 'läuft' };
+    const fetcher = (async (_url: string, init: { body: string }) => { bodies.push(JSON.parse(init.body) as { model: string });
+      return { ok: true, json: async () => ({ status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(answer) }] }] }) }; }) as unknown as typeof fetch;
+    const failing = async () => { throw new Error('CLAUDE_DOWN'); };
+    const decider = opsDecider({ claude: failing as never, claudeModel: 'claude-model', openaiKey: 'test-key', fetcher });
+    expect(await decider.decide({ system: 's', context: 'c', openaiModel: 'review-model' })).toEqual(answer);
+    expect(bodies.map(b => b.model)).toEqual(['review-model']);
+    // Without a model of the repository the OpenAI link is skipped: the error reaches the agent, which escalates.
+    await expect(decider.decide({ system: 's', context: 'c' })).rejects.toThrow('OPENAI_MODEL_MISSING');
+    expect(bodies).toHaveLength(1);
   });
 });

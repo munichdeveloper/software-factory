@@ -1494,7 +1494,8 @@
                 "review",
                 "conflict",
                 "checks",
-                "threads"
+                "threads",
+                "ops"
               ]
             }
           },
