@@ -189,6 +189,22 @@ export class GitHubMergePort implements MergePort {
     }
     return { facts, trustedScope: this.scope, trustedInstructions: instructions, changes };
   }
+  async changesSince(from: string, to: string) {
+    try {
+      const { data } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${from}...${to}`, per_page: 100 });
+      // GitHub compares from the merge base: only when `from` is an ancestor of `to` is that the diff between the two heads.
+      if (data.status !== 'ahead' && data.status !== 'identical') return null;
+      if (data.merge_base_commit?.sha && data.merge_base_commit.sha !== from) return null;
+      const all = data.files ?? [], incomplete: string[] = []; let budget = 60000;
+      const files = all.slice(0, 100).map(file => {
+        const full = file.patch, patch = (full ?? '').slice(0, Math.max(0, Math.min(budget, 20000)));
+        if (full === undefined || patch.length < full.length) incomplete.push(file.filename);
+        budget -= patch.length; return { path: file.filename, status: file.status, patch };
+      });
+      if (all.length >= 100) incomplete.push('(weitere Dateien über dem Limit von 100)');
+      return { files, incomplete };
+    } catch (error) { if (error && typeof error === 'object' && 'status' in error && (error.status === 404 || error.status === 422)) return null; throw error; }
+  }
   /** Unchanged files of the base commit a review asked for: same size, binary and generated-file rules as `context`. */
   async baseFiles(facts: MergeFacts, paths: string[], maxBytes: number): Promise<NonNullable<ReviewInput['baseFiles']>> {
     const noRead = (path: string, ref: string) => this.api.repos.getContent({ ...this.target, path, ref });

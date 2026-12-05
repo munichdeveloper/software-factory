@@ -5,7 +5,7 @@ import { dispatchTrigger, GitHubMergePort } from '../src/merge/github.js';
 
 const head = 'a'.repeat(40), base = 'b'.repeat(40);
 function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatch?: boolean; largeFile?: boolean; failMerge?: boolean; forbidden?: boolean;
-  files?: { filename: string; status: string; changes: number; patch?: string }[]; basePlan?: string; headPlan?: string } = {}) {
+  files?: { filename: string; status: string; changes: number; patch?: string }[]; basePlan?: string; headPlan?: string; compare?: Record<string, unknown> } = {}) {
   let currentHead = head;
   const calls: { path: string; method: string; body: Record<string, unknown> }[] = [];
   const fetcher = (async (input, init) => {
@@ -37,7 +37,7 @@ function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatc
     ] : [] };
     else if (path.includes('/compare/')) {
       expect(path).toContain(`${base}...${head}`);
-      value = { files: options.files ?? [{ filename: 'file.txt', status: 'modified', patch: options.noPatch ? undefined : '-old\n+new' }] };
+      value = { files: options.files ?? [{ filename: 'file.txt', status: 'modified', patch: options.noPatch ? undefined : '-old\n+new' }], ...options.compare };
     } else if (path.includes('/actions/workflows/')) {
       const name = path.split('/').at(-1)!;
       if (name === 'missing.yml') return new Response('{"message":"Not Found"}', { status: 404, headers: { 'content-type': 'application/json' } });
@@ -356,4 +356,22 @@ it('reads the plan from the base commit, not the head', async () => {
 it.each([undefined, 'not json', '{"version":2}'])('keeps full loading without a usable plan (%s)', async basePlan => {
   const x = fixture({ files: bundleFiles, basePlan });
   await expect(x.api.context(await x.api.facts(52), 60, 250000)).rejects.toThrow(/cannot be reviewed completely|incomplete/);
+});
+
+// Issue #352: the diff since an earlier reviewed head must be complete and a real descendant diff, or it is marked.
+it('changesSince returns the complete diff of a descendant head', async () => {
+  const x = fixture({ compare: { status: 'ahead', merge_base_commit: { sha: base } } });
+  expect(await x.api.changesSince(base, head)).toEqual({ files: [{ path: 'file.txt', status: 'modified', patch: '-old\n+new' }], incomplete: [] });
+});
+it('changesSince marks a cut-off patch as incomplete', async () => {
+  const x = fixture({ files: [{ filename: 'big.ts', status: 'modified', changes: 1, patch: 'x'.repeat(20001) }], compare: { status: 'ahead' } });
+  expect((await x.api.changesSince(base, head))!.incomplete).toEqual(['big.ts']);
+});
+it('changesSince marks a missing patch as incomplete', async () => {
+  const x = fixture({ noPatch: true, compare: { status: 'ahead' } });
+  expect((await x.api.changesSince(base, head))!.incomplete).toEqual(['file.txt']);
+});
+it.each([{ status: 'diverged' }, { status: 'ahead', merge_base_commit: { sha: 'c'.repeat(40) } }])('changesSince is null for diverging heads (%j)', async compare => {
+  const x = fixture({ compare });
+  expect(await x.api.changesSince(base, head)).toBeNull();
 });
