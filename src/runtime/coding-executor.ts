@@ -11,6 +11,7 @@ import type { Routing } from '../llm/router.js';
 import { codingRouteSchema, type RunSnapshot } from './contract.js';
 import type { EffectPort } from './effects.js';
 import { hash } from '../state/identity.js';
+import { stackBranchOrigin } from '../state/stack.js';
 import { subscriptionApprovalId, subscriptionApprovalOf } from '../state/subscription-approval.js';
 import { bindValidation, logCutMarker, validationReportSchema, type ValidationReport } from './validation-contract.js';
 import { defaultCodingBudgetUsd, usageEntry, type UsageEntry, type UsageRecord } from './usage.js';
@@ -32,6 +33,8 @@ export async function storedSelection(effects: EffectPort, executionId: string, 
     validate: z.strictObject({ selection: agentSelectionSchema.nullable() }).parse, reconcile: async () => null,
     apply: async () => ({ selection: await read() }) })).selection;
 }
+/** The receipt of `executor-base`: the commit a stack part's executor ref is created at. */
+const executorBaseSchema = z.strictObject({ sha: z.string().regex(/^[0-9a-f]{40}$/) });
 /** A ZIP of Actions that holds exactly the one named small JSON file. */
 export const usageArchiveLimit = 300000;
 export function decodeSingleJson(bytes: Uint8Array, name: string, maxSize = 60000): unknown {
@@ -312,7 +315,12 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     const matches = runs.filter(r => r.display_title === `SF Temporal ${id} ${binding}`);
     if (matches.length > 1) throw new Error('MULTIPLE_EXECUTOR_RUNS');
     const run = matches[0]; if (!run || run.status === 'completed') return;
-    if (run.head_sha !== snapshot.baseSha || !(await this.actors()).includes(run.actor?.login ?? '')) throw new Error('EXECUTOR_RUN_CONFLICT');
+    // The executor ref of a stack part sits at the default branch head stored as `executor-base` (see poll), never at
+    // whatever the ref shows now. Without a stored base the runtime never created the ref there: compare with baseSha.
+    const stored = stackBranchOrigin(snapshot.baseRef ?? '') !== null
+      ? await this.effects(snapshot, binding).stored?.('executor-base', { ref: `sf-temporal-executor/${id}` }, executorBaseSchema.parse) : null;
+    const created = stored?.sha ?? snapshot.baseSha;
+    if (run.head_sha !== created || !(await this.actors()).includes(run.actor?.login ?? '')) throw new Error('EXECUTOR_RUN_CONFLICT');
     try { await this.api.actions.cancelWorkflowRun({ ...target, run_id: run.id }); }
     catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 409)) throw error; }
   }
@@ -366,9 +374,24 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     const [owner, repo] = snapshot.repository.split('/') as [string, string], target = { owner, repo };
     const metadata = (await this.api.repos.get(target)).data;
     if (metadata.id !== snapshot.repositoryId) throw new Error('REPOSITORY_ID_MISMATCH');
-    const wrapper = (await this.api.repos.getContent({ ...target, path: `.github/workflows/${workflow}`, ref: snapshot.baseSha })).data;
-    if (!('content' in wrapper) || wrapper.encoding !== 'base64' || Buffer.from(wrapper.content, 'base64').toString('utf8') !== executorWrapper(snapshot.release.factorySha, snapshot.release.harnessSha, !!snapshot.validationPlan)) throw new Error('EXECUTOR_WRAPPER_RELEASE_MISMATCH');
     const effects = this.effects(snapshot, binding), authorize = () => this.authorize(snapshot, binding);
+    const ref = `sf-temporal-executor/${input.executionId}`;
+    // The commit the executor ref is created at, which `run.head_sha` must show and whose wrapper is checked: the base for
+    // a normal task. A stack part builds on its stack branch, but the executor workflow and its release pin always come
+    // from the default branch (a stack branch created before a rollout keeps the old pin, and the runtime may not write
+    // workflow files): its head, resolved once and stored before the first check, so a later rollout on the default
+    // branch does not change the wrapper of a running part. The request's baseSha stays the stack head.
+    const origin = stackBranchOrigin(snapshot.baseRef ?? '') !== null ? (await effects.perform({ key: 'executor-base', payload: { ref }, authorize, contentAddressed: true,
+      validate: executorBaseSchema.parse, reconcile: async () => null,
+      // A part dispatched before this rollout already has its ref (at the stack head, the old behaviour): keep that commit,
+      // so the stored executor-ref claim stays the same. Only a part without a ref takes the default branch head.
+      apply: async () => {
+        try { return { sha: (await this.api.git.getRef({ ...target, ref: `heads/${ref}` })).data.object.sha }; }
+        catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
+        return { sha: (await this.api.git.getRef({ ...target, ref: `heads/${metadata.default_branch}` })).data.object.sha };
+      } })).sha : snapshot.baseSha;
+    const wrapper = (await this.api.repos.getContent({ ...target, path: `.github/workflows/${workflow}`, ref: origin })).data;
+    if (!('content' in wrapper) || wrapper.encoding !== 'base64' || Buffer.from(wrapper.content, 'base64').toString('utf8') !== executorWrapper(snapshot.release.factorySha, snapshot.release.harnessSha, !!snapshot.validationPlan)) throw new Error('EXECUTOR_WRAPPER_RELEASE_MISMATCH');
     // Resolved once and stored, like the coding context below: an execution dispatched before this guidance existed
     // keeps the text it was sent, so its later polls rebuild the identical request.
     const guidance = snapshot.validationPlan ? (await effects.perform({ key: 'coding-guidance', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
@@ -487,13 +510,13 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       ...(probe ? { probe: true } : {}),
       ...(others.length ? { fallbacks: others.map(a => ({ worker: a.agent, model: a.model, effort: a.reasoningEffort, ...(a.credential ? { credential: a.credential } : {}) })) } : {}) });
     const serialized = JSON.stringify(request); if (Buffer.byteLength(serialized) > 60000) throw new Error('EXECUTOR_REQUEST_LIMIT');
-    const ref = `sf-temporal-executor/${input.executionId}`, name = `SF Temporal ${input.executionId} ${binding}`;
-    await effects.perform({ key: 'executor-ref', payload: { ref, sha: snapshot.baseSha }, authorize,
-      validate: z.strictObject({ sha: z.literal(snapshot.baseSha) }).parse,
+    const name = `SF Temporal ${input.executionId} ${binding}`;
+    await effects.perform({ key: 'executor-ref', payload: { ref, sha: origin }, authorize,
+      validate: z.strictObject({ sha: z.literal(origin) }).parse,
       reconcile: async () => { try { const value = (await this.api.git.getRef({ ...target, ref: `heads/${ref}` })).data;
-        if (value.object.sha !== snapshot.baseSha) throw new Error('EXECUTOR_REF_CONFLICT'); return { sha: value.object.sha };
+        if (value.object.sha !== origin) throw new Error('EXECUTOR_REF_CONFLICT'); return { sha: value.object.sha };
       } catch (error) { if (error && typeof error === 'object' && 'status' in error && error.status === 404) return null; throw error; } },
-      apply: async () => ({ sha: (await this.api.git.createRef({ ...target, ref: `refs/heads/${ref}`, sha: snapshot.baseSha })).data.object.sha }) });
+      apply: async () => ({ sha: (await this.api.git.createRef({ ...target, ref: `refs/heads/${ref}`, sha: origin })).data.object.sha }) });
     const runs = [];
     for await (const page of this.api.paginate.iterator(this.api.actions.listWorkflowRuns, { ...target, workflow_id: workflow, branch: ref, event: 'workflow_dispatch', per_page: 100 })) {
       runs.push(...page.data); if (runs.length > 1000) throw new Error('EXECUTOR_RUN_SCAN_LIMIT');
@@ -501,7 +524,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     const matching = runs.filter(r => r.display_title === name);
     if (matching.length > 1) throw new Error('MULTIPLE_EXECUTOR_RUNS');
     const run = matching[0];
-    if (run && (run.head_sha !== snapshot.baseSha || run.event !== 'workflow_dispatch' || run.run_attempt !== 1 ||
+    if (run && (run.head_sha !== origin || run.event !== 'workflow_dispatch' || run.run_attempt !== 1 ||
       !(await this.actors()).includes(run.actor?.login ?? ''))) throw new Error('EXECUTOR_RUN_CONFLICT');
     try {
       await effects.perform({ key: 'coding-dispatch', payload: { ref, request, binding, workflow }, authorize,
