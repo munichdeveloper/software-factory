@@ -350,7 +350,7 @@ export class Manager {
         }
         // Intent first. If dispatch or subsequent writes fail, a future run observes this intent AND actual runs.
         const input = workerInputSchema.parse({ contractVersion: '1.0', repository: this.github.repository,
-          issueNumber: live.number, title: live.title, taskVersion: action.taskVersion, acceptanceCriteria: task.criteria,
+          issueNumber: live.number, ...(this.options.workerRuntime?.issueTitles === false ? {} : { title: live.title }), taskVersion: action.taskVersion, acceptanceCriteria: task.criteria,
           // An ops run (software-factory#540) carries the hang context the ops agent collected after the task text, within the harness limit.
           description: rework && task.reworkCause === 'ops' && task.reworkContext ? opsRunDescription(live.body, task.reworkContext) : live.body,
           contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(previous && rework && task.reworkCause === 'conflict' ? [conflictReworkMarker] : []), ...(previous && rework && task.reworkCause === 'ops' ? [opsReworkMarker] : []), ...(rework && task.reworkBridge ? [retryMarker(task.reworkBridge.input.executionId)] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
