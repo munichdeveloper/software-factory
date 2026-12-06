@@ -22,6 +22,12 @@ export class MemoryGitHub implements GitHubPort {
   failAfterBlockUpdate = false;
   private nextLabelEventId = 1;
   dispatches = 0;
+  /** Changed files per pull request number (pull request files API), the requests made, and the plan's generated paths. */
+  prFiles = new Map<number, string[]>();
+  fileRequests: number[] = [];
+  generated: string[] = [];
+  async pullRequestFiles(number: number): Promise<string[]> { this.fileRequests.push(number); return this.prFiles.get(number) ?? []; }
+  async generatedPaths(): Promise<string[]> { return this.generated; }
   async readConfig(): Promise<string> { return ''; }
   async snapshot(): Promise<Snapshot> { return structuredClone(this.state); }
   async getIssue(number: number): Promise<Issue> { const value = this.state.issues.find(i => i.number === number); if (!value) throw new Error('404'); return structuredClone(value); }

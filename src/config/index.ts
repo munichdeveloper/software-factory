@@ -140,6 +140,11 @@ export const configSchema = z.strictObject({
      */
     maxOpenPullRequests: z.number().int().min(1).max(20).optional(),
     /**
+     * A task does not start while an open pull request of the repository (whoever opened it) or a running task touches
+     * the files it is expected to touch (M3). No default: without the key, behaviour and the configuration hash stay the same.
+     */
+    overlapCheck: z.boolean().optional(),
+    /**
      * Rescue attempt (docs/failure-events.md 6.5, tier 3; issue #188 step 7): once maxRetries is used up for a reason the
      * agent owns, one further attempt on workers.coding.retryAgents, at most once per task version and maxPerDay per
      * repository. Optional without a default, so the configuration hash of existing repositories stays.
