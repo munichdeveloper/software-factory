@@ -400,7 +400,7 @@ var require_directives = __commonJS({
         return tag[0] === "!" ? tag : `!<${tag}>`;
       }
       toString(doc) {
-        const lines2 = this.yaml.explicit ? [`%YAML ${this.yaml.version || "1.2"}`] : [];
+        const lines = this.yaml.explicit ? [`%YAML ${this.yaml.version || "1.2"}`] : [];
         const tagEntries = Object.entries(this.tags);
         let tagNames;
         if (doc && tagEntries.length > 0 && identity.isNode(doc.contents)) {
@@ -416,9 +416,9 @@ var require_directives = __commonJS({
           if (handle === "!!" && prefix === "tag:yaml.org,2002:")
             continue;
           if (!doc || tagNames.some((tn) => tn.startsWith(prefix)))
-            lines2.push(`%TAG ${handle} ${prefix}`);
+            lines.push(`%TAG ${handle} ${prefix}`);
         }
-        return lines2.join("\n");
+        return lines.join("\n");
       }
     };
     Directives.defaultYaml = { explicit: false, version: "1.2" };
@@ -1879,22 +1879,22 @@ var require_stringifyCollection = __commonJS({
       const { indent, options: { commentString } } = ctx;
       const itemCtx = Object.assign({}, ctx, { indent: itemIndent, type: null });
       let chompKeep = false;
-      const lines2 = [];
+      const lines = [];
       for (let i = 0; i < items.length; ++i) {
         const item = items[i];
         let comment2 = null;
         if (identity.isNode(item)) {
           if (!chompKeep && item.spaceBefore)
-            lines2.push("");
-          addCommentBefore(ctx, lines2, item.commentBefore, chompKeep);
+            lines.push("");
+          addCommentBefore(ctx, lines, item.commentBefore, chompKeep);
           if (item.comment)
             comment2 = item.comment;
         } else if (identity.isPair(item)) {
           const ik = identity.isNode(item.key) ? item.key : null;
           if (ik) {
             if (!chompKeep && ik.spaceBefore)
-              lines2.push("");
-            addCommentBefore(ctx, lines2, ik.commentBefore, chompKeep);
+              lines.push("");
+            addCommentBefore(ctx, lines, ik.commentBefore, chompKeep);
           }
         }
         chompKeep = false;
@@ -1903,15 +1903,15 @@ var require_stringifyCollection = __commonJS({
           str2 += stringifyComment.lineComment(str2, itemIndent, commentString(comment2));
         if (chompKeep && comment2)
           chompKeep = false;
-        lines2.push(blockItemPrefix + str2);
+        lines.push(blockItemPrefix + str2);
       }
       let str;
-      if (lines2.length === 0) {
+      if (lines.length === 0) {
         str = flowChars.start + flowChars.end;
       } else {
-        str = lines2[0];
-        for (let i = 1; i < lines2.length; ++i) {
-          const line = lines2[i];
+        str = lines[0];
+        for (let i = 1; i < lines.length; ++i) {
+          const line = lines[i];
           str += line ? `
 ${indent}${line}` : "\n";
         }
@@ -1934,22 +1934,22 @@ ${indent}${line}` : "\n";
       });
       let reqNewline = false;
       let linesAtValue = 0;
-      const lines2 = [];
+      const lines = [];
       for (let i = 0; i < items.length; ++i) {
         const item = items[i];
         let comment = null;
         if (identity.isNode(item)) {
           if (item.spaceBefore)
-            lines2.push("");
-          addCommentBefore(ctx, lines2, item.commentBefore, false);
+            lines.push("");
+          addCommentBefore(ctx, lines, item.commentBefore, false);
           if (item.comment)
             comment = item.comment;
         } else if (identity.isPair(item)) {
           const ik = identity.isNode(item.key) ? item.key : null;
           if (ik) {
             if (ik.spaceBefore)
-              lines2.push("");
-            addCommentBefore(ctx, lines2, ik.commentBefore, false);
+              lines.push("");
+            addCommentBefore(ctx, lines, ik.commentBefore, false);
             if (ik.comment)
               reqNewline = true;
           }
@@ -1966,12 +1966,12 @@ ${indent}${line}` : "\n";
         if (comment)
           reqNewline = true;
         let str = stringify2.stringify(item, itemCtx, () => comment = null);
-        reqNewline || (reqNewline = lines2.length > linesAtValue || str.includes("\n"));
+        reqNewline || (reqNewline = lines.length > linesAtValue || str.includes("\n"));
         if (i < items.length - 1) {
           str += ",";
         } else if (ctx.options.trailingComma) {
           if (ctx.options.lineWidth > 0) {
-            reqNewline || (reqNewline = lines2.reduce((sum, line) => sum + line.length + 2, 2) + (str.length + 2) > ctx.options.lineWidth);
+            reqNewline || (reqNewline = lines.reduce((sum, line) => sum + line.length + 2, 2) + (str.length + 2) > ctx.options.lineWidth);
           }
           if (reqNewline) {
             str += ",";
@@ -1979,35 +1979,35 @@ ${indent}${line}` : "\n";
         }
         if (comment)
           str += stringifyComment.lineComment(str, itemIndent, commentString(comment));
-        lines2.push(str);
-        linesAtValue = lines2.length;
+        lines.push(str);
+        linesAtValue = lines.length;
       }
       const { start, end } = flowChars;
-      if (lines2.length === 0) {
+      if (lines.length === 0) {
         return start + end;
       } else {
         if (!reqNewline) {
-          const len = lines2.reduce((sum, line) => sum + line.length + 2, 2);
+          const len = lines.reduce((sum, line) => sum + line.length + 2, 2);
           reqNewline = ctx.options.lineWidth > 0 && len > ctx.options.lineWidth;
         }
         if (reqNewline) {
           let str = start;
-          for (const line of lines2)
+          for (const line of lines)
             str += line ? `
 ${indentStep}${indent}${line}` : "\n";
           return `${str}
 ${indent}${end}`;
         } else {
-          return `${start}${fcPadding}${lines2.join(" ")}${fcPadding}${end}`;
+          return `${start}${fcPadding}${lines.join(" ")}${fcPadding}${end}`;
         }
       }
     }
-    function addCommentBefore({ indent, options: { commentString } }, lines2, comment, chompKeep) {
+    function addCommentBefore({ indent, options: { commentString } }, lines, comment, chompKeep) {
       if (comment && chompKeep)
         comment = comment.replace(/^\n+/, "");
       if (comment) {
         const ic = stringifyComment.indentComment(commentString(comment), indent);
-        lines2.push(ic.trimStart());
+        lines.push(ic.trimStart());
       }
     }
     exports2.stringifyCollection = stringifyCollection;
@@ -2645,11 +2645,11 @@ var require_binary = __commonJS({
         if (type !== Scalar.Scalar.QUOTE_DOUBLE) {
           const lineWidth = Math.max(ctx.options.lineWidth - ctx.indent.length, ctx.options.minContentWidth);
           const n = Math.ceil(str.length / lineWidth);
-          const lines2 = new Array(n);
+          const lines = new Array(n);
           for (let i = 0, o = 0; i < n; ++i, o += lineWidth) {
-            lines2[i] = str.substr(o, lineWidth);
+            lines[i] = str.substr(o, lineWidth);
           }
-          str = lines2.join(type === Scalar.Scalar.BLOCK_LITERAL ? "\n" : " ");
+          str = lines.join(type === Scalar.Scalar.BLOCK_LITERAL ? "\n" : " ");
         }
         return stringifyString.stringifyString({ comment, type, value: str }, ctx, onComment, onChompKeep);
       }
@@ -3329,35 +3329,35 @@ var require_stringifyDocument = __commonJS({
     var stringify2 = require_stringify();
     var stringifyComment = require_stringifyComment();
     function stringifyDocument(doc, options) {
-      const lines2 = [];
+      const lines = [];
       let hasDirectives = options.directives === true;
       if (options.directives !== false && doc.directives) {
         const dir = doc.directives.toString(doc);
         if (dir) {
-          lines2.push(dir);
+          lines.push(dir);
           hasDirectives = true;
         } else if (doc.directives.docStart)
           hasDirectives = true;
       }
       if (hasDirectives)
-        lines2.push("---");
+        lines.push("---");
       const ctx = stringify2.createStringifyContext(doc, options);
       const { commentString } = ctx.options;
       if (doc.commentBefore) {
-        if (lines2.length !== 1)
-          lines2.unshift("");
+        if (lines.length !== 1)
+          lines.unshift("");
         const cs = commentString(doc.commentBefore);
-        lines2.unshift(stringifyComment.indentComment(cs, ""));
+        lines.unshift(stringifyComment.indentComment(cs, ""));
       }
       let chompKeep = false;
       let contentComment = null;
       if (doc.contents) {
         if (identity.isNode(doc.contents)) {
           if (doc.contents.spaceBefore && hasDirectives)
-            lines2.push("");
+            lines.push("");
           if (doc.contents.commentBefore) {
             const cs = commentString(doc.contents.commentBefore);
-            lines2.push(stringifyComment.indentComment(cs, ""));
+            lines.push(stringifyComment.indentComment(cs, ""));
           }
           ctx.forceBlockIndent = !!doc.comment;
           contentComment = doc.contents.comment;
@@ -3366,36 +3366,36 @@ var require_stringifyDocument = __commonJS({
         let body = stringify2.stringify(doc.contents, ctx, () => contentComment = null, onChompKeep);
         if (contentComment)
           body += stringifyComment.lineComment(body, "", commentString(contentComment));
-        if ((body[0] === "|" || body[0] === ">") && lines2[lines2.length - 1] === "---") {
-          lines2[lines2.length - 1] = `--- ${body}`;
+        if ((body[0] === "|" || body[0] === ">") && lines[lines.length - 1] === "---") {
+          lines[lines.length - 1] = `--- ${body}`;
         } else
-          lines2.push(body);
+          lines.push(body);
       } else {
-        lines2.push(stringify2.stringify(doc.contents, ctx));
+        lines.push(stringify2.stringify(doc.contents, ctx));
       }
       if (doc.directives?.docEnd) {
         if (doc.comment) {
           const cs = commentString(doc.comment);
           if (cs.includes("\n")) {
-            lines2.push("...");
-            lines2.push(stringifyComment.indentComment(cs, ""));
+            lines.push("...");
+            lines.push(stringifyComment.indentComment(cs, ""));
           } else {
-            lines2.push(`... ${cs}`);
+            lines.push(`... ${cs}`);
           }
         } else {
-          lines2.push("...");
+          lines.push("...");
         }
       } else {
         let dc = doc.comment;
         if (dc && chompKeep)
           dc = dc.replace(/^\n+/, "");
         if (dc) {
-          if ((!chompKeep || contentComment) && lines2[lines2.length - 1] !== "")
-            lines2.push("");
-          lines2.push(stringifyComment.indentComment(commentString(dc), ""));
+          if ((!chompKeep || contentComment) && lines[lines.length - 1] !== "")
+            lines.push("");
+          lines.push(stringifyComment.indentComment(commentString(dc), ""));
         }
       }
-      return lines2.join("\n") + "\n";
+      return lines.join("\n") + "\n";
     }
     exports2.stringifyDocument = stringifyDocument;
   }
@@ -4457,17 +4457,17 @@ var require_resolve_block_scalar = __commonJS({
       if (!header)
         return { value: "", type: null, comment: "", range: [start, start, start] };
       const type = header.mode === ">" ? Scalar.Scalar.BLOCK_FOLDED : Scalar.Scalar.BLOCK_LITERAL;
-      const lines2 = scalar.source ? splitLines(scalar.source) : [];
-      let chompStart = lines2.length;
-      for (let i = lines2.length - 1; i >= 0; --i) {
-        const content = lines2[i][1];
+      const lines = scalar.source ? splitLines(scalar.source) : [];
+      let chompStart = lines.length;
+      for (let i = lines.length - 1; i >= 0; --i) {
+        const content = lines[i][1];
         if (content === "" || content === "\r")
           chompStart = i;
         else
           break;
       }
       if (chompStart === 0) {
-        const value2 = header.chomp === "+" && lines2.length > 0 ? "\n".repeat(Math.max(1, lines2.length - 1)) : "";
+        const value2 = header.chomp === "+" && lines.length > 0 ? "\n".repeat(Math.max(1, lines.length - 1)) : "";
         let end2 = start + header.length;
         if (scalar.source)
           end2 += scalar.source.length;
@@ -4477,7 +4477,7 @@ var require_resolve_block_scalar = __commonJS({
       let offset = scalar.offset + header.length;
       let contentStart = 0;
       for (let i = 0; i < chompStart; ++i) {
-        const [indent, content] = lines2[i];
+        const [indent, content] = lines[i];
         if (content === "" || content === "\r") {
           if (header.indent === 0 && indent.length > trimIndent)
             trimIndent = indent.length;
@@ -4497,17 +4497,17 @@ var require_resolve_block_scalar = __commonJS({
         }
         offset += indent.length + content.length + 1;
       }
-      for (let i = lines2.length - 1; i >= chompStart; --i) {
-        if (lines2[i][0].length > trimIndent)
+      for (let i = lines.length - 1; i >= chompStart; --i) {
+        if (lines[i][0].length > trimIndent)
           chompStart = i + 1;
       }
       let value = "";
       let sep2 = "";
       let prevMoreIndented = false;
       for (let i = 0; i < contentStart; ++i)
-        value += lines2[i][0].slice(trimIndent) + "\n";
+        value += lines[i][0].slice(trimIndent) + "\n";
       for (let i = contentStart; i < chompStart; ++i) {
-        let [indent, content] = lines2[i];
+        let [indent, content] = lines[i];
         offset += indent.length + content.length + 1;
         const crlf = content[content.length - 1] === "\r";
         if (crlf)
@@ -4544,8 +4544,8 @@ var require_resolve_block_scalar = __commonJS({
         case "-":
           break;
         case "+":
-          for (let i = chompStart; i < lines2.length; ++i)
-            value += "\n" + lines2[i][0].slice(trimIndent);
+          for (let i = chompStart; i < lines.length; ++i)
+            value += "\n" + lines[i][0].slice(trimIndent);
           if (value[value.length - 1] !== "\n")
             value += "\n";
           break;
@@ -4620,10 +4620,10 @@ var require_resolve_block_scalar = __commonJS({
       const first = split[0];
       const m = first.match(/^( *)/);
       const line0 = m?.[1] ? [m[1], first.slice(m[1].length)] : ["", first];
-      const lines2 = [line0];
+      const lines = [line0];
       for (let i = 1; i < split.length; i += 2)
-        lines2.push([split[i], split[i + 1]]);
-      return lines2;
+        lines.push([split[i], split[i + 1]]);
+      return lines;
     }
     exports2.resolveBlockScalar = resolveBlockScalar;
   }
@@ -9019,7 +9019,7 @@ var init_line = __esm({
           }
           const binaryChunk = chunk instanceof ArrayBuffer ? new Uint8Array(chunk) : typeof chunk === "string" ? encodeUTF8(chunk) : chunk;
           __classPrivateFieldSet(this, _LineDecoder_buffer, concatBytes([__classPrivateFieldGet(this, _LineDecoder_buffer, "f"), binaryChunk]), "f");
-          const lines2 = [];
+          const lines = [];
           let patternIndex;
           while ((patternIndex = findNewlineIndex(__classPrivateFieldGet(this, _LineDecoder_buffer, "f"), __classPrivateFieldGet(this, _LineDecoder_carriageReturnIndex, "f"))) != null) {
             if (patternIndex.carriage && __classPrivateFieldGet(this, _LineDecoder_carriageReturnIndex, "f") == null) {
@@ -9027,18 +9027,18 @@ var init_line = __esm({
               continue;
             }
             if (__classPrivateFieldGet(this, _LineDecoder_carriageReturnIndex, "f") != null && (patternIndex.index !== __classPrivateFieldGet(this, _LineDecoder_carriageReturnIndex, "f") + 1 || patternIndex.carriage)) {
-              lines2.push(decodeUTF8(__classPrivateFieldGet(this, _LineDecoder_buffer, "f").subarray(0, __classPrivateFieldGet(this, _LineDecoder_carriageReturnIndex, "f") - 1)));
+              lines.push(decodeUTF8(__classPrivateFieldGet(this, _LineDecoder_buffer, "f").subarray(0, __classPrivateFieldGet(this, _LineDecoder_carriageReturnIndex, "f") - 1)));
               __classPrivateFieldSet(this, _LineDecoder_buffer, __classPrivateFieldGet(this, _LineDecoder_buffer, "f").subarray(__classPrivateFieldGet(this, _LineDecoder_carriageReturnIndex, "f")), "f");
               __classPrivateFieldSet(this, _LineDecoder_carriageReturnIndex, null, "f");
               continue;
             }
             const endIndex = __classPrivateFieldGet(this, _LineDecoder_carriageReturnIndex, "f") !== null ? patternIndex.preceding - 1 : patternIndex.preceding;
             const line = decodeUTF8(__classPrivateFieldGet(this, _LineDecoder_buffer, "f").subarray(0, endIndex));
-            lines2.push(line);
+            lines.push(line);
             __classPrivateFieldSet(this, _LineDecoder_buffer, __classPrivateFieldGet(this, _LineDecoder_buffer, "f").subarray(patternIndex.index), "f");
             __classPrivateFieldSet(this, _LineDecoder_carriageReturnIndex, null, "f");
           }
-          return lines2;
+          return lines;
         }
         flush() {
           if (!__classPrivateFieldGet(this, _LineDecoder_buffer, "f").length) {
@@ -12913,10 +12913,10 @@ var require_base64 = __commonJS({
       return stdCoder.encode(data);
     }
     exports2.encode = encode4;
-    function decode4(s) {
+    function decode3(s) {
       return stdCoder.decode(s);
     }
-    exports2.decode = decode4;
+    exports2.decode = decode3;
     var URLSafeCoder = (
       /** @class */
       (function(_super) {
@@ -15134,10 +15134,10 @@ function assertSafeMemberNames(names) {
   }
 }
 function listingLines(listing) {
-  const lines2 = listing.split("\n");
-  if (lines2[lines2.length - 1] === "")
-    lines2.pop();
-  return lines2;
+  const lines = listing.split("\n");
+  if (lines[lines.length - 1] === "")
+    lines.pop();
+  return lines;
 }
 function canExcludeVerbatim(cmd, name) {
   return /^[\x20-\x7E]+$/.test(name) && !/[\\^#]/.test(name) && !(cmd === "unzip" && name.startsWith("-"));
@@ -16610,28 +16610,28 @@ function betaReadTool(ctx) {
       if (!view_range?.length)
         return data;
       const [startLine, endLine] = view_range;
-      const lines2 = data.split("\n");
+      const lines = data.split("\n");
       const start = Math.max(0, startLine - 1);
-      const end = endLine > 0 ? endLine : lines2.length;
-      return lines2.slice(start, end).join("\n");
+      const end = endLine > 0 ? endLine : lines.length;
+      return lines.slice(start, end).join("\n");
     }
   });
 }
 async function readRangeStreaming(abs, filePath, startLine, endLine, limit3) {
-  const lines2 = new LineRangeCollector(filePath, startLine, endLine, limit3);
-  if (lines2.rangeIsEmpty())
+  const lines = new LineRangeCollector(filePath, startLine, endLine, limit3);
+  if (lines.rangeIsEmpty())
     return "";
   const stream2 = fssync.createReadStream(abs, { highWaterMark: READ_STREAM_CHUNK_BYTES });
   try {
     for await (const chunk of stream2) {
-      lines2.collectFrom(chunk);
-      if (lines2.rangeIsCollected())
+      lines.collectFrom(chunk);
+      if (lines.rangeIsCollected())
         break;
     }
   } finally {
     stream2.destroy();
   }
-  return lines2.text();
+  return lines.text();
 }
 function betaWriteTool(ctx) {
   rejectUnrestrictedPaths(ctx.unrestrictedPaths);
@@ -40544,9 +40544,9 @@ var require_compile = __commonJS({
       if (_sch)
         return _sch;
       const rootId = (0, resolve_1.getFullPath)(this.opts.uriResolver, sch.root.baseId);
-      const { es5, lines: lines2 } = this.opts.code;
+      const { es5, lines } = this.opts.code;
       const { ownProperties } = this.opts;
-      const gen = new codegen_1.CodeGen(this.scope, { es5, lines: lines2, ownProperties });
+      const gen = new codegen_1.CodeGen(this.scope, { es5, lines, ownProperties });
       let _ValidationError;
       if (sch.$async) {
         _ValidationError = gen.scopeValue("Error", {
@@ -42053,8 +42053,8 @@ var require_core = __commonJS({
         this._loading = {};
         this._cache = /* @__PURE__ */ new Map();
         opts = this.opts = { ...opts, ...requiredOptions(opts) };
-        const { es5, lines: lines2 } = this.opts.code;
-        this.scope = new codegen_2.ValueScope({ scope: {}, prefixes: EXT_SCOPE_NAMES, es5, lines: lines2 });
+        const { es5, lines } = this.opts.code;
+        this.scope = new codegen_2.ValueScope({ scope: {}, prefixes: EXT_SCOPE_NAMES, es5, lines });
         this.logger = getLogger(opts.logger);
         const formatOpt = opts.validateFormats;
         opts.validateFormats = false;
@@ -46906,14 +46906,14 @@ function toDotPath(_path) {
   return segs.join("");
 }
 function prettifyError(error62) {
-  const lines2 = [];
+  const lines = [];
   const issues = [...error62.issues].sort((a, b) => (a.path ?? []).length - (b.path ?? []).length);
   for (const issue2 of issues) {
-    lines2.push(`\u2716 ${issue2.message}`);
+    lines.push(`\u2716 ${issue2.message}`);
     if (issue2.path?.length)
-      lines2.push(`  \u2192 at ${toDotPath(issue2.path)}`);
+      lines.push(`  \u2192 at ${toDotPath(issue2.path)}`);
   }
-  return lines2.join("\n");
+  return lines.join("\n");
 }
 
 // node_modules/zod/v4/core/parse.js
@@ -47748,9 +47748,9 @@ var Doc = class {
       return;
     }
     const content = arg;
-    const lines2 = content.split("\n").filter((x) => x);
-    const minIndent = Math.min(...lines2.map((x) => x.length - x.trimStart().length));
-    const dedented = lines2.map((x) => x.slice(minIndent)).map((x) => " ".repeat(this.indent * 2) + x);
+    const lines = content.split("\n").filter((x) => x);
+    const minIndent = Math.min(...lines.map((x) => x.length - x.trimStart().length));
+    const dedented = lines.map((x) => x.slice(minIndent)).map((x) => " ".repeat(this.indent * 2) + x);
     for (const line of dedented) {
       this.content.push(line);
     }
@@ -65468,8 +65468,8 @@ function riskRules(changes, risk, merge3 = defaultWorkflowMerge) {
       classes.push(area.class);
     }
   }
-  const lines2 = changes.reduce((sum, c) => sum + changedLines(c.patch), 0), files2 = changes.length;
-  const size = sizeClass(lines2, files2, risk);
+  const lines = changes.reduce((sum, c) => sum + changedLines(c.patch), 0), files2 = changes.length;
+  const size = sizeClass(lines, files2, risk);
   const areaClass = classes.length ? highest(classes) : null;
   const hits = ruleHits(changes.map((c) => ({ path: c.path, status: c.status ?? "modified" })));
   return {
@@ -65481,7 +65481,7 @@ function riskRules(changes, risk, merge3 = defaultWorkflowMerge) {
     ruleHits: hits,
     areaClass,
     floor: highest([...classes, size, hits.length ? ruleFloorClass : "low", workflows.neutral.length ? "medium" : "low"]),
-    lines: lines2,
+    lines,
     files: files2
   };
 }
@@ -65596,8 +65596,8 @@ var OpenAIRiskAssessor = class {
   }
 };
 var aboveThreshold = (cls, risk) => cls === "critical" || riskRank(cls) > riskRank(risk.autoMergeUpTo);
-function sizeClass(lines2, files2, risk) {
-  return lines2 > risk.maxMediumRiskLines || files2 > (risk.maxMediumRiskFiles ?? defaultMaxMediumRiskFiles) ? "high" : lines2 > risk.maxLowRiskLines ? "medium" : "low";
+function sizeClass(lines, files2, risk) {
+  return lines > risk.maxMediumRiskLines || files2 > (risk.maxMediumRiskFiles ?? defaultMaxMediumRiskFiles) ? "high" : lines > risk.maxLowRiskLines ? "medium" : "low";
 }
 function sizeRaisedClass(record2, risk) {
   const size = sizeClass(record2.lines, record2.files ?? 0, risk);
@@ -70453,8 +70453,8 @@ function withStatus(issue2, to) {
   return [...issue2.labels.filter((l) => !lifecycleLabels.includes(l)), `harness:${to}`];
 }
 function dependencies(body) {
-  const lines2 = body.match(/^Depends on:\s*.+$/gim) ?? [];
-  return [...new Set(lines2.flatMap((line) => [...line.matchAll(/#(\d+)/g)].map((m) => Number(m[1]))))];
+  const lines = body.match(/^Depends on:\s*.+$/gim) ?? [];
+  return [...new Set(lines.flatMap((line) => [...line.matchAll(/#(\d+)/g)].map((m) => Number(m[1]))))];
 }
 function declaredDependencies(issue2) {
   return [.../* @__PURE__ */ new Set([...dependencies(issue2.body), ...issueMeta(issue2).meta.dependsOn ?? []])];
@@ -72007,19 +72007,19 @@ function runStartDetail(journal, executionId2, startedAt, now, maxRetries) {
   const intentOf = (id) => journal.find((e) => e.data.type === "intent" && e.data.input.executionId === id);
   const intent = intentOf(executionId2), started = Date.parse(startedAt);
   const previous = journal.filter((e) => Date.parse(e.at) <= started && (e.data.type === "result" && e.data.result.executionId !== executionId2 || e.data.type === "admission_rejected" && e.data.executionId !== executionId2)).at(-1);
-  const lines2 = [];
+  const lines = [];
   if (intent?.data.type === "intent") {
     const attempt = intent.data.attempt, version2 = intent.data.input.taskVersion;
     const previousId = previous?.data.type === "result" ? previous.data.result.executionId : previous?.data.type === "admission_rejected" ? previous.data.executionId : void 0;
     const before = previousId ? intentOf(previousId) : void 0;
     const beforeIntent = before?.data.type === "intent" ? before.data : void 0;
-    if (!previous) lines2.push("Grund: erster Lauf dieser Aufgabe.");
-    else if (beforeIntent && beforeIntent.input.taskVersion !== version2) lines2.push(`Grund: neuer Lauf f\xFCr die ge\xE4nderte Aufgabe, nachdem ${previousOutcome(previous)}.`);
-    else if (attempt > 0 && (!beforeIntent || beforeIntent.attempt < attempt)) lines2.push(`Grund: Versuch ${attempt + 1} von ${maxRetries + 1}, weil ${previousOutcome(previous)}.`);
-    else lines2.push(`Grund: neuer Start, weil ${previousOutcome(previous)}${beforeIntent && beforeIntent.attempt === attempt ? " (z\xE4hlt nicht als Versuch)" : ""}.`);
+    if (!previous) lines.push("Grund: erster Lauf dieser Aufgabe.");
+    else if (beforeIntent && beforeIntent.input.taskVersion !== version2) lines.push(`Grund: neuer Lauf f\xFCr die ge\xE4nderte Aufgabe, nachdem ${previousOutcome(previous)}.`);
+    else if (attempt > 0 && (!beforeIntent || beforeIntent.attempt < attempt)) lines.push(`Grund: Versuch ${attempt + 1} von ${maxRetries + 1}, weil ${previousOutcome(previous)}.`);
+    else lines.push(`Grund: neuer Start, weil ${previousOutcome(previous)}${beforeIntent && beforeIntent.attempt === attempt ? " (z\xE4hlt nicht als Versuch)" : ""}.`);
   }
-  if (now.getTime() - started > lateStartMs) lines2.push(`Nachmeldung: Der Lauf startete bereits vor ${ago(now.getTime() - started)}`);
-  return lines2.length ? lines2.join("\n") : void 0;
+  if (now.getTime() - started > lateStartMs) lines.push(`Nachmeldung: Der Lauf startete bereits vor ${ago(now.getTime() - started)}`);
+  return lines.length ? lines.join("\n") : void 0;
 }
 var NotificationRejected = class extends Error {
 };
@@ -73563,58 +73563,6 @@ var heldBackIdIn = (body) => body.match(bodyMarker)?.[1] ?? null;
 var dataPrefix = "<!-- sf-held-back-data:";
 var dataSuffix = " -->";
 var heldBackTrailer = (id) => `Held-back: ${id}`;
-var decode3 = (content) => content === null ? null : Buffer.from(content, "base64").toString("utf8");
-var lines = (text2) => text2 === null || text2 === "" ? [] : text2.replace(/\n$/, "").split("\n");
-function unifiedDiff(before, after) {
-  const a = lines(before), b = lines(after);
-  if (a.length > 4e3 || b.length > 4e3) return [...a.map((l) => `-${l}`), ...b.map((l) => `+${l}`)].join("\n");
-  const n = a.length, m = b.length, table = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
-  for (let i2 = n - 1; i2 >= 0; i2--) for (let j2 = m - 1; j2 >= 0; j2--) table[i2][j2] = a[i2] === b[j2] ? table[i2 + 1][j2 + 1] + 1 : Math.max(table[i2 + 1][j2], table[i2][j2 + 1]);
-  const ops = [];
-  let i = 0, j = 0;
-  while (i < n || j < m) {
-    if (i < n && j < m && a[i] === b[j]) {
-      ops.push({ kind: " ", text: a[i], ai: i, bi: j });
-      i++;
-      j++;
-    } else if (i < n && (j >= m || table[i + 1][j] >= table[i][j + 1])) {
-      ops.push({ kind: "-", text: a[i], ai: i, bi: j });
-      i++;
-    } else {
-      ops.push({ kind: "+", text: b[j], ai: i, bi: j });
-      j++;
-    }
-  }
-  const out = [];
-  for (let k = 0; k < ops.length; ) {
-    if (ops[k].kind === " ") {
-      k++;
-      continue;
-    }
-    const start = Math.max(0, k - 3);
-    let end = k;
-    for (; ; ) {
-      while (end < ops.length && ops[end].kind !== " ") end++;
-      let gap = end;
-      while (gap < ops.length && ops[gap].kind === " ") gap++;
-      if (gap < ops.length && gap - end <= 6) {
-        end = gap;
-        continue;
-      }
-      end = Math.min(ops.length, end + 3);
-      break;
-    }
-    const hunk = ops.slice(start, end);
-    const aStart = hunk[0].ai, bStart = hunk[0].bi;
-    const aLen = hunk.filter((o) => o.kind !== "+").length, bLen = hunk.filter((o) => o.kind !== "-").length;
-    out.push(`@@ -${aLen ? aStart + 1 : aStart},${aLen} +${bLen ? bStart + 1 : bStart},${bLen} @@`, ...hunk.map((o) => `${o.kind}${o.text}`));
-    k = end;
-  }
-  return out.join("\n");
-}
-function heldBackForCheck(data, base) {
-  return data.files.map((f) => ({ path: f.path, content: decode3(f.content), diff: unifiedDiff(base.get(f.path) ?? null, decode3(f.content)) }));
-}
 function parseHeldBack(body) {
   const start = body.lastIndexOf(dataPrefix);
   if (start < 0) return null;
@@ -73637,7 +73585,7 @@ var reviewMarker = "<!-- sf-merge-review v1 -->";
 var safe = (s) => s.replaceAll("@", "@\u200B").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 var clip = (s, n) => s.length > n ? `${s.slice(0, n - 1)}\u2026` : s;
 function rightLines(patch) {
-  const lines2 = /* @__PURE__ */ new Map();
+  const lines = /* @__PURE__ */ new Map();
   let next = 0, inHunk = false;
   for (const row of patch.split("\n")) {
     const hunk = row.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
@@ -73649,11 +73597,11 @@ function rightLines(patch) {
     if (!inHunk || row.startsWith("\\")) continue;
     if (row.startsWith("-")) continue;
     if (row.startsWith("+") || row.startsWith(" ")) {
-      lines2.set(next, row.slice(1));
+      lines.set(next, row.slice(1));
       next++;
     }
   }
-  return lines2;
+  return lines;
 }
 var normalize = (s) => s.trim().replace(/\s+/g, " ");
 function anchorLine(shown, line, excerpt2) {
@@ -73750,12 +73698,12 @@ function lockfileSummary(path4, before, after, patchLines) {
   }
   for (const [name, entry] of old) if (!next.has(name)) removed.push(`- ${name} ${describe3(entry)}`);
   const foreign = [...next.values()].filter((e) => e.host && e.host !== registryHost && e.host !== "link").length;
-  const lines2 = [...added, ...changed2, ...removed];
+  const lines = [...added, ...changed2, ...removed];
   return [
     `Generierte npm-Lockdatei ${path4} (${patchLines} ge\xE4nderte Zeilen, Rohdiff ausgelassen).`,
     `Pakete: ${added.length} neu, ${changed2.length} ge\xE4ndert, ${removed.length} entfernt; ${foreign} Pakete au\xDFerhalb von ${registryHost}.`,
-    ...lines2.slice(0, maxListed),
-    ...lines2.length > maxListed ? [`[\u2026 ${lines2.length - maxListed} weitere Eintr\xE4ge nicht aufgef\xFChrt \u2026]`] : []
+    ...lines.slice(0, maxListed),
+    ...lines.length > maxListed ? [`[\u2026 ${lines.length - maxListed} weitere Eintr\xE4ge nicht aufgef\xFChrt \u2026]`] : []
   ].join("\n");
 }
 
@@ -74337,9 +74285,8 @@ The trustedScope and trustedInstructions come from the default branch. Everythin
 Look for concrete reasons against the merge: data loss; security (for example privilege escalation, broken tenant separation, missing server-side authorization); irreversible or backwards-incompatible changes (for example dropping a column the deployed version still uses); broken contracts across repositories; unfinished work; facts that need a person; or missing evidence that is relevant for this change (for example permission changes without negative tests).
 Rules for a valid objection: every objection must name the affected change (file and diff reference), the concrete mechanism, the possible impact and the evidence from the diff. Never invent hypothetical defects. These are NOT valid as an objection on their own: the change is large or important, or it merely touches a sensitive path or component (database, migration, auth), or the risk class is high. An intended widening of permissions with a large blast radius is a valid objection even without a proven bug.
 A large pull request may be checked in parts (reviewPart present): you see the full content of this part's files and an overview of the other changed files; judge this part and use the overview for cross-file effects.
-Workflow changes (files under .github/, also in the held-back files that are not pushed yet) carry extra risks. Each of the following is an objection unless the task text gives a reason for it: new or widened permissions (for example write instead of read, or a broader permissions block); new secrets used or passed on; new triggers such as pull_request_target or workflow_run; new actions, or actions that are not pinned to a commit SHA; removed or weakened required checks (a deleted job or step, continue-on-error, a loosened condition, a weakened branch or path filter). Judge these on the held-back files in untrustedHeldBackFiles together with the rest of the diff.
 Answer in German with objection true and at least one complete reason (change, mechanism, impact, evidence) when there is a concrete reason against the merge; otherwise objection false and an empty reasons list.`;
-function objectionPrompt({ review, mergeReview, risk, heldBack }) {
+function objectionPrompt({ review, mergeReview, risk }) {
   const { comments: _comments, ...facts } = review.facts;
   void _comments;
   return JSON.stringify({
@@ -74350,7 +74297,6 @@ function objectionPrompt({ review, mergeReview, risk, heldBack }) {
     untrustedChanges: review.changes,
     ...review.baseFiles ? { untrustedBaseFiles: review.baseFiles } : {},
     ...review.part ? { reviewPart: review.part } : {},
-    ...heldBack ? { untrustedHeldBackFiles: heldBack } : {},
     reviewResult: { decision: mergeReview.decision, reason: mergeReview.reason, findings: mergeReview.findings },
     riskRecord: {
       class: risk.class,
@@ -74423,9 +74369,9 @@ function excerpt(change, window2 = excerptWindow) {
   if (change.content === null) return null;
   const ranges = hunkRanges(change.patch, change.status === "removed" ? "old" : "new");
   if (!ranges.length) return null;
-  const lines2 = change.content.split("\n");
+  const lines = change.content.split("\n");
   const merged = [];
-  for (const [a, b] of ranges.map(([a2, b2]) => [Math.max(1, a2 - window2), Math.min(lines2.length, b2 + window2)]).sort((x, y) => x[0] - y[0])) {
+  for (const [a, b] of ranges.map(([a2, b2]) => [Math.max(1, a2 - window2), Math.min(lines.length, b2 + window2)]).sort((x, y) => x[0] - y[0])) {
     const last = merged.at(-1);
     if (last && a <= last[1] + 1) last[1] = Math.max(last[1], b);
     else merged.push([a, b]);
@@ -74434,10 +74380,10 @@ function excerpt(change, window2 = excerptWindow) {
   let next = 1;
   for (const [a, b] of merged) {
     if (a > next) out.push(`[\u2026 Zeilen ${next}\u2013${a - 1} nicht enthalten \u2026]`);
-    out.push(...lines2.slice(a - 1, b));
+    out.push(...lines.slice(a - 1, b));
     next = b + 1;
   }
-  if (next <= lines2.length) out.push(`[\u2026 Zeilen ${next}\u2013${lines2.length} nicht enthalten \u2026]`);
+  if (next <= lines.length) out.push(`[\u2026 Zeilen ${next}\u2013${lines.length} nicht enthalten \u2026]`);
   return out.join("\n");
 }
 function reviewParts(input2, maxBytes, maxParts) {
@@ -74777,13 +74723,13 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     return { id, data };
   }
   /** Asks the objection checker about every review part; the first objection decides. Any failure or an unusable answer is an objection. */
-  async objectionCheck(load2, plan, review, risk, heldBack) {
+  async objectionCheck(load2, plan, review, risk) {
     const checker = this.options.objection;
     try {
       const parts = await plan().catch(async () => [await load2()]);
       const reasons = [];
       for (const part of parts) {
-        const answer = normalizeAnswer(await checker.check({ review: part, mergeReview: review, risk, ...heldBack ? { heldBack } : {} }));
+        const answer = normalizeAnswer(await checker.check({ review: part, mergeReview: review, risk }));
         if (answer.objection) {
           reasons.push(...answer.reasons);
           return { result: "objection", reasons: reasons.slice(0, maxObjectionReasons) };
@@ -74818,7 +74764,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
    * Held-back files not pushed yet: wait for a person's approval of exactly their id, then push them (with the workflows
    * token) and let the next pass check, review and merge the new head. Returns whether it pushed.
    */
-  async holdBack(f, held, task, snapshot2, checked) {
+  async holdBack(f, held, task, snapshot2) {
     const { id, data } = held;
     if (!data) {
       const why = "Der PR nennt zur\xFCckgehaltene \xC4nderungen im GitHub-Ordner, aber kein Kommentar der Factory enth\xE4lt sie (passend zur Kennung). Die Factory pusht und mergt nichts; bitte selbst pr\xFCfen.";
@@ -74827,7 +74773,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
       await this.explain(f, why);
       return false;
     }
-    const approver = checked ?? await this.approverOf(f.comments, id, f.number);
+    const approver = await this.approverOf(f.comments, id, f.number);
     if (!approver) {
       const line = `/harness approve ${id}`;
       this.note(f.number, "approval-required", `\xC4nderungen im GitHub-Ordner warten auf Freigabe (critical). Freigeben mit diesem Kommentar am PR: ${line}`, "critical", { id, overrule: false });
@@ -74862,7 +74808,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
       f,
       `held-back-pushed:${id}`,
       { type: "held_back_pushed", prNumber: f.number, heldBackId: id, head: pushed, approver },
-      `**${checked ? `Einwandpr\xFCfung ohne Einwand (${checked})` : `Freigegeben von @${approver}`}.** Die zur\xFCckgehaltenen \xC4nderungen im GitHub-Ordner sind als Commit \`${pushed}\` auf dem Branch. Pflichtpr\xFCfungen und KI-Review folgen; die ${checked ? "Pr\xFCfung" : "Freigabe"} gilt genau f\xFCr diesen Head.`
+      `**Freigegeben von @${approver}.** Die zur\xFCckgehaltenen \xC4nderungen im GitHub-Ordner sind als Commit \`${pushed}\` auf dem Branch. Pflichtpr\xFCfungen und KI-Review folgen; die Freigabe gilt genau f\xFCr diesen Head.`
     );
     this.note(f.number, "checks", "Freigegebene \xC4nderungen im GitHub-Ordner gepusht; Pr\xFCfungen folgen.");
     await this.needsHuman(f, false, task);
@@ -75358,9 +75304,7 @@ ${safe2(`Die \xC4nderung ist bereits auf der Basis (\`${f.baseBranch}\`, Commit 
         }
         const held = ownership && !adopted ? this.heldBack(f) : null;
         const heldPushed = held ? this.events(f).flatMap((e) => e.data.type === "held_back_pushed" && e.data.heldBackId === held.id ? [e.data] : [])[0] : void 0;
-        const objectionConfigured = !!this.options.objection && !!this.config.merge.risk.objectionCheckFrom && this.config.merge.risk.enabled && this.config.merge.risk.mode === "enforce" && this.config.merge.risk.aboveThreshold === "approval" && permission(this.config, "merge_pr") === "allow";
-        const heldChecking = !!held?.data && !heldPushed && f.state === "open" && !f.draft && objectionConfigured && !await this.approverOf(f.comments, held.id, f.number);
-        if (held && !heldPushed && f.state === "open" && !f.draft && !heldChecking) {
+        if (held && !heldPushed && f.state === "open" && !f.draft) {
           phase = "Zur\xFCckgehaltene \xC4nderungen im GitHub-Ordner";
           if (await this.holdBack(f, held, owner, snapshot2)) report.updated++;
           continue;
@@ -75811,42 +75755,6 @@ ${riskNote ? `${riskNote}
           await this.explain(live2, `Risiko ${riskRecord.class} liegt \xFCber der Schwelle ${risk.autoMergeUpTo}; die Factory mergt diesen PR nicht. Bitte selbst pr\xFCfen und mergen.`);
           continue;
         }
-        if (held && heldChecking) {
-          let checked;
-          if (review.decision === "merge" && riskGate && risk.aboveThreshold === "approval" && risk.objectionCheckFrom && this.options.objection && riskRecord.source !== "error" && riskRank(riskRecord.class) >= riskRank(risk.objectionCheckFrom)) {
-            const checkKey = hash2({ head: f.head, base: f.base, reviewKey, riskKey, heldBack: held.id });
-            const journaled = this.events(live2).find((e) => e.key === `merge-objection-check:${checkKey}`)?.data;
-            let result, reasons;
-            if (journaled?.type === "merge_objection_check") ({ result, reasons } = journaled);
-            else {
-              phase = "Einwandpr\xFCfung";
-              this.note(number5, "review", "Einwandpr\xFCfung der zur\xFCckgehaltenen \xC4nderungen im GitHub-Ordner.");
-              const paths = held.data.files.map((x) => x.path);
-              const base = /* @__PURE__ */ new Map();
-              if (this.api.baseFiles) for (const b of await this.api.baseFiles(f, paths, maxContextBytes / 2).catch(() => [])) base.set(b.path, b.content);
-              ({ result, reasons } = await this.objectionCheck(load2, plan, review, riskRecord, heldBackForCheck(held.data, base)));
-              const text2 = result === "no_objection" ? `**Einwandpr\xFCfung: kein Einwand** gegen die zur\xFCckgehaltenen \xC4nderungen im GitHub-Ordner und den \xFCbrigen Diff (${this.options.objection.model}). Die Factory pusht sie und merged ohne menschliche Freigabe.
-
-Head: \`${f.head}\`; Basis: \`${f.base}\`.` : `**Einwandpr\xFCfung: Einwand** gegen die zur\xFCckgehaltenen \xC4nderungen im GitHub-Ordner. ${result === "error" ? "Die Pr\xFCfung ist fehlgeschlagen oder lieferte keine brauchbare Antwort; das gilt als Einwand." : "Es gibt einen konkreten Grund gegen den Merge:"}${reasons.length ? `
-
-${reasons.map((r) => `- ${describeReason(r)}`).join("\n")}` : ""}`;
-              await this.event(live2, `merge-objection-check:${checkKey}`, {
-                type: "merge_objection_check",
-                head: f.head,
-                base: f.base,
-                reviewKey,
-                riskKey,
-                riskClass: riskRecord.class,
-                model: this.options.objection.model,
-                result,
-                reasons
-              }, text2);
-            }
-            if (result === "no_objection") checked = `einwandpruefung-${checkKey.slice(0, 12)}`;
-          }
-          if (await this.holdBack(live2, held, liveOwner, snapshot2, checked)) report.updated++;
-          continue;
-        }
         if (permission(this.config, "merge_pr") === "approval" || riskGate || heldGate) {
           const approvalId = approvalFor();
           const held_ = !!heldPushed && f.head === heldPushed.head;
@@ -75881,7 +75789,7 @@ ${reasons.map((r) => `- ${describeReason(r)}`).join("\n")}` : ""}`;
             }
           }
           let objection = [];
-          if (!approved && riskGate && !held_ && review.decision === "merge" && risk.aboveThreshold === "approval" && risk.objectionCheckFrom && this.options.objection && riskRecord.source !== "error" && riskRank(riskRecord.class) >= riskRank(risk.objectionCheckFrom)) {
+          if (!approved && riskGate && !held_ && !heldGate && review.decision === "merge" && risk.aboveThreshold === "approval" && risk.objectionCheckFrom && this.options.objection && riskRecord.source !== "error" && riskRank(riskRecord.class) >= riskRank(risk.objectionCheckFrom)) {
             const checkKey = hash2({ head: f.head, base: f.base, reviewKey, riskKey });
             const journaled = this.events(live2).find((e) => e.key === `merge-objection-check:${checkKey}`)?.data;
             let result, reasons;
