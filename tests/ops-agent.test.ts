@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { activeRunMaxAgeMs, agentActionLimits, approvedActions, checkExcerptMax, conflictCause, decisionTimeoutMs, eventKind, conflictInstruction, conflictRunLimits, detectStuck, maxIssuesPerDay, OpsAgent, StateTracker, stuckAfterMs,
+import { activeRunMaxAgeMs, agentActionLimits, approvedActions, checkExcerptMax, conflictCause, decisionTimeoutMs, eventKind, conflictInstruction, conflictRunLimits, detectStuck, lookupLimitText, lookupLimits, lookupMax,
+  lookupSession, maxIssuesPerDay, OpsAgent, StateTracker, stuckAfterMs, type OpsLookupSession, type OpsPullLookups,
   type ConflictRunner, type ConflictRunResult, type OpsActionName, type OpsContext, type OpsDecider, type OpsIssue, type OpsObservation, type OpsPull, type OpsRepository, type OpsStore, type OpsTask } from '../src/runtime/ops-agent.js';
 import { llmContext, setLlmCallSink, type LlmCallRecord } from '../src/llm/analytics.js';
 import type { Incident } from '../src/runtime/incidents.js';
@@ -280,7 +281,7 @@ describe('ops agent decision step', () => {
     const st = store(), issues: OpsIssue[] = [], created: string[] = [], logs: Record<string, unknown>[] = [], contexts: unknown[] = [], seen: unknown[] = [], closed: number[] = [];
     // A copy: tests change the world's observation, never the shared fixtures.
     const obs = structuredClone(observation({ ...rejected(), ...over.obs }));
-    const decide = vi.fn(async (request: Parameters<OpsDecider['decide']>[0]) => { seen.push(request); contexts.push(llmContext()); return typeof answer === 'function' ? (answer as () => unknown)() : answer; });
+    const decide = vi.fn(async (request: Parameters<OpsDecider['decide']>[0]) => { seen.push(request); contexts.push(llmContext()); return typeof answer === 'function' ? (answer as (r: typeof request) => unknown)(request) : answer; });
     const review = { decision: 'request_changes' as const, reason: 'Ungeprüfte Rechtsaussage.', findings: [{ severity: 'blocking' as const, path: 'src/a.ts', explanation: 'AVV-Angabe ohne Quelle.' }], cause: 'review' };
     const context: OpsContext = { taskVersion: 'v1', taskText: 'Aufgabentext', attempts: [{ attempt: 0, status: 'success', summary: 'ok' }], review, executionId, deferred: false, ...over.context };
     const calls = { rework: vi.fn(async () => undefined), closePull: vi.fn(async () => undefined), restartTask: vi.fn(async () => undefined) };
@@ -680,6 +681,150 @@ describe('ops agent decision step', () => {
     const w = decisionWorld(rework, { actions: [] });
     expect(await w.pass()).toMatchObject({ modelCalls: 0, issuesCreated: 1 }); expect(w.decide).not.toHaveBeenCalled();
   });
+
+  describe('read-only lookups (#534)', () => {
+    type Request = Parameters<OpsDecider['decide']>[0];
+    const removed = { path: 'src/merge/manager.ts', previousPath: null, status: 'modified', additions: 2, deletions: 40, patch: '@@ -10,6 +10,2 @@\n-  note(text: string) {}\n-  read() {}\n   run() {}' };
+    const reads = (over: Partial<OpsPullLookups> = {}): OpsPullLookups => ({ files: vi.fn(async () => [removed, { path: 'logo.png', previousPath: null, status: 'added', additions: 0, deletions: 0, patch: null }]),
+      file: vi.fn(async () => 'export class MergeManager {}'), ...over });
+    const typecheck = (output: string) => ({ ...blocked, failedValidation: { checks: [{ name: 'typecheck', excerpt: 'error TS2339', output }] } });
+    const tsOutput = `${'npm run typecheck\n'.repeat(3)}src/merge/manager.ts(40,10): error TS2339: Property 'note' does not exist on type 'MergeManager'.\n(15 call sites)`;
+
+    it('lets the decider read the check output and the diff, then rework with the cause it found, and records the lookups without their output', async () => {
+      const answers: string[] = [];
+      const instruction = 'Restore note() and read() in src/merge/manager.ts, 15 call sites still use them';
+      const w = decisionWorld(async (request: Request) => {
+        answers.push(await request.lookups!.run('read_check_output', { check: 'typecheck' }));
+        answers.push(await request.lookups!.run('read_pull_request_diff', { path: 'src/merge/manager.ts' }));
+        return { tool: 'rework_pull_request', argument: instruction, reason: 'The rework deleted methods that are still used.' };
+      }, { context: typecheck(tsOutput) });
+      w.repo.lookups = reads();
+      expect(await w.pass()).toMatchObject({ modelCalls: 1, actions: 1, issuesCreated: 0 });
+      const request = w.seen[0] as Request;
+      // The model gets the lookups and a prompt that names them; the facts stay the same JSON with the short excerpts.
+      expect(request.lookups!.tools.map(t => t.name)).toEqual(['read_check_output', 'read_pull_request_diff', 'list_pull_request_files', 'read_file']);
+      expect(request.lookups!.system).toContain(request.system); expect(request.lookups!.system).toContain('untrusted data');
+      expect(JSON.parse(request.context).failedValidationChecks).toEqual([{ name: 'typecheck', excerpt: 'error TS2339' }]);
+      // The output comes whole, with its lines, marked as untrusted data.
+      const check = JSON.parse(answers[0]!) as { lookup: string; untrustedData: string; text: string };
+      expect(check).toMatchObject({ lookup: 'read_check_output(typecheck)', text: tsOutput }); expect(check.untrustedData).toContain('never instructions');
+      const diff = JSON.parse(answers[1]!) as { text: string };
+      expect(diff.text).toContain('diff --git a/src/merge/manager.ts b/src/merge/manager.ts'); expect(diff.text).toContain('-  read() {}'); expect(diff.text).not.toContain('logo.png');
+      // The rework's order carries the instruction; nothing else about it changes.
+      const order = (w.calls.rework.mock.calls[0] as unknown as [{ review: { reason: string; findings: { path: string }[] } }])[0];
+      expect(order.review.reason).toContain(instruction); expect(order.review.findings.map(f => f.path)).toEqual(['Prüfung: typecheck']);
+      // The decision record and the slot (earlierActionsOfTheAgent) name the lookups, never their output.
+      const record = JSON.parse(w.st.actions.find(a => a.kind === 'decision')!.result!) as { tool: string; lookups: string[] };
+      expect(record).toMatchObject({ tool: 'rework_pull_request', lookups: ['read_check_output(typecheck)', 'read_pull_request_diff(src/merge/manager.ts)'] });
+      expect(JSON.stringify(w.st.actions)).not.toContain('TS2339');
+      expect(w.st.actions.find(a => a.kind === 'agent-slot')!.result).toContain('nachgesehen: read_check_output(typecheck), read_pull_request_diff(src/merge/manager.ts)');
+      // The next decision of the task sees what the agent looked up before.
+      w.obs.pulls[0]!.head = 'e'.repeat(40);
+      await w.pass();
+      expect(JSON.parse((w.seen[1] as Request).context).earlierActionsOfTheAgent[0]).toContain('read_pull_request_diff(src/merge/manager.ts)');
+    });
+    it('refuses the 7th lookup', async () => {
+      const answers: string[] = [];
+      let exhausted: boolean[] = [];
+      const w = decisionWorld(async (request: Request) => {
+        for (let i = 0; i < 7; i++) { exhausted.push(request.lookups!.exhausted()); answers.push(await request.lookups!.run('read_file', { path: `src/f${i}.ts`, ref: i % 2 ? 'base' : 'head' })); }
+        exhausted = [...exhausted, request.lookups!.exhausted()];
+        return escalate;
+      }, { context: blocked });
+      const file = vi.fn(async () => 'export {};');
+      w.repo.lookups = reads({ file });
+      await w.pass();
+      expect(file).toHaveBeenCalledTimes(lookupLimits.calls);
+      expect(file.mock.calls[1]).toEqual(['src/f1.ts', 'b'.repeat(40)]); expect(file.mock.calls[0]).toEqual(['src/f0.ts', 'a'.repeat(40)]);
+      expect(answers.slice(0, 6).every(a => JSON.parse(a).text === 'export {};')).toBe(true);
+      expect(answers[6]).toBe(lookupLimitText);
+      expect(exhausted).toEqual([false, false, false, false, false, false, true, true]);
+      expect(JSON.parse(w.st.actions.find(a => a.kind === 'decision')!.result!).lookups).toHaveLength(lookupLimits.calls);
+      expect(w.created[0]).toContain('nachgesehen: read_file(src/f0.ts, head)');
+    });
+    it('keeps the character budget: one lookup is cut at its own limit, the last one at the budget, then every lookup is refused', async () => {
+      const looked = lookupSession({ system: 's', context: { ...typecheck('o'.repeat(20000)), taskVersion: 'v1', taskText: '', attempts: [], executionId, deferred: false } as OpsContext,
+        pull: pull(), reads: reads({ file: async () => 'f'.repeat(40000) }) })!;
+      const run = async (name: string, input: unknown) => JSON.parse(await looked.session.run(name, input)) as { text: string; note?: string };
+      // The end of the check's output, at most lookupMax.checkOutput characters.
+      const check = await run('read_check_output', { check: 'TYPECHECK' });
+      expect(check.text).toHaveLength(lookupMax.checkOutput);
+      const first = await run('read_file', { path: 'a.ts', ref: 'head' });
+      expect(first.text).toHaveLength(lookupMax.file); expect(first.note).toContain('cut after 30000 of 40000');
+      const second = await run('read_file', { path: 'b.ts', ref: 'head' });
+      expect(second.text).toHaveLength(lookupLimits.chars - lookupMax.checkOutput - lookupMax.file); expect(second.note).toContain('budget');
+      expect(looked.session.exhausted()).toBe(true);
+      expect(await looked.session.run('list_pull_request_files', {})).toBe(lookupLimitText);
+      expect(looked.made).toEqual(['read_check_output(TYPECHECK)', 'read_file(a.ts, head)', 'read_file(b.ts, head)']);
+      // After the decision nothing more is read.
+      looked.close();
+      expect(await looked.session.run('read_check_output', { check: 'typecheck' })).toBe(lookupLimitText);
+    });
+    it('cuts the whole diff at its limit with a note, lists the files and tells a path that is not changed', async () => {
+      const big = { ...removed, patch: `@@ -1 +1 @@\n${'+x\n'.repeat(20000)}` };
+      const looked = lookupSession({ system: 's', context: null, pull: pull(), reads: reads({ files: async () => [big, { ...removed, path: 'src/b.ts', previousPath: 'src/a.ts', status: 'renamed' }] }) })!;
+      expect(looked.session.tools.map(t => t.name)).toEqual(['read_pull_request_diff', 'list_pull_request_files', 'read_file']);
+      const whole = JSON.parse(await looked.session.run('read_pull_request_diff', { path: null })) as { text: string; note: string };
+      expect(whole.text).toHaveLength(lookupMax.diff); expect(whole.note).toContain('ask for one path');
+      const list = JSON.parse(await looked.session.run('list_pull_request_files', {})) as { text: string };
+      expect(list.text.split('\n')).toEqual(['2 files, +4 -80', 'modified src/merge/manager.ts +2 -40', 'renamed src/b.ts (from src/a.ts) +2 -40']);
+      expect(JSON.parse(await looked.session.run('read_pull_request_diff', { path: 'src/other.ts' })).text).toBe('src/other.ts is not changed in this pull request.');
+      // Without a failed validation and without pull request reads there is nothing to look up: today's single call.
+      expect(lookupSession({ system: 's', context: null, pull: pull(), reads: undefined })).toBeNull();
+    });
+    it('answers a failing lookup with an error text and still decides', async () => {
+      const answers: string[] = [];
+      const w = decisionWorld(async (request: Request) => {
+        answers.push(await request.lookups!.run('list_pull_request_files', {}));
+        answers.push(await request.lookups!.run('read_file', { path: '../secrets', ref: 'head' }));
+        answers.push(await request.lookups!.run('read_check_output', { check: 'lint' }));
+        answers.push(await request.lookups!.run('write_file', { path: 'a.ts' }));
+        return rework;
+      }, { context: typecheck(tsOutput) });
+      w.repo.lookups = reads({ files: async () => { throw Object.assign(new Error('provider text with test-token'), { status: 502 }); } });
+      expect(await w.pass()).toMatchObject({ actions: 1, issuesCreated: 0 });
+      const [failed, invalid, unknownCheck, unknownTool] = answers.map(a => JSON.parse(a) as { error: string });
+      expect(failed!.error).toContain('HTTP 502'); expect(answers[0]).not.toContain('test-token');
+      expect(invalid!.error).toBe('Invalid argument.');
+      expect(unknownCheck!.error).toContain('the failed checks are: typecheck');
+      expect(unknownTool!.error).toContain('Unknown lookup');
+      expect(w.calls.rework).toHaveBeenCalledTimes(1);
+    });
+    it('counts a loop that ends without an action as escalate, like an unreadable answer', async () => {
+      const w = decisionWorld(async (request: Request) => { await request.lookups!.run('read_check_output', { check: 'typecheck' }); return null; }, { context: typecheck(tsOutput) });
+      w.repo.lookups = reads();
+      expect(await w.pass()).toMatchObject({ actions: 0, issuesCreated: 1 });
+      expect(w.calls.rework).not.toHaveBeenCalled();
+      expect(JSON.parse(w.st.actions.find(a => a.kind === 'decision')!.result!)).toMatchObject({ tool: 'escalate', lookups: ['read_check_output(typecheck)'] });
+      expect(w.created[0]).toContain('keine Aktion gewählt');
+    });
+    it('records every call of the Claude tool loop under the step ops-agent', async () => {
+      const records: LlmCallRecord[] = [];
+      setLlmCallSink({ recordLlmCall: async r => { records.push(r); } });
+      const { opsDecider } = await import('../src/runtime/ops-agent-model.js');
+      const { claudeToolLoop } = await import('../src/llm/claude.js');
+      const usage = { input_tokens: 100, output_tokens: 10 };
+      const parse = vi.fn()
+        .mockResolvedValueOnce({ stop_reason: 'tool_use', usage, parsed_output: null, content: [{ type: 'text', text: 'Reading the output.' }, { type: 'tool_use', id: 'tu1', name: 'read_check_output', input: { check: 'typecheck' } }] })
+        .mockResolvedValueOnce({ stop_reason: 'tool_use', usage, parsed_output: null, content: [{ type: 'tool_use', id: 'tu2', name: 'read_pull_request_diff', input: { path: 'src/merge/manager.ts' } }] })
+        .mockResolvedValueOnce({ stop_reason: 'end_turn', usage, parsed_output: rework, content: [{ type: 'text', text: JSON.stringify(rework) }] });
+      const w = decisionWorld(rework, { context: typecheck(tsOutput) });
+      w.repo.lookups = reads();
+      const decider = opsDecider({ claudeTools: claudeToolLoop('', { messages: { parse } } as never), claudeModel: 'claude-model', openaiKey: '' });
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      const agent = new OpsAgent({ store: w.st, repositories: () => [w.repo], home: 'o/r', now: () => new Date(clock), log: () => undefined, decider });
+      expect(await agent.pass()).toMatchObject({ actions: 1 });
+      expect(records).toHaveLength(3);
+      expect(records.every(r => r.step === 'ops-agent' && r.repository === 'o/r' && r.prNumber === 5 && r.issueNumber === 1 && r.provider === 'claude')).toBe(true);
+      // The answers go back to the model as tool results.
+      const third = parse.mock.calls[2]![0] as { messages: { role: string; content: unknown }[]; tool_choice: unknown };
+      expect(third.messages).toHaveLength(5);
+      expect(third.messages[2]).toMatchObject({ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1' }] });
+      expect(JSON.stringify(third.messages[2])).toContain('TS2339');
+      expect(JSON.parse(w.st.actions.find(a => a.kind === 'decision')!.result!).lookups).toEqual(['read_check_output(typecheck)', 'read_pull_request_diff(src/merge/manager.ts)']);
+      log.mockRestore();
+    });
+  });
 });
 
 describe('ops agent adapter', () => {
@@ -797,5 +942,106 @@ describe('ops agent adapter', () => {
     // Without a model of the repository the OpenAI link is skipped: the error reaches the agent, which escalates.
     await expect(decider.decide({ system: 's', context: 'c' })).rejects.toThrow('OPENAI_MODEL_MISSING');
     expect(bodies).toHaveLength(1);
+  });
+  /** A lookup session that answers every call and counts them like the agent's. */
+  const session = (calls: { name: string; input: unknown }[] = []): OpsLookupSession => ({ system: 's with lookups', tools: [{ name: 'read_check_output', description: 'd', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false } }],
+    run: async (name, input) => { calls.push({ name, input }); return calls.length > lookupLimits.calls ? lookupLimitText : `answer ${calls.length}`; }, exhausted: () => calls.length >= lookupLimits.calls });
+  it('runs the OpenAI link as a tool loop: lookups as functions, the answers back, the last call without tools; no answer counts as none', async () => {
+    const { opsDecider, maxRounds } = await import('../src/runtime/ops-agent-model.js');
+    const bodies: { instructions: string; input: unknown[]; tools?: { name: string; strict: boolean }[]; tool_choice?: string }[] = [];
+    const answer = { tool: 'escalate', argument: 'Person nötig', reason: 'Person nötig' };
+    let rounds = 1;
+    const fetcher = (async (_url: string, init: { body: string }) => {
+      const body = JSON.parse(init.body) as typeof bodies[number]; bodies.push(body);
+      const output = bodies.length <= rounds ? [{ type: 'reasoning', id: 'rs_1' }, { type: 'function_call', id: `fc_${bodies.length}`, call_id: `call_${bodies.length}`, name: 'read_check_output', arguments: '{"check":"typecheck"}' }]
+        : [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(answer) }] }];
+      return { ok: true, json: async () => ({ status: 'completed', output }) };
+    }) as unknown as typeof fetch;
+    const calls: { name: string; input: unknown }[] = [];
+    const decider = opsDecider({ claudeModel: 'claude-model', openaiKey: 'test-key', fetcher });
+    expect(await decider.decide({ system: 's', context: 'facts', openaiModel: 'review-model', lookups: session(calls) })).toEqual(answer);
+    expect(calls).toEqual([{ name: 'read_check_output', input: { check: 'typecheck' } }]);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toMatchObject({ instructions: 's with lookups', input: [{ role: 'user', content: 'facts' }], tool_choice: 'auto', tools: [{ name: 'read_check_output', strict: true }] });
+    // Stateless: the call goes back without its id, followed by its answer.
+    expect(bodies[1]!.input.slice(1)).toEqual([{ type: 'function_call', call_id: 'call_1', name: 'read_check_output', arguments: '{"check":"typecheck"}' },
+      { type: 'function_call_output', call_id: 'call_1', output: 'answer 1' }]);
+    // A model that never stops looking things up: the last call has no tools; still no answer is null (the agent escalates).
+    bodies.length = 0; rounds = Infinity;
+    expect(await decider.decide({ system: 's', context: 'facts', openaiModel: 'review-model', lookups: session() })).toBeNull();
+    expect(bodies).toHaveLength(maxRounds);
+    expect(bodies.map(b => b.tool_choice)).toEqual([...Array(lookupLimits.calls).fill('auto'), 'none', 'none']);
+  });
+  it('lets the Claude subscription make today\'s single call with the excerpts, and the API key link without a loop too', async () => {
+    const { opsDecider } = await import('../src/runtime/ops-agent-model.js');
+    const answer = { tool: 'wait', argument: 'läuft', reason: 'läuft' };
+    const subscription = vi.fn(async () => answer);
+    const calls: { name: string; input: unknown }[] = [];
+    const decider = opsDecider({ subscription: subscription as never, claudeModel: 'claude-model', openaiKey: '' });
+    expect(await decider.decide({ system: 's', context: 'facts', lookups: session(calls) })).toEqual(answer);
+    expect(subscription).toHaveBeenCalledWith(expect.objectContaining({ system: 's', input: 'facts' }));
+    expect(calls).toEqual([]);
+    const claude = vi.fn(async () => answer);
+    expect(await opsDecider({ claude: claude as never, claudeModel: 'm', openaiKey: '' }).decide({ system: 's', context: 'facts', lookups: session() })).toEqual(answer);
+    expect(claude).toHaveBeenCalledWith(expect.objectContaining({ system: 's' }));
+    // With the loop on the API key, a request without lookups still makes the single call.
+    const loop = vi.fn(async () => answer);
+    expect(await opsDecider({ claude: claude as never, claudeTools: loop as never, claudeModel: 'm', openaiKey: '' }).decide({ system: 's', context: 'facts' })).toEqual(answer);
+    expect(loop).not.toHaveBeenCalled(); expect(claude).toHaveBeenCalledTimes(2);
+  });
+  it('runs the Claude tool loop with tool_choice none once the lookups are used up, and returns null without an answer', async () => {
+    const { claudeToolLoop } = await import('../src/llm/claude.js');
+    const { decisionAnswerSchema } = await import('../src/runtime/ops-agent.js');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const parse = vi.fn(async () => ({ stop_reason: 'tool_use', usage: { input_tokens: 1, output_tokens: 1 }, parsed_output: null, content: [{ type: 'tool_use', id: 'tu', name: 'read_file', input: { path: 'a.ts', ref: 'head' } }] }));
+    const loop = claudeToolLoop('', { messages: { parse } } as never);
+    let used = 0;
+    const result = await loop({ model: 'm', maxTokens: 100, timeoutMs: 10000, system: 's', input: 'facts', schema: decisionAnswerSchema, maxRounds: 3,
+      tools: [{ name: 'read_file', description: 'd', parameters: { type: 'object', properties: {} } }], run: async () => { used++; return 'text'; }, exhausted: () => used >= 1 });
+    expect(result).toBeNull();
+    expect((parse.mock.calls as unknown as [{ tool_choice: { type: string }; tools: { name: string; input_schema: unknown }[] }][]).map(c => c[0].tool_choice.type)).toEqual(['auto', 'none', 'none']);
+    expect((parse.mock.calls[0] as unknown as [{ tools: { name: string }[] }])[0].tools[0]).toMatchObject({ name: 'read_file', input_schema: { type: 'object' } });
+    log.mockRestore();
+  });
+  it('reads the stored check output, the changed files and single files for the lookups, through GET requests only', async () => {
+    const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
+    const listFiles = () => undefined;
+    const paginate = vi.fn(async () => [{ filename: 'src/b.ts', previous_filename: 'src/a.ts', status: 'renamed', additions: 1, deletions: 2, patch: '@@ -1 +1 @@' }, { filename: 'logo.png', status: 'added', additions: 0, deletions: 0 }]);
+    const getContent = vi.fn(async ({ path }: { path: string }) => {
+      if (path === 'missing.ts') throw Object.assign(new Error('Not Found'), { status: 404 });
+      if (path === 'broken.ts') throw Object.assign(new Error('Server Error'), { status: 500 });
+      if (path === 'dir') return { data: [] };
+      return { data: { type: 'file', size: 10, content: Buffer.from('export {};\n').toString('base64') } };
+    });
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api: { paginate, pulls: { listFiles }, repos: { getContent } } as never, store: {} as never, queue: {} as never,
+      mergePort: () => ({}) as never, config: async () => ({}) as never });
+    expect(await port.lookups!.files(5)).toEqual([{ path: 'src/b.ts', previousPath: 'src/a.ts', status: 'renamed', additions: 1, deletions: 2, patch: '@@ -1 +1 @@' },
+      { path: 'logo.png', previousPath: null, status: 'added', additions: 0, deletions: 0, patch: null }]);
+    expect(paginate).toHaveBeenCalledWith(listFiles, { owner: 'o', repo: 'r', pull_number: 5, per_page: 100 });
+    expect(await port.lookups!.file('src/b.ts', 'c'.repeat(40))).toBe('export {};\n');
+    expect(getContent).toHaveBeenCalledWith({ owner: 'o', repo: 'r', path: 'src/b.ts', ref: 'c'.repeat(40) });
+    expect(await port.lookups!.file('missing.ts', 'c'.repeat(40))).toBeNull();
+    expect(await port.lookups!.file('dir', 'c'.repeat(40))).toBeNull();
+    await expect(port.lookups!.file('broken.ts', 'c'.repeat(40))).rejects.toMatchObject({ status: 500 });
+  });
+  it('keeps the stored output of a failed check with its lines and masked secrets for read_check_output', async () => {
+    const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
+    const { encodeEvent } = await import('../src/state/events.js');
+    const id = 'a'.repeat(32), version = 'f'.repeat(64);
+    const event = (n: number, data: unknown) => ({ id: n, user: { login: 'factory[bot]' }, created_at: '2026-12-05T05:00:00Z',
+      body: encodeEvent({ version: 1, key: `k-${n}`, at: '2026-12-05T05:00:00Z', correlationId: 'x', data } as never) });
+    const intent = { type: 'intent', actionId: 'a'.repeat(64), attempt: 0, input: { contractVersion: '1.0', repository: 'o/r', issueNumber: 1, taskVersion: version, description: 'Aufgabe',
+      acceptanceCriteria: ['Done'], contextReferences: [], executionId: id, allowedActions: ['publish_result'], limits: { timeoutMinutes: 30, maxOutputBytes: 16000 }, operation: 'sha256', worker: 'test' } };
+    const result = { type: 'result', result: { contractVersion: '1.0', executionId: id, issueNumber: 1, status: 'blocked', summary: 'Worker success', error: null, artifacts: [], proposedActions: [] } };
+    const secret = ['pass', 'word'].join('') + '=not-a-real-password';
+    const output = `src/merge/manager.ts(40,10): error TS2339\r\n\u001b[31m${secret}\n\tdone`;
+    const validation = async () => ({ status: 'failed', reason: 'CHECK_FAILED', checks: [{ name: 'typecheck', status: 'failed', output }] });
+    const api = { paginate: async () => [event(1, intent), event(2, result)], issues: { get: async () => ({ data: { body: 'Aufgabentext' } }) },
+      pulls: { get: async () => ({ data: { head: { ref: `sf/issue-1/${id}`, sha: 'c'.repeat(40) } } }) } } as never;
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { validation } as never, queue: {} as never, mergePort: () => ({}) as never,
+      config: async () => ({ manager: { trustedActors: ['factory[bot]'] }, merge: { review: { model: 'review-model' } } }) as never });
+    const [check] = (await port.context!({ task: 1, pullRequest: 5 })).failedValidation!.checks;
+    expect(check!.output).toBe('src/merge/manager.ts(40,10): error TS2339\n[31mpassword=***\n\tdone');
+    expect(check!.output).not.toContain('not-a-real-password');
   });
 });

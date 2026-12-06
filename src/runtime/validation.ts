@@ -50,11 +50,15 @@ const excerptLines = 40, excerptChars = 3000;
 /** The last lines of a check's output, without terminal sequences and with secrets masked. */
 export function outputExcerpt(text: string, secrets: string[] = []): string {
   const escape = String.fromCharCode(27), printable = (c: string) => c === '\n' || c === '\t' || c >= ' ' && c !== String.fromCharCode(127);
-  let plain = [...text.replace(new RegExp(`${escape}\\[[0-9;?]*[ -/]*[@-~]`, 'g'), '').replace(/\r\n?/g, '\n')].filter(printable).join('');
-  for (const secret of secrets) if (secret.length >= 4) plain = plain.split(secret).join('***');
-  plain = plain.replace(/\b(Bearer\s+)\S+/gi, '$1***').replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, '***')
-    .replace(/((?:token|secret|password|passwd|api[_-]?key)\w*\s*[=:]\s*)\S+/gi, '$1***');
+  const plain = maskSecrets([...text.replace(new RegExp(`${escape}\\[[0-9;?]*[ -/]*[@-~]`, 'g'), '').replace(/\r\n?/g, '\n')].filter(printable).join(''), secrets);
   return plain.split('\n').map(line => line.trimEnd()).join('\n').trim().split('\n').slice(-excerptLines).join('\n').slice(-excerptChars);
+}
+/** Masks the given secret values and what looks like a token, a bearer credential or a `password=` value. */
+export function maskSecrets(text: string, secrets: string[] = []): string {
+  let plain = text;
+  for (const secret of secrets) if (secret.length >= 4) plain = plain.split(secret).join('***');
+  return plain.replace(/\b(Bearer\s+)\S+/gi, '$1***').replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, '***')
+    .replace(/((?:token|secret|password|passwd|api[_-]?key)\w*\s*[=:]\s*)\S+/gi, '$1***');
 }
 const launchFailure = /Failed to launch|executable doesn't exist|browserType\.launch/i;
 const absolutePath = /^\/[^\n\0]+$/;

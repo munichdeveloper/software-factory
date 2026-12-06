@@ -9,7 +9,8 @@ import type { RuntimeStore } from './store.js';
 import { factoryPullRequest } from './incidents.js';
 import { admissionRejectedSummary, infrastructureFailure } from '../state/reconstruct.js';
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
-import { activeRunMaxAgeMs, checkExcerptMax, opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
+import { maskSecrets } from './validation.js';
+import { activeRunMaxAgeMs, checkExcerptMax, lookupMax, opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
 
 /**
  * The ops agent's view of one repository, from data the broker already has: the queue view, the merge pass's last steps,
@@ -20,6 +21,8 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
   const [owner, repo] = a.repository.split('/') as [string, string];
   /** Output of a check is data: no control characters, one line, bounded. */
   const inert = (text: string, max: number) => [...text].map(c => c < ' ' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\s+/g, ' ').trim().slice(0, max);
+  /** The stored output of a check for the lookup read_check_output: lines kept, no other control characters, secrets masked, its end. */
+  const readable = (text: string) => maskSecrets([...text.replace(/\r\n?/g, '\n')].filter(c => c === '\n' || c === '\t' || c >= ' ' && c !== String.fromCharCode(127)).join('')).slice(-lookupMax.checkOutput);
   const issue = (i: { number: number; title: string; body?: string | null; html_url: string }): OpsIssue => ({ number: i.number, title: i.title, body: i.body ?? '', url: i.html_url });
   return {
     repository: a.repository, repositoryId: a.repositoryId, ...(a.conflictRun ? { conflictRun: a.conflictRun } : {}),
@@ -68,7 +71,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         try {
           const report = await a.store.validation(a.repositoryId, latest);
           if (report?.status === 'failed' && report.reason === 'CHECK_FAILED') {
-            failedValidation = { checks: report.checks.filter(c => c.status === 'failed').slice(0, 5).map(c => ({ name: c.name, excerpt: inert(c.output ?? '', checkExcerptMax) })) };
+            failedValidation = { checks: report.checks.filter(c => c.status === 'failed').slice(0, 5).map(c => ({ name: c.name, excerpt: inert(c.output ?? '', checkExcerptMax), output: readable(c.output ?? '') })) };
           }
         } catch { failedValidation = null; }
       }
@@ -118,6 +121,26 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const findings = (await a.store.findings(a.repositoryId)).filter(f => !f.resolvedAt)
         .map(f => ({ key: f.key, kind: f.kind, issueNumber: f.issueNumber, detail: f.detail, firstSeen: f.firstSeen }));
       return { ...empty, tasks, pulls, findings, failure: view?.failure ?? null, maxCostUsd: (config.workers.coding && config.workers.coding.maxCostUsd) || null };
+    },
+    /**
+     * The decision step's read-only lookups: GET requests only, through the repository's client (and with it the broker's ETag cache).
+     * The diff is built from the files' patches: a request for the diff media type has the URL of the JSON answer and would share its cache entry.
+     */
+    lookups: {
+      async files(pullRequest) {
+        const files = await a.api.paginate(a.api.pulls.listFiles, { owner, repo, pull_number: pullRequest, per_page: 100 });
+        return files.map(f => ({ path: f.filename, previousPath: f.previous_filename ?? null, status: f.status, additions: f.additions, deletions: f.deletions, patch: f.patch ?? null }));
+      },
+      async file(path, ref) {
+        try {
+          const { data } = await a.api.repos.getContent({ owner, repo, path, ref });
+          if (Array.isArray(data) || data.type !== 'file') return null;
+          // Files above 1 MB come without content: say so instead of answering with an empty file.
+          if (!('content' in data) || typeof data.content !== 'string' || (!data.content && data.size > 0)) return `(${path} has ${data.size} bytes: too large to read here)`;
+          const bytes = Buffer.from(data.content, 'base64');
+          return bytes.includes(0) ? `(${path} is a binary file of ${data.size} bytes)` : bytes.toString('utf8');
+        } catch (error) { if ((error as { status?: unknown }).status === 404) return null; throw error; }
+      },
     },
     issues: {
       async open() { return (await a.api.paginate(a.api.issues.listForRepo, { owner, repo, labels: opsLabel, state: 'open', per_page: 100 })).filter(i => !i.pull_request).map(issue); },

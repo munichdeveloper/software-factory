@@ -59,18 +59,79 @@ export function claudeStructured(key: string, client?: Anthropic): ClaudeCall {
       messages: [{ role: 'user', content: request.input }],
       output_config: { ...(request.effort ? { effort: request.effort } : {}), format: zodOutputFormat(request.schema) }
     }, { timeout: request.timeoutMs });
-    // Tokens of every broker call, for the usage review (no text, ids and numbers only).
-    const usage = response.usage as { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null } | undefined;
-    console.log(JSON.stringify({ event: 'factory-llm-usage', provider: 'claude', model: request.model, input: usage?.input_tokens ?? null,
-      output: usage?.output_tokens ?? null, cacheRead: usage?.cache_read_input_tokens ?? null, cacheWrite: usage?.cache_creation_input_tokens ?? null }));
-    const tokens = usage && typeof usage.input_tokens === 'number' && typeof usage.output_tokens === 'number'
-      ? { input: usage.input_tokens, output: usage.output_tokens, cacheRead: usage.cache_read_input_tokens ?? 0, cacheWrite: usage.cache_creation_input_tokens ?? 0 } : null;
+    const tokens = usageTokens(request.model, response.usage);
     const parsed = request.schema.safeParse(response.parsed_output);
     const failure = response.stop_reason === 'refusal' ? 'CLAUDE_REFUSED' : response.stop_reason === 'max_tokens' ? 'CLAUDE_INCOMPLETE'
       : response.parsed_output === null || response.parsed_output === undefined || !parsed.success ? 'CLAUDE_INVALID_OUTPUT' : null;
     recordLlmCall('claude', request.model, request.effort, tokens, failure ? 'failed' : 'success');
     if (failure || !parsed.success) throw new ClaudeError(failure ?? 'CLAUDE_INVALID_OUTPUT');
     return parsed.data;
+  };
+}
+
+/** Tokens of every broker call, for the usage review (no text, ids and numbers only); logged, and returned for the analytics. */
+function usageTokens(model: string, raw: unknown) {
+  const usage = raw as { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null } | undefined;
+  console.log(JSON.stringify({ event: 'factory-llm-usage', provider: 'claude', model, input: usage?.input_tokens ?? null,
+    output: usage?.output_tokens ?? null, cacheRead: usage?.cache_read_input_tokens ?? null, cacheWrite: usage?.cache_creation_input_tokens ?? null }));
+  return usage && typeof usage.input_tokens === 'number' && typeof usage.output_tokens === 'number'
+    ? { input: usage.input_tokens, output: usage.output_tokens, cacheRead: usage.cache_read_input_tokens ?? 0, cacheWrite: usage.cache_creation_input_tokens ?? 0 } : null;
+}
+
+/** A tool the model may call in a tool loop: its name, what it does and the JSON schema of its input. */
+export interface LoopTool { name: string; description: string; parameters: Record<string, unknown> }
+export interface ToolLoopRequest<T extends z.ZodType> extends StructuredRequest<T> {
+  tools: LoopTool[];
+  /** At most this many model calls; the last one may call no tool any more. */
+  maxRounds: number;
+  /** Answers one tool call with a text; it never throws. */
+  run(name: string, input: unknown): Promise<string>;
+  /** True when no further tool call would be answered: the next call may call no tool and must answer. */
+  exhausted?(): boolean;
+}
+/**
+ * A structured answer after a short loop of tool calls (software-factory#534): the model may call the tools, then answers in the
+ * schema. Null when it still called tools after maxRounds. `timeoutMs` covers the whole loop.
+ */
+export type ClaudeToolLoop = <T extends z.ZodType>(request: ToolLoopRequest<T>) => Promise<z.infer<T> | null>;
+/** What the model said goes back to it as it was (text, tool calls, thinking); an empty text block would be refused. */
+const asParam = (block: Anthropic.ContentBlock): Anthropic.ContentBlockParam[] =>
+  block.type === 'text' ? (block.text ? [{ type: 'text', text: block.text }] : []) : block.type === 'tool_use' ? [{ type: 'tool_use', id: block.id, name: block.name, input: block.input }]
+    : block.type === 'thinking' ? [{ type: 'thinking', thinking: block.thinking, signature: block.signature }] : block.type === 'redacted_thinking' ? [{ type: 'redacted_thinking', data: block.data }] : [];
+/** The tool loop on the Claude API key. Every call is recorded in the analytics like a structured call. Throws ClaudeError where a call fails. */
+export function claudeToolLoop(key: string, client?: Anthropic): ClaudeToolLoop {
+  return async request => {
+    if (!key && !client) throw new ClaudeError('CLAUDE_KEY_MISSING');
+    const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0 });
+    const deadline = Date.now() + request.timeoutMs;
+    const tools: Anthropic.Tool[] = request.tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters as Anthropic.Tool['input_schema'] }));
+    const messages: Anthropic.MessageParam[] = [{ role: 'user', content: request.input }];
+    for (let round = 0; round < request.maxRounds; round++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new ClaudeError('CLAUDE_TIMEOUT');
+      const last = round === request.maxRounds - 1 || !!request.exhausted?.();
+      const response = await anthropic.messages.parse({
+        model: request.model, max_tokens: request.maxTokens, system: request.system, messages, tools, tool_choice: last ? { type: 'none' } : { type: 'auto' },
+        output_config: { ...(request.effort ? { effort: request.effort } : {}), format: zodOutputFormat(request.schema) }
+      }, { timeout: remaining });
+      const tokens = usageTokens(request.model, response.usage);
+      const calls = response.content.flatMap(b => b.type === 'tool_use' ? [b] : []);
+      if (response.stop_reason === 'tool_use' && calls.length) {
+        recordLlmCall('claude', request.model, request.effort, tokens, 'success');
+        messages.push({ role: 'assistant', content: response.content.flatMap(asParam) });
+        const results: Anthropic.ContentBlockParam[] = [];
+        for (const call of calls) results.push({ type: 'tool_result', tool_use_id: call.id, content: await request.run(call.name, call.input) });
+        messages.push({ role: 'user', content: results });
+        continue;
+      }
+      const parsed = request.schema.safeParse(response.parsed_output);
+      const failure = response.stop_reason === 'refusal' ? 'CLAUDE_REFUSED' : response.stop_reason === 'max_tokens' ? 'CLAUDE_INCOMPLETE'
+        : response.parsed_output === null || response.parsed_output === undefined || !parsed.success ? 'CLAUDE_INVALID_OUTPUT' : null;
+      recordLlmCall('claude', request.model, request.effort, tokens, failure ? 'failed' : 'success');
+      if (failure || !parsed.success) throw new ClaudeError(failure ?? 'CLAUDE_INVALID_OUTPUT');
+      return parsed.data;
+    }
+    return null;
   };
 }
 

@@ -76554,10 +76554,13 @@ var excerptLines = 40;
 var excerptChars = 3e3;
 function outputExcerpt(text2, secrets = []) {
   const escape2 = String.fromCharCode(27), printable = (c) => c === "\n" || c === "	" || c >= " " && c !== String.fromCharCode(127);
-  let plain = [...text2.replace(new RegExp(`${escape2}\\[[0-9;?]*[ -/]*[@-~]`, "g"), "").replace(/\r\n?/g, "\n")].filter(printable).join("");
-  for (const secret of secrets) if (secret.length >= 4) plain = plain.split(secret).join("***");
-  plain = plain.replace(/\b(Bearer\s+)\S+/gi, "$1***").replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, "***").replace(/((?:token|secret|password|passwd|api[_-]?key)\w*\s*[=:]\s*)\S+/gi, "$1***");
+  const plain = maskSecrets([...text2.replace(new RegExp(`${escape2}\\[[0-9;?]*[ -/]*[@-~]`, "g"), "").replace(/\r\n?/g, "\n")].filter(printable).join(""), secrets);
   return plain.split("\n").map((line) => line.trimEnd()).join("\n").trim().split("\n").slice(-excerptLines).join("\n").slice(-excerptChars);
+}
+function maskSecrets(text2, secrets = []) {
+  let plain = text2;
+  for (const secret of secrets) if (secret.length >= 4) plain = plain.split(secret).join("***");
+  return plain.replace(/\b(Bearer\s+)\S+/gi, "$1***").replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, "***").replace(/((?:token|secret|password|passwd|api[_-]?key)\w*\s*[=:]\s*)\S+/gi, "$1***");
 }
 var launchFailure = /Failed to launch|executable doesn't exist|browserType\.launch/i;
 var absolutePath = /^\/[^\n\0]+$/;

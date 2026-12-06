@@ -348,6 +348,21 @@ list of approved tools. The answer is structured: one tool, its argument and a s
 plus the pull request's head, base, merge state, labels, checks and merge step and the task's stage and labels; the same state is never
 decided twice, so a pass without a stuck item or without a changed state makes no model call.
 
+**Lookups** (software-factory#534). Before it answers, the model may call read-only lookups in a short tool loop, to see what a person
+would read: `read_check_output(check)` (the stored output of a failed validation check of the latest attempt, its end up to 16000
+characters; the validation report keeps its last 40 lines / 3000 characters; secrets masked), `read_pull_request_diff(path?)` (the
+pull request's unified diff against its base, one file or all, cut at 30000 characters with a note), `list_pull_request_files()`
+(changed files with added and deleted lines) and `read_file(path, ref)` (one file at the head or the base, up to 30000 characters).
+They are offered only where they apply (a failed validation; an open pull request) and read through the repository's GitHub client and
+its ETag cache with GET requests only; the diff is built from the files' patches. Every result is marked as untrusted data. Limits are
+code (`lookupLimits`): at most 6 lookups and 60000 characters of lookup output per decision, beyond that a lookup only answers
+"limit reached"; the loop has at most 8 model calls, the last one (and every one after the limit) without tools, and the 2-minute
+decision timeout covers all of it. A failing lookup answers with an error text, the decision goes on. The answer stays the same JSON
+(`decisionAnswerSchema`); a loop that ends without one counts as `escalate`. The decision record, the agent slot
+(`earlierActionsOfTheAgent`), the incident and the issue text name the lookups made (name and argument, never their output). The Claude
+API key and OpenAI links run the loop; the Claude subscription (Claude Code CLI) cannot hand tool calls back and makes the single call
+with the excerpts as before. Every call of the loop is recorded under the step `ops-agent`.
+
 **Tools:**
 
 | Tool | Effect |
