@@ -70843,8 +70843,9 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const source = lostReworkSource ?? latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     const blockedByChecks = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED";
-    const requestedFor = source?.result?.status === "success" ? source : publisher ?? (blockedByChecks ? source : void 0);
-    const requestedAt = requestedFor && hasOpenPR ? events.findLastIndex((e) => e.data.type === "merge_changes_requested" && e.data.executionId === requestedFor.input.executionId && (requestedFor !== source || source?.result?.status === "success" || e.data.cause === "ops")) : -1;
+    const blockedByValidation = source?.result?.status === "blocked" && failedValidation?.status === "failed";
+    const requestedFor = source?.result?.status === "success" ? source : publisher ?? (blockedByValidation ? source : void 0);
+    const requestedAt = requestedFor && hasOpenPR ? events.findLastIndex((e) => e.data.type === "merge_changes_requested" && e.data.executionId === requestedFor.input.executionId && (requestedFor !== source || source?.result?.status === "success" || e.data.cause === "conflict" || e.data.cause === "ops" && blockedByChecks)) : -1;
     const requestedEvent = events[requestedAt]?.data;
     const requestedBy = requestedEvent?.type === "merge_changes_requested" ? requestedEvent : void 0;
     const requested = requestedBy?.review;
@@ -70866,10 +70867,11 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
-    const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && // A further rework after a failed one counts against the attempt limit, a conflict rework included.
-    repairable && (requestedBy?.cause === "ops" ? !opsOrderSpent && opsReworks < maxOpsReworks : requestedBy?.cause === "conflict" ? conflictReworkAllowed && (!publisher || attemptsUsed < attemptLimit) : attemptsUsed < attemptLimit);
+    const reworkable = config2.execution.rework && issue2.state === "open" && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && // A conflict is mechanical (software-factory#495): its rework starts whatever attempts the task used; maxConflictReworks
+    // bounds it. A failed conflict rework counts as an attempt but does not stop the next one.
+    repairable && (requestedBy?.cause === "ops" ? !opsOrderSpent && opsReworks < maxOpsReworks : requestedBy?.cause === "conflict" ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     const rejectedNoRework = issue2.state === "open" && !!requested && ["review", "ops"].includes(requestedBy?.cause ?? "review") && requestedFor?.result?.status !== "blocked" && !reworkable && !blockReason && !executions.some((e) => e.active);
-    const reworkReview = reworkable && (source?.result?.status === "success" || publisher || requestedBy?.cause === "ops") ? requested : void 0;
+    const reworkReview = reworkable && (source?.result?.status === "success" || publisher || requestedBy?.cause === "ops" || requestedBy?.cause === "conflict") ? requested : void 0;
     const reworkFrom = reworkable ? lostReworkSource ?? (!latest ? carried : publisher) : void 0;
     const reworkBridge = reworkFrom && reworkFrom === publisher && latest && reworkFrom.input.taskVersion !== version2 ? latest : void 0;
     let desiredStatus = issueStatus(issue2) ?? "backlog";
@@ -70892,6 +70894,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const split = ownParts.length ? splitComplete(issue2.number, snapshot2.issues) : null;
     const previousPart = issue2.state === "open" ? waitsForPart(issue2, snapshot2.issues) : null;
     const member = stackOf(issue2);
+    const conflictReworkFor = requestedFor && hasOpenPR ? requestedFor.input.executionId : void 0;
     return {
       issue: issue2,
       version: version2,
@@ -70903,6 +70906,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       attemptsUsed,
       conflictReworks,
       conflictReworkAllowed,
+      ...conflictReworkFor ? { conflictReworkFor } : {},
       opsReworks,
       ...rejectedNoRework ? { rejectedNoRework } : {},
       nextAttempt,
@@ -74679,6 +74683,9 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     await this.explain(f, `Nachtr\xE4gliche Commits von ${who} (Schreibrecht im Repository) werden \xFCbernommen: der neue Head durchl\xE4uft Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
     return null;
   }
+  adoptedBy(f) {
+    return !this.options.ownedOnly && f.labels.includes(this.config.merge.adoptLabel);
+  }
   /**
    * The branch conflicts with its base. A Factory pull request goes back to the coding worker as a rework when
    * execution.rework allows one (journaled on the task once per head, like review findings); it resolves the conflict on
@@ -74689,7 +74696,14 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
     const executionId2 = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
     const task = ownership && !adopted && executionId2 ? reconstruct(snapshot2, this.config).find((t) => t.issue.number === ownership.task.number) : void 0;
     const limit3 = !!task && !task.conflictReworkAllowed;
-    if (task && executionId2 && this.config.execution.rework && !limit3 && task.latest?.input.executionId === executionId2) {
+    const continuable = !!task && !!executionId2 && task.conflictReworkFor === executionId2;
+    if (task?.blockReason) {
+      const why2 = "Die zugeh\xF6rige Aufgabe ist ausdr\xFCcklich blockiert (z. B. Label `harness:blocked` von Hand oder eine ungel\xF6ste Voraussetzung); der Merge-Konflikt wird erst danach aufgel\xF6st.";
+      this.note(f.number, "stopped", why2);
+      await this.explain(f, why2);
+      return;
+    }
+    if (task && executionId2 && this.config.execution.rework && !limit3 && continuable) {
       const key = `merge-changes-requested:${conflictKey}`;
       if (!(snapshot2.comments.get(task.issue.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
         const journal = encodeEvent({
@@ -74709,7 +74723,7 @@ ${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Di
       await this.explain(f, "Der Branch hat Merge-Konflikte mit der Basis. Die Factory l\xF6st sie mit einer Nacharbeit auf der aktuellen Basis auf; der neue Stand durchl\xE4uft danach Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.");
       return;
     }
-    const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Factory hat f\xFCr diese Aufgabe schon ${maxConflictReworks} Konflikte aufgel\xF6st (Sicherheitsgrenze); den n\xE4chsten l\xF6st ein Mensch.` : "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe.";
+    const why = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Factory hat f\xFCr diese Aufgabe schon ${maxConflictReworks} Konflikte aufgel\xF6st (Sicherheitsgrenze); den n\xE4chsten l\xF6st ein Mensch.` : "Der PR geh\xF6rt nicht zu einem Versuch, den die Factory fortsetzen kann (nicht der letzte Versuch der Aufgabe, oder dieser endete ohne fehlgeschlagene Validierung blockiert).";
     await this.event(f, `merge-handover:${conflictKey}`, { type: "merge_handover", prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: "conflict" });
     await this.needsHuman(f, true, void 0, "conflict");
     await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst aufl\xF6sen; danach folgen Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
@@ -75044,6 +75058,12 @@ ${safe2(`Die \xC4nderung ist bereits auf der Basis (\`${f.baseBranch}\`, Commit 
           await this.explain(f, predecessor.detail);
           continue;
         }
+        if (f.state === "open" && f.sameRepository && f.mergeState === "DIRTY" && ownership && !this.adoptedBy(f) && owner?.state === "open" && !f.labels.includes("sf:blocked")) {
+          phase = "Merge-Konflikt behandeln";
+          this.note(number5, "conflict");
+          await this.conflict(f, snapshot2, ownership, false);
+          continue;
+        }
         phase = "GitHub-Zustand lesen";
         let revalidated = null;
         if (owner && (owner.state === "closed" || owner.labels.includes("harness:blocked"))) {
@@ -75051,7 +75071,7 @@ ${safe2(`Die \xC4nderung ist bereits auf der Basis (\`${f.baseBranch}\`, Commit 
           await this.explain(f, "Die zugeh\xF6rige Aufgabe wurde geschlossen oder blockiert.");
           continue;
         }
-        const adopted = !this.options.ownedOnly && f.labels.includes(this.config.merge.adoptLabel);
+        const adopted = this.adoptedBy(f);
         if (ownership && !adopted) {
           const repaired = ownership.status === "blocked" && !!ownership.publishedHead && f.head !== ownership.publishedHead;
           if (ownership.status !== "success" && !repaired) {

@@ -770,8 +770,9 @@ describe('the broker merges validated pull requests', () => {
     expect(open.map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     const pr = open[0]!.number;
     expect(reconstruct(await observed(w), w.cfg, w.now)[0]).toMatchObject({ attemptsUsed: 1, reworkable: false });
-    // Another cause's event for the blocked attempt starts nothing: only the ops agent's order counts for it.
-    orderChecksRework(w, pr, first, 'review'); orderChecksRework(w, pr, first, 'conflict');
+    // A review's event for the blocked attempt starts nothing: only the ops agent's order counts for it (a merge conflict
+    // gets its own conflict rework, software-factory#495).
+    orderChecksRework(w, pr, first, 'review');
     await w.tick(); await w.tick();
     expect(w.running()).toEqual([]);
     expect(reconstruct(await observed(w), w.cfg, w.now)[0]).toMatchObject({ reworkable: false });
@@ -797,6 +798,25 @@ describe('the broker merges validated pull requests', () => {
     expect(task).toMatchObject({ opsReworks: 1, reworkable: false });
     expect(task!.rejectedNoRework).toBeFalsy();
     expect(task!.executions.find(e => e.input.executionId === second)).toMatchObject({ opsRework: true });
+  });
+  it('resolves a conflict of the pull request of an attempt blocked by its failed validation without attempts left: no attempt, no rescue (SF #495)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'failed'); await w.tick(); await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    const pr = prs(w).find(p => p.state === 'open')!.number;
+    expect(reconstruct(await observed(w), w.cfg, w.now)[0]).toMatchObject({ attemptsUsed: 1, reworkable: false });
+    orderChecksRework(w, pr, first, 'conflict');
+    const [conflicting] = reconstruct(await observed(w), w.cfg, w.now);
+    expect(conflicting).toMatchObject({ reworkable: true, reworkCause: 'conflict', attemptsUsed: 1, conflictReworkAllowed: true });
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    // It continues the blocked attempt, so the executor hands the worker that attempt's failed checks and their output too.
+    const references = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input.contextReferences;
+    expect(references).toEqual(expect.arrayContaining([`urn:sf-rework:${first}`, 'urn:sf-conflict-rework']));
+    expect(references).not.toContain('urn:sf-rescue');
+    expect(w.store.rows.get(second)!.snapshot.admission.input.contextReferences).toContain(`urn:sf-rework:${first}`);
+    expect(reconstruct(await observed(w), w.cfg, w.now)[0]).toMatchObject({ attemptsUsed: 1, conflictReworks: 1 });
   });
   it('starts a conflict rework again when the runtime lost it, without using an attempt (SF #458)', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();

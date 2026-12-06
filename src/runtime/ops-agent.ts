@@ -15,7 +15,8 @@ import { factoryPullRequest, type Incident, type IncidentModule, type IncidentRe
  * The approved actions are a fixed list in this file (`approvedActions`). In this slice it is empty: every stuck item
  * becomes an issue. The action "resolve a merge conflict" (resolveConflict, run through a ConflictRunner on the pull
  * request's branch) is built but not approved until a runner on the coding executor exists; until then the merge pass
- * keeps its own conflict rework. The agent never merges, never approves and sets no approval label.
+ * reworks every conflict of a Factory pull request itself, whatever the state of the pull request or task, up to
+ * maxConflictReworks per task (software-factory#495). The agent never merges, never approves and sets no approval label.
  */
 export const opsIntervalMs = 15 * 60000;
 /** An item whose state did not change for this long is stuck. */
@@ -219,8 +220,8 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     const waitsForApproval = p.mergeStep === 'approval-required';
     const base = { scope: 'pull-request' as const, task: task?.number ?? null, pullRequest: p.number, title: lineOf(p.title), pull: p, reasons: p.mergeDetail ? [lineOf(p.mergeDetail, 300)] : [] };
     const seenAt = (kind: string, fingerprint: string) => tracker.since(`${obs.repository}#pr${p.number}:${kind}`, fingerprint, now);
-    // Without the approved action the merge pass reworks a conflict of a Factory pull request itself while attempts are left: a
-    // conflict is then stuck only once it was handed over (sf:needs-human) or did not change for 2 hours. With the action
+    // Without the approved action the merge pass reworks a conflict of a Factory pull request itself, whatever attempts the task
+    // used, until maxConflictReworks (software-factory#495): a conflict is then stuck only once it was handed over (sf:needs-human) or did not change for 2 hours. With the action
     // (conflictsOwned) every conflict is the agent's at once.
     if (p.mergeState === 'DIRTY') {
       const since = seenAt('conflict', `${p.head}:${p.base}`);
@@ -339,7 +340,7 @@ const withTimeout = <T>(work: Promise<T>, ms: number): Promise<T> => {
   return Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('TIMEOUT')), ms); timer.unref(); })]).finally(() => clearTimeout(timer));
 };
 const toolText: Record<OpsToolName, string> = {
-  rework_pull_request: '`rework_pull_request(argument = instruction)`: one rework of the open pull request on its own branch, continuing its work with your instruction and what is wrong with it: the findings of a merge review that asked for changes, or the failed checks (failed validation of the latest attempt, red required checks: `required: true`). Cheap; keeps the existing work. Not for a merge conflict, and it cannot fix what is no fault of the code (for example an advisory in a dependency audit): escalate then.',
+  rework_pull_request: '`rework_pull_request(argument = instruction)`: one rework of the open pull request on its own branch, continuing its work with your instruction and what is wrong with it: the findings of a merge review that asked for changes, or the failed checks (failed validation of the latest attempt, red required checks: `required: true`). Cheap; keeps the existing work. The rework continues on the current base and resolves a merge conflict of the pull request too, but a conflict alone is no reason for it (the merge pass reworks that itself). It cannot fix what is no fault of the code (for example an advisory in a dependency audit): escalate then.',
   close_pull_request: '`close_pull_request(argument = reason)`: close the pull request with a comment, for work that cannot be saved.',
   restart_task: '`restart_task(argument = instruction)`: one fresh run of the task from the default branch. This costs the most; only when the pull request\'s work is not worth keeping.',
   escalate: '`escalate(argument = summary)`: open or update an issue for a person. Use it when a person is needed or nothing else fits.',
@@ -636,11 +637,10 @@ export class OpsAgent {
     const branch = /^sf\/issue-(\d+)\/([a-f0-9]{32})$/.exec(p.headBranch);
     if (!port.rework || !branch || Number(branch[1]) !== stuck.task || !context || context.executionId !== branch[2]) return 'Keine Nacharbeit möglich: der PR gehört nicht zu einem Versuch dieser Aufgabe.';
     // A reason for a rework: the merge review's rejection of the current head, a failed validation of the latest attempt (this
-    // branch's), or a required check of the current head that failed. A merge conflict is none of them.
+    // branch's), or a required check of the current head that failed. A merge conflict alone is none of them (the merge pass reworks it itself); with one of these reasons the rework also resolves the conflict.
     const asked = context.review?.cause === 'review';
     const failedChecks = !!context.failedValidation || redRequired(p).length > 0;
     if (!asked && !failedChecks) return 'Keine Nacharbeit möglich: es gibt weder ein Review, das Änderungen verlangt, noch fehlgeschlagene Pflichtprüfungen.';
-    if (!asked && (stuck.kinds.includes('conflict') || p.mergeState === 'DIRTY')) return 'Keine Nacharbeit möglich: ein Merge-Konflikt ist kein Grund für diese Nacharbeit.';
     // For failed checks the Manager starts the rework only from an attempt it can continue (see reconstruct): the branch is the
     // latest attempt's, which succeeded or ended blocked by its failed validation, or the latest attempt failed after the branch's
     // attempt published it. Otherwise the order would start nothing and only use up an action.
