@@ -5,7 +5,7 @@ import type { Task } from '../state/reconstruct.js';
 import { maxSplitDepth, maxSplitParts, sizeSplitKey, sizeSplitMarker as splitPartMarker, splitDepth } from '../state/size-split.js';
 import { permission } from '../policies/engine.js';
 import { stackBranch } from '../state/stack.js';
-import { proposal, type Planner } from './provider.js';
+import { proposal, type PlanLoad, type Planner } from './provider.js';
 import { claudeEffort, logFallback, type ClaudeCall, type FallbackTarget } from './claude.js';
 import { openaiTokens, recordLlmCall } from './analytics.js';
 
@@ -151,8 +151,8 @@ const partMarker = (origin: number, part: number, of: number, depth: number, aft
  */
 export class SizeSplitPlanner implements Planner {
   constructor(private inner: Planner, private splitter: CachedSizeSplitter | undefined) {}
-  async plan(tasks: Task[], config: Config): Promise<Plan> {
-    const plan = await this.inner.plan(tasks, config);
+  async plan(tasks: Task[], config: Config, load?: PlanLoad): Promise<Plan> {
+    const plan = await this.inner.plan(tasks, config, load);
     if (!this.splitter || !splitsTasks(config)) return plan;
     const pending = tasks.filter(t => t.issue.state === 'open' && t.splitPending);
     const actions = plan.actions.filter(a => !(['start_worker', 'retry_worker'].includes(a.kind) && pending.some(t => t.issue.number === a.issueNumber)));

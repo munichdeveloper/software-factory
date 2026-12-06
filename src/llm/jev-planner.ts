@@ -1,7 +1,7 @@
 import { routerSchema, type Config } from '../config/index.js';
 import type { Action, Plan } from '../types.js';
 import type { Task } from '../state/reconstruct.js';
-import { proposal, StaticPlanner, type Planner } from './provider.js';
+import { proposal, StaticPlanner, type PlanLoad, type Planner } from './provider.js';
 import type { Decision, RouterOption, Routing } from './router.js';
 import { isolatesRisk, isSplitPart, splitActions, type CachedRiskSplitter } from './risk-split.js';
 import { sizeSplitActions, splittable, type CachedSizeSplitter } from './size-split.js';
@@ -62,12 +62,15 @@ export class JevPlanner implements Planner {
   constructor(private routing: Routing | undefined, private repository: string, private fallback: Planner = new StaticPlanner(),
     private splitter?: CachedRiskSplitter, private sizeSplitter?: CachedSizeSplitter) {}
 
-  async plan(tasks: Task[], config: Config): Promise<Plan> {
-    const base = await this.fallback.plan(tasks, config);
+  async plan(tasks: Task[], config: Config, load?: PlanLoad): Promise<Plan> {
+    const base = await this.fallback.plan(tasks, config, load);
     const router = config.router ?? routerSchema.parse({});
     const starts = base.actions.filter(a => a.kind === 'start_worker');
     if (!this.routing || !router.enabled || !starts.length) return base;
-    const slots = config.execution.maxParallelWorkers - tasks.filter(t => t.executions.some(e => e.active)).length;
+    const workerSlots = config.execution.maxParallelWorkers - (load?.activeWorkers ?? tasks.filter(t => t.executions.some(e => e.active)).length);
+    // Each new start opens a pull request, so the open pull request limit bounds the starts as well.
+    const prSlots = config.execution.maxOpenPullRequests === undefined || !load ? Infinity : config.execution.maxOpenPullRequests - load.openPullRequests;
+    const slots = Math.min(workerSlots, prSlots);
     if (slots <= 0) return base;
     const byNumber = new Map(tasks.map(t => [t.issue.number, t]));
     const candidates = starts.map(a => byNumber.get(a.issueNumber)!).filter(Boolean);
