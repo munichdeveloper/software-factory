@@ -208,6 +208,18 @@ A branch that conflicts with its base (GitHub `mergeStateStatus` `DIRTY`, or an 
 GitHub refuses with a merge conflict) gets no pull-request checks, so the Factory does
 not wait for them and does not review it:
 
+- **Generated files first (#515).** Before a conflict rework or hand-over, the broker merges the base into the head in a
+  temporary checkout (the broker needs the `regenerateConflict` option; the Actions merge job and the Temporal broker set it).
+  If every conflicting path is covered by a `generated` entry with `regenerate: true` of the validation plan *of the base commit*
+  (never the one of the head), it takes the base version of those paths, runs `npm ci --ignore-scripts` and the entries' commands
+  with the limits of `src/runtime/regenerate.ts` (300 s each; a command may change only files inside its entry's `paths`),
+  commits the merge with the regenerated files and pushes it to the head branch with a plain push: it is accepted only as a
+  fast-forward of the expected head, so a branch that moved is never overwritten (never forced). The pull request then goes through
+  required checks, validation and review again as after any branch update (the validation workflow is dispatched for the new head),
+  and the status comment says that the conflict was resolved by regenerating and names the files. This uses no attempt and does not
+  count towards `maxConflictReworks`. If any conflicting path is hand-written, or the regeneration fails or times out, nothing is
+  pushed and the conflict is handled as described below. The outcome is journaled once per head and base (`merge_status`, key
+  `conflict-regenerate:`), so later passes do not repeat it; a branch that moved is not journaled and the next pass tries again.
 - A Factory pull request of the attempt the Manager can continue (the task's latest attempt when it succeeded or ended
   blocked by a failed validation, or the attempt that published the pull request when a later rework failed), with `execution.rework: true` and
   fewer than 6 conflict reworks of the task over all versions of its text (`maxConflictReworks`, a safety net against cost): the broker journals a
