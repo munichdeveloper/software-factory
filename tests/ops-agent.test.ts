@@ -734,6 +734,24 @@ describe('ops agent adapter', () => {
     expect((await observer.observe()).pulls[0]!.checks).toEqual([{ name: 'test-backend', state: 'failure', required: true, summary: 'rot' }, { name: 'native', state: 'success', required: true },
       { name: 'other', state: 'failure', required: false }]);
   });
+  it('attributes a pull request to the newest attempt that published it on the first attempt\'s branch, whatever the letter case of the repository', async () => {
+    const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
+    const { encodeEvent } = await import('../src/state/events.js');
+    const first = 'a'.repeat(32), rework = 'b'.repeat(32), version = 'f'.repeat(64), url = 'https://github.com/owner/target/pull/5';
+    const event = (n: number, data: unknown) => ({ id: n, user: { login: 'factory[bot]' }, created_at: '2026-12-05T05:00:00Z',
+      body: encodeEvent({ version: 1, key: `k-${n}`, at: '2026-12-05T05:00:00Z', correlationId: 'x', data } as never) });
+    const intent = (executionId: string, attempt: number) => ({ type: 'intent', actionId: 'a'.repeat(64), attempt, input: { contractVersion: '1.0', repository: 'Owner/Target', issueNumber: 1,
+      taskVersion: version, description: 'Aufgabe', acceptanceCriteria: ['Done'], contextReferences: [], executionId, allowedActions: ['publish_result'],
+      limits: { timeoutMinutes: 30, maxOutputBytes: 16000 }, operation: 'sha256', worker: 'test' } });
+    const result = (executionId: string) => ({ type: 'result', result: { contractVersion: '1.0', executionId, issueNumber: 1, status: 'success', summary: 'Done', error: null, artifacts: [url], proposedActions: [] } });
+    const comments = [event(1, intent(first, 0)), event(2, result(first)), event(3, intent(rework, 1)), event(4, result(rework))];
+    // GitHub answers with its own spelling of owner/repo; the configured repository is spelled differently again.
+    const api = { paginate: async () => comments, issues: { get: async () => ({ data: { body: 'Aufgabentext' } }) },
+      pulls: { get: async () => ({ data: { html_url: 'https://github.com/OWNER/target/pull/5', head: { ref: `sf/issue-1/${first}`, sha: 'c'.repeat(40) } } }) } } as never;
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'Owner/Target', api, store: {} as never, queue: {} as never, mergePort: () => ({}) as never,
+      config: async () => ({ manager: { trustedActors: ['factory[bot]'] }, merge: { review: { model: 'review-model' } } }) as never });
+    expect(await port.context!({ task: 1, pullRequest: 5 })).toMatchObject({ executionId: rework, branchStatus: 'success', latestAttempt: { executionId: rework } });
+  });
   it('journals an ops rework on the task like a review request, and reads the review and attempts back for the decision step', async () => {
     const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
     const { decodeEvent } = await import('../src/state/events.js');

@@ -13,7 +13,8 @@ import { routeNoteDe, routeOutcome } from '../llm/router.js';
 import { safeRepoPath } from './base-files.js';
 import { combineReviews, contextLimitError, defaultMaxParts, partsLimitError, reviewParts } from './parts.js';
 import { recordLlmVerdict, setLlmSubject, withLlmContext } from '../llm/analytics.js';
-import { maxConflictReworks, reconstruct } from '../state/reconstruct.js';
+import { maxConflictReworks, reconstruct, type Execution } from '../state/reconstruct.js';
+import { reworkOf } from '../runtime/coding-context.js';
 import type { MergeObserver } from '../runtime/merge.js';
 import { dependencies } from '../state/lifecycle.js';
 import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
@@ -115,7 +116,9 @@ export interface ReviewHoldPort {
 /** The journaled decision that a pull request's change is already on its base (software-factory#384). */
 type AlreadyOnBase = Extract<HarnessEvent['data'], { type: 'merge_already_on_base' }>;
 /** A pull request the Factory published for a task, with the outcome it was published with. */
-interface Ownership { task: Snapshot['issues'][number]; status: string; publishedHead: string | null }
+/** `executionId`: the newest attempt that published this pull request (a rework publishes on the branch of the first attempt). */
+/** `unjournaled`: the newest publication's attempt has no journaled result yet, so it has no status. */
+interface Ownership { task: Snapshot['issues'][number]; status: string; publishedHead: string | null; executionId: string; unjournaled: boolean }
 
 /**
  * Context errors that depend only on the pull request's head and base, not on GitHub or a provider being reachable
@@ -190,7 +193,7 @@ export class MergeManager {
    * review. It is the source a rework answers (with execution.rework), so the pull request does not wait for nobody.
    */
   private async changesRequested(f: MergeFacts, task: Snapshot['issues'][number], snapshot: Snapshot, reviewKey: string, review: MergeReview) {
-    const executionId = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+    const executionId = this.attemptOf(f, snapshot);
     if (!executionId) return;
     const key = `merge-changes-requested:${reviewKey}`;
     if ((snapshot.comments.get(task.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) return;
@@ -350,7 +353,7 @@ export class MergeManager {
    */
   private async conflict(f: MergeFacts, snapshot: Snapshot, ownership: Ownership | undefined, adopted: boolean) {
     const conflictKey = hash({ protocol: 'sf-merge-conflict-v1', repository: this.api.repository.toLowerCase(), head: f.head });
-    const executionId = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+    const executionId = this.attemptOf(f, snapshot);
     const task = ownership && !adopted && executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === ownership.task.number) : undefined;
     // A conflict rework uses no attempt of the task; maxConflictReworks bounds it.
     const limit = !!task && !task.conflictReworkAllowed;
@@ -390,7 +393,7 @@ export class MergeManager {
    */
   private async reworkOrHandOver(f: MergeFacts, snapshot: Snapshot, ownership: Ownership | undefined, adopted: boolean,
     spec: { cause: 'checks' | 'threads'; key: string; review: MergeReview; step: 'checks-failed' | 'review-rejected'; what: string}) {
-    const executionId = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+    const executionId = this.attemptOf(f, snapshot);
     const task = ownership && !adopted && executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === ownership.task.number) : undefined;
     const limit = !!task && task.attemptsUsed > this.config.execution.maxRetries;
     const blocker = (!ownership || adopted ? 'Der PR wurde nicht von der Factory für eine Aufgabe erstellt.'
@@ -419,6 +422,12 @@ export class MergeManager {
   }
   /** Merges the base into the branch (once per head and base), then dispatches the validation of the new head. */
   private async updateBranch(f: MergeFacts, snapshot: Snapshot, ownership: Ownership | undefined, adopted: boolean, done: string): Promise<boolean> {
+    // A rework publishes on this branch and moves it only from the head it continued (compare and swap): updating the branch
+    // meanwhile would make its publication fail (EXECUTION_BRANCH_MOVED). The update follows on the rework's new head.
+    if (ownership && !adopted && this.reworkRunning(f, snapshot, ownership)) {
+      const why = 'Eine Nacharbeit dieses PR läuft und veröffentlicht auf diesem Branch; die Branch-Aktualisierung folgt nach ihrer Veröffentlichung.';
+      this.note(f.number, 'waiting', why); await this.explain(f, why); return false;
+    }
     const key = `branch-update:${hash({ head: f.head, base: f.base })}`;
     if (this.events(f).some(e => e.key === key)) { await this.explain(f, 'Branch-Aktualisierung wurde bereits angefordert; GitHub-Status prüfen.'); return false; }
     await this.event(f, key, { type: 'branch_update', head: f.head, base: f.base });
@@ -464,45 +473,55 @@ export class MergeManager {
     const open = infos.filter(([, p]) => !p || p.state === 'open').map(([n]) => n);
     return open.length ? { step: 'waiting', detail: `Wartet auf Vorgänger ${open.map(n => `#${n}`).join(', ')}` } : null;
   }
+  /**
+   * A rework of an attempt that published this pull request publishes on its branch (publisher.ts), and its result is journaled
+   * only after the run. 'running': such a rework is unfinished. 'unjournaled': one finished after the attempt the pull request's
+   * status comes from, without a result that names the pull request (for example its publication failed after moving the branch),
+   * so a later commit by the Factory could be its unvalidated publication. null: none.
+   */
+  private pendingRework(f: MergeFacts, snapshot: Snapshot, ownership: Ownership): 'running' | 'unjournaled' | null {
+    const task = reconstruct(snapshot, this.config).find(t => t.issue.number === ownership.task.number);
+    if (!task) return null;
+    const url = `https://github.com/${this.api.repository}/pull/${f.number}`.toLowerCase();
+    const names = (e: Execution) => !!e.result?.artifacts.some(a => a.toLowerCase() === url);
+    const published = new Set(task.executions.filter(e => f.headBranch === `sf/issue-${task.issue.number}/${e.input.executionId}` || names(e)).map(e => e.input.executionId));
+    published.add(ownership.executionId);
+    const branchAttempt = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+    if (branchAttempt) published.add(branchAttempt);
+    // Executions admitted without the issue title publish on a branch of their own (publisher.ts), so they never move this one.
+    const reworks = task.executions.filter(e => !!e.input.title && published.has(reworkOf(e.input) ?? '') && !names(e));
+    // The merge pass sees no runtime observation, so a rework is unfinished until its result is journaled (a lost or timed-out
+    // run gets one from the Manager).
+    if (reworks.some(e => e.active && !e.orphaned)) return 'running';
+    const since = task.executions.find(e => e.input.executionId === ownership.executionId)?.at;
+    return reworks.some(e => !e.active && (!since || e.at > since)) ? 'unjournaled' : null;
+  }
+  private reworkRunning(f: MergeFacts, snapshot: Snapshot, ownership: Ownership) { return ownership.unjournaled || this.pendingRework(f, snapshot, ownership) === 'running'; }
+  /** The attempt a pull request belongs to: the newest one that published it, else the one its branch is named after. */
+  private attemptOf(f: MergeFacts, snapshot: Snapshot) {
+    return this.ownership(f, snapshot)?.executionId ?? f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+  }
   private ownership(f: MergeFacts, snapshot: Snapshot): Ownership | undefined {
     const url = `https://github.com/${this.api.repository}/pull/${f.number}`;
     for (const task of snapshot.issues) {
       const comments = snapshot.comments.get(task.number) ?? [];
-      for (const c of comments) {
-        const e = decodeEvent(c, this.config.manager.trustedActors);
-        if (e?.data.type !== 'result' || f.headBranch !== `sf/issue-${task.number}/${e.data.result.executionId}` || !e.data.result.artifacts.includes(url)) continue;
-        // The publication record of the Temporal publisher names the commit it published.
-        const published = comments.find(p => this.config.manager.trustedActors.includes(p.author) && p.body.startsWith(`Draft PR: ${url}\n`))?.body.match(/^Head: ([a-f0-9]{40})$/m)?.[1];
-        return { task, status: e.data.result.status, publishedHead: published ?? null };
-      }
+      // A rework publishes on the branch of the attempt it continues, so the branch names the first attempt and the newest
+      // result that names this pull request is the attempt whose status and published commit count.
+      const results = comments.flatMap(c => { const e = decodeEvent(c, this.config.manager.trustedActors); return e?.data.type === 'result' ? [e.data.result] : []; });
+      const branchOwners = new Set(results.map(r => `sf/issue-${task.number}/${r.executionId}`));
+      const latest = results.filter(r => branchOwners.has(f.headBranch ?? '') && r.artifacts.includes(url)).at(-1);
+      if (!latest) continue;
+      // The publication record of the Temporal publisher names the commit it published and, in its marker, the attempt.
+      const publication = comments.filter(p => this.config.manager.trustedActors.includes(p.author) && p.body.startsWith(`Draft PR: ${url}\n`)).at(-1)?.body;
+      const publishedHead = publication?.match(/^Head: ([a-f0-9]{40})$/m)?.[1] ?? null;
+      const publisher = publication?.match(/<!-- sf-publication:\d+:([a-f0-9]{32}):/)?.[1];
+      // Status and published commit come from the same attempt: a newer publication whose result is not journaled yet (a
+      // rework publishes on the ready pull request) has no status, so the pull request waits for it.
+      const own = publisher ? results.filter(r => r.executionId === publisher).at(-1) : latest;
+      if (!own) return { task, status: 'pending', publishedHead, executionId: latest.executionId, unjournaled: true };
+      return { task, status: own.status, publishedHead, executionId: own.executionId, unjournaled: false };
     }
     return undefined;
-  }
-  private note(n: number, step: Parameters<MergeObserver>[1], detail?: string | null, risk?: string | null, button?: { id: string; overrule: boolean }) {
-    try { this.options.observe?.(n, step, detail, risk); } catch { /* display only: never fails the pass */ }
-    const head = this.heads.get(n);
-    // The button of the check run stands for exactly this approval id of this head, never for anything older.
-    if (button && head) this.options.approvals?.set(n, head, button.id); else this.options.approvals?.clear(n);
-    if (!head || this.config.merge.checkRun === false) return;
-    if (risk) this.risks.set(head, risk);
-    try { this.options.checkRuns?.show(n, head, checkRunView(step, detail, risk ?? this.risks.get(head), button && this.options.approvals ? button : null)); } catch { /* display only */ }
-  }
-  /** The head each pull request had when this pass last read it, and the risk class seen for a head (check runs). */
-  private heads = new Map<number, string>();
-  private risks = new Map<string, string>();
-  /** Reads a pull request without the Factory's own check run: it shows the merge pass and must never gate it (issue #208). */
-  private async read(number: number) {
-    const f = await this.api.facts(number);
-    // A token without checks:read reads the Actions jobs only and never lists the check run of the app: the Factory knows
-    // from its own writes that it set one for this head (issue #248).
-    const own = f.checks.some(c => c.name === checkRunName) || (this.config.merge.checkRun !== false && !!this.options.checkRuns?.has?.(f.head));
-    f.checks = f.checks.filter(c => c.name !== checkRunName);
-    // GitHub counts that check run into mergeStateStatus: while it is in progress the pull request reads UNSTABLE. Every
-    // review then saw the state change under it and the gate never saw CLEAN (geschaeftsideen-web#57). UNSTABLE with every
-    // other check passing is the Factory's own check run alone.
-    if (own && f.mergeState === 'UNSTABLE' && f.checks.every(c => passingStates.has(c.state))) f.mergeState = 'CLEAN';
-    this.heads.set(number, f.head);
-    return f;
   }
   private owned(f: MergeFacts, snapshot: Snapshot) { return this.ownership(f, snapshot)?.task; }
   private eligible(f: MergeFacts, snapshot: Snapshot) {
@@ -685,6 +704,13 @@ export class MergeManager {
         if (owner && (owner.state === 'closed' || owner.labels.includes('harness:blocked'))) { this.note(number, 'stopped', 'Die zugehörige Aufgabe wurde geschlossen oder blockiert.'); await this.explain(f, 'Die zugehörige Aufgabe wurde geschlossen oder blockiert.'); continue; }
         const adopted = this.adoptedBy(f);
         if (ownership && !adopted) {
+          // A rework publishes on this pull request and its result is journaled only after the run: until then the pull
+          // request's status still belongs to the earlier attempt while its head may already be the rework's, unvalidated commit.
+          const pending = ownership.unjournaled ? 'running' : this.pendingRework(f, snapshot, ownership);
+          if (pending === 'running') {
+            const why = 'Eine Nacharbeit dieses PR läuft oder ihr Ergebnis ist noch nicht verbucht; Review und Merge folgen, sobald ihr Ergebnis vorliegt.';
+            this.note(number, 'waiting', why); await this.explain(f, why); continue;
+          }
           // Only a successful run whose independent validation passed is a merge candidate; a draft kept for review is not.
           // Exception (issue #188 step 6, concept 6.4): a blocked run whose branch people with write access repaired
           // afterwards. Its new head is validated again (validationWorkflow), must pass the required checks and gets a new
@@ -692,8 +718,16 @@ export class MergeManager {
           const repaired = ownership.status === 'blocked' && !!ownership.publishedHead && f.head !== ownership.publishedHead;
           if (ownership.status !== 'success' && !repaired) { this.note(number, 'stopped', `Lauf mit Status ${ownership.status} veröffentlicht, nicht als erfolgreich validiert.`); await this.explain(f, `Der Lauf wurde mit Status ${ownership.status} veröffentlicht, nicht als erfolgreich validiert; die Factory mergt ihn nicht. Ein neuer Commit auf dem Branch (von jemandem mit Schreibrecht) wird erneut validiert und geprüft.`); continue; }
           if (repaired) revalidated = ownership.publishedHead;
+          // A later rework that journaled no result for this pull request may still have moved its branch (its publication failed
+          // after the branch update): any other head could be its unvalidated commit, also on top of a base update, so none is taken.
+          if (ownership.publishedHead && f.head !== ownership.publishedHead && pending === 'unjournaled') {
+            const refusal = 'Der Head entspricht nicht dem veröffentlichten, validierten Commit, und eine spätere Nacharbeit dieses PR hat kein Ergebnis für ihn verbucht; der Head könnte ihr nicht validierter Commit sein. Die Factory übernimmt ihn nicht.';
+            this.note(number, 'stopped', refusal); await this.explain(f, refusal); continue;
+          }
           // The published, validated commit or a base update the Factory itself requested; nothing pushed by others.
-          if (ownership.publishedHead && f.head !== ownership.publishedHead && (repaired || !this.events(f).some(e => e.data.type === 'branch_update'))) {
+          // All attempts publish on one pull request, so its journal holds branch updates of earlier heads too: only an update of
+          // the published head itself is the Factory's own commit on top of it.
+          if (ownership.publishedHead && f.head !== ownership.publishedHead && (repaired || !this.events(f).some(e => e.data.type === 'branch_update' && e.data.head === ownership.publishedHead))) {
             phase = 'Nachträgliche Commits prüfen';
             const refusal = await this.laterCommits(f, ownership.publishedHead);
             if (refusal) { this.note(number, 'stopped', refusal); await this.explain(f, refusal); continue; }

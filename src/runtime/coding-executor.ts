@@ -212,7 +212,9 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     /** The survey before a first attempt (SF #255): related open and merged work as context; without it none. */
     private reconciler?: Reconciler,
     /** The provider hold (SF #393): told which accounts a run found used up or working; without it nothing is held. */
-    private providerHold?: CodingHoldPort) {}
+    private providerHold?: CodingHoldPort,
+    /** The draft PR receipt of an earlier attempt from the broker's store: a rework that continued an earlier attempt's pull request has no branch of its own. */
+    private previousPublication: (executionId: string) => Promise<{ number: number; head: string } | null> = async () => null) {}
   private async download(target: { owner: string; repo: string }, artifactId: number, limit: number, error: string) {
     const response = await this.api.actions.downloadArtifact({ ...target, artifact_id: artifactId, archive_format: 'zip', request: { parseSuccessResponseBody: false } });
     const reader = (response.data as ReadableStream<Uint8Array>).getReader(); const chunks: Uint8Array[] = []; let size = 0;
@@ -254,7 +256,21 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       try {
         const head = (await this.api.git.getRef({ ...target, ref: `heads/${branch}` })).data.object.sha;
         entries.push(reworkEntry(head, previousId)); seen.add(head);
-      } catch (error) { if (!missing(error)) throw error; entries.push(unavailableEntry('branch', branch)); }
+      } catch (error) {
+        if (!missing(error)) throw error;
+        // The previous attempt published on the branch of the attempt it continued (one pull request per task version):
+        // that pull request's branch as it stands now, else the commit the previous attempt published.
+        const published = await this.previousPublication(previousId);
+        if (published) {
+          let head = published.head;
+          try {
+            const pr = (await this.api.pulls.get({ ...target, pull_number: published.number })).data;
+            if (pr.state === 'open' && pr.head.repo?.full_name?.toLowerCase() === `${target.owner}/${target.repo}`.toLowerCase() && pr.head.ref.startsWith(`sf/issue-${input.issueNumber}/`))
+              head = (await this.api.git.getRef({ ...target, ref: `heads/${pr.head.ref}` })).data.object.sha;
+          } catch (inner) { if (!missing(inner)) throw inner; }
+          entries.push(reworkEntry(head, previousId)); seen.add(head);
+        } else entries.push(unavailableEntry('branch', branch));
+      }
       const failed = report?.checks.filter(c => c.status === 'failed') ?? [];
       if (report && failed.length) entries.push(failedChecksEntry(report));
       if (report && failed.length) {
