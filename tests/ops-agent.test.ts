@@ -464,17 +464,24 @@ describe('ops agent decision step', () => {
       expect(w.calls.rework).not.toHaveBeenCalled();
     }
   });
-  it('still refuses a rework for a merge conflict, also with red checks, and while the task runs', async () => {
+  it('still refuses a rework for a merge conflict alone, and while the task runs', async () => {
     const conflict = decisionWorld(rework, { context: { review: { decision: 'request_changes', reason: 'x', findings: [], cause: 'conflict' } }, obs: { pulls: [pull({ mergeState: 'DIRTY', labels: ['sf:needs-human'] })] } });
     expect(await conflict.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(conflict.calls.rework).not.toHaveBeenCalled();
-    const red = decisionWorld(rework, redHead(undefined, { mergeState: 'DIRTY' }));
-    expect(await red.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(red.calls.rework).not.toHaveBeenCalled();
-    const blockedConflict = decisionWorld(rework, { context: blocked, obs: { pulls: [pull({ mergeState: 'DIRTY', labels: ['sf:needs-human'] })] } });
-    expect(await blockedConflict.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(blockedConflict.calls.rework).not.toHaveBeenCalled();
     for (const stage of ['starting', 'running', 'queued', 'retry'] as const) {
       const running = decisionWorld(rework, { context: blocked, obs: { tasks: [task({ stage, labels: ['sf:needs-human'], pullRequests: [5] })] } });
       expect(await running.pass()).toMatchObject({ actions: 0, issuesCreated: 1 }); expect(running.calls.rework).not.toHaveBeenCalled();
     }
+  });
+  it('reworks a conflicting pull request when there is another reason: red required checks or a failed validation', async () => {
+    const red = decisionWorld(rework, redHead(undefined, { mergeState: 'DIRTY' }));
+    expect(await red.pass()).toMatchObject({ actions: 1 }); expect(red.calls.rework).toHaveBeenCalledTimes(1);
+    const failedValidation = decisionWorld(rework, { context: blocked, obs: { pulls: [pull({ mergeState: 'DIRTY', labels: ['sf:needs-human'] })] } });
+    expect(await failedValidation.pass()).toMatchObject({ actions: 1 }); expect(failedValidation.calls.rework).toHaveBeenCalledTimes(1);
+  });
+  it('tells the model that the rework resolves conflicts too, but is no reason by itself', async () => {
+    const w = decisionWorld(rework, redHead(undefined, { mergeState: 'DIRTY' }));
+    await w.pass();
+    expect((w.seen[0] as { system: string }).system).toContain('resolves a merge conflict');
   });
   it('keeps the limit of 2 actions per task version for reworks after failed checks', async () => {
     const w = decisionWorld(rework, { context: blocked });

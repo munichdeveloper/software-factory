@@ -5,7 +5,8 @@ import { MergeManager, mergeGate } from '../src/merge/manager.js';
 import type { MergeFacts, MergeIntervention, MergePort, MergeReview, ReviewInput } from '../src/merge/contract.js';
 import { decodeEvent, encodeEvent } from '../src/state/events.js';
 import { taskVersion } from '../src/state/identity.js';
-import { reconstruct } from '../src/state/reconstruct.js';
+import { maxConflictReworks, reconstruct } from '../src/state/reconstruct.js';
+import { conflictReworkMarker, reworkMarker } from '../src/runtime/coding-context.js';
 import { OpenAIMergeReviewer } from '../src/merge/reviewer.js';
 import { deliverNotifications } from '../src/notifications/slack.js';
 import { ModelRouter, routedCall, Routing } from '../src/llm/router.js';
@@ -438,8 +439,21 @@ it('with Factory protection requires the head to contain the current base and up
   expect(mergeGate({ ...x.f, state: 'open', behindBy: null }, x.cfg)).toContain('unbekannt');
   expect(mergeGate({ ...x.f, state: 'open', behindBy: 0 }, config())).toContain('Serverseitige PR-Regeln');
 });
-it('sends a conflicting Factory pull request back to the coding worker as a conflict rework (execution.rework)', async () => {
-  const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY'; x.f.checks = []; x.cfg.execution.rework = true;
+function addIntent(x: ReturnType<typeof temporal>, exec: string, contextReferences: string[], at = clock.toISOString()) {
+  const task = x.snapshot.issues.find(i => i.number === 7)!;
+  x.snapshot.comments.get(7)!.unshift({ id: 100 + x.snapshot.comments.get(7)!.length, author: 'github-actions[bot]', createdAt: at, body: encodeEvent({ version: 1, key: `intent:${exec}`,
+    at, correlationId: 'c', data: { type: 'intent', actionId: 'a'.repeat(64), attempt: 0, input: { contractVersion: '1.0', repository: 'owner/target',
+      issueNumber: 7, taskVersion: taskVersion(task), description: task.body, acceptanceCriteria: ['Done'], contextReferences, executionId: exec,
+      allowedActions: ['publish_result'], limits: { timeoutMinutes: 30, maxOutputBytes: 16000 }, operation: 'sha256', worker: 'test' } } }) });
+}
+it.each([
+  ['a ready pull request', {}], ['a draft pull request', { draft: true }], ['a task without attempts left', { maxRetries: 0 }],
+  ['a task blocked by its failed validation', { blocked: true, draft: true }], ['a task labelled harness:failed', { taskLabel: 'harness:failed' }],
+] as const)('sends a conflicting Factory pull request back to the coding worker as a conflict rework: %s (execution.rework)', async (_name, variant: { draft?: boolean; maxRetries?: number; taskLabel?: string; blocked?: boolean }) => {
+  const x = temporal(variant.blocked ? 'blocked' : 'success'); x.f.draft = variant.draft ?? false;
+  if (variant.maxRetries !== undefined) x.cfg.execution.maxRetries = variant.maxRetries;
+  if (variant.taskLabel) { const t = x.snapshot.issues.find(i => i.number === 7)!; t.labels = [...t.labels.filter(l => !l.startsWith('harness:') || l === 'harness:managed'), variant.taskLabel]; }
+ x.f.mergeState = 'DIRTY'; x.f.checks = []; x.cfg.execution.rework = true;
   const task = x.snapshot.issues.find(i => i.number === 7)!, exec = 'e'.repeat(32);
   x.snapshot.comments.get(7)!.unshift({ id: 0, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: encodeEvent({ version: 1, key: `intent:${exec}`,
     at: clock.toISOString(), correlationId: 'c', data: { type: 'intent', actionId: 'a'.repeat(64), attempt: 0, input: { contractVersion: '1.0', repository: 'owner/target',
@@ -458,8 +472,23 @@ it('sends a conflicting Factory pull request back to the coding worker as a conf
   x.snapshot.comments.get(7)!.push({ id: 9, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: tasks[0]!.body });
   await x.owned(); expect(tasks).toHaveLength(1);
   x.snapshot.prs.push({ number: 52, state: 'open', merged: false, closingIssues: [7], referencedIssues: [], headRefName: `sf/issue-7/${exec}`, headSha: x.f.head });
-  const state = reconstruct(x.snapshot, x.cfg).find(t => t.issue.number === 7)!;
+  const runtimeExecutions = variant.blocked ? [{ issueNumber: 7, executionId: exec, workflowId: `sf-1-${exec}`, runId: '00000000-0000-4000-8000-000000000000', status: 'completed' as const,
+    phase: 'completed' as const, binding: 'a'.repeat(64), createdAt: clock.toISOString(), result: { contractVersion: '1.0' as const, executionId: exec, issueNumber: 7, status: 'blocked' as const,
+      summary: 'Done', error: null, artifacts: ['https://github.com/owner/target/pull/52'], proposedActions: [] },
+    validation: { status: 'failed' as const, reason: 'CHECK_FAILED', failed: [{ name: 'test', exitCode: 1 }], runId: 1 } }] : undefined;
+  const state = reconstruct({ ...x.snapshot, ...(runtimeExecutions ? { runtimeExecutions } : {}) }, x.cfg).find(t => t.issue.number === 7)!;
   expect(state).toMatchObject({ reworkable: true, reworkCause: 'conflict' }); expect(state.reworkReview!.reason).toContain('Konfliktmarker');
+});
+it('hands a conflicting Factory pull request over to a person at the safety net of conflict reworks per task, whatever its state', async () => {
+  const x = temporal(); x.f.draft = true; x.f.mergeState = 'DIRTY'; x.cfg.execution.rework = true;
+  for (let i = 0; i < maxConflictReworks; i++) addIntent(x, `${i}`.repeat(32), [reworkMarker('e'.repeat(32)), conflictReworkMarker]);
+  const journaled = vi.fn(); vi.mocked(x.api.comment).mockImplementation(async (number, body) => {
+    if (number === 7) journaled(body); else x.f.comments.push({ id: x.f.comments.length + 1, body, author: 'github-actions[bot]', createdAt: clock.toISOString() });
+  });
+  await x.owned();
+  expect(journaled).not.toHaveBeenCalled();
+  expect(x.f.comments.some(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type === 'merge_handover')).toBe(true);
+  expect(x.f.comments.at(-1)!.body).toContain('Sicherheitsgrenze');
 });
 it('hands a conflicting Factory pull request over to a person without execution.rework', async () => {
   const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY'; x.cfg.execution.rework = false;

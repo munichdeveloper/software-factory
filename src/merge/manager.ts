@@ -325,6 +325,7 @@ export class MergeManager {
     await this.explain(f, `Nachträgliche Commits von ${who} (Schreibrecht im Repository) werden übernommen: der neue Head durchläuft Pflichtprüfungen, Validierung und ein neues KI-Review.`);
     return null;
   }
+  private adoptedBy(f: MergeFacts) { return !this.options.ownedOnly && f.labels.includes(this.config.merge.adoptLabel); }
   /**
    * The branch conflicts with its base. A Factory pull request goes back to the coding worker as a rework when
    * execution.rework allows one (journaled on the task once per head, like review findings); it resolves the conflict on
@@ -336,7 +337,10 @@ export class MergeManager {
     const task = ownership && !adopted && executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === ownership.task.number) : undefined;
     // A conflict rework uses no attempt of the task; maxConflictReworks bounds it.
     const limit = !!task && !task.conflictReworkAllowed;
-    if (task && executionId && this.config.execution.rework && !limit && task.latest?.input.executionId === executionId) {
+    // The pull request's attempt is the latest one or the one that published it while a later rework failed; the task's state
+    // (blocked, failed) and its attempts used do not matter (software-factory#495).
+    const continuable = !!task && task.executions.some(e => e.input.executionId === executionId && (e === task.latest || e.result?.status === 'success'));
+    if (task && executionId && this.config.execution.rework && !limit && !task.blockReason && continuable) {
       const key = `merge-changes-requested:${conflictKey}`;
       if (!(snapshot.comments.get(task.issue.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
         const journal = encodeEvent({ version: 1, key, at: new Date().toISOString(), correlationId: this.correlationId,
@@ -349,6 +353,7 @@ export class MergeManager {
     }
     const why = !ownership || adopted ? 'Der PR wurde nicht von der Factory für eine Aufgabe erstellt.'
       : !this.config.execution.rework ? 'Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`).'
+      : task?.blockReason ? 'Die Aufgabe ist ausdrücklich blockiert (Label `harness:blocked` von Hand oder eine ungelöste Voraussetzung).'
       : limit ? `Die Factory hat für diese Aufgabe schon ${maxConflictReworks} Konflikte aufgelöst (Sicherheitsgrenze); den nächsten löst ein Mensch.`
       : 'Der PR gehört nicht zum letzten Versuch der Aufgabe.';
     await this.event(f, `merge-handover:${conflictKey}`, { type: 'merge_handover', prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: 'conflict' });
@@ -633,6 +638,13 @@ export class MergeManager {
             : `Der PR zielt auf den Stack-Branch \`${f.baseBranch}\`, gehört aber zu keinem Teil dieses Stacks. Die Factory mergt ihn nicht.`;
           this.note(number, 'stopped', why); await this.explain(f, why); continue;
         }
+        // A conflict is mechanical, so a Factory pull request of an open task gets its conflict rework whatever its state: draft,
+        // failed validation, task blocked or failed, attempts used (software-factory#495).
+        if (f.state === 'open' && f.sameRepository && f.mergeState === 'DIRTY' && ownership && !this.adoptedBy(f) && owner?.state === 'open') {
+          phase = 'Merge-Konflikt behandeln';
+          this.note(number, 'conflict');
+          await this.conflict(f, snapshot, ownership, false); continue;
+        }
         // Predecessors first: no review, no risk assessment and no merge while one is open (a person gets a closed or cyclic one).
         phase = 'Vorgänger prüfen';
         const predecessor = await this.predecessors(f);
@@ -648,7 +660,7 @@ export class MergeManager {
         // The published head of a blocked run whose branch was repaired afterwards (its PR text describes that head).
         let revalidated: string | null = null;
         if (owner && (owner.state === 'closed' || owner.labels.includes('harness:blocked'))) { this.note(number, 'stopped', 'Die zugehörige Aufgabe wurde geschlossen oder blockiert.'); await this.explain(f, 'Die zugehörige Aufgabe wurde geschlossen oder blockiert.'); continue; }
-        const adopted = !this.options.ownedOnly && f.labels.includes(this.config.merge.adoptLabel);
+        const adopted = this.adoptedBy(f);
         if (ownership && !adopted) {
           // Only a successful run whose independent validation passed is a merge candidate; a draft kept for review is not.
           // Exception (issue #188 step 6, concept 6.4): a blocked run whose branch people with write access repaired
