@@ -9887,10 +9887,10 @@ var init_utils2 = __esm({
       }
       let out = "";
       for (let j = 0; j < string4.length; j += limit) {
-        const segment2 = string4.length >= limit ? string4.slice(j, j + limit) : string4;
+        const segment = string4.length >= limit ? string4.slice(j, j + limit) : string4;
         const arr = [];
-        for (let i = 0; i < segment2.length; ++i) {
-          let c = segment2.charCodeAt(i);
+        for (let i = 0; i < segment.length; ++i) {
+          let c = segment.charCodeAt(i);
           if (c === 45 || // -
           c === 46 || // .
           c === 95 || // _
@@ -9899,7 +9899,7 @@ var init_utils2 = __esm({
           c >= 65 && c <= 90 || // a-z
           c >= 97 && c <= 122 || // A-Z
           format === RFC1738 && (c === 40 || c === 41)) {
-            arr[arr.length] = segment2.charAt(i);
+            arr[arr.length] = segment.charAt(i);
             continue;
           }
           if (c < 128) {
@@ -9915,7 +9915,7 @@ var init_utils2 = __esm({
             continue;
           }
           i += 1;
-          c = 65536 + ((c & 1023) << 10 | segment2.charCodeAt(i) & 1023);
+          c = 65536 + ((c & 1023) << 10 | segment.charCodeAt(i) & 1023);
           arr[arr.length] = hex_table[240 | c >> 18] + hex_table[128 | c >> 12 & 63] + hex_table[128 | c >> 6 & 63] + hex_table[128 | c & 63];
         }
         out += arr.join("");
@@ -11633,8 +11633,8 @@ var init_path = __esm({
       invalidSegments.sort((a, b) => a.start - b.start);
       if (invalidSegments.length > 0) {
         const marks = [];
-        for (const segment2 of invalidSegments) {
-          for (let i = segment2.start; i < segment2.start + Math.max(1, segment2.length); i++) {
+        for (const segment of invalidSegments) {
+          for (let i = segment.start; i < segment.start + Math.max(1, segment.length); i++) {
             marks[i] = "^";
           }
         }
@@ -15372,8 +15372,8 @@ async function hashFile(full) {
   }
   return digest4.digest("hex");
 }
-async function filenamesInDir(root, under2, base) {
-  if (!await requireDir(under2, base))
+async function filenamesInDir(root, under, base) {
+  if (!await requireDir(under, base))
     return [];
   const out = [];
   await walk(base, (full, entry) => {
@@ -15383,7 +15383,7 @@ async function filenamesInDir(root, under2, base) {
   out.sort();
   return out;
 }
-async function symlinksInDir(root, under2, base) {
+async function symlinksInDir(root, under, base) {
   const relOf = (full) => path2.relative(root, full).split(path2.sep).join("/");
   let st;
   try {
@@ -15397,7 +15397,7 @@ async function symlinksInDir(root, under2, base) {
   if (st.isSymbolicLink())
     return /* @__PURE__ */ new Set([relOf(base)]);
   if (!st.isDirectory())
-    throw new FileStoreError(FileStoreError.NOT_A_DIRECTORY, under2);
+    throw new FileStoreError(FileStoreError.NOT_A_DIRECTORY, under);
   const out = /* @__PURE__ */ new Set();
   await walk(base, (full, entry) => {
     if (entry.isSymbolicLink())
@@ -15405,7 +15405,7 @@ async function symlinksInDir(root, under2, base) {
   });
   return out;
 }
-async function requireDir(under2, base) {
+async function requireDir(under, base) {
   let st;
   try {
     st = await fsp.lstat(base, { bigint: true });
@@ -15416,7 +15416,7 @@ async function requireDir(under2, base) {
     throw e;
   }
   if (!st.isDirectory())
-    throw new FileStoreError(FileStoreError.NOT_A_DIRECTORY, under2);
+    throw new FileStoreError(FileStoreError.NOT_A_DIRECTORY, under);
   return true;
 }
 async function walk(base, visit2) {
@@ -15557,17 +15557,17 @@ var init_file_store = __esm({
           return data;
         }
         /** The relative path of every file under the directory `under`. */
-        async ls(under2 = "/") {
-          const base = this.resolveUnderRoot(under2);
-          return new Set((await filenamesInDir(this.rootPath, under2, base)).map(([rel]) => rel));
+        async ls(under = "/") {
+          const base = this.resolveUnderRoot(under);
+          return new Set((await filenamesInDir(this.rootPath, under, base)).map(([rel]) => rel));
         }
         /**
          * Every symlink under `under` — listings skip them and reads refuse them,
          * so a caller that must know they exist asks here.
          */
-        async findSymlinks(under2 = "/") {
-          const base = this.resolveUnderRoot(under2);
-          return symlinksInDir(this.rootPath, under2, base);
+        async findSymlinks(under = "/") {
+          const base = this.resolveUnderRoot(under);
+          return symlinksInDir(this.rootPath, under, base);
         }
         /**
          * `{relPath: sha256Hex}` of every file under the directory `under`.
@@ -15575,11 +15575,11 @@ var init_file_store = __esm({
          * Unchanged files — same size, mtime, and ctime since the last call —
          * reuse their recorded hash instead of being re-read.
          */
-        async hashtree(under2 = "/") {
-          const base = this.resolveUnderRoot(under2);
+        async hashtree(under = "/") {
+          const base = this.resolveUnderRoot(under);
           const walkStartNs = _internals.nowNs();
           const out = /* @__PURE__ */ Object.create(null);
-          for (const [rel, full] of await filenamesInDir(this.rootPath, under2, base)) {
+          for (const [rel, full] of await filenamesInDir(this.rootPath, under, base)) {
             const sha6 = await this.hashViaCache(rel, full, walkStartNs);
             if (sha6 !== null)
               out[rel] = sha6;
@@ -39882,8 +39882,8 @@ var require_resolve = __commonJS({
       }
       return count2;
     }
-    function getFullPath(resolver, id = "", normalize3) {
-      if (normalize3 !== false)
+    function getFullPath(resolver, id = "", normalize2) {
+      if (normalize2 !== false)
         id = normalizeId(id);
       const p = resolver.parse(id);
       return _getFullPath(resolver, p);
@@ -40459,9 +40459,9 @@ var require_validate = __commonJS({
       }
       let expr = data;
       const segments = jsonPointer.split("/");
-      for (const segment2 of segments) {
-        if (segment2) {
-          data = (0, codegen_1._)`${data}${(0, codegen_1.getProperty)((0, util_1.unescapeJsonPointer)(segment2))}`;
+      for (const segment of segments) {
+        if (segment) {
+          data = (0, codegen_1._)`${data}${(0, codegen_1.getProperty)((0, util_1.unescapeJsonPointer)(segment))}`;
           expr = (0, codegen_1._)`${expr} && ${data}`;
         }
       }
@@ -40993,9 +40993,9 @@ var require_utils = __commonJS({
       const output2 = [];
       let trailingDirectory = false;
       for (let i = 0; i <= last; i++) {
-        const segment2 = segments[i];
-        if (segment2 === "." || segment2 === "..") {
-          if (segment2 === "..") {
+        const segment = segments[i];
+        if (segment === "." || segment === "..") {
+          if (segment === "..") {
             if (output2.length !== 0 && output2[output2.length - 1] !== "..") {
               output2.pop();
             } else {
@@ -41004,7 +41004,7 @@ var require_utils = __commonJS({
           }
           trailingDirectory = i === last;
         } else {
-          output2.push(segment2);
+          output2.push(segment);
         }
       }
       if (trailingDirectory && output2[output2.length - 1] !== "..") {
@@ -41512,7 +41512,7 @@ var require_fast_uri = __commonJS({
       }
       return stringScheme;
     }
-    function normalize3(uri, options) {
+    function normalize2(uri, options) {
       if (typeof uri === "string") {
         uri = /** @type {T} */
         normalizeString(uri, options);
@@ -41912,7 +41912,7 @@ var require_fast_uri = __commonJS({
     }
     var fastUri = {
       SCHEMES,
-      normalize: normalize3,
+      normalize: normalize2,
       resolve: resolve5,
       resolveComponent,
       equal,
@@ -60878,8 +60878,8 @@ function processSchema(schema, ctx, _params = { path: [], schemaPath: [] }) {
   const _result = ctx.seen.get(schema);
   return _result.schema;
 }
-function encodeJSONPointerSegment(segment2) {
-  return segment2.replace(/~/g, "~0").replace(/\//g, "~1");
+function encodeJSONPointerSegment(segment) {
+  return segment.replace(/~/g, "~0").replace(/\//g, "~1");
 }
 function extractDefs(ctx, schema) {
   const root = ctx.seen.get(schema);
@@ -64021,8 +64021,8 @@ function detectVersion(schema, defaultTarget) {
 function applyMinItems(items, minItems) {
   return items.map((item, index) => index < minItems ? item : item.optional());
 }
-function decodeJSONPointerSegment(segment2) {
-  return segment2.replace(/~1/g, "/").replace(/~0/g, "~");
+function decodeJSONPointerSegment(segment) {
+  return segment.replace(/~1/g, "/").replace(/~0/g, "~");
 }
 function resolveRef(ref, ctx) {
   if (!ref.startsWith("#")) {
@@ -65779,11 +65779,6 @@ var configSchema = external_exports.strictObject({
      * behaviour and the configuration hash of existing repositories stay the same.
      */
     maxOpenPullRequests: external_exports.number().int().min(1).max(20).optional(),
-    /**
-     * A task does not start while an open pull request of the repository (whoever opened it) or a running task touches
-     * the files it is expected to touch (M3). No default: without the key, behaviour and the configuration hash stay the same.
-     */
-    overlapCheck: external_exports.boolean().optional(),
     /**
      * Rescue attempt (docs/failure-events.md 6.5, tier 3; issue #188 step 7): once maxRetries is used up for a reason the
      * agent owns, one further attempt on workers.coding.retryAgents, at most once per task version and maxPerDay per
@@ -70652,7 +70647,6 @@ function evaluate(action, ctx) {
     if (budget.activeWorkers >= config2.execution.maxParallelWorkers) return deny("Maximum parallel workers reached");
     const prLimit = config2.execution.maxOpenPullRequests;
     if (prLimit !== void 0 && !rework && budget.openPullRequests !== void 0 && budget.openPullRequests >= prLimit) return deny(openPullRequestsReason);
-    if (ctx.overlapHold && !rework && action.kind === "start_worker") return deny(ctx.overlapHold);
     if (task.refusal?.waiting) return deny(`Runtime refused the last start (${task.refusal.code}); waiting for a new grant, a policy or configuration change, or until ${task.refusal.until}`);
     if (task.subscriptionApproval && !task.subscriptionApproval.approved) return deny("Subscription approval required: the daily cap of the Claude subscription is reached; waiting for /harness approve");
     if (action.kind === "retry_worker") {
@@ -71664,7 +71658,7 @@ var GitHubClient = class {
         query($owner:String!, $repo:String!, $cursor:String) {
           repository(owner:$owner, name:$repo) {
             pullRequests(first:50, after:$cursor, orderBy:{field:UPDATED_AT,direction:DESC}) {
-              nodes { number state merged mergedAt body title headRefName headRefOid baseRefName headRepository { nameWithOwner } author { login } editor { login } lastEditedAt mergedBy { login __typename } closingIssuesReferences(first:100) {
+              nodes { number state merged mergedAt body title headRefName headRefOid headRepository { nameWithOwner } author { login } editor { login } lastEditedAt mergedBy { login __typename } closingIssuesReferences(first:100) {
                 nodes { number repository { nameWithOwner } } pageInfo { hasNextPage }
               }} pageInfo { hasNextPage endCursor }
             }
@@ -71685,7 +71679,6 @@ var GitHubClient = class {
           title: pr.title,
           headRefName: pr.headRefName,
           headSha: pr.headRefOid,
-          ...pr.baseRefName ? { baseRefName: pr.baseRefName } : {},
           ...pr.headRepository?.nameWithOwner.toLowerCase() === this.repository.toLowerCase() ? {} : { foreignHead: true },
           mergedBy: pr.mergedBy ? {
             login: pr.mergedBy.__typename === "Bot" && !pr.mergedBy.login.endsWith("[bot]") ? `${pr.mergedBy.login}[bot]` : pr.mergedBy.login,
@@ -71806,22 +71799,6 @@ var GitHubClient = class {
       ref,
       inputs: { mode: "worker", execution_id: id, issue_number: String(issue2) }
     });
-  }
-  async pullRequestFiles(number5) {
-    const rows = await this.api.paginate(this.api.pulls.listFiles, { ...this.target, pull_number: number5, per_page: 100 });
-    return [...new Set(rows.flatMap((f) => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]))];
-  }
-  /** Paths the validation plan declares as regenerated or summarized output; none without a plan or when it cannot be read. */
-  async generatedPaths() {
-    try {
-      const { data: repo } = await this.api.repos.get(this.target);
-      const { data } = await this.api.repos.getContent({ ...this.target, path: ".github/software-factory.validation.json", ref: repo.default_branch });
-      if (!("content" in data) || data.encoding !== "base64") return [];
-      const plan = JSON.parse(Buffer.from(data.content, "base64").toString("utf8"));
-      return (plan.generated ?? []).filter((e) => e.regenerate || e.summarize).flatMap((e) => Array.isArray(e.paths) ? e.paths.filter((p) => typeof p === "string") : []);
-    } catch {
-      return [];
-    }
   }
   async cancelRun(id) {
     await this.api.actions.cancelWorkflowRun({ ...this.target, run_id: id });
@@ -71953,90 +71930,6 @@ var OpenAIPlanner = class {
     throw new PlanningError(`LLM planning failed after ${config2.llm.maxCalls} calls: ${last}`, planningCodeOf(last));
   }
 };
-
-// src/policies/overlap.ts
-var overlapReasonPrefix = "wartet auf ";
-var extensions = /\.(?:md|ts|tsx|js|cjs|mjs|jsx|json|ya?ml|toml|css|scss|html|sql|sh|txt|xml|properties|java|kt|py|go|rs|lock|gradle)$/i;
-var segment = /^[\w.@+-]+$/;
-function normalize(raw, lenient) {
-  let text2 = raw.trim().replace(/^`+|`+$/g, "").replace(/^\.\//, "").replace(/[.,;:]+$/, "");
-  const directory = text2.endsWith("/");
-  text2 = text2.replace(/\/+$/, "");
-  if (!text2 || text2.length > 200 || text2.startsWith("/")) return null;
-  const parts = text2.split("/");
-  if (parts.some((p) => !segment.test(p) || p === "." || p === ".." || p === ".git")) return null;
-  const last = parts.at(-1);
-  if (parts.length === 1) return directory || extensions.test(last) ? text2 : null;
-  return directory || lenient || extensions.test(last) ? text2 : null;
-}
-function claimedPaths(body) {
-  const found = /* @__PURE__ */ new Set();
-  for (const line of body.match(/^Touches:[ \t]*.+$/gim) ?? []) {
-    for (const item of line.replace(/^Touches:/i, "").split(/[\s,;]+/)) {
-      const p = normalize(item, true);
-      if (p) found.add(p);
-    }
-  }
-  for (const m of body.matchAll(/`([^`\n]+)`/g)) {
-    const text2 = m[1].trim();
-    if (/\s/.test(text2)) continue;
-    const p = normalize(text2, false);
-    if (p) found.add(p);
-  }
-  return [...found];
-}
-var pathsOverlap = (a, b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-var under = (path4, directory) => path4 === directory || path4.startsWith(`${directory}/`);
-function sharedPaths(claim2, other, generated = []) {
-  const shared = /* @__PURE__ */ new Set();
-  for (const c of claim2) for (const o of other) {
-    if (!pathsOverlap(c, o)) continue;
-    const path4 = c.length >= o.length ? c : o;
-    if (!generated.some((g) => under(path4, g))) shared.add(path4);
-  }
-  return [...shared];
-}
-var ownsPullRequest = (pr, task) => !pr.foreignHead && pr.headRefName?.startsWith(`sf/issue-${task}/`) || pr.metaTask === task || pr.closingIssues.includes(task);
-var overlapReason = (b) => `${overlapReasonPrefix}#${b.number} (gleiche Dateien: ${b.shared.slice(0, 3).join(", ")})`;
-var caches = /* @__PURE__ */ new WeakMap();
-async function changedFiles(github, pr) {
-  if (!github.pullRequestFiles) return [];
-  const cache = caches.get(github) ?? /* @__PURE__ */ new Map();
-  caches.set(github, cache);
-  const key = pr.headSha ? `${pr.number}@${pr.headSha}` : void 0;
-  const known = key ? cache.get(key) : void 0;
-  if (known) return known;
-  const files2 = await github.pullRequestFiles(pr.number);
-  if (key) {
-    if (cache.size > 2e3) cache.clear();
-    cache.set(key, files2);
-  }
-  return files2;
-}
-async function taskClaim(github, task, snapshot2) {
-  const claim2 = new Set(claimedPaths(task.issue.body));
-  for (const pr of snapshot2.prs) if (ownsPullRequest(pr, task.issue.number)) for (const f of await changedFiles(github, pr)) claim2.add(f);
-  return [...claim2];
-}
-async function findBlocker(github, task, tasks, snapshot2, claimed, generated) {
-  const claim2 = (await taskClaim(github, task, snapshot2)).filter((p) => !generated.some((g) => under(p, g)));
-  if (!claim2.length) return void 0;
-  const blockers = [];
-  for (const pr of snapshot2.prs) {
-    if (pr.state !== "open" || ownsPullRequest(pr, task.issue.number)) continue;
-    if (pr.baseRefName && pr.baseRefName !== snapshot2.defaultBranch) continue;
-    const shared = sharedPaths(claim2, await changedFiles(github, pr), generated);
-    if (shared.length) blockers.push({ number: pr.number, kind: "pr", shared });
-  }
-  const others = new Map(claimed);
-  for (const t of tasks) if (t.issue.number !== task.issue.number && t.executions.some((e) => e.active) && !others.has(t.issue.number)) others.set(t.issue.number, await taskClaim(github, t, snapshot2));
-  for (const [number5, paths] of others) {
-    if (number5 === task.issue.number) continue;
-    const shared = sharedPaths(claim2, paths, generated);
-    if (shared.length) blockers.push({ number: number5, kind: "task", shared });
-  }
-  return blockers.sort((a, b) => a.number - b.number)[0];
-}
 
 // src/manager/plan.ts
 function reconciliationPlan(tasks) {
@@ -72579,8 +72472,6 @@ function statusView(task, config2, context2) {
     stage = "awaiting-grant";
   } else if (context2.prLimit) {
     state = [`Queued: ${prLimitText(context2.prLimit)}. It starts after one of them is merged or closed.`];
-  } else if (context2.overlapHold) {
-    state = [`Queued: ${context2.overlapHold}. It starts on the new base once that work has merged or closed.`];
   } else if (context2.hold && !context2.queued) {
     const why = holdReasons[context2.hold] ?? (context2.hold.startsWith("PLANNING_") ? "planning failed" : "see the code");
     state = [`Startable, but **not started in the last reconciliation** (\`${context2.hold}\`: ${why}). The Factory tries again on every reconciliation.`];
@@ -72693,19 +72584,6 @@ var Manager = class {
       }
     }
     return snapshot2;
-  }
-  /**
-   * Why this start waits for files an open pull request or a running task occupies, in the status comment's words
-   * (execution.overlapCheck). A GitHub error does not hold the task: the open pull request limit and the merge review still apply.
-   */
-  async overlapHold(task, tasks, snapshot2, claimed) {
-    try {
-      const generated = await this.github.generatedPaths?.() ?? [];
-      const blocker = await findBlocker(this.github, task, tasks, snapshot2, claimed, generated);
-      return blocker ? overlapReason(blocker) : void 0;
-    } catch {
-      return void 0;
-    }
   }
   async hasApproval(issue2, id) {
     let approved = false;
@@ -72844,8 +72722,7 @@ var Manager = class {
           hold: this.holds.get(task.issue.number),
           providerHold: this.rejections.find((r) => r.issueNumber === task.issue.number)?.detail,
           queued: report.decisions.some((d) => d.action.issueNumber === task.issue.number && d.decision.reason === "Maximum parallel workers reached"),
-          prLimit: prLimit && report.decisions.some((d) => d.action.issueNumber === task.issue.number && d.decision.reason === openPullRequestsReason) ? prLimit : void 0,
-          overlapHold: report.decisions.find((d) => d.action.issueNumber === task.issue.number && d.decision.reason.startsWith(overlapReasonPrefix))?.decision.reason
+          prLimit: prLimit && report.decisions.some((d) => d.action.issueNumber === task.issue.number && d.decision.reason === openPullRequestsReason) ? prLimit : void 0
         });
         if (awaitsGrant && task.issue.state === "open") this.grantWaits.push({
           number: task.issue.number,
@@ -73088,7 +72965,7 @@ ${marker2}`;
       if (t.splitParts || t.splitPending || t.waitsForPart || t.stackWaits) continue;
       const proposed = proposals.filter((a) => a.issueNumber === n);
       const code = run.outcomes.get(n) ?? (proposed.some((a) => a.kind === "transition" && a.status === "blocked") ? "PLANNER_HELD" : proposed.some((a) => ["start_worker", "retry_worker"].includes(a.kind)) ? run.aborted ? "RECONCILIATION_ABORTED" : "START_NOT_EXECUTED" : run.planningFailure ? `PLANNING_${run.planningFailure}`.slice(0, 64) : run.aborted ? "RECONCILIATION_ABORTED" : "PLANNER_NOT_PROPOSED");
-      if (code !== "WAITS_FOR_SLOT" && code !== "WAITS_FOR_PR_LIMIT" && code !== "WAITS_FOR_OVERLAP") holds.set(n, code);
+      if (code !== "WAITS_FOR_SLOT" && code !== "WAITS_FOR_PR_LIMIT") holds.set(n, code);
     }
     return holds;
   }
@@ -73179,18 +73056,6 @@ ${marker2}`;
       }
     }
     const seen = /* @__PURE__ */ new Set();
-    const claimed = /* @__PURE__ */ new Map();
-    if (this.config.execution.overlapCheck && !this.config.execution.dryRun) {
-      const rank3 = (n) => {
-        const t = tasks.find((x) => x.issue.number === n), i = priorityLabels.findIndex((l) => t?.issue.labels.includes(l));
-        return i < 0 ? 1 : i;
-      };
-      const slots = entries.flatMap((e, i) => e.action.kind === "start_worker" ? [i] : []);
-      const ordered = slots.map((i) => entries[i]).sort((a, b) => rank3(a.action.issueNumber) - rank3(b.action.issueNumber) || a.action.issueNumber - b.action.issueNumber);
-      slots.forEach((i, k) => {
-        entries[i] = ordered[k];
-      });
-    }
     for (const entry of entries) {
       const parsed = actionSchema.safeParse(entry.action);
       if (!parsed.success) {
@@ -73217,14 +73082,12 @@ ${marker2}`;
         }
         budget.activeWorkers = tasks.reduce((n, t) => n + t.executions.filter((e) => e.active).length, 0);
         if (this.config.execution.maxOpenPullRequests !== void 0) budget.openPullRequests = openFactoryPullRequests(tasks, snapshot2.prs);
-        const overlapHold = this.config.execution.overlapCheck && action.kind === "start_worker" && !task.hasOpenPR ? await this.overlapHold(task, tasks, snapshot2, claimed) : void 0;
         const decision = evaluate(action, {
           config: this.config,
           task,
           budget,
           source: entry.source,
           readyIsGrant: !!snapshot2.readyIsGrant,
-          overlapHold,
           approved: await this.hasApproval(action.issueNumber, id)
         });
         const record2 = { action, decision, executed: false };
@@ -73243,7 +73106,6 @@ ${marker2}`;
           started.add(action.issueNumber);
           outcomes2.delete(action.issueNumber);
         }
-        if (record2.executed && action.kind === "start_worker" && this.config.execution.overlapCheck) claimed.set(action.issueNumber, await taskClaim(this.github, task, snapshot2).catch(() => []));
         if (record2.executed) {
           budget.actions++;
           if (action.kind === "create_followup") {
@@ -73294,7 +73156,6 @@ function startable(t, readyIsGrant) {
 function deniedCode(reason) {
   if (reason === "Maximum parallel workers reached") return "WAITS_FOR_SLOT";
   if (reason === openPullRequestsReason) return "WAITS_FOR_PR_LIMIT";
-  if (reason.startsWith(overlapReasonPrefix)) return "WAITS_FOR_OVERLAP";
   if (reason === "Maximum actions per run reached") return "ACTION_LIMIT_REACHED";
   if (reason === "Task changed since proposal or approval" || reason.startsWith("Initial execution must use") || reason.startsWith("Retry proposal is not bound")) return "STALE_PROPOSAL";
   if (reason.startsWith("Maintainer approval required")) return "APPROVAL_REQUIRED";
@@ -73738,11 +73599,11 @@ function rightLines(patch) {
   }
   return lines;
 }
-var normalize2 = (s) => s.trim().replace(/\s+/g, " ");
+var normalize = (s) => s.trim().replace(/\s+/g, " ");
 function anchorLine(shown, line, excerpt2) {
-  const wanted = excerpt2 ? normalize2(excerpt2.split("\n").find((l) => l.trim()) ?? "") : "";
+  const wanted = excerpt2 ? normalize(excerpt2.split("\n").find((l) => l.trim()) ?? "") : "";
   if (wanted.length >= 3) {
-    const matches2 = [...shown].filter(([, text2]) => normalize2(text2).includes(wanted)).map(([n]) => n);
+    const matches2 = [...shown].filter(([, text2]) => normalize(text2).includes(wanted)).map(([n]) => n);
     if (matches2.length) return line ? matches2.reduce((best, n) => Math.abs(n - line) < Math.abs(best - line) ? n : best) : matches2[0];
   }
   return line && shown.has(line) ? line : null;
