@@ -141,3 +141,18 @@ it('leaves repositories whose last reconciliation did nothing alone while the li
   await vi.advanceTimersByTimeAsync(1000);
   expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 2, 1, 2]);
 });
+
+it('keeps reconciling repositories with open tasks or pull requests the merge pass still works on under the reserve', async () => {
+  vi.useFakeTimers();
+  const s = store(); let deferred = false;
+  // Repository 1 has a running task, 2 an adopted pull request waiting for its review, 3 a merged one only, 4 nothing.
+  s.tryLocked.mockImplementation(async (r: number) => ({ tasks: r === 1 ? 1 : 0, decisions: [], errors: [], blockers: [], outcome: 'success' }));
+  const withMerge = (b: RuntimeBinding, step: string) =>
+    ({ ...b, merge: { progress: () => new Map([[7, { pullRequest: 7, step, detail: null, risk: null, at: '' }]]), start: () => null, errors: [] } }) as unknown as RuntimeBinding;
+  start([binding(1), withMerge(binding(2), 'review'), withMerge(binding(3), 'merged'), binding(4)], { store: s as unknown as RuntimeStore }, 1000, { deferred: () => deferred });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 3, 4]);
+  deferred = true;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.tryLocked.mock.calls.map(c => c[0]).slice(4)).toEqual([1, 2]);
+});

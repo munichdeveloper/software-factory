@@ -1,5 +1,9 @@
 import { quota } from './quota.js';
 import { reconcileBinding, type RuntimeBinding, type ServerOptions } from './server.js';
+import type { MergeStep } from './merge.js';
+
+/** Merge steps after which the merge pass has nothing left to do for a pull request. */
+const settledMergeSteps: ReadonlySet<MergeStep> = new Set<MergeStep>(['merged', 'stopped']);
 
 /** Expected outcomes that need no log line: another pass still runs, or the repository left Temporal. */
 const quiet = new Set(['BUSY', 'TEMPORAL_NOT_ENABLED']);
@@ -43,8 +47,11 @@ export function startReconcileSchedule(bindings: RuntimeBinding[], options: Opti
     await slot();
     try {
       const report = await reconcileBinding(binding, options);
-      // A repository whose reconciliation did nothing and failed at nothing re-reads unchanged state until something changes.
-      if (report?.decisions?.some(d => d.executed) || report?.errors?.length) idle.delete(binding.repository.repositoryId); else idle.add(binding.repository.repositoryId);
+      // Idle: no managed task, nothing done or failed, and no pull request the merge pass still works on. Only such a
+      // repository re-reads unchanged state; running work, waiting merges and status comments must keep going.
+      const merging = [...(binding.merge?.progress().values() ?? [])].some(p => !settledMergeSteps.has(p.step));
+      if (report?.tasks || report?.decisions?.some(d => d.executed) || report?.errors?.length || merging) idle.delete(binding.repository.repositoryId);
+      else idle.add(binding.repository.repositoryId);
       return null;
     }
     catch (error) {

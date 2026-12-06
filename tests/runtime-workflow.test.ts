@@ -12,7 +12,7 @@ vi.mock('@temporalio/workflow', () => {
   ApplicationFailure, ActivityFailure, sleep: (ms: number) => fake.sleep(ms),
   defineQuery: (name: string) => name, defineSignal: (name: string) => name,
   setHandler: (name: string, fn: (...args: unknown[]) => unknown) => fake.handlers.set(name, fn),
-  proxyActivities: () => fake, condition: (fn: () => boolean) => fake.condition(fn),
+  proxyActivities: () => fake, condition: (fn: () => boolean, ms?: unknown) => fake.condition(fn, ms),
 }; });
 import { ActivityFailure, ApplicationFailure } from '@temporalio/workflow';
 import { factoryExecution } from '../src/runtime/workflow.js';
@@ -53,12 +53,25 @@ describe('durable workflow control rules', () => {
     const result = await factoryExecution(snapshot, 'binding');
     expect(result).toEqual({ status: 'success' });
     expect(fake.execute).toHaveBeenCalledTimes(1); expect(fake.publish).toHaveBeenCalledTimes(2);
-    expect(fake.sleep).toHaveBeenCalledTimes(1); expect(fake.sleep).toHaveBeenCalledWith(605000);
+    expect(fake.condition).toHaveBeenCalledTimes(1); expect(fake.condition.mock.calls[0]![1]).toBe(605000);
     vi.restoreAllMocks();
+  });
+  it('ends a rate-limit wait on cancellation and neither authorizes nor publishes afterwards', async () => {
+    fake.authorize.mockResolvedValueOnce(undefined).mockRejectedValueOnce(limited(null));
+    fake.condition.mockImplementation(async () => { fake.handlers.get('cancelRequested')!(); });
+    expect(await factoryExecution({ ...snapshot, requireHumanGate: false }, 'binding')).toBeNull();
+    expect(fake.authorize).toHaveBeenCalledTimes(2); expect(fake.publish).not.toHaveBeenCalled();
+    expect(fake.handlers.get('factoryState')!()).toMatchObject({ phase: 'cancelled' });
+  });
+  it('waits at most four times per run in total, across authorization and publication', async () => {
+    fake.authorize.mockResolvedValueOnce(undefined).mockRejectedValueOnce(limited(null)).mockRejectedValueOnce(limited(null)).mockResolvedValue(undefined);
+    fake.publish.mockRejectedValue(limited(null));
+    await expect(factoryExecution({ ...snapshot, requireHumanGate: false }, 'binding')).rejects.toThrow('Activity task failed');
+    expect(fake.condition).toHaveBeenCalledTimes(4); expect(fake.publish).toHaveBeenCalledTimes(3);
   });
   it('fails publication as before for any other failure, a 403 that is not a rate limit included', async () => {
     fake.publish.mockRejectedValueOnce(new ActivityFailure(new Error('GITHUB_HTTP_403') as never));
     await expect(factoryExecution(snapshot, 'binding')).rejects.toThrow('Activity task failed');
-    expect(fake.sleep).not.toHaveBeenCalled(); expect(fake.publish).toHaveBeenCalledTimes(1);
+    expect(fake.condition).not.toHaveBeenCalled(); expect(fake.publish).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,4 +1,4 @@
-import { ActivityFailure, ApplicationFailure, condition, defineQuery, defineSignal, proxyActivities, setHandler, sleep } from '@temporalio/workflow';
+import { ActivityFailure, ApplicationFailure, condition, defineQuery, defineSignal, proxyActivities, setHandler } from '@temporalio/workflow';
 import type { RunSnapshot, RuntimeState, RuntimeRelease } from './contract.js';
 import type { WorkerResult } from '../workers/contract.js';
 
@@ -23,8 +23,10 @@ export function rateLimitWait(error: unknown): number | null | undefined {
   const at = cause.details?.[0];
   return typeof at === 'number' && Number.isFinite(at) ? at : null;
 }
-/** Waits at most this long per rate-limit wait, and tries this often: the limit window is an hour. */
+/** Waits at most this long per rate-limit wait, and at most this often per run in total: the limit window is an hour. */
 const rateLimitMaxWaitMs = 3600000, rateLimitMaxWaits = 4;
+/** What a rate-limit wait returns when the run was cancelled meanwhile. */
+const cancelledRun = Symbol('cancelled');
 export async function factoryExecution(snapshot: RunSnapshot, binding: string): Promise<WorkerResult | null> {
   const { authorize, gateApproved } = proxyActivities<RuntimeActivities>({
     startToCloseTimeout: '30 seconds', retry: { maximumAttempts: 5, initialInterval: '1 second', maximumInterval: '10 seconds' },
@@ -42,37 +44,47 @@ export async function factoryExecution(snapshot: RunSnapshot, binding: string): 
   setHandler(runtimeDefinition, () => ({ revision: 2, release: snapshot.release }));
   setHandler(approvalChanged, () => { wake = true; });
   setHandler(cancelRequested, () => { cancelled = true; wake = true; });
+  // Rate-limit waits of this run (software-factory#530): at most rateLimitMaxWaits in total, each ended by a cancellation.
+  let rateLimitWaits = 0;
+  const afterReset = async <T>(work: () => Promise<T>): Promise<T | typeof cancelledRun> => {
+    for (;;) {
+      if (cancelled) return cancelledRun;
+      try { return await work(); }
+      catch (error) {
+        const reset = rateLimitWait(error);
+        if (reset === undefined || rateLimitWaits >= rateLimitMaxWaits) throw error;
+        rateLimitWaits++;
+        await condition(() => cancelled, Math.min(rateLimitMaxWaitMs, Math.max(5000, (reset ?? Date.now() + 60000) - Date.now() + 5000)));
+      }
+    }
+  };
   if (snapshot.requireHumanGate) {
     state.phase = 'awaiting-approval';
     while (!cancelled) {
       wake = false;
-      if (await gateApproved(snapshot, binding)) break;
+      const approved = await afterReset(() => gateApproved(snapshot, binding));
+      if (approved === cancelledRun || approved) break;
       // Recheck even if a broker write succeeded but its signal receipt was lost.
       await condition(() => wake, '30 seconds');
     }
   }
   if (cancelled) { state.phase = 'cancelled'; return null; }
   state.phase = 'authorizing';
-  await authorize(snapshot, binding);
+  // Before the run nothing is lost by waiting: a rate-limited start waits for the reset like the publication.
+  if (await afterReset(() => authorize(snapshot, binding)) === cancelledRun) { state.phase = 'cancelled'; return null; }
   state.phase = 'running';
   const result = await execute(snapshot, binding);
   if (cancelled) { state.phase = 'cancelled'; return null; }
   // The execution is finished and its artifact stored: an exhausted GitHub rate limit waits for its reset instead of failing
   // the run, and the same artifact is published afterwards (no new coding run, no attempt of the task; software-factory#530).
-  const afterReset = async <T>(work: () => Promise<T>): Promise<T> => {
-    for (let waited = 0; ; waited++) {
-      try { return await work(); }
-      catch (error) {
-        const reset = rateLimitWait(error);
-        if (reset === undefined || waited >= rateLimitMaxWaits) throw error;
-        await sleep(Math.min(rateLimitMaxWaitMs, Math.max(5000, (reset ?? Date.now() + 60000) - Date.now() + 5000)));
-      }
-    }
-  };
-  // Revalidate issue, policy, base and approval after user-controlled work and before any side effect.
-  await afterReset(() => authorize(snapshot, binding));
-  state.phase = 'publishing';
-  state.result = await afterReset(() => publish(snapshot, binding, result));
+  // A cancellation ends every wait at once, and nothing is authorized or published after it.
+  const published = await afterReset(() => authorize(snapshot, binding)).then(async authorized => {
+    if (authorized === cancelledRun) return cancelledRun;
+    state.phase = 'publishing';
+    return afterReset(() => publish(snapshot, binding, result));
+  });
+  if (published === cancelledRun) { state.phase = 'cancelled'; return null; }
+  state.result = published;
   state.phase = 'completed';
   return state.result;
 }
