@@ -37,6 +37,10 @@ run ends with `WORKSPACE_DEPENDENCIES_FAILED` and costs an attempt, unlike a run
 lockfiles as their list of added, changed and removed packages, not as a raw diff. With a
 validation plan the project's build and tests run in the separate hosted validation job; a worker that reports
 `blocked` only because it could not run those checks counts as successful when that validation passes (controla#63).
+When `node_modules` exists in the workspace, the worker runs the project's offline checks itself (type check and unit
+tests from the `package.json` scripts, each limited by `timeout` to at most 5 minutes, no installs, no network, no
+browser or Docker), fixes what they find and reports which checks it ran; the validation still decides. Executions
+dispatched earlier keep the text they were sent (the stored `coding-guidance` effect).
 
 | Failure | Recovery |
 |---|---|
