@@ -105,7 +105,9 @@ describe('queue view', () => {
     expect(reworking.runs.map(r => [r.kind, r.outcome, r.validation])).toEqual([['first', 'success', 'passed'], ['review', null, null]]);
     const second = w.running()[0]!.snapshot.admission.input.executionId;
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
-    const next = w.github.state.prs[1]!.number;
+    // The rework publishes on the first attempt's branch and pull request: one pull request for the task, found through the first attempt's branch.
+    expect(w.github.state.prs).toHaveLength(1); const next = w.github.state.prs[0]!.number;
+    expect((await observed()).pullRequests).toEqual([`https://github.com/${w.repo.repository}/pull/${next}`]);
     await w.mergePass(observe); await w.mergePass(observe);
     expect(progress.get(next)).toMatchObject({ step: 'merged' });
     w.issue(1).updatedAt = w.now.toISOString(); // GitHub closed the issue with the merge
@@ -113,7 +115,7 @@ describe('queue view', () => {
     expect(done).toMatchObject({ stage: 'closed', mergedAt: w.now.toISOString(), merge: { pullRequest: next, step: 'merged' } });
     expect(done.runs.map(r => [r.kind, r.outcome, r.validation])).toEqual([['first', 'success', 'passed'], ['review', 'success', 'passed']]);
     w.advance(25 * 60); expect((await observed())).toBeUndefined();
-    // The Factory's own pull requests, also the superseded first one, belong to the task and are not listed separately
+    // The Factory's own pull requests belong to the task and are not listed separately
     expect(repository(board, w).pullRequests).toEqual([]);
   });
 

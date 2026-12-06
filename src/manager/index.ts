@@ -350,7 +350,7 @@ export class Manager {
         }
         // Intent first. If dispatch or subsequent writes fail, a future run observes this intent AND actual runs.
         const input = workerInputSchema.parse({ contractVersion: '1.0', repository: this.github.repository,
-          issueNumber: live.number, taskVersion: action.taskVersion, description: live.body, acceptanceCriteria: task.criteria,
+          issueNumber: live.number, title: live.title, taskVersion: action.taskVersion, description: live.body, acceptanceCriteria: task.criteria,
           contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(previous && rework && task.reworkCause === 'conflict' ? [conflictReworkMarker] : []), ...(previous && rework && task.reworkCause === 'ops' ? [opsReworkMarker] : []), ...(rework && task.reworkBridge ? [retryMarker(task.reworkBridge.input.executionId)] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
             ...(release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live.number, task.version, release.executionId))] : []),
             // A rework after a merge review hands the worker what the review asked to change.
