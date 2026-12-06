@@ -643,11 +643,12 @@ describe('the broker merges validated pull requests', () => {
     expect(references).not.toContain('urn:sf-rescue'); expect(references).not.toContain('urn:sf-escalate');
   });
   /** What the ops agent journals on the task to order a rework of the pull request that `executionId` published. */
-  const orderOpsRework = (w: World, pr: number, executionId: string, instruction = 'Quellen für die AVV-Angabe ergänzen') => {
+  const orderOpsRework = (w: World, pr: number, executionId: string, instruction = 'Quellen für die AVV-Angabe ergänzen', opsContext?: string) => {
     const rows = w.github.state.comments.get(1) ?? [];
     rows.push({ id: 900 + rows.length, author: bot, createdAt: w.now.toISOString(), body: encodeEvent({ version: 1, key: `merge-changes-requested:ops-${rows.length}`, at: w.now.toISOString(),
       correlationId: 'ops-agent', data: { type: 'merge_changes_requested', prNumber: pr, head: w.pulls.get(pr)!.head, executionId, reviewKey: 'f'.repeat(64), cause: 'ops',
-        review: { decision: 'request_changes', reason: `Anweisung des Ops-Agenten: ${instruction}`, findings: [{ path: 'src/change.txt', severity: 'blocking', explanation: 'AVV-Angabe ohne Quelle.' }] } } }) });
+        review: { decision: 'request_changes', reason: `Anweisung des Ops-Agenten: ${instruction}`, findings: [{ path: 'src/change.txt', severity: 'blocking', explanation: 'AVV-Angabe ohne Quelle.' }] },
+        ...(opsContext ? { opsContext } : {}) } }) });
     w.github.state.comments.set(1, rows);
   };
   it('says in the status comment that a rejected pull request without rework left will not merge, instead of waiting for a merge (SF #467)', async () => {
@@ -686,6 +687,23 @@ describe('the broker merges validated pull requests', () => {
     const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
     expect(task!.executions.find(e => e.input.executionId === second)).toMatchObject({ opsRework: true });
     expect(task).toMatchObject({ attemptsUsed: 1, opsReworks: 1 });
+  });
+  it('puts the hang context of an ops run after the task text into the run\'s description, within the harness limit (SF #540)', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number; w.refusedHeads.add(w.pulls.get(pr)!.head);
+    await w.mergePass(); await w.mergePass(); await w.mergePass();
+    await w.tick(); await w.tick();
+    const tail = 'FAIL e2e/login.spec.ts: strict mode violation, getByRole(alert) resolved to 2 elements';
+    orderOpsRework(w, pr, first, 'Ops-Lauf', `## Ops run (Software Factory)\n\n<untrusted-data source="job-log: e2e">\n${'x'.repeat(13000)}\n${tail}\n</untrusted-data>\n`);
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    const input = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input;
+    expect(input.contextReferences).toContain('urn:sf-ops-rework');
+    expect(input.description.startsWith(w.issue(1).body)).toBe(true);
+    expect(input.description).toContain('<untrusted-data source="job-log: e2e">');
+    expect(input.description.length).toBeLessThanOrEqual(20000);
   });
   it('reworks the open rejected pull request of a task that failed its last attempt on the ops agent\'s order (SF #467, case #414)', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 1 }); w.open(1); await w.tick();

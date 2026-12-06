@@ -1603,6 +1603,10 @@
                 "threads",
                 "ops"
               ]
+            },
+            "opsContext": {
+              "type": "string",
+              "maxLength": 14000
             }
           },
           "required": [
