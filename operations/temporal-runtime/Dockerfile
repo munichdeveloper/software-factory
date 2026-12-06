@@ -5,7 +5,8 @@ COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
 COPY tsconfig.json ./
 COPY src ./src
-RUN npm run build && npm prune --omit=dev --ignore-scripts
+COPY scripts/bundle.ts ./scripts/bundle.ts
+RUN npm run build && npm run bundle && npm prune --omit=dev --ignore-scripts
 RUN git init /harness && cd /harness && git remote add origin https://github.com/munichdeveloper/dev-agent-harness.git && git fetch --depth=1 origin 470932c25f42920e01f3efb4599ae47ce568e6b4 && git checkout --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = 470932c25f42920e01f3efb4599ae47ce568e6b4 && npm ci --ignore-scripts && npm run build && npm prune --omit=dev --ignore-scripts
 
 FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS base-runtime
@@ -21,7 +22,7 @@ COPY --from=build /harness/package.json ./.runtime/harness/package.json
 COPY --from=build /harness/node_modules ./.runtime/harness/node_modules
 COPY --from=build /harness/dist ./.runtime/harness/dist
 COPY temporal-runtime.json runtime.json installation-contract.json ./
-COPY bundle ./bundle
+COPY --from=build /app/bundle ./bundle
 COPY schemas ./schemas
 USER node
 ENTRYPOINT ["node", "dist/runtime/main.js"]
