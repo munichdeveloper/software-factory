@@ -531,6 +531,11 @@
           "minimum": 1,
           "maximum": 3
         },
+        "refreshDeferredAfterHours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 720
+        },
         "review": {
           "default": {},
           "type": "object",
