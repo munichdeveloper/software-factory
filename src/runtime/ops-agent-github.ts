@@ -9,7 +9,7 @@ import type { RuntimeStore } from './store.js';
 import { factoryPullRequest } from './incidents.js';
 import { admissionRejectedSummary, infrastructureFailure } from '../state/reconstruct.js';
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
-import { checkExcerptMax, opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
+import { activeRunMaxAgeMs, checkExcerptMax, opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
 
 /**
  * The ops agent's view of one repository, from data the broker already has: the queue view, the merge pass's last steps,
@@ -42,6 +42,11 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const requested = events.flatMap(e => e.data.type === 'merge_changes_requested' && !!executionId && e.data.executionId === executionId &&
         (e.data.cause ?? 'review') === 'review' && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
       const handover = events.flatMap(e => e.data.type === 'merge_handover' && e.data.prNumber === pullRequest && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
+      // Work in progress: the latest run has no result yet, or a rework (ops or conflict) was ordered after it and has not started. Both end after activeRunMaxAgeMs.
+      const lastIntent = events.findLastIndex(e => e.data.type === 'intent'), recent = (i: number) => i >= 0 && Date.now() - Date.parse(events[i]!.at) < activeRunMaxAgeMs;
+      const running = lastIntent >= 0 && recent(lastIntent) && !results.has((events[lastIntent]!.data as { input: { executionId: string } }).input.executionId);
+      const orderedAt = events.findLastIndex(e => e.data.type === 'merge_changes_requested' && ['ops', 'conflict'].includes(e.data.cause ?? 'review'));
+      const activeRun = running || orderedAt > lastIntent && recent(orderedAt);
       // The latest real attempt at the latest attempt's text, as the Manager sees it: a start the runtime refused or one held for the
       // subscription approval is none (reconstruct).
       const version = intents.at(-1)?.input.taskVersion;
@@ -63,7 +68,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
           }
         } catch { failedValidation = null; }
       }
-      return { failedValidation, latestAttempt, branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+      return { failedValidation, latestAttempt, activeRun, branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
         review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null, deferred: handover?.decision === 'defer', reviewModel: config.merge.review.model };
     },
     /**

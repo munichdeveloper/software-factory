@@ -24,7 +24,7 @@ export interface RuntimeEvent {
 /** Refusals that hold for every start of a repository until its installation or the host changes. */
 export const repositoryWideRefusals = new Set(['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'UNKNOWN_WORKER_DEPLOYMENT_VERSION',
   'CODING_EXECUTOR_UNAVAILABLE', 'WORKER_READINESS_FAILED', 'POLICY_MISMATCH']);
-export const attentionReasons = ['retries_exhausted', 'rework_exhausted', 'blocked_without_pr'] as const;
+export const attentionReasons = ['retries_exhausted', 'rework_exhausted', 'blocked_without_pr', 'review_rejected'] as const;
 
 const code = (value: string | null | undefined) => value && /^[A-Z][A-Z0-9_]{1,79}$/.test(value) ? value : null;
 const resultAt = (task: Task, e: Execution) =>
@@ -73,7 +73,11 @@ export function deriveEvents(tasks: Task[]): RuntimeEvent[] {
       }
     }
     const reason = attention(task);
-    if (reason) push('attention_required', task.latest ?? null, reason, task.latest ? resultAt(task, task.latest) : task.issue.updatedAt ?? new Date(0).toISOString(),
+    if (reason === 'review_rejected' && task.rejectedHead) {
+      // One event per task version and pull request head, whichever attempt published it.
+      push('attention_required', null, `${reason}:${task.rejectedHead}`, task.latest ? resultAt(task, task.latest) : task.issue.updatedAt ?? new Date(0).toISOString(),
+        { reason, attempts: task.attemptsUsed, error: null, head: task.rejectedHead });
+    } else if (reason && reason !== 'review_rejected') push('attention_required', task.latest ?? null, reason, task.latest ? resultAt(task, task.latest) : task.issue.updatedAt ?? new Date(0).toISOString(),
       { reason, attempts: task.attemptsUsed, error: code(task.latest?.result?.error) });
   }
   return events;
@@ -81,7 +85,15 @@ export function deriveEvents(tasks: Task[]): RuntimeEvent[] {
 
 /** Why no automatic step can move this task any more; null while the Factory can still act on its own. */
 export function attention(task: Task): typeof attentionReasons[number] | null {
-  const latest = task.latest, active = task.executions.some(e => e.active);
+  const active = task.executions.some(e => e.active);
+  const reason = earlierReason(task, active);
+  if (reason) return reason;
+  // The merge review rejected the task's own open pull request and no rework is left or running (the status comment's "no rework is
+  // left"). The older reasons come first, so a task that used up its attempts keeps its reason and its escalation.
+  return task.issue.state === 'open' && !active && task.rejectedNoRework && task.hasOpenPR && task.rejectedHead ? 'review_rejected' : null;
+}
+function earlierReason(task: Task, active: boolean): typeof attentionReasons[number] | null {
+  const latest = task.latest;
   if (task.issue.state !== 'open' || active || !latest?.result) {
     // A Factory block without a pull request and without any attempt (specification, planner) also needs a person.
     return task.issue.state === 'open' && !active && blockedWithoutPr(task) ? 'blocked_without_pr' : null;
@@ -95,10 +107,17 @@ export function attention(task: Task): typeof attentionReasons[number] | null {
 const blockedWithoutPr = (task: Task) => task.status === 'blocked' && task.desiredStatus === 'blocked' && !task.hasOpenPR &&
   !task.blockReason?.startsWith('Unresolved dependencies') && !task.blockReason?.startsWith('Issue explicitly marked blocked');
 
+/**
+ * An event in the ops agent's inbox. `consumedAt` is null until a pass looked at it (it wakes the agent once); a consumed event stays
+ * as the agent's stuck item until the observation no longer shows it.
+ */
+export interface OpsInboxEvent extends RuntimeEvent { id: number; repositoryId: number; repository: string; consumedAt: string | null }
 export interface StoredRuntimeEvent extends RuntimeEvent { id: number; repository: string; recordedAt: string }
 export interface RuntimeEventStore {
   /** Stores events not yet known by key; returns the ones that are new. */
   recordEvents(repositoryId: number, repository: string, events: RuntimeEvent[]): Promise<RuntimeEvent[]>;
+  /** The ops agent's inbox (durable, consumed once): gets the newly recorded events the agent wakes up for. */
+  opsInboxAdd?(repositoryId: number, repository: string, events: RuntimeEvent[]): Promise<void>;
   /** True exactly once per key and kind (Slack deduplication across reconciliations and broker restarts). */
   claimUsageAlert(key: string, kind: string): Promise<boolean>;
 }
@@ -129,7 +148,7 @@ export function heldEvents(tasks: Task[], holds: ReadonlyMap<number, string>, be
 export const notifyWithinMs = 6 * 3600000;
 const attentionText: Record<typeof attentionReasons[number], string> = {
   retries_exhausted: 'alle Versuche sind aufgebraucht', rework_exhausted: 'die Validierung scheitert auch nach allen Nachbesserungen',
-  blocked_without_pr: 'die Aufgabe ist ohne PR blockiert',
+  blocked_without_pr: 'die Aufgabe ist ohne PR blockiert', review_rejected: 'der Merge-Review hat den PR abgelehnt und keine Nacharbeit ist übrig',
 };
 const refusalHint: Record<string, string> = {
   EXECUTOR_WRAPPER_RELEASE_MISMATCH: 'Der Wrapper im Repository passt nicht zum Release des Hosts; die Factory-Version über den SF Manager ausrollen.',
@@ -217,6 +236,9 @@ export class RuntimeEvents {
       const added = found.length ? await this.store.recordEvents(target.repositoryId, target.repository, found) : [];
       if (added.length) console.log(JSON.stringify({ event: 'factory-runtime-events', repositoryId: target.repositoryId,
         added: added.map(e => ({ type: e.type, issue: e.issueNumber, ...(e.data.code ? { code: e.data.code } : {}), ...(e.data.reason ? { reason: e.data.reason } : {}) })) }));
+      // The ops agent is woken by what needs attention instead of finding it after 2 hours; it never blocks the Factory.
+      const wake = added.filter(e => e.type === 'attention_required');
+      if (wake.length) try { await this.store.opsInboxAdd?.(target.repositoryId, target.repository, wake); } catch { console.warn(JSON.stringify({ event: 'factory-ops-inbox-failed', repositoryId: target.repositoryId })); }
       await this.notify(target, config, added);
       await this.notifyHeld(target, config, held.events);
       return added;

@@ -13,7 +13,7 @@ import { costJudgementSchema, costReportSchema, type CostEvalInput, type CostEva
 import { outcomeClasses, type Outcome, type OutcomeResult, type PendingOutcome, type WaitKind, type WaitPhase } from './outcomes.js';
 import { escalationMarker } from './coding-context.js';
 import type { Incident, IncidentApproval, IncidentStore } from './incidents.js';
-import type { RuntimeEvent, RuntimeEventStore, RuntimeEventType, StoredRuntimeEvent } from './events.js';
+import type { OpsInboxEvent, RuntimeEvent, RuntimeEventStore, RuntimeEventType, StoredRuntimeEvent } from './events.js';
 
 export interface Registration { repositoryId: number; repository: string; githubInstallationId: number }
 export interface StoredRun {
@@ -117,7 +117,12 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       CREATE TABLE IF NOT EXISTS factory_ops_actions (
         repository text NOT NULL, kind text NOT NULL, key text NOT NULL, pr_number integer, at timestamptz NOT NULL, result text,
         PRIMARY KEY(repository, kind, key));
-      CREATE INDEX IF NOT EXISTS factory_ops_actions_time ON factory_ops_actions(kind, at);`);
+      CREATE INDEX IF NOT EXISTS factory_ops_actions_time ON factory_ops_actions(kind, at);
+      CREATE TABLE IF NOT EXISTS factory_ops_inbox (
+        id bigserial PRIMARY KEY, repository_id bigint NOT NULL, repository text NOT NULL, key text NOT NULL, type text NOT NULL,
+        issue_number integer NOT NULL, task_version text NOT NULL, data jsonb NOT NULL, occurred_at timestamptz NOT NULL,
+        queued_at timestamptz NOT NULL DEFAULT now(), consumed_at timestamptz, UNIQUE(repository_id, key));
+      CREATE TABLE IF NOT EXISTS factory_ops_seen (key text PRIMARY KEY, fingerprint text NOT NULL, since timestamptz NOT NULL);`);
   }
   /** The broker's own start (software-factory#194); the previous instance when it ended without a clean shutdown. */
   async brokerStarted(instance: string, at: Date): Promise<{ startedAt: Date; seenAt: Date } | null> {
@@ -451,6 +456,42 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       if (rowCount) added.push(e);
     }
     return added;
+  }
+  /** The ops agent's inbox: events the agent wakes up for, kept until it consumes them (once). */
+  async opsInboxAdd(repositoryId: number, repository: string, events: RuntimeEvent[]): Promise<void> {
+    for (const e of events) await this.db().query(`INSERT INTO factory_ops_inbox(repository_id,repository,key,type,issue_number,task_version,data,occurred_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(repository_id,key) DO NOTHING`, [repositoryId, repository, e.key, e.type, e.issueNumber, e.taskVersion, JSON.stringify(e.data), e.at]);
+  }
+  /** The inbox events not consumed yet (oldest first) of every repository not named in `except` (lower case): a database read only. */
+  async opsInboxPending(except: string[] = [], limit = 100): Promise<OpsInboxEvent[]> {
+    return this.opsInboxRows('consumed_at IS NULL AND NOT (lower(repository) = ANY($1::text[])) ORDER BY id LIMIT $2', [except, limit]);
+  }
+  /** Every inbox event (consumed or not, oldest first) of these repositories (lower case), of all without a list. */
+  async opsInboxEvents(repositories: string[] | null): Promise<OpsInboxEvent[]> {
+    return repositories ? this.opsInboxRows('lower(repository) = ANY($1::text[]) ORDER BY id', [repositories]) : this.opsInboxRows('true ORDER BY id', []);
+  }
+  /** Marks events consumed (they woke the agent once) and removes the ones that no longer apply. */
+  async opsInboxDone(consumed: number[], dropped: number[]): Promise<void> {
+    if (dropped.length) await this.db().query('DELETE FROM factory_ops_inbox WHERE id = ANY($1::bigint[])', [dropped]);
+    if (consumed.length) await this.db().query('UPDATE factory_ops_inbox SET consumed_at = now() WHERE id = ANY($1::bigint[]) AND consumed_at IS NULL', [consumed]);
+  }
+  private async opsInboxRows(where: string, values: unknown[]): Promise<OpsInboxEvent[]> {
+    const { rows } = await this.db().query<{ id: string; repository_id: string; repository: string; key: string; type: RuntimeEventType; issue_number: number; task_version: string; data: RuntimeEvent['data']; occurred_at: Date; consumed_at: Date | null }>(
+      `SELECT * FROM factory_ops_inbox WHERE ${where}`, values);
+    return rows.map(r => ({ id: Number(r.id), repositoryId: Number(r.repository_id), repository: r.repository, key: r.key, type: r.type, issueNumber: r.issue_number,
+      taskVersion: r.task_version, executionId: null, at: r.occurred_at.toISOString(), data: r.data, consumedAt: r.consumed_at?.toISOString() ?? null }));
+  }
+  /** The ops agent's first-seen times of states (stalled clock): they survive a restart. */
+  async opsSeenLoad(): Promise<{ key: string; fingerprint: string; since: string }[]> {
+    const { rows } = await this.db().query<{ key: string; fingerprint: string; since: Date }>('SELECT key, fingerprint, since FROM factory_ops_seen');
+    return rows.map(r => ({ key: r.key, fingerprint: r.fingerprint, since: r.since.toISOString() }));
+  }
+  /** Replaces the stored first-seen times with exactly `rows`. */
+  async opsSeenSave(rows: { key: string; fingerprint: string; since: string }[]): Promise<void> {
+    await this.db().query('DELETE FROM factory_ops_seen WHERE NOT (key = ANY($1::text[]))', [rows.map(r => r.key)]);
+    if (!rows.length) return;
+    await this.db().query(`INSERT INTO factory_ops_seen(key,fingerprint,since) SELECT * FROM unnest($1::text[],$2::text[],$3::timestamptz[])
+      ON CONFLICT(key) DO UPDATE SET fingerprint=EXCLUDED.fingerprint, since=EXCLUDED.since`, [rows.map(r => r.key), rows.map(r => r.fingerprint), rows.map(r => r.since)]);
   }
   /** Events recorded since `since` (all repositories without `repositoryId`), oldest first, at most `limit`. */
   async events(repositoryId: number | null, since: Date, limit = 500): Promise<StoredRuntimeEvent[]> {
