@@ -216,6 +216,10 @@ export const configSchema = z.strictObject({
     // Dispatched for the new head after a branch update; null where the pull request's own checks run on every push.
     validationWorkflow: z.string().regex(/^[a-zA-Z0-9_-]+\.ya?ml$/).nullable().default('test.yml'),
     maxReviewsPerRun: bounded(1, 5, 2), maxActionsPerRun: bounded(1, 3, 1),
+    // A pull request whose head the review deferred is brought up to the current base again after this many hours, at
+    // most once per period, so it gets a fresh review on a newer base (hanging deferrals, letterflow#100). Optional
+    // without a default (off): configurations that leave it out keep their hash. Needs updateBranch.
+    refreshDeferredAfterHours: z.number().int().min(1).max(720).optional(),
     review: z.strictObject({
       // 'llm' follows llm.provider, so a static configuration never approves a merge. 'openai' always reviews with OpenAI,
       // also when planning stays deterministic (llm.provider static).

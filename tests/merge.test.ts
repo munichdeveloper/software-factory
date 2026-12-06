@@ -980,6 +980,44 @@ describe('held-back GitHub folder files (software-factory#320)', () => {
     expect(x.f.comments.at(-1)!.body).toContain('kein Kommentar der Factory');
   });
 });
+
+describe('refreshing a deferred pull request on a newer base (merge.refreshDeferredAfterHours)', () => {
+  const deferredThenBehind = async (hours: number | undefined, laterMs: number) => {
+    const x = fixture('defer'); if (hours !== undefined) x.cfg.merge.refreshDeferredAfterHours = hours;
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-12-01T10:00:00Z'));
+    try {
+      await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+      x.f.base = 'e'.repeat(40); x.f.mergeState = 'BEHIND'; x.f.behindBy = 3;
+      vi.setSystemTime(new Date(Date.parse('2026-12-01T10:00:00Z') + laterMs));
+      await x.run();
+    } finally { vi.useRealTimers(); }
+    return x;
+  };
+  it('brings a deferral up to the current base after the configured hours, then reviews the new head', async () => {
+    const x = await deferredThenBehind(24, 25 * 3600000);
+    expect(x.api.update).toHaveBeenCalledTimes(1); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+    expect(x.f.comments.at(-1)!.body).toContain('zurückgestellt (defer), seitdem ist die Basis weitergelaufen');
+  });
+  it('waits until the period has passed', async () => {
+    const x = await deferredThenBehind(24, 2 * 3600000);
+    expect(x.api.update).not.toHaveBeenCalled();
+    expect(x.f.comments.at(-1)!.body).toContain('Eine neuere Basis allein ändert daran nichts');
+  });
+  it('stays off without the key', async () => {
+    const x = await deferredThenBehind(undefined, 30 * 24 * 3600000);
+    expect(x.api.update).not.toHaveBeenCalled();
+  });
+  it('never refreshes a request for changes', async () => {
+    const x = fixture('request_changes'); x.cfg.merge.refreshDeferredAfterHours = 1;
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-12-01T10:00:00Z'));
+    try {
+      await x.run(); x.f.base = 'e'.repeat(40); x.f.mergeState = 'BEHIND'; x.f.behindBy = 3;
+      vi.setSystemTime(new Date('2026-12-03T10:00:00Z')); await x.run();
+    } finally { vi.useRealTimers(); }
+    expect(x.api.update).not.toHaveBeenCalled();
+  });
+});
+
 describe('merge pass budget (#381)', () => {
   function several(numbers: number[]) {
     const x = fixture(); x.cfg.merge.updateBranch = true;
