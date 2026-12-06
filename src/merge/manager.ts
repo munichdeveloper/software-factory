@@ -21,6 +21,7 @@ import { isGitHubFolderPath } from '../workers/coding.js';
 import { exhaustionOf, type Exhaustion } from '../llm/exhaustion.js';
 import { reviewPausedText } from '../runtime/provider-hold.js';
 import { describeReason, normalizeAnswer, maxObjectionReasons, type ObjectionChecker, type ObjectionReason, type ObjectionResult } from './objection.js';
+import type { ConflictRegenerator } from './regenerate-conflict.js';
 import { approvalIdentifier, checkRunName, checkRunView, type CheckApprovals, type MergeCheckRuns } from './check-run.js';
 
 const safe = (s: string) => s.replaceAll('@', '@\u200b').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -100,6 +101,8 @@ export interface MergeOptions {
   approvals?: CheckApprovals;
   /** The provider hold of review and risk calls (SF #393), kept across passes; without it every pass asks the chain. */
   reviewHold?: ReviewHoldPort;
+  /** Resolves a conflict that lies only in generated files by regenerating them, before a conflict rework starts (#515). */
+  regenerateConflict?: ConflictRegenerator;
   /** Told what counts for the intervention log (foreign commits, hand-overs, approvals); never fails the pass. */
   intervention?: (i: MergeIntervention) => void;
 }
@@ -363,6 +366,7 @@ export class MergeManager {
       const why = 'Die zugehörige Aufgabe ist ausdrücklich blockiert (z. B. Label `harness:blocked` von Hand oder eine ungelöste Voraussetzung); der Merge-Konflikt wird erst danach aufgelöst.';
       this.note(f.number, 'stopped', why); await this.explain(f, why); return;
     }
+    if (await this.regenerated(f)) return;
     if (task && executionId && this.config.execution.rework && !limit && continuable) {
       const key = `merge-changes-requested:${conflictKey}`;
       if (!(snapshot.comments.get(task.issue.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
@@ -382,6 +386,32 @@ export class MergeManager {
     // Through needsHuman(), so the hand-over reaches the intervention log as an escalation (module merge-conflict).
     await this.needsHuman(f, true, undefined, 'conflict');
     await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst auflösen; danach folgen Pflichtprüfungen, Validierung und ein neues KI-Review.`);
+  }
+  /**
+   * A conflict only in generated files is resolved by regenerating them (#515), without an attempt and outside
+   * maxConflictReworks. Tried once per head and base; true when the head branch was updated (the next pass reviews it again).
+   */
+  private async regenerated(f: MergeFacts): Promise<boolean> {
+    const regenerate = this.options.regenerateConflict;
+    if (!regenerate) return false;
+    const key = `conflict-regenerate:${hash({ head: f.head, base: f.base })}`;
+    if (this.events(f).some(e => e.key === key)) return false;
+    let result: Awaited<ReturnType<ConflictRegenerator>>;
+    try { result = await regenerate(f); } catch { return false; }
+    if (result.outcome === 'moved') return false;
+    if (result.outcome === 'unresolved') {
+      await this.event(f, key, { type: 'merge_status', head: f.head, base: f.base, reason: `Konflikt nicht durch Regenerieren lösbar: ${result.reason}`.slice(0, 3000) });
+      return false;
+    }
+    const files = result.files.slice(0, 10).join(', ') + (result.files.length > 10 ? ', ...' : '');
+    await this.event(f, key, { type: 'merge_status', head: f.head, base: f.base, reason: `Konflikt durch Regenerieren gelöst: ${files}`.slice(0, 3000) },
+      `**Merge-Konflikt durch Regenerieren gelöst.** Die Konflikte lagen nur in generierten Dateien (${files}); die Factory hat die Basis ${f.base.slice(0, 7)} ` +
+      `übernommen, ${result.commands.map(c => `\`${c}\``).join(', ')} ausgeführt und den neuen Head ${result.head.slice(0, 7)} gepusht. Es war keine Nacharbeit und kein Versuch nötig; ` +
+      'der neue Head durchläuft Pflichtprüfungen, Validierung und ein neues KI-Review.');
+    this.note(f.number, 'branch-update', 'Konflikt in generierten Dateien durch Regenerieren gelöst.');
+    const updated = await this.read(f.number);
+    if (updated.head === result.head) await this.dispatch(updated, this.config.merge.validationWorkflow, updated.headBranch, result.head);
+    return true;
   }
   /**
    * Checks or review threads the Factory resolves itself (issue #251): a Factory pull request goes back to the coding worker as

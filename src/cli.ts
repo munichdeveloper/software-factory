@@ -13,6 +13,7 @@ import { SlackSink, deliverNotifications } from './notifications/slack.js';
 import { CodingRepository } from './github/coding.js';
 import { prepareCoding, publishCoding } from './workers/coding.js';
 import { GitHubMergePort } from './merge/github.js';
+import { gitConflictRegenerator } from './merge/regenerate-conflict.js';
 import { OpenAIMergeReviewer } from './merge/reviewer.js';
 import { OpenAIRiskAssessor } from './merge/risk.js';
 import { OpenAIObjectionChecker } from './merge/objection.js';
@@ -157,7 +158,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       }
       const report = await new MergeManager(new GitHubMergePort(repository, process.env.GITHUB_TOKEN ?? '', config.factory.scope, config.merge.adoptLabel, fetch, undefined, Date.now, config.manager.trustedActors),
         config, new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? '', config), correlationId, github,
-        { assessor: new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? '', config), objection: new OpenAIObjectionChecker(process.env.OPENAI_API_KEY ?? '', config) }).run(await github.snapshot(config.manager.workflow));
+        { regenerateConflict: gitConflictRegenerator({ repository, token: process.env.GITHUB_TOKEN ?? '' }), assessor: new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? '', config), objection: new OpenAIObjectionChecker(process.env.OPENAI_API_KEY ?? '', config) }).run(await github.snapshot(config.manager.workflow));
       console.log(JSON.stringify({ correlationId, ...report }));
       if (report.errors.length) process.exitCode = 1;
       return;
