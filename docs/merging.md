@@ -208,23 +208,33 @@ A branch that conflicts with its base (GitHub `mergeStateStatus` `DIRTY`, or an 
 GitHub refuses with a merge conflict) gets no pull-request checks, so the Factory does
 not wait for them and does not review it:
 
-- A Factory pull request of the task's latest attempt, with `execution.rework: true` and
+- A Factory pull request of the attempt the Manager can continue (the task's latest attempt when it succeeded or ended
+  blocked by a failed validation, or the attempt that published the pull request when a later rework failed), with `execution.rework: true` and
   fewer than 6 conflict reworks of the task over all versions of its text (`maxConflictReworks`, a safety net against cost): the broker journals a
-  `merge_changes_requested` event with `cause: conflict` on the task, once per head. The
+  `merge_changes_requested` event with `cause: conflict` on the task, once per head. A conflict is mechanical, so this
+  happens whatever the state of the pull request or the task: also for a draft pull request (failed validation), for a task
+  that ended `harness:blocked` or `harness:failed`, and for a task that used all its attempts. Only a task blocked on purpose
+  (a `harness:blocked` label set by a person, an unresolved dependency), a closed task and a pull request a person locked
+  with `sf:blocked` are not reworked; they stay as they are, without a hand-over, until the block is lifted. The merge pass handles the conflict after the `Depends on:` predecessors (a pull
+  request waiting for one waits as before) and before the held-back files in the GitHub folder (#320): their approval
+  waits for the rework's new pull request instead of a head that cannot merge. The merge pass journals the event only
+  for the attempt the Manager starts the rework from: a pull request of an older attempt, or of an attempt the worker
+  itself ended blocked (its validation did not fail), goes to a person instead of waiting for a rework that never comes. The
   Manager starts a rework. The executor applies the previous attempt to the current
   base and leaves git's conflict markers in the files where it collides; the worker
   resolves them and is told so in its review context. A conflict rework stays on
   `workers.coding.agents` and does not escalate to `retryAgents` by itself, nor does it become the rescue
   attempt (`execution.rescue`). A successful conflict rework uses no
-  attempt of the task (a failed one counts like any failed attempt): every merge into main can make the other open pull requests
+  attempt of the task (a failed one counts like any failed attempt, but the attempt limit never stops a conflict rework): every merge into main can make the other open pull requests
   conflict, and counting that used up the attempts of tasks whose work was fine. Each one has a
   new reason by nature (new commits on the base: a rework's result merges cleanly on the base
-  it was built on), and a failed conflict rework ends the series (no conflict rework follows a
-  failed attempt). The Manager marks such a rework in its intent with
+  it was built on), and only `maxConflictReworks` bounds the series, also after a failed conflict rework. When the attempt it continues
+  ended with a failed validation, the rework gets the failed checks and their output in its context as well, so the same
+  run can fix them. The Manager marks such a rework in its intent with
   `urn:sf-conflict-rework`; only that marker, never the wording of a review, makes it a conflict rework. The
   rework's pull request replaces the old one and goes through checks, validation and review.
 - Everything else (rework off, the conflict limit reached, a pull request adopted with
-  `sf:automerge`): a `merge_handover` event with `decision: conflict` and the label
+  `sf:automerge`, an attempt the Manager cannot continue): a `merge_handover` event with `decision: conflict` and the label
   `sf:needs-human` hand it over to a person; with
   `notifications.slack.events.handover_required` that is announced on Slack. Commits a
   person with write access pushes to resolve it are adopted.

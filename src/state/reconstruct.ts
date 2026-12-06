@@ -103,6 +103,12 @@ export interface Task {
   conflictReworks: number;
   /** Whether a further conflict rework is within maxConflictReworks. */
   conflictReworkAllowed: boolean;
+  /**
+   * The attempt a conflict rework continues when its pull request conflicts (software-factory#495): the latest attempt that
+   * succeeded or ended blocked by a failed validation, or the one that published the open pull request while a later rework
+   * failed. A conflict of any other attempt's pull request goes to a person.
+   */
+  conflictReworkFor?: string;
   /** Ops reworks of the current task version; at maxOpsReworks the agent orders no further one. */
   opsReworks: number;
   /** The merge review rejected the open pull request of the task and no rework is left: it waits for a person (or the ops agent). */
@@ -321,9 +327,13 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // An attempt that ended blocked by its failed validation is no review's subject, but the ops agent may order a rework of it
     // (software-factory#489): only such an order counts for it.
     const blockedByChecks = source?.result?.status === 'blocked' && failedValidation?.status === 'failed' && failedValidation.reason === 'CHECK_FAILED';
-    const requestedFor = source?.result?.status === 'success' ? source : publisher ?? (blockedByChecks ? source : undefined);
+    // A merge conflict of such an attempt's pull request gets its conflict rework (software-factory#495), also when its validation
+    // failed for another reason (a timeout): the runtime continues any attempt blocked by a failed validation.
+    const blockedByValidation = source?.result?.status === 'blocked' && failedValidation?.status === 'failed';
+    const requestedFor = source?.result?.status === 'success' ? source : publisher ?? (blockedByValidation ? source : undefined);
     const requestedAt = requestedFor && hasOpenPR ? events.findLastIndex(e => e.data.type === 'merge_changes_requested' &&
-      e.data.executionId === requestedFor.input.executionId && (requestedFor !== source || source?.result?.status === 'success' || e.data.cause === 'ops')) : -1;
+      e.data.executionId === requestedFor.input.executionId && (requestedFor !== source || source?.result?.status === 'success' || e.data.cause === 'conflict' ||
+        (e.data.cause === 'ops' && blockedByChecks))) : -1;
     const requestedEvent = events[requestedAt]?.data;
     const requestedBy = requestedEvent?.type === 'merge_changes_requested' ? requestedEvent : undefined;
     const requested = requestedBy?.review;
@@ -356,14 +366,15 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
     const reworkable = config.execution.rework && issue.state === 'open' && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
-      // A further rework after a failed one counts against the attempt limit, a conflict rework included.
-      repairable && (requestedBy?.cause === 'ops' ? !opsOrderSpent && opsReworks < maxOpsReworks : requestedBy?.cause === 'conflict' ? conflictReworkAllowed && (!publisher || attemptsUsed < attemptLimit) : attemptsUsed < attemptLimit);
+      // A conflict is mechanical (software-factory#495): its rework starts whatever attempts the task used; maxConflictReworks
+      // bounds it. A failed conflict rework counts as an attempt but does not stop the next one.
+      repairable && (requestedBy?.cause === 'ops' ? !opsOrderSpent && opsReworks < maxOpsReworks : requestedBy?.cause === 'conflict' ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     // The review rejected the open pull request and nothing starts a rework for it: the status says so instead of "waiting for a merge".
     // A conflict, failed checks or open threads are no rejection by the review: their states keep their own reasons.
     // An ops order for an attempt blocked by its failed validation is no rejection by the review either (software-factory#489).
     const rejectedNoRework = issue.state === 'open' && !!requested && ['review', 'ops'].includes(requestedBy?.cause ?? 'review') && requestedFor?.result?.status !== 'blocked' &&
       !reworkable && !blockReason && !executions.some(e => e.active);
-    const reworkReview = reworkable && (source?.result?.status === 'success' || publisher || requestedBy?.cause === 'ops') ? requested : undefined;
+    const reworkReview = reworkable && (source?.result?.status === 'success' || publisher || requestedBy?.cause === 'ops' || requestedBy?.cause === 'conflict') ? requested : undefined;
     const reworkFrom = reworkable ? lostReworkSource ?? (!latest ? carried : publisher) : undefined;
     // The failed attempt at the current text that reworked an attempt at an earlier text: the next rework names it, so
     // the runtime keeps its grant for the current text instead of the earlier attempt's grant (software-factory#355).
@@ -399,7 +410,9 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const split = ownParts.length ? splitComplete(issue.number, snapshot.issues) : null;
     const previousPart = issue.state === 'open' ? waitsForPart(issue, snapshot.issues) : null;
     const member = stackOf(issue);
-    return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, conflictReworks, conflictReworkAllowed, opsReworks, ...(rejectedNoRework ? { rejectedNoRework } : {}), nextAttempt, attemptLimit,
+    // The attempt whose pull request a conflict event of the merge pass is honoured for: the merge pass journals none for another.
+    const conflictReworkFor = requestedFor && hasOpenPR ? requestedFor.input.executionId : undefined;
+    return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, conflictReworks, conflictReworkAllowed, ...(conflictReworkFor ? { conflictReworkFor } : {}), opsReworks, ...(rejectedNoRework ? { rejectedNoRework } : {}), nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
       ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
       ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),

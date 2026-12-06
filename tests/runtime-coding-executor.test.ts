@@ -139,6 +139,20 @@ it('hands a rework the previous attempt, its failed checks and their output, and
   expect(f.calls.filter(c => c === '/branches')).toHaveLength(1); expect(f.dispatches()).toBe(1);
 });
 
+it('hands a conflict rework of an attempt whose validation failed its failed checks and their output as well (SF #495)', async () => {
+  const previous = '7'.repeat(32), plan = defaultValidationPlan();
+  const selected = snapshotSchema.parse({ ...snapshot, validationPlan: plan, admission: { ...snapshot.admission, input: { ...snapshot.admission.input,
+    contextReferences: [`urn:sf-rework:${previous}`, 'urn:sf-conflict-rework'] } } });
+  const base = reportFor({ ...artifact(), result: { ...artifact().result, executionId: previous } }, plan, 'failed', 77);
+  const report = { ...base, checks: base.checks.map(c => c.name === 'test' ? { ...c, output: ' FAIL  tests/a.test.ts > breaks\nAssertionError: expected 1 to be 2' } : c) };
+  const f = fixture(selected, path => path === `/git/ref/heads/sf/issue-2/${previous}` ? { object: { sha: '5'.repeat(40) } }
+    : path === '/actions/runs/77/artifacts' ? { total_count: 0, artifacts: [] } : undefined,
+  async id => id === previous ? report : null);
+  await f.poll();
+  const references = f.requests[0]!.task.contextReferences;
+  expect(references.slice(0, 4)).toEqual([`urn:sf-rework:${previous}`, 'urn:sf-conflict-rework', `sf-context rework ${'5'.repeat(40)} ${previous}`, 'sf-context validation-failed test:1']);
+  expect(references.filter(r => r.startsWith('sf-context validation-output test ')).join('')).toContain('AssertionError: expected 1 to be 2');
+});
 it('hands a rework the report excerpt for a cut log file and the end of a complete one', async () => {
   const previous = '7'.repeat(32), plan = defaultValidationPlan();
   const selected = snapshotSchema.parse({ ...snapshot, validationPlan: plan, admission: { ...snapshot.admission, input: { ...snapshot.admission.input,
