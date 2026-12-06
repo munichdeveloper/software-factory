@@ -35,6 +35,7 @@ class MemoryStore extends RuntimeStore {
   usageRecord: unknown = null;
   override async usage() { if (this.usageRecord === 'broken') throw new Error('db down'); return this.usageRecord as never; }
   override async effectReceipt(_repo: number, _id: string, effect: string) { return effect === 'coding-route' ? this.routeReceipt : null; }
+  override async effectClaimed() { return false; }
   override async saveValidation(_repo: number, _id: string, report: ValidationReport) { this.validationState = report; }
   override async cancel() { this.row!.cancelled = true; this.row!.approved = false; }
   override async gate(_repositoryId: number, _executionId: string, binding: string, _actor: string, approved: boolean) {

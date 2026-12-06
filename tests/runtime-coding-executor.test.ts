@@ -37,8 +37,13 @@ class Effects implements EffectPort {
     const claim = previous ?? { digest }; this.claims.set(r.key, claim);
     const receipt = evidence ?? await r.apply(); claim.receipt = receipt; return r.validate(receipt);
   }
+  async stored<T>(key: string, payload: unknown, validate: (value: unknown) => T): Promise<T | null> {
+    const claim = this.claims.get(key);
+    if (claim && claim.digest !== hash(payload)) throw new Error('EFFECT_PAYLOAD_CONFLICT');
+    return claim?.receipt ? validate(claim.receipt) : null;
+  }
 }
-function fixture(requestSnapshot = snapshot, extra?: (path: string) => unknown, previousValidation?: (id: string) => Promise<ValidationReport | null>, onSelection?: (s: RunSnapshot, selection: AgentSelection) => Promise<void>, routing?: Routing, onUsage?: (entry: UsageEntry) => Promise<void>, subscription?: SubscriptionGate, reconciler?: Reconciler, providerHold?: CodingHoldPort) {
+function fixture(requestSnapshot = snapshot, extra?: (path: string, url: URL) => unknown, previousValidation?: (id: string) => Promise<ValidationReport | null>, onSelection?: (s: RunSnapshot, selection: AgentSelection) => Promise<void>, routing?: Routing, onUsage?: (entry: UsageEntry) => Promise<void>, subscription?: SubscriptionGate, reconciler?: Reconciler, providerHold?: CodingHoldPort) {
   const requests: { task: { description: string; contextReferences: string[] } }[] = [], calls: string[] = [];
   const cfg = config(); cfg.workers.coding = { enabled: true, agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high', validationWorkflow: null, loopback: false, smallPullRequests: true };
   let ref = false, dispatches = 0, lost = false, before = false, complete = false, wrongHead = false, duplicate = false, badWrapper = false;
@@ -48,7 +53,7 @@ function fixture(requestSnapshot = snapshot, extra?: (path: string) => unknown, 
     const path = decodeURIComponent(new URL(String(input)).pathname).replace('/repos/owner/target', ''), method = init?.method ?? 'GET';
     if(path.includes('/actions/workflows/'))workflowPaths.push(path);
     let data: unknown, status = 200; calls.push(path);
-    const custom = extra?.(path);
+    const custom = extra?.(path, new URL(String(input)));
     if (custom instanceof Response) return custom;
     if (custom !== undefined) { if (custom === null) status = 404; data = custom ?? {}; }
     else if (path === '') data = { id: 42, default_branch: 'main' };
@@ -72,13 +77,76 @@ function fixture(requestSnapshot = snapshot, extra?: (path: string) => unknown, 
   };
   const api = new Octokit({ auth: 'test-only', request: { fetch: fetcher }, log: { debug() {}, info() {}, warn() {}, error() {} } });
   const executor = new ActionsCodingExecutor(api, () => effects, authorize, async () => ['factory[bot]'], previousValidation, onSelection, routing, onUsage, subscription, reconciler, providerHold);
-  return { effects, cfg, requests, calls, poll: () => executor.poll(requestSnapshot, hash(requestSnapshot), cfg), workflowPaths, authorize, dispatches: () => dispatches, finish: () => { complete = true; },
+  return { effects, cfg, requests, calls, poll: () => executor.poll(requestSnapshot, hash(requestSnapshot), cfg), cancel: () => executor.cancel(requestSnapshot, hash(requestSnapshot)), workflowPaths, authorize, dispatches: () => dispatches, finish: () => { complete = true; },
     lose: () => { lost = true; }, before: () => { before = true; }, wrong: () => { wrongHead = true; }, duplicate: () => { duplicate = true; },
     badWrapper: () => { badWrapper = true; }, unrelated: () => { source = { ...source, baseSha: '9'.repeat(40) }; },missingValidation:()=>{missingValidation=true;},forgeValidation:()=>{forgedValidation=true;},blocked:()=>{source.result.status='blocked';} };
 }
 it('dispatches once, validates immutable wrapper/run/ZIP and returns only the correlated coding artifact', async () => {
   const f = fixture(); expect(await f.poll()).toBeNull(); expect(await f.poll()).toBeNull(); f.finish();
   expect(await f.poll()).toEqual({ artifact: artifact() }); expect(f.dispatches()).toBe(1);
+});
+/** A stack part's world: the default branch `main` moves, only its first head carries the runtime's wrapper. */
+function stackFixture() {
+  const first = '7'.repeat(40), stacked = snapshotSchema.parse({ ...snapshot, baseRef: 'sf/stack-5' }), title = `SF Temporal ${snapshot.admission.input.executionId} ${hash(stacked)}`;
+  const state = { main: first, executorRef: null as string | null, run: null as null | 'in_progress' | 'completed', head: first, wrapperRefs: [] as string[], cancelled: 0 };
+  const f = fixture(stacked, (path, url) => {
+    if (path.startsWith('/contents/')) {
+      const ref = url.searchParams.get('ref') ?? ''; state.wrapperRefs.push(ref);
+      // The stack head and a later rollout on main pin other releases than the runtime's.
+      return { encoding: 'base64', content: Buffer.from(ref === first ? executorWrapper(snapshot.release.factorySha, snapshot.release.harnessSha, false) : 'other release').toString('base64') };
+    }
+    if (path === '/git/ref/heads/main') return { object: { sha: state.main } };
+    if (path.startsWith('/git/ref/heads/sf-temporal-executor/')) return state.executorRef ? { object: { sha: state.executorRef } } : null;
+    if (path === '/git/refs') { state.executorRef = state.main; return { object: { sha: state.main } }; }
+    if (path.endsWith('/runs')) return { total_count: state.run ? 1 : 0, workflow_runs: state.run ? [{ id: 12, display_title: title, head_sha: state.head,
+      actor: { login: 'factory[bot]' }, run_attempt: 1, event: 'workflow_dispatch', status: state.run, conclusion: state.run === 'completed' ? 'success' : null }] : [] };
+    if (path === '/actions/runs/12/cancel') { state.cancelled++; return {}; }
+    return undefined;
+  });
+  return { f, state, first };
+}
+it('dispatches a stack part from the default branch while the request keeps the stack head as its base', async () => {
+  const { f, state, first } = stackFixture();
+  expect(await f.poll()).toBeNull();
+  expect(f.requests[0]).toMatchObject({ baseSha: snapshot.baseSha });
+  expect(f.effects.claims.get('executor-base')!.receipt).toEqual({ sha: first });
+  expect(f.effects.claims.get('executor-ref')!.digest).toBe(hash({ ref: `sf-temporal-executor/${snapshot.admission.input.executionId}`, sha: first }));
+  expect(state.executorRef).toBe(first);
+  // The wrapper is checked at exactly the commit the executor ref is created at, never at the stack head.
+  expect(state.wrapperRefs).toEqual([first]);
+  state.run = 'completed';
+  expect(await f.poll()).toEqual({ artifact: artifact() }); expect(f.dispatches()).toBe(1);
+  expect(state.wrapperRefs).toEqual([first, first]);
+});
+it('keeps a running stack part on its stored executor base when a rollout moves the default branch', async () => {
+  const { f, state, first } = stackFixture();
+  expect(await f.poll()).toBeNull(); state.run = 'in_progress';
+  state.main = '8'.repeat(40);
+  expect(await f.poll()).toBeNull();
+  state.run = 'completed';
+  expect(await f.poll()).toEqual({ artifact: artifact() }); expect(f.dispatches()).toBe(1);
+  expect(state.wrapperRefs).toEqual([first, first, first]);
+});
+it('refuses a stack part whose executor base pins another release before it creates any ref', async () => {
+  const { f, state } = stackFixture(); state.main = '8'.repeat(40);
+  await expect(f.poll()).rejects.toThrow('EXECUTOR_WRAPPER_RELEASE_MISMATCH');
+  expect(state.executorRef).toBeNull(); expect(f.dispatches()).toBe(0);
+});
+it('cancels a stack part run only at its stored executor base, whatever the executor ref shows now', async () => {
+  const { f, state } = stackFixture();
+  expect(await f.poll()).toBeNull(); state.run = 'in_progress';
+  state.executorRef = '9'.repeat(40);
+  await f.cancel(); expect(state.cancelled).toBe(1);
+  state.head = '9'.repeat(40);
+  await expect(f.cancel()).rejects.toThrow('EXECUTOR_RUN_CONFLICT'); expect(state.cancelled).toBe(1);
+});
+it('creates the executor ref of a normal task at its base, as before', async () => {
+  const wrapperRefs: string[] = [];
+  const f = fixture(snapshot, (path, url) => { if (path.startsWith('/contents/')) wrapperRefs.push(url.searchParams.get('ref') ?? ''); return undefined; });
+  expect(await f.poll()).toBeNull();
+  expect(f.effects.claims.has('executor-base')).toBe(false);
+  expect(f.effects.claims.get('executor-ref')!.digest).toBe(hash({ ref: `sf-temporal-executor/${snapshot.admission.input.executionId}`, sha: snapshot.baseSha }));
+  expect(wrapperRefs).toEqual([snapshot.baseSha]); expect(f.calls).not.toContain('/git/ref/heads/main');
 });
 it('retrieves a separate bound validation report for blocked code and refuses missing or forged evidence',async()=>{
   const selected=snapshotSchema.parse({...snapshot,validationPlan:defaultValidationPlan()}),f=fixture(selected);f.blocked();await f.poll();f.finish();

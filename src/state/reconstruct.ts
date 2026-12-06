@@ -221,7 +221,9 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       // A result cannot release a slot while the corresponding workflow is still running.
       const active = runtime ? runtime.status === 'running' : run ? run.status !== 'completed' : !result;
       const rejection = events.find(e => e.data.type === 'admission_rejected' && e.data.executionId === input.executionId);
-      const rejected = result?.status === 'cancelled' && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? 'UNKNOWN' : undefined;
+      const rejected = result?.status === 'cancelled' && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? 'UNKNOWN'
+        // A dispatch the runtime refused before an executor run existed: only its own observation says so, never a result's text.
+        : runtime?.dispatchRefused && runtime.status !== 'running' ? runtime.dispatchRefused : undefined;
       executions.push({ input, attempt, actionId, at: event.at, run, runtime, result, active,
         ...(!rejected && result?.status === 'failed' && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {}),
         ...(!rejected && result?.status === 'failed' && result.error === providerExhaustedCode ? { exhausted: true } : {}),

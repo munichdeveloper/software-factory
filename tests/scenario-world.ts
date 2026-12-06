@@ -85,6 +85,9 @@ export class MapStore extends RuntimeStore {
   override async artifact(_repo: number, id: string) { return this.artifacts.get(id) ?? null; }
   override async validation(_repo: number, id: string) { return this.validations.get(id) ?? null; }
   override async effectReceipt() { return null; }
+  /** Executions whose coding dispatch the runtime claimed. */
+  dispatched = new Set<string>();
+  override async effectClaimed(_repo: number, id: string, effect: string) { return effect === 'coding-dispatch' && this.dispatched.has(id); }
   override async saveArtifact(_repo: number, id: string, value: CodingArtifact) { this.artifacts.set(id, value); }
   override async saveValidation(_repo: number, id: string, value: ValidationReport) { this.validations.set(id, value); }
   override async gate(_repo: number, id: string, binding: string, _actor: string, approved: boolean) {
@@ -130,6 +133,8 @@ export class World {
   /** The native label timeline cannot be read. */
   timelineDown = false;
   private workflows = new Map<string, string>(); private runs = 0;
+  /** The code a workflow that ended without a result failed with (a dispatch refusal), by workflow ID. */
+  private failures = new Map<string, string>();
   private outcomes = new Map<string, { artifact: CodingArtifact; validation: ValidationReport }>();
   /** The default branch's head commit; a person's merge elsewhere moves it. */
   base = 'b'.repeat(40);
@@ -152,6 +157,7 @@ export class World {
     const handle = (workflowId: string) => {
       const row = () => [...this.store.rows.values()].find(r => r.workflowId === workflowId)!;
       return { describe: async () => { down(); return { runId: row().runId, status: { name: this.workflows.get(workflowId) ?? 'RUNNING' } }; },
+        result: async () => { const code = this.failures.get(workflowId); if (code) throw Object.assign(new Error('Workflow execution failed'), { cause: new Error(code) }); },
         query: async () => { down(); const r = row(); return { phase: r.snapshot.requireHumanGate && !r.approved ? 'awaiting-approval' : 'running', binding: r.binding, result: null }; },
         // Temporal delivers the cancellation; the workflow ends as cancelled.
         signal: async (name: string) => { down(); if (name === 'cancelRequested') this.workflows.set(workflowId, 'CANCELLED'); } };
@@ -243,6 +249,10 @@ export class World {
   }
 
   // The worker.
+  /** The workflow ends without committing a result, failed with `code` (for example a dispatch refusal). */
+  refuseDispatch(executionId: string, code: string) {
+    const row = this.store.rows.get(executionId)!; this.failures.set(row.workflowId, code); this.workflows.set(row.workflowId, 'FAILED'); this.log.push(`refuse dispatch ${executionId} ${code}`);
+  }
   /** Executions Temporal is running right now. */
   running() { return [...this.store.rows.values()].filter(r => r.runId && !r.terminal && this.workflows.get(r.workflowId) === 'RUNNING'); }
   /**

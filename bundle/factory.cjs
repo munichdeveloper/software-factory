@@ -70760,7 +70760,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       const elapsed = now.getTime() - new Date(runtime?.createdAt ?? run?.createdAt ?? event.at).getTime();
       const active = runtime ? runtime.status === "running" : run ? run.status !== "completed" : !result;
       const rejection = events.find((e) => e.data.type === "admission_rejected" && e.data.executionId === input2.executionId);
-      const rejected = result?.status === "cancelled" && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? "UNKNOWN" : void 0;
+      const rejected = result?.status === "cancelled" && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? "UNKNOWN" : runtime?.dispatchRefused && runtime.status !== "running" ? runtime.dispatchRefused : void 0;
       executions.push({
         input: input2,
         attempt,
@@ -71374,7 +71374,12 @@ var observationSchema = external_exports.strictObject({
    */
   route: external_exports.strictObject({ record: routeRecordSchema, agent: routedAgentSchema.nullable() }).optional(),
   /** Token usage and cost of this execution's agent run, once recorded; broker-internal like route. */
-  usage: usageRecordSchema.optional()
+  usage: usageRecordSchema.optional(),
+  /**
+   * Set by the runtime alone: the workflow ended before an executor run was dispatched (no stored result, no recorded
+   * dispatch), with this code of the fixed list of refusals. The Manager records it as a refused start, not an attempt.
+   */
+  dispatchRefused: external_exports.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/).optional()
 });
 var RuntimeAdmissionRejected = class extends Error {
   /** detail: the Factory's own explanation, where the code alone does not say enough (the provider hold's accounts). */
