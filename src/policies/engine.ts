@@ -16,8 +16,21 @@ export function permission(config: Config, kind: Action['kind']): Permission {
   return config.autonomy.overrides[kind] ?? defaults[config.autonomy.profile][kind];
 }
 export interface Budget { actions: number; newIssues: number; activeWorkers: number;
+  /** Open Factory pull requests plus active executions without one (execution.maxOpenPullRequests); unset: not checked. */
+  openPullRequests?: number;
   /** Tasks that received a follow-up in this run: a split into several follow-ups is one response. */
   followupOrigins?: number[] }
+/**
+ * Pull requests the Factory holds open for this repository's tasks: every open pull request on a Factory branch
+ * (sf/issue-<n>/…, draft or not, stack parts included, and the stack pull request sf/stack-<origin> that waits for its
+ * review and merge) plus one for each task whose active execution has none yet.
+ */
+export function openFactoryPullRequests(tasks: readonly Task[], prs: readonly { state: string; foreignHead?: boolean; headRefName?: string }[]): number {
+  const open = prs.filter(p => p.state === 'open' && !p.foreignHead && /^sf\/(issue-\d+\/|stack-\d+$)/.test(p.headRefName ?? ''));
+  const unpublished = tasks.filter(t => t.executions.some(e => e.active) && !open.some(p => p.headRefName?.startsWith(`sf/issue-${t.issue.number}/`))).length;
+  return open.length + unpublished;
+}
+export const openPullRequestsReason = 'Maximum open pull requests reached';
 export interface PolicyContext { config: Config; task: Task; budget: Budget; approved: boolean; source: 'reconcile' | 'planner' | 'worker';
   /** harness:ready is a person's grant in this repository (approvalMode ready-label). */
   readyIsGrant?: boolean }
@@ -63,6 +76,9 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
     const rework = action.kind === 'retry_worker' && task.reworkable;
     if (task.hasClosingMerge || task.hasOpenPR && !rework) return deny('Task already has implementation PRs');
     if (budget.activeWorkers >= config.execution.maxParallelWorkers) return deny('Maximum parallel workers reached');
+    // A rework continues a task's own open pull request, so it adds none (execution.maxOpenPullRequests).
+    const prLimit = config.execution.maxOpenPullRequests;
+    if (prLimit !== undefined && !rework && budget.openPullRequests !== undefined && budget.openPullRequests >= prLimit) return deny(openPullRequestsReason);
     // A start the runtime refused is not repeated until something it depends on changed (software-factory#53).
     if (task.refusal?.waiting) return deny(`Runtime refused the last start (${task.refusal.code}); waiting for a new grant, a policy or configuration change, or until ${task.refusal.until}`);
     // A run beyond the Claude subscription's daily cap waits for a person's approval of exactly that run (SF #330).

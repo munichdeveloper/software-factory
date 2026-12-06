@@ -5,7 +5,9 @@ import type { Task } from '../state/reconstruct.js';
 import { claudeCode, claudeEffort, type ClaudeCall } from './claude.js';
 import { openaiTokens, recordLlmCall } from './analytics.js';
 
-export interface Planner { plan(tasks: Task[], config: Config): Promise<Plan> }
+/** What already occupies the repository when the plan is made: active workers and open Factory pull requests. */
+export interface PlanLoad { activeWorkers: number; openPullRequests: number }
+export interface Planner { plan(tasks: Task[], config: Config, load?: PlanLoad): Promise<Plan> }
 export const proposal = (task: Task, kind: Action['kind'], reason: string, values: Partial<Action> = {}): Action => ({
   kind, issueNumber: task.issue.number, taskVersion: task.version, status: null, priority: null,
   attempt: ['start_worker', 'retry_worker'].includes(kind) ? task.nextAttempt : null,

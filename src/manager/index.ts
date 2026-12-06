@@ -8,7 +8,7 @@ import { decodeEvent, type HarnessEvent, type TimeoutPhase } from '../state/even
 import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailure, providerExhaustedCode, reconstruct, overallLimitMinutes, type Execution, type Task } from '../state/reconstruct.js';
 import { lastBlockLabelEventId } from '../state/blocks.js';
 import { managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
-import { evaluate, policyVersion, type Budget } from '../policies/engine.js';
+import { evaluate, openFactoryPullRequests, openPullRequestsReason, policyVersion, type Budget } from '../policies/engine.js';
 import { workerInputSchema, type WorkerInput } from '../workers/contract.js';
 import { conflictReworkMarker, opsReworkMarker, escalationMarker, retryMarker, reviewEntries, reworkMarker } from '../runtime/coding-context.js';
 import { untrustedEdit, untrustedEditReason } from '../state/content-trust.js';
@@ -201,14 +201,18 @@ export class Manager {
     try { snapshot = unchanged ? this.observed! : await this.snapshot(); } catch { return; }
     this.settled = snapshot;
     try {
-      for (const task of reconstruct(snapshot, this.config, this.now())) {
+      const tasks = reconstruct(snapshot, this.config, this.now()), limit = this.config.execution.maxOpenPullRequests;
+      // Counted once for all tasks the open pull request limit held (execution.maxOpenPullRequests).
+      const prLimit = limit === undefined ? undefined : { open: openFactoryPullRequests(tasks, snapshot.prs), max: limit };
+      for (const task of tasks) {
         const existing = (snapshot.comments.get(task.issue.number) ?? []).filter(c => c.body.startsWith(statusMarker) && this.config.manager.trustedActors.includes(c.author));
         // A closed task that never had a status comment does not get one after the fact.
         if (task.issue.state === 'closed' && !existing.length) continue;
         const { body, awaitsGrant } = statusView(task, this.config, { repository: this.github.repository, readyIsGrant: !!snapshot.readyIsGrant,
           rejection: this.rejections.find(r => r.issueNumber === task.issue.number)?.code, hold: this.holds.get(task.issue.number),
           providerHold: this.rejections.find(r => r.issueNumber === task.issue.number)?.detail,
-          queued: report.decisions.some(d => d.action.issueNumber === task.issue.number && d.decision.reason === 'Maximum parallel workers reached') });
+          queued: report.decisions.some(d => d.action.issueNumber === task.issue.number && d.decision.reason === 'Maximum parallel workers reached'),
+          prLimit: prLimit && report.decisions.some(d => d.action.issueNumber === task.issue.number && d.decision.reason === openPullRequestsReason) ? prLimit : undefined });
         if (awaitsGrant && task.issue.state === 'open') this.grantWaits.push({ number: task.issue.number, title: task.issue.title,
           after: task.latest?.input.executionId });
         if (existing[0]?.body !== body) await this.github.writeComment(task.issue.number, body, existing[0]?.id);
@@ -430,7 +434,7 @@ export class Manager {
         ?? (proposed.some(a => a.kind === 'transition' && a.status === 'blocked') ? 'PLANNER_HELD'
         : proposed.some(a => ['start_worker', 'retry_worker'].includes(a.kind)) ? (run.aborted ? 'RECONCILIATION_ABORTED' : 'START_NOT_EXECUTED')
         : run.planningFailure ? `PLANNING_${run.planningFailure}`.slice(0, 64) : run.aborted ? 'RECONCILIATION_ABORTED' : 'PLANNER_NOT_PROPOSED');
-      if (code !== 'WAITS_FOR_SLOT') holds.set(n, code);
+      if (code !== 'WAITS_FOR_SLOT' && code !== 'WAITS_FOR_PR_LIMIT') holds.set(n, code);
     }
     return holds;
   }
@@ -467,7 +471,7 @@ export class Manager {
     const outcomes = new Map<number, string>(), started = new Set<number>();
     let planningFailure: string | undefined, aborted = false;
     if (eligible.length && this.config.llm.maxCalls > 0) {
-      try { entries.push(...planSchema.parse(await this.planner.plan(eligible, this.config)).actions.map(action => ({ action: ownFields(action), source: 'planner' as const }))); }
+      try { entries.push(...planSchema.parse(await this.planner.plan(eligible, this.config, { activeWorkers: tasks.reduce((n, t) => n + t.executions.filter(e => e.active).length, 0), openPullRequests: openFactoryPullRequests(tasks, snapshot.prs) })).actions.map(action => ({ action: ownFields(action), source: 'planner' as const }))); }
       catch (error) {
         planningFailure = planningCode(error);
         report.errors.push(`LLM planning failed (${planningFailure}); deterministic reconciliation remains available (no unvalidated actions executed)`);
@@ -480,14 +484,14 @@ export class Manager {
     if (this.options.planned) {
       try {
         // A preview on the observed state: the policy decides again per action once it is executed.
-        const preview: Budget = { ...budget }, starts: number[] = [];
+        const preview: Budget = { ...budget, ...(this.config.execution.maxOpenPullRequests !== undefined ? { openPullRequests: openFactoryPullRequests(tasks, snapshot.prs) } : {}) }, starts: number[] = [];
         for (const entry of entries) {
           const parsed = actionSchema.safeParse(entry.action);
           if (!parsed.success || !['start_worker', 'retry_worker'].includes(parsed.data.kind) || this.config.execution.dryRun) continue;
           const action = parsed.data, task = tasks.find(t => t.issue.number === action.issueNumber);
           if (!task || starts.includes(action.issueNumber)) continue;
           const decision = evaluate(action, { config: this.config, task, budget: preview, source: entry.source, readyIsGrant: !!snapshot.readyIsGrant, approved: false });
-          if (decision.outcome === 'allow') { starts.push(action.issueNumber); preview.actions++; preview.activeWorkers++; }
+          if (decision.outcome === 'allow') { starts.push(action.issueNumber); preview.actions++; preview.activeWorkers++; if (preview.openPullRequests !== undefined && !(action.kind === 'retry_worker' && task.reworkable)) preview.openPullRequests++; }
         }
         await this.options.planned(snapshot, starts);
       } catch { /* the view must not fail a reconciliation */ }
@@ -509,6 +513,7 @@ export class Manager {
         const task = tasks.find(t => t.issue.number === action.issueNumber);
         if (!task) { report.errors.push(`Proposal references unmanaged issue #${action.issueNumber}`); continue; }
         budget.activeWorkers = tasks.reduce((n, t) => n + t.executions.filter(e => e.active).length, 0);
+        if (this.config.execution.maxOpenPullRequests !== undefined) budget.openPullRequests = openFactoryPullRequests(tasks, snapshot.prs);
         const decision = evaluate(action, { config: this.config, task, budget, source: entry.source, readyIsGrant: !!snapshot.readyIsGrant,
           approved: await this.hasApproval(action.issueNumber, id) });
         const record = { action, decision, executed: false };
@@ -569,6 +574,7 @@ function startable(t: Task, readyIsGrant: boolean): boolean {
 /** The fixed code of a start the policy did not allow; a full slot is a normal wait, not a hold. */
 function deniedCode(reason: string): string {
   if (reason === 'Maximum parallel workers reached') return 'WAITS_FOR_SLOT';
+  if (reason === openPullRequestsReason) return 'WAITS_FOR_PR_LIMIT';
   if (reason === 'Maximum actions per run reached') return 'ACTION_LIMIT_REACHED';
   if (reason === 'Task changed since proposal or approval' || reason.startsWith('Initial execution must use') || reason.startsWith('Retry proposal is not bound')) return 'STALE_PROPOSAL';
   if (reason.startsWith('Maintainer approval required')) return 'APPROVAL_REQUIRED';
