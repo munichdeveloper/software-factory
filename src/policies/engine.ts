@@ -33,7 +33,9 @@ export function openFactoryPullRequests(tasks: readonly Task[], prs: readonly { 
 export const openPullRequestsReason = 'Maximum open pull requests reached';
 export interface PolicyContext { config: Config; task: Task; budget: Budget; approved: boolean; source: 'reconcile' | 'planner' | 'worker';
   /** harness:ready is a person's grant in this repository (approvalMode ready-label). */
-  readyIsGrant?: boolean }
+  readyIsGrant?: boolean;
+  /** Why a start waits for files another pull request or running task occupies (execution.overlapCheck), already worded. */
+  overlapHold?: string }
 export function evaluate(action: Action, ctx: PolicyContext): Decision {
   const { config, task, budget } = ctx;
   const id = actionId(action, policyVersion(config));
@@ -79,6 +81,8 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
     // A rework continues a task's own open pull request, so it adds none (execution.maxOpenPullRequests).
     const prLimit = config.execution.maxOpenPullRequests;
     if (prLimit !== undefined && !rework && budget.openPullRequests !== undefined && budget.openPullRequests >= prLimit) return deny(openPullRequestsReason);
+    // Files another open pull request or a running task occupies (execution.overlapCheck); a rework continues its own pull request.
+    if (ctx.overlapHold && !rework && action.kind === 'start_worker') return deny(ctx.overlapHold);
     // A start the runtime refused is not repeated until something it depends on changed (software-factory#53).
     if (task.refusal?.waiting) return deny(`Runtime refused the last start (${task.refusal.code}); waiting for a new grant, a policy or configuration change, or until ${task.refusal.until}`);
     // A run beyond the Claude subscription's daily cap waits for a person's approval of exactly that run (SF #330).
