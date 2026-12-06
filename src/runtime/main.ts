@@ -31,7 +31,6 @@ import { QueueBoard } from './queue.js';
 import { AnalyticsIssueSync } from './analytics.js';
 import { IncidentLog } from './incidents.js';
 import { OpsAgent } from './ops-agent.js';
-import { opsDecider } from './ops-agent-model.js';
 import { githubOpsRepository } from './ops-agent-github.js';
 import type { MergeIntervention } from '../merge/contract.js';
 import { GitHubOutcomeReader } from './outcomes.js';
@@ -442,9 +441,8 @@ export async function main(args = process.argv.slice(2)) {
     // The ops agent (software-factory#438): looks for stuck work every 15 minutes; nothing else calls it. FACTORY_OPS_AGENT=off turns it off.
     // Issues for repository-wide stuck items go to the factory repository (FACTORY_OPS_HOME_REPOSITORY).
     const opsAgent = process.env.FACTORY_OPS_AGENT === 'off' ? undefined : new OpsAgent({ store, home: process.env.FACTORY_OPS_HOME_REPOSITORY ?? 'munichdeveloper/software-factory',
-      repositories: () => bindings.flatMap(b => b.ops ? [b.ops(queue)] : []),
-      // The decision step's model: the merge review's provider chain (a deploy without any model key escalates as before).
-      ...(claude || subscription || process.env.OPENAI_API_KEY ? { decider: opsDecider({ claude, subscription, claudeModel: models.review, openaiKey: process.env.OPENAI_API_KEY ?? '' }) } : {}) });
+      // Stuck tasks and pull requests get an ops run on the coding executor (software-factory#540): no model call of the agent itself.
+      repositories: () => bindings.flatMap(b => b.ops ? [b.ops(queue)] : []) });
     opsAgent?.start();
     const stopSchedule = () => { opsAgent?.stop(); return schedule.stop(); };
     // Own interval (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.

@@ -9,7 +9,9 @@ import type { RuntimeStore } from './store.js';
 import { factoryPullRequest } from './incidents.js';
 import { admissionRejectedSummary, infrastructureFailure } from '../state/reconstruct.js';
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
-import { activeRunMaxAgeMs, checkExcerptMax, opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
+import { opsRework } from './coding-context.js';
+import { activeRunMaxAgeMs, checkExcerptMax, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
+  type OpsRepository } from './ops-agent.js';
 
 /**
  * The ops agent's view of one repository, from data the broker already has: the queue view, the merge pass's last steps,
@@ -21,9 +23,19 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
   /** Output of a check is data: no control characters, one line, bounded. */
   const inert = (text: string, max: number) => [...text].map(c => c < ' ' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\s+/g, ' ').trim().slice(0, max);
   const issue = (i: { number: number; title: string; body?: string | null; html_url: string }): OpsIssue => ({ number: i.number, title: i.title, body: i.body ?? '', url: i.html_url });
+  const forbidden = (error: unknown) => !!error && typeof error === 'object' && 'status' in error && [403, 404].includes(error.status as number);
+  /** The tail of an Actions job's log (the check run's id is the job's id), secrets masked; null where it cannot be read. */
+  const jobLog = async (jobId: number) => {
+    try {
+      const response = await a.api.actions.downloadJobLogsForWorkflowRun({ owner, repo, job_id: jobId });
+      const text = typeof response.data === 'string' ? response.data : String(response.data);
+      // Only the end matters: a very long log is cut before it is cleaned.
+      return untrustedText(text.length > 2000000 ? text.slice(-2000000) : text, opsRunContextLimits.jobLogTail);
+    } catch { return null; }
+  };
   return {
     repository: a.repository, repositoryId: a.repositoryId, ...(a.conflictRun ? { conflictRun: a.conflictRun } : {}),
-    /** What the decision step reads about one item: the task text, its attempts and the latest review, from the task's own comment log. */
+    /** What the agent reads about one item: the task text, its attempts, the latest review and an active run, from the task's own comment log. */
     async context({ task, pullRequest }): Promise<OpsContext> {
       const config = await a.config();
       const head = pullRequest === null ? null : (await a.api.pulls.get({ owner, repo, pull_number: pullRequest })).data;
@@ -68,34 +80,57 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         try {
           const report = await a.store.validation(a.repositoryId, latest);
           if (report?.status === 'failed' && report.reason === 'CHECK_FAILED') {
-            failedValidation = { checks: report.checks.filter(c => c.status === 'failed').slice(0, 5).map(c => ({ name: c.name, excerpt: inert(c.output ?? '', checkExcerptMax) })) };
+            failedValidation = { checks: report.checks.filter(c => c.status === 'failed').slice(0, 5).map(c => ({ name: c.name, excerpt: untrustedText(c.output ?? '', opsRunContextLimits.validationOutput) })) };
           }
         } catch { failedValidation = null; }
       }
-      return { failedValidation, latestAttempt, activeRun, branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
-        review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null, deferred: handover?.decision === 'defer', reviewModel: config.merge.review.model };
+      // The latest attempt is an ops run that reported blocked itself, not through a failed validation: its summary is the run's explanation.
+      let opsBlocked: OpsContext['opsBlocked'] = null;
+      if (real && latestResult?.status === 'blocked' && opsRework(real.input)) {
+        const report = await a.store.validation(a.repositoryId, real.input.executionId).catch(() => null);
+        if (report?.status !== 'failed') opsBlocked = { executionId: real.input.executionId, explanation: untrustedText(latestResult.summary, 1500, false) };
+      }
+      return { failedValidation, latestAttempt, activeRun, opsBlocked, branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+        review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null, deferred: handover?.decision === 'defer' };
     },
     /**
-     * Journals the rework on the task, like the merge pass does for a review: a `merge_changes_requested` event with cause `ops` for the
-     * execution that published the branch. The Manager's next reconciliation starts the rework from it (no attempt, no rescue, no new grant).
+     * Journals the ops run on the task, like the merge pass does for a review: a `merge_changes_requested` event with cause `ops` for the
+     * execution that published the branch, with the hang context. The Manager's next reconciliation starts the run from it as a rework
+     * (no attempt, no rescue, no new grant) and puts the context into its description.
      */
-    async rework({ task, pullRequest, head, executionId, review, key }) {
+    async rework({ task, pullRequest, head, executionId, review, key, context }) {
       const reviewKey = createHash('sha256').update(`ops-rework:${a.repository.toLowerCase()}:${key}`).digest('hex');
       const journal = encodeEvent({ version: 1, key: `merge-changes-requested:${reviewKey}`, at: new Date().toISOString(), correlationId: 'ops-agent',
-        data: { type: 'merge_changes_requested', prNumber: pullRequest, head, executionId, reviewKey, review, cause: 'ops' } });
-      const summary = `\n\n### Software Factory – Nacharbeit durch den Ops-Agenten\n\nDer Ops-Agent hat für #${pullRequest} eine Nacharbeit angeordnet. Sie setzt die Änderungen des PR fort, erhält die Befunde des Reviews und die Anweisung des Agenten und verbraucht keinen Versuch der Aufgabe.`;
+        data: { type: 'merge_changes_requested', prNumber: pullRequest, head, executionId, reviewKey, review, cause: 'ops', ...(context ? { opsContext: context } : {}) } });
+      const summary = `\n\n### Software Factory – Ops-Lauf\n\nDer Ops-Agent hat für #${pullRequest} einen Ops-Lauf angeordnet: eine Nacharbeit auf dem Branch des PR, die die Ursache des Hängers sucht und im Code behebt (oder \`blocked\` mit einer Erklärung meldet). Sie bekommt die Job-Logs der roten Pflichtprüfungen, die fehlgeschlagene Validierung und die Befunde des Reviews und verbraucht keinen Versuch der Aufgabe.`;
       await a.api.issues.createComment({ owner, repo, issue_number: task, body: journal + summary });
     },
-    async closePull({ pullRequest, reason }) {
-      await a.api.issues.createComment({ owner, repo, issue_number: pullRequest, body: `Der Ops-Agent schließt diesen PR: ${reason}` });
-      await a.api.pulls.update({ owner, repo, pull_number: pullRequest, state: 'closed' });
-    },
-    async restartTask({ task, pullRequest, instruction }) {
-      if (pullRequest !== null) {
-        await a.api.issues.createComment({ owner, repo, issue_number: pullRequest, body: `Der Ops-Agent schließt diesen PR und lässt die Aufgabe #${task} neu beginnen: ${instruction}` });
-        await a.api.pulls.update({ owner, repo, pull_number: pullRequest, state: 'closed' });
+    /**
+     * What the red checks of the head report, for an ops run: an Actions job's log tail (the check run's id is the job's id), or a
+     * non-Actions check's output (title, summary, text). Without checks:read the head's Actions jobs are found by name.
+     */
+    async checkOutputs({ head, checks }) {
+      const out: CheckOutput[] = [];
+      let runs: { id: number; name: string; app?: { slug?: string } | null; output?: { title?: string | null; summary?: string | null; text?: string | null } }[] | null = null;
+      try { runs = await a.api.paginate(a.api.checks.listForRef, { owner, repo, ref: head, filter: 'latest', per_page: 100 }); } catch (error) { if (!forbidden(error)) throw error; }
+      let jobs: { id: number; name: string }[] | null = null;
+      const actionJobs = async () => {
+        if (jobs) return jobs;
+        const found: { id: number; name: string }[] = [];
+        const workflowRuns = await a.api.paginate(a.api.actions.listWorkflowRunsForRepo, { owner, repo, head_sha: head, per_page: 100 });
+        for (const run of workflowRuns.filter(r => r.head_sha === head)) found.push(...await a.api.paginate(a.api.actions.listJobsForWorkflowRun, { owner, repo, run_id: run.id, filter: 'latest', per_page: 100 }));
+        return jobs = found;
+      };
+      for (const name of checks.slice(0, opsRunContextLimits.checks)) {
+        const run = runs?.find(r => r.name === name);
+        const output = run ? [run.output?.title, run.output?.summary, run.output?.text].filter(Boolean).join('\n\n') : '';
+        if (run && run.app?.slug !== 'github-actions') { if (output) out.push({ name, source: 'check-output', text: untrustedText(output, opsRunContextLimits.checkOutput, false) }); continue; }
+        const jobId = run?.id ?? (runs ? undefined : (await actionJobs()).find(j => j.name === name)?.id);
+        const log = jobId === undefined ? null : await jobLog(jobId);
+        if (log) out.push({ name, source: 'actions-log', text: log });
+        else if (output) out.push({ name, source: 'check-output', text: untrustedText(output, opsRunContextLimits.checkOutput, false) });
       }
-      await a.api.issues.createComment({ owner, repo, issue_number: task, body: `Der Ops-Agent hat einen Neustart der Aufgabe von der Hauptlinie angeordnet. Anweisung (Zitat): > ${instruction.replace(/\s+/g, ' ')}` });
+      return out;
     },
     async observe(): Promise<OpsObservation> {
       const config = await a.config();
