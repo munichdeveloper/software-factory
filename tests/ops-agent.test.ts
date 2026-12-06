@@ -122,6 +122,17 @@ function world(over: Partial<OpsObservation> = {}, result: ConflictRunResult = {
 const conflict = (over: Partial<OpsPull> = {}) => ({ tasks: [task({ stage: 'awaiting-pr', pullRequests: [5] })], pulls: [pull({ mergeState: 'DIRTY', ...over })] });
 
 describe('ops agent', () => {
+  it('leaves GitHub alone while the installation limit is under its reserve (software-factory#530)', async () => {
+    const w = world(conflict());
+    const observe = vi.spyOn(w.repo, 'observe');
+    (w.agent as unknown as { options: { deferred: () => boolean } }).options.deferred = () => true;
+    expect(await w.agent.pass()).toMatchObject({ skipped: true });
+    expect(await w.agent.checkInbox()).toBeNull();
+    expect(observe).not.toHaveBeenCalled();
+    expect(w.logs.some(l => l.code === 'OBSERVE_FAILED')).toBe(false);
+    (w.agent as unknown as { options: { deferred: () => boolean } }).options.deferred = () => false;
+    expect(await w.agent.pass()).toMatchObject({ skipped: false, repositories: 1 });
+  });
   it('starts a conflict run with the fixed order, without a task attempt, and writes the incident log', async () => {
     const w = world(conflict());
     const report = await w.pass();

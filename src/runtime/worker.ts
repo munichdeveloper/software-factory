@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { NativeConnection, Worker } from '@temporalio/worker';
-import { Context } from '@temporalio/activity';
+import { ApplicationFailure, Context } from '@temporalio/activity';
 import { releaseSchema, snapshotSchema, type RunSnapshot } from './contract.js';
 import type { RuntimeActivities } from './workflow.js';
 import { HarnessProcessClient } from '../workers/harness-client.js';
@@ -41,13 +41,24 @@ export function createActivities(pack: WorkerPackage, broker: (operation: string
   };
 }
 /** The broker's fixed reason code for a refused call, so the run's failure names it; anything else stays generic. */
-export async function brokerReason(response: Response): Promise<string> {
+export async function brokerReason(response: Response): Promise<string> { return (await brokerRefusal(response)).reason; }
+async function brokerRefusal(response: Response): Promise<{ reason: string; resetAt?: number }> {
   try {
     const body = await runtimeJson(response, 2000);
     const reason = body && typeof body === 'object' && 'reason' in body ? body.reason : undefined;
-    if (typeof reason === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(reason)) return reason;
+    const resetAt = body && typeof body === 'object' && 'resetAt' in body && typeof body.resetAt === 'number' && Number.isFinite(body.resetAt) ? body.resetAt : undefined;
+    if (typeof reason === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(reason)) return { reason, ...(resetAt !== undefined ? { resetAt } : {}) };
   } catch { /* An unreadable refusal is reported like an unreachable broker. */ }
-  return 'BROKER_REJECTED_OR_UNAVAILABLE';
+  return { reason: 'BROKER_REJECTED_OR_UNAVAILABLE' };
+}
+/**
+ * The failure of a refused broker call. An exhausted GitHub rate limit is not retried by the activity (the next try would
+ * meet the same limit within seconds): the workflow waits for the reset time in the failure's detail instead (software-factory#530).
+ */
+export const rateLimitedType = 'GITHUB_RATE_LIMITED';
+async function brokerFailure(response: Response): Promise<Error> {
+  const { reason, resetAt } = await brokerRefusal(response);
+  return reason === rateLimitedType ? ApplicationFailure.nonRetryable(reason, rateLimitedType, resetAt ?? null) : new Error(reason);
 }
 export async function startRuntimeWorker(pack: WorkerPackage, address: string, namespace: string, brokerUrl: string, token: string) {
   const release = releaseSchema.parse(pack.release), url = runtimeUrl(brokerUrl);
@@ -62,7 +73,7 @@ export async function startRuntimeWorker(pack: WorkerPackage, address: string, n
     const response = await fetch(new URL(`/v1/worker/${operation}`, url), { method: 'POST', redirect: 'error',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ snapshot, binding, ...(result ? { result } : {}) }), signal: AbortSignal.timeout(operation === 'publish' ? 110000 : 25000) });
-    if (!response.ok) throw new Error(await brokerReason(response));
+    if (!response.ok) throw await brokerFailure(response);
     return runtimeJson(response, 100000);
   });
   const connection = await NativeConnection.connect({ address });

@@ -1,6 +1,7 @@
 import { Octokit } from '@octokit/rest';
 import { createAppAuth } from '@octokit/auth-app';
 import { z } from 'zod';
+import { lowFraction, quota, windowName, type QuotaReserve } from './quota.js';
 
 /**
  * What the broker asks GitHub for, per route template, and what GitHub reports about the installation's limit.
@@ -10,20 +11,44 @@ import { z } from 'zod';
 export class GitHubUsage {
   private routes = new Map<string, number>(); private failures = new Map<number, number>(); private notModified = 0;
   private limits = new Map<string, { used: number; remaining: number }>();
+  /** Per limit window: the highest `used` seen, the value before our first request, our counted requests, and the state of the interval. */
+  private windows = new Map<string, { reset: number; base: number; max: number; own: number; intervalBase: number; intervalOwn: number; touched: boolean; lowLogged: boolean }>();
+  constructor(private reserve: QuotaReserve = quota, private log: (line: Record<string, unknown>) => void = line => console.log(JSON.stringify(line)), private now: () => number = Date.now) {}
   record(route: string, headers: Record<string, unknown>, failedStatus?: number, unchanged = false) {
     this.routes.set(route, (this.routes.get(route) ?? 0) + 1);
     if (unchanged) this.notModified++;
     if (failedStatus !== undefined) this.failures.set(failedStatus, (this.failures.get(failedStatus) ?? 0) + 1);
     const used = Number(headers['x-ratelimit-used']), remaining = Number(headers['x-ratelimit-remaining']), reset = Number(headers['x-ratelimit-reset']);
     // GitHub reports more than one window for an installation; they differ by their reset time.
-    if (Number.isFinite(used) && Number.isFinite(remaining) && Number.isFinite(reset)) this.limits.set(`${String(headers['x-ratelimit-resource'] ?? 'core')}@${new Date(reset * 1000).toISOString().slice(11, 16)}`, { used, remaining });
+    if (!Number.isFinite(used) || !Number.isFinite(remaining) || !Number.isFinite(reset)) return;
+    const resource = String(headers['x-ratelimit-resource'] ?? 'core'), name = windowName(resource, reset);
+    this.limits.set(name, { used, remaining });
+    // A 304 answer does not count against the limit; neither does it say anything about who else used it.
+    const counted = unchanged ? 0 : 1;
+    let w = this.windows.get(name);
+    if (!w) { w = { reset, base: used - counted, max: used - counted, own: 0, intervalBase: used - counted, intervalOwn: 0, touched: false, lowLogged: false }; this.windows.set(name, w); }
+    w.max = Math.max(w.max, used); w.own += counted; w.intervalOwn += counted; w.touched = true;
+    if (resource !== 'core') return;
+    this.reserve.observe(used, remaining, reset);
+    const limit = used + remaining;
+    if (!w.lowLogged && limit > 0 && remaining < limit * lowFraction) {
+      w.lowLogged = true;
+      this.log({ event: 'github-quota-low', window: name, remaining, limit, own: w.own, foreign: Math.max(0, w.max - w.base - w.own) });
+    }
   }
   /** The numbers since the last call, or null when nothing was requested. */
   flush() {
     if (!this.routes.size) return null;
     const total = [...this.routes.values()].reduce((a, b) => a + b, 0);
+    // Foreign share: the growth of `used` in the interval minus what this broker counted itself (other users of the installation).
+    const foreign: Record<string, number> = {};
+    for (const [name, w] of this.windows) {
+      if (w.touched) foreign[name] = Math.max(0, w.max - w.intervalBase - w.intervalOwn);
+      w.intervalBase = w.max; w.intervalOwn = 0; w.touched = false;
+      if (w.reset * 1000 < this.now() - 60000) this.windows.delete(name);
+    }
     const summary = { event: 'github-requests', total, routes: Object.fromEntries([...this.routes].sort((a, b) => b[1] - a[1]).slice(0, 8)),
-      notModified: this.notModified, failures: Object.fromEntries(this.failures), limits: Object.fromEntries(this.limits) };
+      notModified: this.notModified, failures: Object.fromEntries(this.failures), limits: Object.fromEntries(this.limits), foreign };
     this.routes.clear(); this.failures.clear(); this.limits.clear(); this.notModified = 0;
     return summary;
   }

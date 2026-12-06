@@ -3,19 +3,25 @@ import type { RunSnapshot } from '../src/runtime/contract.js';
 const fake = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   gateApproved: vi.fn(), authorize: vi.fn(), execute: vi.fn(), publish: vi.fn(),
-  condition: vi.fn(),
+  condition: vi.fn(), sleep: vi.fn(),
 }));
-vi.mock('@temporalio/workflow', () => ({
+vi.mock('@temporalio/workflow', () => {
+  class ApplicationFailure extends Error { constructor(message: string, public type: string, public details: unknown[]) { super(message); } }
+  class ActivityFailure extends Error { constructor(public cause: Error) { super('Activity task failed'); } }
+  return {
+  ApplicationFailure, ActivityFailure, sleep: (ms: number) => fake.sleep(ms),
   defineQuery: (name: string) => name, defineSignal: (name: string) => name,
   setHandler: (name: string, fn: (...args: unknown[]) => unknown) => fake.handlers.set(name, fn),
   proxyActivities: () => fake, condition: (fn: () => boolean) => fake.condition(fn),
-}));
+}; });
+import { ActivityFailure, ApplicationFailure } from '@temporalio/workflow';
 import { factoryExecution } from '../src/runtime/workflow.js';
+const limited = (reset: number | null) => new ActivityFailure(new ApplicationFailure('GITHUB_RATE_LIMITED', 'GITHUB_RATE_LIMITED', [reset]) as never);
 const snapshot = { requireHumanGate: true, admission: { input: { limits: { timeoutMinutes: 1 } } } } as RunSnapshot;
 beforeEach(() => {
   fake.handlers.clear(); fake.gateApproved.mockReset().mockResolvedValue(true); fake.authorize.mockReset().mockResolvedValue(undefined);
   fake.execute.mockReset().mockResolvedValue({ status: 'success' }); fake.publish.mockReset().mockImplementation(async (_s, _b, result) => result);
-  fake.condition.mockReset().mockResolvedValue(undefined);
+  fake.condition.mockReset().mockResolvedValue(undefined); fake.sleep.mockReset().mockResolvedValue(undefined);
 });
 describe('durable workflow control rules', () => {
   it('checks broker approval and authorization before work and again before publication', async () => {
@@ -40,5 +46,19 @@ describe('durable workflow control rules', () => {
     fake.execute.mockImplementation(async () => { fake.handlers.get('cancelRequested')!(); return { status: 'success' }; });
     expect(await factoryExecution({ ...snapshot, requireHumanGate: false }, 'binding')).toBeNull();
     expect(fake.gateApproved).not.toHaveBeenCalled(); expect(fake.publish).not.toHaveBeenCalled();
+  });
+  it('waits for the reset time after a rate-limit failure at publication and publishes the finished run without executing again', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    fake.publish.mockRejectedValueOnce(limited(1_000_000 + 600000));
+    const result = await factoryExecution(snapshot, 'binding');
+    expect(result).toEqual({ status: 'success' });
+    expect(fake.execute).toHaveBeenCalledTimes(1); expect(fake.publish).toHaveBeenCalledTimes(2);
+    expect(fake.sleep).toHaveBeenCalledTimes(1); expect(fake.sleep).toHaveBeenCalledWith(605000);
+    vi.restoreAllMocks();
+  });
+  it('fails publication as before for any other failure, a 403 that is not a rate limit included', async () => {
+    fake.publish.mockRejectedValueOnce(new ActivityFailure(new Error('GITHUB_HTTP_403') as never));
+    await expect(factoryExecution(snapshot, 'binding')).rejects.toThrow('Activity task failed');
+    expect(fake.sleep).not.toHaveBeenCalled(); expect(fake.publish).toHaveBeenCalledTimes(1);
   });
 });

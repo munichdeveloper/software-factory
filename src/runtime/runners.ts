@@ -1,5 +1,6 @@
 import { mkdir, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { quota } from './quota.js';
 
 /**
  * Self-hosted runner fallback (software-factory#110). GitHub-hosted runners stay the default; once the account's
@@ -71,6 +72,10 @@ export interface RunnerFallbackOptions {
   /** How long a repository's visibility is trusted before GitHub is asked again (default one hour). */
   visibilityMaxAgeMs?: number;
   log?: (line: Record<string, unknown>) => void;
+  /** True while the installation's GitHub limit is under its reserve; default: the broker's quota (software-factory#530). */
+  deferred?: () => boolean;
+  /** Identifies the current limit window, so a failure is logged once per window; default: the broker's quota. */
+  window?: () => number;
 }
 
 export class RunnerFallback {
@@ -87,6 +92,22 @@ export class RunnerFallback {
     this.now = options.now ?? (() => new Date());
     this.log = options.log ?? (line => console.log(JSON.stringify(line)));
   }
+  private deferred() { return (this.options.deferred ?? (() => quota.deferred()))(); }
+  private failureWindow = -1; private failureSeen = new Set<string>();
+  /**
+   * One `runner-fallback-failed` line per repository, stage and reason in a limit window when GitHub answered 403 or 429
+   * (an exhausted limit fails every repository again every minute); other failures are logged each time.
+   */
+  private failed(line: { repositoryId: number; stage: string; reason: string; [key: string]: unknown }) {
+    if (line.reason === 'HTTP_403' || line.reason === 'HTTP_429') {
+      const window = (this.options.window ?? (() => quota.windowId()))();
+      if (window !== this.failureWindow) { this.failureWindow = window; this.failureSeen.clear(); }
+      const key = `${line.repositoryId}|${line.stage}|${line.reason}`;
+      if (this.failureSeen.has(key)) return;
+      this.failureSeen.add(key);
+    }
+    this.log({ event: 'runner-fallback-failed', ...line });
+  }
   private async privateOnly(unread: RunnerRepositoryPort[] = []): Promise<RunnerRepositoryPort[]> {
     const result: RunnerRepositoryPort[] = [], now = this.now().getTime(), maxAge = this.options.visibilityMaxAgeMs ?? 3600000;
     for (const repo of this.repositories) {
@@ -100,7 +121,7 @@ export class RunnerFallback {
           this.privateRepos.set(repo.repositoryId, { private: isPrivate, at: now });
         } catch (error) {
           this.privateRepos.delete(repo.repositoryId); unread.push(repo);
-          this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'visibility', reason: reason(error) });
+          this.failed({ repositoryId: repo.repositoryId, stage: 'visibility', reason: reason(error) });
           continue;
         }
       }
@@ -118,7 +139,7 @@ export class RunnerFallback {
         this.log({ event: 'runner-fallback-public', repositoryId: repo.repositoryId });
       } catch (error) {
         this.madePublic.push(repo);
-        this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'public', reason: reason(error) });
+        this.failed({ repositoryId: repo.repositoryId, stage: 'public', reason: reason(error) });
       }
     }
   }
@@ -128,10 +149,12 @@ export class RunnerFallback {
    */
   async switched(maxAgeMs = 0): Promise<RunnerRepositoryPort[]> {
     if (maxAgeMs && this.onPool && this.now().getTime() - this.onPool.at <= maxAgeMs) return this.onPool.repos;
+    // Under the reserve the last answer stands until the window resets; without one, nothing is switched as far as we know.
+    if (this.deferred()) return this.onPool?.repos ?? [];
     const result: RunnerRepositoryPort[] = [], unread: RunnerRepositoryPort[] = [];
     for (const repo of await this.privateOnly(unread)) {
       try { if ((await repo.variable())?.value === runnerLabel) result.push(repo); }
-      catch (error) { unread.push(repo); this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'variable', reason: reason(error) }); }
+      catch (error) { unread.push(repo); this.failed({ repositoryId: repo.repositoryId, stage: 'variable', reason: reason(error) }); }
     }
     this.onPool = { at: this.now().getTime(), repos: result, unread };
     return result;
@@ -153,12 +176,13 @@ export class RunnerFallback {
    * account's, so a refusal in one private repository switches all of them.
    */
   async pass(): Promise<'switched' | 'restored' | 'unchanged'> {
+    if (this.deferred()) return 'unchanged';
     const unread: RunnerRepositoryPort[] = [], now = this.now(), repos = await this.privateOnly(unread);
     await this.unswitchPublic();
     const state = new Map<number, { value: string; updatedAt: string } | null>();
     for (const repo of repos) {
       try { state.set(repo.repositoryId, await repo.variable()); }
-      catch (error) { unread.push(repo); this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'variable', reason: reason(error) }); }
+      catch (error) { unread.push(repo); this.failed({ repositoryId: repo.repositoryId, stage: 'variable', reason: reason(error) }); }
     }
     const onPool = repos.filter(r => state.get(r.repositoryId)?.value === runnerLabel);
     this.onPool = { at: now.getTime(), repos: onPool, unread };
@@ -167,7 +191,7 @@ export class RunnerFallback {
     if (stale.length) {
       for (const repo of stale) {
         try { await repo.setVariable(null); if (this.onPool) this.onPool.repos = this.onPool.repos.filter(r => r !== repo); }
-        catch (error) { this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'restore', reason: reason(error) }); }
+        catch (error) { this.failed({ repositoryId: repo.repositoryId, stage: 'restore', reason: reason(error) }); }
       }
       this.log({ event: 'runner-fallback-restored', repositories: stale.map(r => r.repositoryId) });
       await this.alert(`SF Runner: Neuer Abrechnungsmonat, Jobs laufen wieder auf GitHub-hosted Runnern (${stale.map(r => r.repository).join(', ')}).`);
@@ -177,7 +201,7 @@ export class RunnerFallback {
     for (const repo of repos) {
       if (!state.has(repo.repositoryId)) continue;
       try { const runs = await this.refusedRuns(repo, now); if (runs.length) refused.set(repo, runs); }
-      catch (error) { this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'scan', reason: reason(error) }); }
+      catch (error) { this.failed({ repositoryId: repo.repositoryId, stage: 'scan', reason: reason(error) }); }
     }
     if (!refused.size) return 'unchanged';
     // Already on the pool: a refusal there comes from a workflow that ignores SF_RUNNER; re-running would not help.
@@ -189,7 +213,7 @@ export class RunnerFallback {
     const moved: RunnerRepositoryPort[] = [];
     for (const repo of hosted) {
       try { await repo.setVariable(runnerLabel); moved.push(repo); this.onPool?.repos.push(repo); }
-      catch (error) { this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'switch', reason: reason(error) }); }
+      catch (error) { this.failed({ repositoryId: repo.repositoryId, stage: 'switch', reason: reason(error) }); }
     }
     let rerun = 0;
     for (const [repo, runs] of refused) {
@@ -198,7 +222,7 @@ export class RunnerFallback {
         if (this.rerun.has(runId)) continue;
         this.rerun.add(runId);
         try { await repo.rerunFailedJobs(runId); rerun++; }
-        catch (error) { this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'rerun', runId, reason: reason(error) }); }
+        catch (error) { this.failed({ repositoryId: repo.repositoryId, stage: 'rerun', runId, reason: reason(error) }); }
       }
     }
     this.log({ event: 'runner-fallback-switched', repositories: moved.map(r => r.repositoryId), rerunRuns: rerun });
@@ -242,7 +266,7 @@ export class RunnerFallback {
           if (own && own.status !== 'completed') watched.add(runId);
         }
       } catch (error) {
-        this.log({ event: 'runner-fallback-failed', repositoryId: repo.repositoryId, stage: 'demand', reason: reason(error) });
+        this.failed({ repositoryId: repo.repositoryId, stage: 'demand', reason: reason(error) });
         result.push({ repo, ok: false, jobs: 0, queued: [] });
         continue;
       }

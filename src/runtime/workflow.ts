@@ -1,4 +1,4 @@
-import { condition, defineQuery, defineSignal, proxyActivities, setHandler } from '@temporalio/workflow';
+import { ActivityFailure, ApplicationFailure, condition, defineQuery, defineSignal, proxyActivities, setHandler, sleep } from '@temporalio/workflow';
 import type { RunSnapshot, RuntimeState, RuntimeRelease } from './contract.js';
 import type { WorkerResult } from '../workers/contract.js';
 
@@ -13,6 +13,18 @@ export const runtimeDefinition = defineQuery<{ revision: 2; release: RuntimeRele
 // Signals only wake the workflow. Permission is read from the broker, never trusted from signal payloads.
 export const approvalChanged = defineSignal('approvalChanged');
 export const cancelRequested = defineSignal('cancelRequested');
+/**
+ * The reset time (epoch milliseconds, or null where GitHub gave none) of a failure caused by an exhausted GitHub rate limit
+ * (the type is worker.ts's rateLimitedType); undefined for every other failure.
+ */
+export function rateLimitWait(error: unknown): number | null | undefined {
+  const cause = error instanceof ActivityFailure ? error.cause : error;
+  if (!(cause instanceof ApplicationFailure) || cause.type !== 'GITHUB_RATE_LIMITED') return undefined;
+  const at = cause.details?.[0];
+  return typeof at === 'number' && Number.isFinite(at) ? at : null;
+}
+/** Waits at most this long per rate-limit wait, and tries this often: the limit window is an hour. */
+const rateLimitMaxWaitMs = 3600000, rateLimitMaxWaits = 4;
 export async function factoryExecution(snapshot: RunSnapshot, binding: string): Promise<WorkerResult | null> {
   const { authorize, gateApproved } = proxyActivities<RuntimeActivities>({
     startToCloseTimeout: '30 seconds', retry: { maximumAttempts: 5, initialInterval: '1 second', maximumInterval: '10 seconds' },
@@ -45,10 +57,22 @@ export async function factoryExecution(snapshot: RunSnapshot, binding: string): 
   state.phase = 'running';
   const result = await execute(snapshot, binding);
   if (cancelled) { state.phase = 'cancelled'; return null; }
+  // The execution is finished and its artifact stored: an exhausted GitHub rate limit waits for its reset instead of failing
+  // the run, and the same artifact is published afterwards (no new coding run, no attempt of the task; software-factory#530).
+  const afterReset = async <T>(work: () => Promise<T>): Promise<T> => {
+    for (let waited = 0; ; waited++) {
+      try { return await work(); }
+      catch (error) {
+        const reset = rateLimitWait(error);
+        if (reset === undefined || waited >= rateLimitMaxWaits) throw error;
+        await sleep(Math.min(rateLimitMaxWaitMs, Math.max(5000, (reset ?? Date.now() + 60000) - Date.now() + 5000)));
+      }
+    }
+  };
   // Revalidate issue, policy, base and approval after user-controlled work and before any side effect.
-  await authorize(snapshot, binding);
+  await afterReset(() => authorize(snapshot, binding));
   state.phase = 'publishing';
-  state.result = await publish(snapshot, binding, result);
+  state.result = await afterReset(() => publish(snapshot, binding, result));
   state.phase = 'completed';
   return state.result;
 }

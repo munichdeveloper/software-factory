@@ -126,3 +126,18 @@ it('tells the queue view when the next pass starts, counted from the end of the 
   await vi.advanceTimersByTimeAsync(120000); slow.release(); await vi.advanceTimersByTimeAsync(0);
   expect(queue.schedule).toHaveBeenLastCalledWith({ passStartedAt: null, nextPassAt: '2026-11-20T16:08:00.000Z' });
 });
+
+it('leaves repositories whose last reconciliation did nothing alone while the limit is under its reserve, and resumes after the reset', async () => {
+  vi.useFakeTimers();
+  const s = store(); let deferred = false;
+  s.tryLocked.mockImplementation(async (r: number) => ({ decisions: r === 2 ? [{ executed: true, action: { kind: 'start', issueNumber: 1 } }] : [], errors: [], blockers: [], outcome: 'noop' }));
+  start([binding(1), binding(2)], { store: s as unknown as RuntimeStore }, 1000, { deferred: () => deferred });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2]);
+  deferred = true;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 2]);
+  deferred = false;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 2, 1, 2]);
+});
