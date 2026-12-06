@@ -11,7 +11,7 @@ import type { LlmCallRecord, LlmVerdictRecord } from '../llm/analytics.js';
 import { tokensOf, type AnalyticsCall, type AnalyticsIssue, type AnalyticsVerdict, type StoredCostReport } from './analytics.js';
 import { costJudgementSchema, costReportSchema, type CostEvalInput, type CostEvalRow, type CostMetrics, type CostReport } from './cost-eval.js';
 import { outcomeClasses, type Outcome, type OutcomeResult, type PendingOutcome, type WaitKind, type WaitPhase } from './outcomes.js';
-import { escalationMarker } from './coding-context.js';
+import { escalationMarker, opsReworkMarker } from './coding-context.js';
 import type { Incident, IncidentApproval, IncidentStore } from './incidents.js';
 import type { OpsInboxEvent, RuntimeEvent, RuntimeEventStore, RuntimeEventType, StoredRuntimeEvent } from './events.js';
 
@@ -254,7 +254,9 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
     const { rows } = await this.pool.query<{ repository: string; step: string; issue_number: number | null; pr_number: number | null; execution_id: string | null;
       selection: string; router_choice: string | null; router_probability: number | null; agent: string; model: string; effort: string | null;
       tokens: unknown; cost_usd: number | null; price_source: string | null; outcome: string | null; recorded_at: Date; duration_ms: string | null }>(`
-      SELECT u.repository, 'coding' AS step, u.issue_number, NULL::integer AS pr_number, u.execution_id,
+      SELECT u.repository,
+        -- An ops run (a rework the ops agent ordered, software-factory#540) counts under the step ops-agent, not coding.
+        CASE WHEN jsonb_exists(r.snapshot->'admission'->'input'->'contextReferences', $3) THEN 'ops-agent' ELSE 'coding' END AS step, u.issue_number, NULL::integer AS pr_number, u.execution_id,
         CASE WHEN jsonb_exists(r.snapshot->'admission'->'input'->'contextReferences', $2) THEN 'escalation'
           WHEN jsonb_typeof(e.receipt->'agent') = 'object' THEN 'router' ELSE 'configured' END AS selection,
         e.receipt->'route'->>'choice' AS router_choice, (e.receipt->'route'->>'confidence')::double precision AS router_probability,
@@ -270,7 +272,7 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       UNION ALL
       SELECT repository, step, issue_number, pr_number, NULL, selection, router_choice, router_probability, provider, model, effort, tokens,
         cost_usd, price_source, outcome, recorded_at, NULL FROM factory_analytics_calls WHERE recorded_at >= $1
-      ORDER BY recorded_at LIMIT 50000`, [since, escalationMarker]);
+      ORDER BY recorded_at LIMIT 50000`, [since, escalationMarker, opsReworkMarker]);
     return rows.map(r => ({ repository: r.repository, step: r.step as AnalyticsCall['step'], issueNumber: r.issue_number, prNumber: r.pr_number, executionId: r.execution_id,
       selection: r.selection as AnalyticsCall['selection'], routerChoice: r.router_choice, routerProbability: r.router_probability,
       agent: r.agent, model: r.model, effort: r.effort, tokens: tokensOf(r.tokens), costUsd: r.cost_usd === null ? null : Number(r.cost_usd),

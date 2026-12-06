@@ -10,7 +10,7 @@ import { lastBlockLabelEventId } from '../state/blocks.js';
 import { managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
 import { evaluate, openFactoryPullRequests, openPullRequestsReason, policyVersion, type Budget } from '../policies/engine.js';
 import { workerInputSchema, type WorkerInput } from '../workers/contract.js';
-import { conflictReworkMarker, opsReworkMarker, escalationMarker, retryMarker, reviewEntries, reworkMarker } from '../runtime/coding-context.js';
+import { conflictReworkMarker, opsReworkMarker, opsRunDescription, escalationMarker, retryMarker, reviewEntries, reworkMarker } from '../runtime/coding-context.js';
 import { untrustedEdit, untrustedEditReason } from '../state/content-trust.js';
 import { reconciliationPlan } from './plan.js';
 import type { RunReport } from './report.js';
@@ -350,7 +350,9 @@ export class Manager {
         }
         // Intent first. If dispatch or subsequent writes fail, a future run observes this intent AND actual runs.
         const input = workerInputSchema.parse({ contractVersion: '1.0', repository: this.github.repository,
-          issueNumber: live.number, title: live.title, taskVersion: action.taskVersion, description: live.body, acceptanceCriteria: task.criteria,
+          issueNumber: live.number, title: live.title, taskVersion: action.taskVersion, acceptanceCriteria: task.criteria,
+          // An ops run (software-factory#540) carries the hang context the ops agent collected after the task text, within the harness limit.
+          description: rework && task.reworkCause === 'ops' && task.reworkContext ? opsRunDescription(live.body, task.reworkContext) : live.body,
           contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(previous && rework && task.reworkCause === 'conflict' ? [conflictReworkMarker] : []), ...(previous && rework && task.reworkCause === 'ops' ? [opsReworkMarker] : []), ...(rework && task.reworkBridge ? [retryMarker(task.reworkBridge.input.executionId)] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
             ...(release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live.number, task.version, release.executionId))] : []),
             // A rework after a merge review hands the worker what the review asked to change.

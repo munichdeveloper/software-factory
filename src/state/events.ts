@@ -3,6 +3,7 @@ import type { Comment } from '../types.js';
 import { workerInputSchema, workerResultSchema } from '../workers/contract.js';
 import { mergeReviewSchema } from '../merge/contract.js';
 import { riskClassSchema, riskRecordSchema } from '../merge/risk.js';
+import { opsContextMax } from '../runtime/coding-context.js';
 
 export const marker = '<!-- software-factory:v1 -->';
 const legacyMarker = '<!-- dev-agent-harness:v1 -->';
@@ -73,7 +74,10 @@ export const eventSchema = z.strictObject({
     // conflicts with the base (cause conflict): the rework source.
     z.strictObject({ type: z.literal('merge_changes_requested'), prNumber: z.number().int().positive(), head: z.string().length(40),
       executionId: z.string().regex(/^[a-f0-9]{32}$/), reviewKey: z.string().length(64), review: mergeReviewSchema,
-      cause: z.enum(['review', 'conflict', 'checks', 'threads', 'ops']).optional() }),
+      cause: z.enum(['review', 'conflict', 'checks', 'threads', 'ops']).optional(),
+      // Cause ops only (software-factory#540): the context of the hang the ops agent collected for the ops run (job-log tails,
+      // check output, failed validation), already marked as untrusted data; the Manager appends it to the run's description.
+      opsContext: z.string().max(opsContextMax).optional() }),
     // Written once per review that hands a Factory pull request over to a person; the Slack notice handover_required reads it.
     z.strictObject({ type: z.literal('merge_handover'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
       reviewKey: z.string().length(64), decision: z.enum(['request_changes', 'defer', 'conflict']) }),

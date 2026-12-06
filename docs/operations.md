@@ -328,7 +328,7 @@ The ops agent (`src/runtime/ops-agent.ts`, software-factory#438) is the proactiv
 and the merge pass and the reconciliation do not know it. Every 15 minutes (never more often) it goes through all registered
 repositories and looks for stuck work. The search is deterministic (queue view, merge pass state, sanity findings and the
 GitHub API, no language model); a pass without a stuck item costs 0 tokens. Each pass writes one log line
-(`factory-ops-agent`: repositories checked, stuck items found, model calls). `FACTORY_OPS_AGENT=off` turns it off.
+(`factory-ops-agent`: repositories checked, stuck items found, conflict runs as `modelCalls`, ops runs ordered as `opsRuns`). `FACTORY_OPS_AGENT=off` turns it off.
 
 **Stuck** is: an open Factory pull request or one taken over with `sf:automerge` that conflicts with its base; a task or pull
 request with `sf:needs-human`, `harness:failed` or `harness:blocked`; a task or pull request whose state did not change for
@@ -350,55 +350,61 @@ current head and no rework is left or running, once per task version and head; a
   A restart or a failed read of the repository before that leaves it new, so the next inbox check takes it; no event is lost.
 - **The event becomes the stuck item.** The detection builds the item from the event (kind from the reason: `review-rejected`,
   `failed`, `blocked`; task; pull request) under the key the rest of the detection gives that task or pull request, with the same
-  context, decision step, tools, limits and fingerprints; an item decided at this state is not decided again. A consumed event stays
+  context, ops run, limits and fingerprints; an item whose ops run was ordered at this state gets no second one. A consumed event stays
   the item in every later pass (full or inbox) as long as the observation still shows it: the pull request is open at the event's
   head, the task is there and not closed or waiting for a person, and for `failed`/`blocked` the task is still failed or blocked.
   Then the event is removed and its issue closes like any other. So an issue opened from an event is not closed by the next pass,
-  and the same state found as `stalled` after 2 hours is the same item and state, with no second decision.
+  and the same state found as `stalled` after 2 hours is the same item and state, with no second run.
 - **Stalled clock.** "Unchanged for 2 hours" stays only for hangs without an event. The first-seen time of a state is stored in
   `factory_ops_seen`, so a broker restart does not start the clock again, and the base commit is no part of the pull request's
   state, so a moved base alone is no progress.
 
-**No decision while work runs.** An item whose task has an active run gets neither a model call nor an issue, whether it comes from
-an event, from `stalled` or from any other detection, and with or without the decision step: the task is starting or running, its
-latest run has no result yet, or a rework ordered by the ops agent or the merge pass (cause `ops` or `conflict`) has not started.
-An issue it already has stays open. The item is looked at again on the next event or pass (an event item stays in the inbox for
-that). A run or order older than 6 hours no longer counts, so a hung run is still reported, after 6 instead of 2 hours.
+**Nothing while work runs.** An item whose task has an active run gets neither an ops run nor an issue, whether it comes from
+an event, from `stalled` or from any other detection: the task is starting or running, its latest run (an ops run included) has no
+result yet, or a rework ordered by the ops agent or the merge pass (cause `ops` or `conflict`) has not started. An issue it already
+has stays open. The item is looked at again on the next event or pass (an event item stays in the inbox for that). A run or order
+older than 6 hours no longer counts, so a hung run is still reported, after 6 instead of 2 hours.
 
-**Decision step** (software-factory#467). Detection stays deterministic and cheap. For each stuck item of a task or pull request
-(new, or whose state fingerprint changed since the last decision) the agent asks a language model **once** what to do: the broker's
-text model with the same provider chain as the merge review (Claude API key, OpenAI with the repository's `merge.review.model`, Claude
-subscription; `src/runtime/ops-agent-model.ts`), recorded as step `ops-agent`. It gets the facts the broker already has (kind of hang, task text, the task's attempts and results, the latest
-merge review with its findings, check state, labels incl. the risk label, the agent's earlier actions on this task version) and a system
-prompt with the goal (get the work merged, spend as few tokens as possible, keep existing work, escalate when a person is needed) and the
-list of approved tools. The answer is structured: one tool, its argument and a short reason. The state fingerprint is the kinds of hang
-plus the pull request's head, base, merge state, labels, checks and merge step and the task's stage and labels; the same state is never
-decided twice, so a pass without a stuck item or without a changed state makes no model call.
+**Ops run** (software-factory#540). Before, the agent made one model call per stuck item that saw short excerpts (600 characters
+per failed check, no job logs) and picked one tool; most hangs were escalated although a person fixed them in minutes by reading the
+full log. That decision step is gone: `decisionPrompt`, `decisionAnswerSchema`, the `OpsDecider` (`src/runtime/ops-agent-model.ts`)
+and the tools `close_pull_request`, `restart_task`, `wait` and `escalate` were removed. Instead a stuck task or pull request whose
+Factory pull request is still open (also a failed task whose pull request is open) starts one **ops run**: the existing coding
+executor working on the pull request's branch, like a rework, with the full context of the hang. The run itself decides what to change.
 
-**Tools:**
+- **Order.** The agent journals a `merge_changes_requested` event with cause `ops` on the task for the attempt that published the
+  pull request, with the hang context in its field `opsContext`. The Manager starts the rework from it like any review rework,
+  marks the intent with `urn:sf-ops-rework` and appends the context after the task text to the run's description (cut at its end
+  so that the description stays within the harness limit of 20000 characters, `opsRunDescription`). The run needs no new grant,
+  uses no attempt of the task and never becomes the rescue attempt; one order starts exactly one run.
+- **Context**, collected right before the order and put in as untrusted data (`<untrusted-data>` blocks, never instructions; at
+  most 14000 characters, `opsContextMax`, and what the task text leaves of the 20000): the kinds of hang, since when, the pull
+  request's head and merge state, the Factory's last status or failure reason; for each red required check (`merge.requiredChecks`
+  or the branch rules' required checks, states `failure`, `timed_out`, `startup_failure`, `error`) the tail of its Actions job log
+  (jobs API, last 12000 characters, timestamps and terminal sequences removed, secrets masked) or, for a non-Actions check, its
+  output title, summary and text; the failed validation output of the latest attempt (as the rework gets it from the executor as
+  well); the latest merge review's reason, with its findings as `sf-context review-finding` references; the earlier attempts.
+  Several checks share the room; a log keeps its tail.
+- **Instruction** (`opsInstruction`): find the cause of the hang and fix it in the code on this branch. If the cause is outside
+  the code (missing secret, credit, quota, an external service, a decision only a person can make), change nothing and report
+  `blocked` with a one-paragraph explanation.
+- **Result.** A successful run goes the normal way: validation, review, risk gate, merge. A run that reports `blocked` itself (no
+  failed validation) is read back from the task's log; the item then opens or updates its `sf:ops` issue with the run's explanation
+  (as a quote) and starts no further run.
+- **When.** Once per item state (the kinds of hang without `stalled`, the pull request's head, base, merge state, labels, checks
+  and merge step, the task's stage, status and labels). While the order is younger than 2 hours the same state gets nothing else;
+  an unchanged state after that, with nothing running, gets the issue. Only where the Manager would start it: a Factory pull request
+  of this repository on a branch of the task (no adopted pull request, no fork), whose attempt is the latest one and succeeded or
+  ended blocked by its failed validation, or the latest attempt failed after it published the branch; not while the task is queued
+  or in retry, not for items that wait for a person on purpose (merge approval, start grant, a deferred review).
+- **Budget** (`opsRunLimits`, code, not prompt): 2 ops runs per task version (as the Manager's `maxOpsReworks`), 6 per repository
+  and 15 over all repositories per day; the cost limit `workers.coding.maxCostUsd` applies to the run. A used-up budget escalates
+  to the issue without a run.
+- **Analytics.** The model calls of an ops run are recorded under the step `ops-agent` (the coding usage of an execution whose
+  intent carries `urn:sf-ops-rework`), no longer under `coding`.
 
-| Tool | Effect |
-| --- | --- |
-| `rework_pull_request(instruction)` | One rework on the open pull request's branch, from the attempt that published it, with the instruction and the review's findings as context. The agent journals a `merge_changes_requested` event with cause `ops` on the task; the Manager starts the rework from it like any review rework (`reworkFrom`, `reworkReview`), marks the intent with `urn:sf-ops-rework`. It needs no new grant, uses no attempt of the task (like a conflict rework; a failed one counts) and never becomes the rescue attempt. One order starts exactly one rework: when it fails, the Manager starts no further one by itself, the decision step runs again. It is allowed in three cases: the merge review rejected the current head (`request_changes`); the task's latest attempt ended blocked by a failed validation (`CHECK_FAILED`) and published this pull request's branch; or a required check (`merge.requiredChecks` or the branch rules' required checks) of the pull request's current head failed (`failure`, `timed_out`, `startup_failure`, `error`; a `cancelled` run or an optional check is no reason). The last two are what ends most tasks as `harness:blocked`. Open threads are no reason, and a merge conflict alone is none either: the merge pass reworks it itself (its conflict rework runs whatever the state of the pull request or task, `docs/merging.md`). With one of the reasons above the order is accepted on a conflicting pull request too; the rework continues on the current base and resolves the conflict as well (the tool text tells the model so). For failed checks the guard also requires that the Manager can continue the branch: it belongs to the latest attempt (which succeeded or ended blocked by its failed validation), or the latest attempt failed after the branch's attempt published it; otherwise (for example a later attempt that ended blocked without publishing) the order would start nothing, so it is refused and the item escalates. The Manager accepts the order (cause `ops`) for an attempt blocked by its failed validation as well, beyond the task's attempts; of the other causes only a merge conflict starts a rework for such an attempt (its conflict rework, `docs/merging.md`), a review's event starts nothing. The rework continues the same branch (no fresh start) and gets the failed checks and their output in its context like a rework after a failed validation (`sf-context validation-failed` / `validation-output`), plus the agent's instruction; for red checks of the head the check names and their reported summary are passed as findings. The decision facts name the failed checks (name, state, whether it is required and an inert excerpt of at most 600 characters of their output: `pullRequest.checks`, `failedValidationChecks`), so the model can judge whether a rework can fix them: an advisory in a dependency audit cannot be fixed by code, there it escalates. All guardrails apply as before (2 actions per task version, repository and daily limits, nothing while the task starts, runs, is queued or in retry, only Factory pull requests of the same repository, nothing for items that wait for a person). It works for a task with no rework left and for a `harness:failed` task with an open rejected pull request. |
-| `close_pull_request(reason)` | Closes the pull request with a comment, for work that cannot be saved. |
-| `restart_task(instruction)` | Closes the open pull request and records a fresh run from the default branch with the instruction on the task. This costs the most; the prompt says so. |
-| `escalate(summary)` | Opens or updates the `sf:ops` issue as before, with the model's summary added. |
-| `wait(reason)` | Does nothing, for example when something is already running. A wait holds for at most 2 hours of an unchanged state; then the item becomes an issue. |
-
-**Guardrails** are code, not prompt: at most one action per item and state fingerprint; at most 2 reworks or restarts per task version
-(`agentActionLimits.perTaskVersion`); at most 6 actions per repository and 15 over all repositories per day
-(`perRepositoryAndDay`, `perDay`); the cost limit `workers.coding.maxCostUsd` applies to the coding run a rework or restart starts. The
-agent never merges, never approves, never sets a start or approval label, never changes repository configuration, workflow files or
-servers. Items that wait for a person on purpose (merge approval, start grant, a review that deferred) only ever get `escalate` or
-`wait`. A tool that is not approved, not applicable (not the task's own attempt, no review that asked for changes, the task runs by
-itself, port missing) or over a limit is not executed and becomes `escalate`. Model error, timeout (2 minutes), unparsable answer and
-unknown tool become `escalate` as well. A second rejection or failure after an action changes the state, so the decision step runs again
-with the earlier actions in its context; the limits keep that bounded.
-
-**Switch.** A tool is used only when it is in `approvedActions` (`src/runtime/ops-agent.ts`): this slice approves `rework_pull_request`,
-`escalate` and `wait`. `close_pull_request` and `restart_task` are built and tested but not approved; the model is not offered them and an
-answer naming them becomes `escalate`. Without any model key in the broker's environment the agent makes no decision and opens issues as
-before. `FACTORY_OPS_AGENT=off` turns everything off.
+The agent never merges, never approves, never sets a start or approval label, never changes repository configuration, workflow
+files or servers. The action is approved in `approvedActions` (`ops-run`); `FACTORY_OPS_AGENT=off` turns everything off.
 
 **Resolve a merge conflict** is prepared (`resolveConflict`: a
 conflict run on the pull request's branch with a fixed short order, without using an attempt of the task, limits in the code:
@@ -410,19 +416,21 @@ once it was handed over (`sf:needs-human`) or did not change for 2 hours.
 **Status comment.** A task whose own pull request the merge review rejected and which cannot rework any more says so ("the independent
 merge review rejected the pull request and no rework is left") instead of "implemented and validated, waiting for a merge".
 
-**Issues.** For every stuck item without a matching action (or whose decision is `escalate`) the agent opens an issue in the repository of the item (repository-wide
-items, such as all starts refused, only in the factory repository, `FACTORY_OPS_HOME_REPOSITORY`; when that repository is not
-registered the agent logs `HOME_NOT_REGISTERED` and opens no issue for them) and does nothing else. The text is
+**Issues.** For every stuck item without an ops run (no open Factory pull request, a run that reported `blocked`, a used-up budget,
+a state that stays after its run) the agent opens an issue in the repository of the item. Repository-wide items (all starts
+refused, reconciliation failing) start no run: they are grouped into one open issue per cause and repository, only in the factory
+repository (`FACTORY_OPS_HOME_REPOSITORY`; when that repository is not registered the agent logs `HOME_NOT_REGISTERED` and opens
+no issue for them), and do not count toward the daily limit. Task and pull-request items always get their own issue. The text is
 built from facts: task and pull request as links, kind, since when, the Factory's last status or error reason, what the agent
 tried and a suggested next step; text from issues, pull requests and logs appears only as a quote. The issue carries the label
 `sf:ops` and never a start label (`harness:managed`, `harness:ready`), so it never starts by itself. There is at most one open
 issue per stuck item (recognized by a marker in its text); a changed state is added as a comment, and when the item is gone the
-agent comments and closes the issue. At most 10 new issues a day over all repositories; beyond that one collective issue lists
-the rest.
+agent comments and closes the issue. At most 10 new issues of tasks and pull requests a day over all repositories; beyond that
+one collective issue lists the rest.
 
-**Incident log.** Every action, every decision and every issue is an incident with actor `ops-agent` (module `merge-conflict` for conflicts, cause
-from the conflicting files: only lockfiles, only generated files, source code; module from the kind of hang for a decision, `measure` = tool and
-reason, `result` open, escalated or failed). An issue and an `escalate` decision count as an escalation, once.
+**Incident log.** Every action, every ops run and every issue is an incident with actor `ops-agent` (module `merge-conflict` for conflicts, cause
+from the conflicting files: only lockfiles, only generated files, source code; module from the kind of hang for an ops run, `result` open,
+escalated or failed). An issue and an ops run that reported `blocked` count as an escalation, once.
 
 **Decision after the deploy** (3 days or about 30 Factory runs per action): an approved action stays if the escalations of its
 module and the overall intervention rate fall; otherwise it is taken out of the list. Every action comes as its own slice under
@@ -443,9 +451,8 @@ reconciliation uses. Settings:
 
 | File | Role |
 | --- | --- |
-| `src/runtime/ops-agent.ts` | Core: detection (`detectStuck`, inbox events through `eventKind`), issue text, daily limits, `approvedActions`, `resolveConflict`, the `OpsAgent` timers (full pass, inbox check) |
-| `src/runtime/ops-agent-model.ts` | The decision step's model call (Claude, OpenAI, subscription) |
-| `src/runtime/ops-agent-github.ts` | One repository as the agent sees it: queue view, merge pass steps, open pull requests, sanity findings, the `sf:ops` issue calls |
+| `src/runtime/ops-agent.ts` | Core: detection (`detectStuck`, inbox events through `eventKind`), the ops run (`opsRunContext`, limits, masking), issue text, daily limits, `approvedActions`, `resolveConflict`, the `OpsAgent` timers (full pass, inbox check) |
+| `src/runtime/ops-agent-github.ts` | One repository as the agent sees it: queue view, merge pass steps, open pull requests, sanity findings, the ops run's order and job-log tails, the `sf:ops` issue calls |
 | `src/runtime/main.ts` | Builds one such repository view per binding and starts the agent next to the reconcile schedule |
 | `src/runtime/store.ts` | Tables (runtime PostgreSQL) `factory_ops_actions`: every action and issue once per key, the counts behind the limits; `factory_ops_inbox`: the agent's inbox of events; `factory_ops_seen`: the first-seen time of each state (stalled clock) |
 | `src/runtime/incidents.ts` | Incident log and intervention rate (software-factory#437) it writes into |
