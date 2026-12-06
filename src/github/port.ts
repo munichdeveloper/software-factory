@@ -18,4 +18,8 @@ export interface GitHubPort {
   dispatch(workflow: string, ref: string, executionId: string, issue: number): Promise<void>;
   runs(workflow: string): Promise<WorkflowRun[]>;
   cancelRun(id: number): Promise<void>;
+  /** Changed files of a pull request (the pull request files API); needed by execution.overlapCheck only. */
+  pullRequestFiles?(number: number): Promise<string[]>;
+  /** Paths the validation plan declares as generated output (regenerated or summarized entries); needed by execution.overlapCheck only. */
+  generatedPaths?(): Promise<string[]>;
 }

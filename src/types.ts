@@ -42,6 +42,8 @@ export interface PullRequest { number: number; state: 'open' | 'closed'; merged:
   /** Problems of the body's `sf:meta` block (malformed, unknown key), for the status comment of the task it names. */
   metaProblems?: string[];
   title?: string; headRefName?: string; headSha?: string;
+  /** The branch the pull request targets; absent where the source does not report it. */
+  baseRefName?: string;
   /** The head branch lives in another repository (a fork) or its repository is gone: its name proves no Factory origin. */
   foreignHead?: boolean; mergedBy?: { login: string; type: string } }
 export interface WorkflowRun { id: number; title: string; status: string; conclusion: string | null; createdAt: string; url: string }
