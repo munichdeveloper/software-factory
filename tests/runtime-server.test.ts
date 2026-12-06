@@ -160,6 +160,8 @@ describe('reason codes for refused worker calls (software-factory#93)', () => {
   it('names our own codes and failed GitHub calls, never error text', () => {
     expect(blockedReason(new Error('STALE_SNAPSHOT'))).toBe('STALE_SNAPSHOT');
     expect(blockedReason(Object.assign(new Error('API rate limit exceeded for installation'), { status: 403 }))).toBe('GITHUB_HTTP_403');
+    expect(blockedReason(Object.assign(new Error('forbidden'), { status: 403, response: { headers: { 'x-ratelimit-remaining': '12', 'x-ratelimit-reset': '1794499586' } } }))).toBe('GITHUB_HTTP_403');
+    expect(blockedReason(Object.assign(new Error('API rate limit exceeded'), { status: 403, response: { headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1794499586' } } }))).toBe('GITHUB_RATE_LIMITED');
     expect(blockedReason(new Error('private connection string'))).toBe('OPERATION_FAILED');
   });
   it('tells the worker the reason, but not the manager', async () => {
