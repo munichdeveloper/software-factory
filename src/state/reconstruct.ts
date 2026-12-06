@@ -323,7 +323,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const blockedByChecks = source?.result?.status === 'blocked' && failedValidation?.status === 'failed' && failedValidation.reason === 'CHECK_FAILED';
     const requestedFor = source?.result?.status === 'success' ? source : publisher ?? (blockedByChecks ? source : undefined);
     const requestedAt = requestedFor && hasOpenPR ? events.findLastIndex(e => e.data.type === 'merge_changes_requested' &&
-      e.data.executionId === requestedFor.input.executionId && (requestedFor !== source || source?.result?.status === 'success' || e.data.cause === 'ops')) : -1;
+      e.data.executionId === requestedFor.input.executionId && (requestedFor !== source || source?.result?.status === 'success' || e.data.cause === 'ops' || e.data.cause === 'conflict')) : -1;
     const requestedEvent = events[requestedAt]?.data;
     const requestedBy = requestedEvent?.type === 'merge_changes_requested' ? requestedEvent : undefined;
     const requested = requestedBy?.review;
@@ -356,14 +356,15 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
     const reworkable = config.execution.rework && issue.state === 'open' && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
-      // A further rework after a failed one counts against the attempt limit, a conflict rework included.
-      repairable && (requestedBy?.cause === 'ops' ? !opsOrderSpent && opsReworks < maxOpsReworks : requestedBy?.cause === 'conflict' ? conflictReworkAllowed && (!publisher || attemptsUsed < attemptLimit) : attemptsUsed < attemptLimit);
+      // A conflict is mechanical (software-factory#495): its rework starts whatever attempts the task used; maxConflictReworks
+      // bounds it. A failed conflict rework counts as an attempt but does not stop the next one.
+      repairable && (requestedBy?.cause === 'ops' ? !opsOrderSpent && opsReworks < maxOpsReworks : requestedBy?.cause === 'conflict' ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     // The review rejected the open pull request and nothing starts a rework for it: the status says so instead of "waiting for a merge".
     // A conflict, failed checks or open threads are no rejection by the review: their states keep their own reasons.
     // An ops order for an attempt blocked by its failed validation is no rejection by the review either (software-factory#489).
     const rejectedNoRework = issue.state === 'open' && !!requested && ['review', 'ops'].includes(requestedBy?.cause ?? 'review') && requestedFor?.result?.status !== 'blocked' &&
       !reworkable && !blockReason && !executions.some(e => e.active);
-    const reworkReview = reworkable && (source?.result?.status === 'success' || publisher || requestedBy?.cause === 'ops') ? requested : undefined;
+    const reworkReview = reworkable && (source?.result?.status === 'success' || publisher || requestedBy?.cause === 'ops' || requestedBy?.cause === 'conflict') ? requested : undefined;
     const reworkFrom = reworkable ? lostReworkSource ?? (!latest ? carried : publisher) : undefined;
     // The failed attempt at the current text that reworked an attempt at an earlier text: the next rework names it, so
     // the runtime keeps its grant for the current text instead of the earlier attempt's grant (software-factory#355).
