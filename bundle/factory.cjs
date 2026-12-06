@@ -70096,6 +70096,8 @@ var workerInputSchema = external_exports.strictObject({
   contractVersion: external_exports.literal("1.0"),
   repository: external_exports.string().regex(/^[\w.-]+\/[\w.-]+$/),
   issueNumber: external_exports.number().int().positive(),
+  /** The issue's title when the execution was admitted; the pull request is titled with it. Absent before it was recorded. */
+  title: external_exports.string().max(1e3).optional(),
   taskVersion: external_exports.string().length(64),
   description: external_exports.string().min(1).max(2e4),
   acceptanceCriteria: external_exports.array(external_exports.string().min(1)).min(1).max(20),
@@ -70848,17 +70850,18 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : requestLimits ? requestLimits : rejectedRequest ? rejectedRequest : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
     const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolvedNames.length ? "dependencies" : !criteria.length || protectedPaths || requestLimits || rejectedRequest ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
     const ownBranch = (p) => !p.foreignHead ? p.headRefName : void 0;
+    const publishedBy = (p, e) => ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}` || !!ownBranch(p)?.startsWith(`sf/issue-${issue2.number}/`) && !!e.result?.artifacts.some((a) => /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)$/.exec(a)?.[1] === String(p.number));
     const linked = snapshot2.prs.filter((p) => p.closingIssues.includes(issue2.number) || p.metaTask === issue2.number || !!ownBranch(p)?.startsWith(`sf/issue-${issue2.number}/`));
     const prProblems = issue2.state === "open" ? linked.filter((p) => p.state === "open").flatMap((p) => (p.metaProblems ?? []).map((m) => `pull request #${p.number}: ${m}`)) : [];
     const hasOpenPR = linked.some((p) => p.state === "open");
     const hasClosingMerge = linked.some((p) => p.merged && p.closingIssues.includes(issue2.number) && (!issue2.reopenedAt || !!p.mergedAt && p.mergedAt > issue2.reopenedAt));
     const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`));
-    const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
+    const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && publishedBy(p, e))).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
     const lostReworkOf = latest?.infrastructure && latest.result?.error === lostRunCode ? reworkOf(latest.input) : null;
     const lostReworkSource = lostReworkOf ? executions.find((e) => e.input.executionId === lostReworkOf && e.result?.status === "success") : void 0;
     const failedLatest = !!latest?.result && ["failed", "cancelled"].includes(latest.result.status) && !latest.infrastructure && !infrastructureFailure(latest.result.error);
     const bridges = (e) => executions.some((x) => x.input.taskVersion === version2 && reworkOf(x.input) === e.input.executionId);
-    const publisher = failedLatest && hasOpenPR ? executions.filter((e) => e !== latest && (e.input.taskVersion === version2 || bridges(e)) && !e.rejected && e.result?.status === "success" && linked.some((p) => p.state === "open" && ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`) && events.some((ev) => ev.data.type === "merge_changes_requested" && ev.data.executionId === e.input.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
+    const publisher = failedLatest && hasOpenPR ? executions.filter((e) => e !== latest && (e.input.taskVersion === version2 || bridges(e)) && !e.rejected && e.result?.status === "success" && linked.some((p) => p.state === "open" && publishedBy(p, e)) && events.some((ev) => ev.data.type === "merge_changes_requested" && ev.data.executionId === e.input.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
     const source = lostReworkSource ?? latest ?? carried;
     const failedValidation = source?.runtime?.validation;
     const blockedByChecks = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED";
@@ -72854,6 +72857,7 @@ ${marker2}`;
           contractVersion: "1.0",
           repository: this.github.repository,
           issueNumber: live2.number,
+          title: live2.title,
           taskVersion: action.taskVersion,
           description: live2.body,
           acceptanceCriteria: task.criteria,
@@ -74611,7 +74615,7 @@ Gepr\xFCfter Head: \`${f.head}\`; Basis: \`${f.base}\`.`
    * review. It is the source a rework answers (with execution.rework), so the pull request does not wait for nobody.
    */
   async changesRequested(f, task, snapshot2, reviewKey, review) {
-    const executionId2 = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+    const executionId2 = this.attemptOf(f, snapshot2);
     if (!executionId2) return;
     const key = `merge-changes-requested:${reviewKey}`;
     if ((snapshot2.comments.get(task.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) return;
@@ -74815,7 +74819,7 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
    */
   async conflict(f, snapshot2, ownership, adopted) {
     const conflictKey = hash2({ protocol: "sf-merge-conflict-v1", repository: this.api.repository.toLowerCase(), head: f.head });
-    const executionId2 = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+    const executionId2 = this.attemptOf(f, snapshot2);
     const task = ownership && !adopted && executionId2 ? reconstruct(snapshot2, this.config).find((t) => t.issue.number === ownership.task.number) : void 0;
     const limit3 = !!task && !task.conflictReworkAllowed;
     const continuable = !!task && !!executionId2 && task.conflictReworkFor === executionId2;
@@ -74856,7 +74860,7 @@ ${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Di
    * (rework off, attempts used up, not the last attempt, not a Factory pull request) a person gets it, with the cause named.
    */
   async reworkOrHandOver(f, snapshot2, ownership, adopted, spec) {
-    const executionId2 = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+    const executionId2 = this.attemptOf(f, snapshot2);
     const task = ownership && !adopted && executionId2 ? reconstruct(snapshot2, this.config).find((t) => t.issue.number === ownership.task.number) : void 0;
     const limit3 = !!task && task.attemptsUsed > this.config.execution.maxRetries;
     const blocker = !ownership || adopted ? "Der PR wurde nicht von der Factory f\xFCr eine Aufgabe erstellt." : !this.config.execution.rework ? "Automatische Nacharbeit ist in diesem Repository aus (`execution.rework`)." : limit3 ? `Die Versuche der Aufgabe sind aufgebraucht (\`execution.maxRetries\`: ${this.config.execution.maxRetries}).` : !task || task.latest?.input.executionId !== executionId2 ? "Der PR geh\xF6rt nicht zum letzten Versuch der Aufgabe." : null;
@@ -74891,6 +74895,12 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
   }
   /** Merges the base into the branch (once per head and base), then dispatches the validation of the new head. */
   async updateBranch(f, snapshot2, ownership, adopted, done) {
+    if (ownership && !adopted && this.reworkRunning(f, snapshot2, ownership)) {
+      const why = "Eine Nacharbeit dieses PR l\xE4uft und ver\xF6ffentlicht auf diesem Branch; die Branch-Aktualisierung folgt nach ihrer Ver\xF6ffentlichung.";
+      this.note(f.number, "waiting", why);
+      await this.explain(f, why);
+      return false;
+    }
     const key = `branch-update:${hash2({ head: f.head, base: f.base })}`;
     if (this.events(f).some((e) => e.key === key)) {
       await this.explain(f, "Branch-Aktualisierung wurde bereits angefordert; GitHub-Status pr\xFCfen.");
@@ -74949,17 +74959,32 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
     const open2 = infos.filter(([, p]) => !p || p.state === "open").map(([n]) => n);
     return open2.length ? { step: "waiting", detail: `Wartet auf Vorg\xE4nger ${open2.map((n) => `#${n}`).join(", ")}` } : null;
   }
+  /** True while an attempt of the task that reworks an attempt which published this pull request is unfinished: it publishes on its branch. */
+  reworkRunning(f, snapshot2, ownership) {
+    const task = reconstruct(snapshot2, this.config).find((t) => t.issue.number === ownership.task.number);
+    if (!task) return false;
+    const url2 = `https://github.com/${this.api.repository}/pull/${f.number}`.toLowerCase();
+    const published = new Set(task.executions.filter((e) => f.headBranch === `sf/issue-${task.issue.number}/${e.input.executionId}` || !!e.result?.artifacts.some((a) => a.toLowerCase() === url2)).map((e) => e.input.executionId));
+    return task.executions.some((e) => e.active && !e.orphaned && !!e.input.title && published.has(reworkOf(e.input) ?? ""));
+  }
+  /** The attempt a pull request belongs to: the newest one that published it, else the one its branch is named after. */
+  attemptOf(f, snapshot2) {
+    return this.ownership(f, snapshot2)?.executionId ?? f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+  }
   ownership(f, snapshot2) {
     const url2 = `https://github.com/${this.api.repository}/pull/${f.number}`;
     for (const task of snapshot2.issues) {
       const comments = snapshot2.comments.get(task.number) ?? [];
-      for (const c of comments) {
+      const results = comments.flatMap((c) => {
         const e = decodeEvent(c, this.config.manager.trustedActors);
-        if (e?.data.type !== "result" || f.headBranch !== `sf/issue-${task.number}/${e.data.result.executionId}` || !e.data.result.artifacts.includes(url2)) continue;
-        const published = comments.find((p) => this.config.manager.trustedActors.includes(p.author) && p.body.startsWith(`Draft PR: ${url2}
-`))?.body.match(/^Head: ([a-f0-9]{40})$/m)?.[1];
-        return { task, status: e.data.result.status, publishedHead: published ?? null };
-      }
+        return e?.data.type === "result" ? [e.data.result] : [];
+      });
+      const branchOwners = new Set(results.map((r) => `sf/issue-${task.number}/${r.executionId}`));
+      const latest = results.filter((r) => branchOwners.has(f.headBranch ?? "") && r.artifacts.includes(url2)).at(-1);
+      if (!latest) continue;
+      const published = comments.filter((p) => this.config.manager.trustedActors.includes(p.author) && p.body.startsWith(`Draft PR: ${url2}
+`)).at(-1)?.body.match(/^Head: ([a-f0-9]{40})$/m)?.[1];
+      return { task, status: latest.status, publishedHead: published ?? null, executionId: latest.executionId };
     }
     return void 0;
   }
@@ -75202,7 +75227,7 @@ ${safe2(`Die \xC4nderung ist bereits auf der Basis (\`${f.baseBranch}\`, Commit 
             continue;
           }
           if (repaired) revalidated = ownership.publishedHead;
-          if (ownership.publishedHead && f.head !== ownership.publishedHead && (repaired || !this.events(f).some((e) => e.data.type === "branch_update"))) {
+          if (ownership.publishedHead && f.head !== ownership.publishedHead && (repaired || !this.events(f).some((e) => e.data.type === "branch_update" && e.data.head === ownership.publishedHead))) {
             phase = "Nachtr\xE4gliche Commits pr\xFCfen";
             const refusal = await this.laterCommits(f, ownership.publishedHead);
             if (refusal) {
