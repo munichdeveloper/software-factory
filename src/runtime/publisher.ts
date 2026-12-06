@@ -11,7 +11,7 @@ import { reworkOf } from './coding-context.js';
 
 const sha = z.string().regex(/^[a-f0-9]{40}$/);
 const objectReceipt = z.strictObject({ sha });
-const prReceipt = z.strictObject({ number: z.number().int().positive(), url: z.url(), head: sha });
+export const prReceipt = z.strictObject({ number: z.number().int().positive(), url: z.url(), head: sha });
 const commentReceipt = z.strictObject({ id: z.number().int().positive() });
 /** True when `ancestor` is reachable from `head`, so `head` only added commits on top of it. */
 export async function containsCommit(api: Octokit, target: { owner: string; repo: string }, head: string, ancestor: string) {
@@ -21,6 +21,13 @@ export async function containsCommit(api: Octokit, target: { owner: string; repo
 }
 /** The author of commits published before the App identity was used; an interrupted publication keeps it. */
 export const legacyCommitIdentity = { name: 'Software Factory', email: 'software-factory@users.noreply.github.com' };
+/** The pull request title: the issue's title as admitted plus ` (#n)`, cut at a word boundary with "…" to GitHub's 256 characters. */
+export function pullRequestTitle(issueTitle: string, issueNumber: number) {
+  const suffix = ` (#${issueNumber})`, clean = issueTitle.replace(/\s+/g, ' ').trim() || 'Issue';
+  if (clean.length + suffix.length <= 256) return clean + suffix;
+  const room = 256 - suffix.length - 1, cut = clean.slice(0, room), space = cut.lastIndexOf(' ');
+  return `${(clean[room] === ' ' || space <= 0 ? cut : cut.slice(0, space)).trimEnd()}…${suffix}`;
+}
 const missing = (error: unknown) => !!error && typeof error === 'object' && 'status' in error && error.status === 404;
 
 /** Trusted broker only: validates artifacts and publishes API data, never executes target code. */
@@ -29,7 +36,11 @@ export class RuntimeCodingPublisher {
     /** Named in the commit and title; Codex runs keep their text unchanged. */
     private agent: 'codex' | 'claude' = 'codex',
     /** Author and committer of the published commit: the App's bot user where the broker resolved it. */
-    private identity: { name: string; email: string } = legacyCommitIdentity) {}
+    private identity: { name: string; email: string } = legacyCommitIdentity,
+    /** The draft PR receipt of an earlier attempt, from the broker's effect records; null where it published none. */
+    private previousPublication: (executionId: string) => Promise<{ number: number; head: string } | null> = async () => null,
+    /** The head of the earlier attempt's branch this execution's worker continued (its stored rework context); null where none was resolved. */
+    private continuedHead: (executionId: string, previousId: string) => Promise<string | null> = async () => null) {}
   async publish(snapshot: RunSnapshot, source: unknown, createdAt: string, validation?: ValidationReport) {
     const artifact: CodingArtifact = codingArtifactSchema.parse(source), input = snapshot.admission.input;
     if (input.worker !== 'codex' || artifact.baseSha !== snapshot.baseSha || artifact.result.executionId !== input.executionId ||
@@ -44,7 +55,13 @@ export class RuntimeCodingPublisher {
     const [owner, repo] = snapshot.repository.split('/') as [string, string], target = { owner, repo };
     const live = (await this.api.repos.get(target)).data;
     if (live.id !== snapshot.repositoryId) throw new Error('REPOSITORY_ID_MISMATCH');
-    const branch = `sf/issue-${input.issueNumber}/${input.executionId}`, baseBranch = snapshot.baseRef ?? live.default_branch;
+    // Executions admitted before the issue title was recorded finish with the earlier naming: own branch, own pull request.
+    const legacy = !input.title;
+    const baseBranch = snapshot.baseRef ?? live.default_branch;
+    // A rework continues the open pull request of the attempt it follows: same branch, the earlier head as parent.
+    const previousId = reworkOf(input);
+    const continued = !legacy && previousId ? await this.continuation(target, snapshot, previousId, baseBranch) : null;
+    const branch = continued?.branch ?? `sf/issue-${input.issueNumber}/${input.executionId}`;
     const authorize = async () => {
       await this.authorize();
       const head = (await this.api.git.getRef({ ...target, ref: `heads/${baseBranch}` })).data.object.sha;
@@ -106,7 +123,7 @@ export class RuntimeCodingPublisher {
     // Explicit immutable author/committer dates make retries content-addressed, even after a lost response.
     const commitWith = (who: { name: string; email: string }) => {
       const identity = { ...who, date: createdAt };
-      const commitInput = { message, tree: newTree.sha, parents: [snapshot.baseSha], author: identity, committer: identity };
+      const commitInput = { message, tree: newTree.sha, parents: continued?.parents ?? [snapshot.baseSha], author: identity, committer: identity };
       return this.effects.perform({ key: 'commit', payload: commitInput, authorize: objects, contentAddressed: true,
         validate: objectReceipt.parse, reconcile: async () => null,
         apply: async () => ({ sha: (await this.api.git.createCommit({ ...target, ...commitInput })).data.sha }) });
@@ -119,7 +136,21 @@ export class RuntimeCodingPublisher {
     const heldData = held.length ? { version: 1 as const, id: heldBackId(held), head: commit.sha, files: held } : null;
     // Rendered before any ref exists: a change too large to show for approval publishes nothing (HELD_BACK_TOO_LARGE).
     const heldText = heldData ? heldBackComment(heldData, heldBase) : null;
-    await this.effects.perform({ key: 'branch', payload: { branch, sha: commit.sha }, authorize, validate: objectReceipt.parse,
+    if (continued) await this.effects.perform({ key: 'branch', payload: { branch, sha: commit.sha, from: continued.head }, authorize, validate: objectReceipt.parse,
+      // A compare and swap that is never forced: the branch moves only from the head this attempt continued. Repeating it is harmless.
+      contentAddressed: true,
+      reconcile: async () => {
+        const current = (await this.api.git.getRef({ ...target, ref: `heads/${branch}` })).data.object.sha;
+        if (current === commit.sha) return { sha: current };
+        if (current !== continued.head) throw new Error('EXECUTION_BRANCH_MOVED');
+        return null;
+      },
+      apply: async () => {
+        if ((await this.api.git.getRef({ ...target, ref: `heads/${branch}` })).data.object.sha !== continued.head) throw new Error('EXECUTION_BRANCH_MOVED');
+        try { return { sha: (await this.api.git.updateRef({ ...target, ref: `heads/${branch}`, sha: commit.sha, force: false })).data.object.sha }; }
+        catch (error) { if (error && typeof error === 'object' && 'status' in error && error.status === 422) throw new Error('EXECUTION_BRANCH_MOVED', { cause: error }); throw error; }
+      } });
+    else await this.effects.perform({ key: 'branch', payload: { branch, sha: commit.sha }, authorize, validate: objectReceipt.parse,
       reconcile: async () => { try { const existing = (await this.api.git.getRef({ ...target, ref: `heads/${branch}` })).data;
         if (existing.object.sha !== commit.sha) throw new Error('EXECUTION_BRANCH_CONFLICT'); return { sha: existing.object.sha };
       } catch (error) { if (missing(error)) return null; throw error; } },
@@ -131,8 +162,19 @@ export class RuntimeCodingPublisher {
     const heldNote = heldData ? `\n\n**Held back:** ${heldData.files.length} file(s) under \`.github/\` are not on this branch yet; they are pushed only after a person approves them (see the comment "Ausstehende Änderungen im GitHub-Ordner").\n${heldBackBodyMarker(heldData.id)}` : '';
     const body = `Closes #${input.issueNumber}\n\n${summary}${validationText}${heldNote}\n\n${marker}\n\nReview changes and required checks before merging.`;
     const review = validation && (artifact.result.status !== 'success' || validation.status !== 'passed');
-    const title = `${review ? 'Review' : 'Implement'} #${input.issueNumber} with ${agentName}`;
-    const pr = await this.effects.perform({ key: 'draft-pr', payload: { baseBranch, branch, head: commit.sha, title, body, draft: true }, authorize,
+    // The validation result stays in the body; the title names the change.
+    const title = legacy ? `${review ? 'Review' : 'Implement'} #${input.issueNumber} with ${agentName}` : pullRequestTitle(input.title!, input.issueNumber);
+    const pr: z.infer<typeof prReceipt> = continued ? await this.effects.perform({ key: 'draft-pr', payload: { baseBranch, branch, head: commit.sha, title, body, number: continued.number }, authorize,
+      validate: prReceipt.parse, contentAddressed: true,
+      reconcile: async () => {
+        const value = (await this.api.pulls.get({ ...target, pull_number: continued.number })).data;
+        if (value.state !== 'open' || value.merged_at || value.head.ref !== branch || !this.trustedActors.includes(value.user?.login ?? '')) throw new Error('EXECUTION_PR_CONFLICT');
+        return value.title === title && value.body === body ? { number: value.number, url: value.html_url, head: commit.sha } : null;
+      },
+      apply: async () => {
+        const value = (await this.api.pulls.update({ ...target, pull_number: continued.number, title, body })).data;
+        return { number: value.number, url: value.html_url, head: commit.sha };
+      } }) : await this.effects.perform({ key: 'draft-pr', payload: { baseBranch, branch, head: commit.sha, title, body, draft: true }, authorize,
       validate: prReceipt.parse, reconcile: async () => {
         const prs = await this.api.paginate(this.api.pulls.list, { ...target, state: 'all', head: `${owner}:${branch}`, base: baseBranch, per_page: 100 });
         if (prs.length > 1) throw new Error('MULTIPLE_EXECUTION_PRS');
@@ -146,8 +188,7 @@ export class RuntimeCodingPublisher {
         return { number: value.number, url: value.html_url, head: value.head.sha };
       } });
     // A rework replaces the pull request of the attempt it continues, so the task keeps exactly one open draft.
-    const previousId = reworkOf(input);
-    if (previousId) await this.effects.perform({ key: 'supersede-pr', payload: { previous: previousId, by: pr.number }, authorize, contentAddressed: true,
+    if (legacy && previousId) await this.effects.perform({ key: 'supersede-pr', payload: { previous: previousId, by: pr.number }, authorize, contentAddressed: true,
       validate: z.strictObject({ closed: z.number().int().positive().array().max(10) }).parse, reconcile: async () => null,
       apply: async () => {
         const open = (await this.api.paginate(this.api.pulls.list, { ...target, state: 'open', head: `${owner}:sf/issue-${input.issueNumber}/${previousId}`, per_page: 100 }))
@@ -178,5 +219,21 @@ export class RuntimeCodingPublisher {
         return { id: value.id };
       }, apply: async () => ({ id: (await this.api.issues.createComment({ ...target, issue_number: input.issueNumber, body: journal })).data.id }) });
     return pr;
+  }
+  /** The earlier attempt's open pull request, when this attempt may publish on its branch; null starts a branch of its own. */
+  private async continuation(target: { owner: string; repo: string }, snapshot: RunSnapshot, previousId: string, baseBranch: string) {
+    const receipt = await this.previousPublication(previousId);
+    if (!receipt) return null;
+    let value;
+    try { value = (await this.api.pulls.get({ ...target, pull_number: receipt.number })).data; } catch (error) { if (missing(error)) return null; throw error; }
+    if (value.state !== 'open' || value.merged_at || value.base.ref !== baseBranch || value.head.repo?.id !== snapshot.repositoryId ||
+      !value.head.ref.startsWith(`sf/issue-${snapshot.admission.input.issueNumber}/`) || !this.trustedActors.includes(value.user?.login ?? '')) return null;
+    // The branch may only move from the head the worker continued: the earlier attempt's commit, or what the branch held
+    // when this attempt started (for example after the Factory merged the base into it).
+    const head = await this.continuedHead(snapshot.admission.input.executionId, previousId) ?? receipt.head;
+    // The commit's tree is the base plus the change; where the branch does not contain the base yet (it moved, for example a
+    // merge conflict), the base becomes the second parent, so the pull request shows only the change and merges cleanly.
+    const parents = await containsCommit(this.api, target, head, snapshot.baseSha) ? [head] : [head, snapshot.baseSha];
+    return { number: value.number, branch: value.head.ref, head, parents };
   }
 }

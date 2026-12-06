@@ -27,7 +27,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
     async context({ task, pullRequest }): Promise<OpsContext> {
       const config = await a.config();
       const head = pullRequest === null ? null : (await a.api.pulls.get({ owner, repo, pull_number: pullRequest })).data;
-      const executionId = head ? /^sf\/issue-\d+\/([a-f0-9]{32})$/.exec(head.head.ref)?.[1] ?? null : null;
+      const branchAttempt = head ? /^sf\/issue-\d+\/([a-f0-9]{32})$/.exec(head.head.ref)?.[1] ?? null : null;
       const events: HarnessEvent[] = [];
       let taskText = '';
       if (task !== null) {
@@ -37,6 +37,10 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       }
       const intents = events.flatMap(e => e.data.type === 'intent' ? [e.data] : []);
       const results = new Map(events.flatMap(e => e.data.type === 'result' ? [[e.data.result.executionId, e.data.result] as const] : []));
+      // A rework publishes on the first attempt's branch: the attempt of the pull request is the newest one that published it.
+      // The results name the pull request in the configured spelling of owner/repo; GitHub's html_url may differ in letter case.
+      const url = `https://github.com/${a.repository}/pull/${pullRequest}`.toLowerCase();
+      const executionId = branchAttempt && head ? [...results.values()].filter(r => r.artifacts.some(x => x.toLowerCase() === url)).at(-1)?.executionId ?? branchAttempt : branchAttempt;
       const attempts = intents.slice(-6).map(i => ({ attempt: i.attempt, status: results.get(i.input.executionId)?.status ?? 'running', summary: (results.get(i.input.executionId)?.summary ?? '').slice(0, 300) }));
       // Only a rejection by the merge review of the current head counts: a conflict, red checks or open threads are no review that asked for changes.
       const requested = events.flatMap(e => e.data.type === 'merge_changes_requested' && !!executionId && e.data.executionId === executionId &&

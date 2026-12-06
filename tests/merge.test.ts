@@ -391,6 +391,16 @@ it('does not merge a Factory pull request whose head was changed by someone else
   const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
   await x.owned(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('fremden Änderungen');
 });
+it('checks later commits despite a branch update of an earlier head, and skips the check only after an update of the published head', async () => {
+  // All attempts publish on one pull request: its journal keeps branch updates of an earlier attempt's head.
+  const branchUpdate = (head: string) => ({ id: 90, author: 'github-actions[bot]', createdAt: clock.toISOString(),
+    body: encodeEvent({ version: 1, key: `branch-update:${head}`, at: clock.toISOString(), correlationId: 'c', data: { type: 'branch_update', head, base: 'b'.repeat(40) } }) });
+  const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40); x.f.comments.push(branchUpdate('c'.repeat(40)));
+  await x.owned(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('fremden Änderungen');
+  const y = temporal(); y.f.draft = false; y.f.head = 'f'.repeat(40); y.f.comments.push(branchUpdate('a'.repeat(40)));
+  const pushedSince = vi.fn(async () => ['stranger']); Object.assign(y.api, { pushedSince });
+  expect((await y.owned()).merged).toBe(1); expect(pushedSince).not.toHaveBeenCalled();
+});
 it('adopts commits a person with write access pushed onto a Factory pull request after review findings (controla#124)', async () => {
   const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
   const pushedSince = vi.fn(async () => ['maintainer', 'maintainer']); Object.assign(x.api, { pushedSince });

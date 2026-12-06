@@ -75,6 +75,15 @@ does not turn a known failure into an uncertain dispatch.
   says what to do: merge or close the open pull request (the Factory then retries on its own), or revise the task text.
 - The queue lists every open pull request on the task's own branches (`sf/issue-<n>/<executionId>` of any attempt), also
   when the latest attempt published none.
+- **One pull request per task.** The publisher titles a pull request like its issue as admitted (`<issue title> (#n)`,
+  cut at a word boundary with `…` to 256 characters); the validation result is only in the body. A rework whose earlier
+  attempt's pull request is still open publishes on that branch, with the head its worker continued as parent (and the
+  base as second parent where the branch does not contain it yet), and updates title and body of that pull request: no
+  new pull request, no "Superseded by". The branch moves only from that head (never forced); if it moved meanwhile, the
+  publication stops with `EXECUTION_BRANCH_MOVED`. While such a rework runs, the merge pass does not update the
+  branch with its base (it waits with step `waiting`); the update follows on the rework's new head. Without an open earlier pull request (closed, or a fresh start) the
+  attempt opens its own branch and pull request. Executions admitted before the issue title was recorded finish with
+  the earlier naming (`Implement #n with <Agent>`, one pull request per attempt).
 
 ## Uncertain dispatch
 
