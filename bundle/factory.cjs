@@ -6355,15 +6355,15 @@ var require_parser = __commonJS({
     var node_process = require("process");
     var cst = require_cst();
     var lexer = require_lexer();
-    function includesToken(list3, type) {
-      for (let i = 0; i < list3.length; ++i)
-        if (list3[i].type === type)
+    function includesToken(list2, type) {
+      for (let i = 0; i < list2.length; ++i)
+        if (list2[i].type === type)
           return true;
       return false;
     }
-    function findNonEmptyIndex(list3) {
-      for (let i = 0; i < list3.length; ++i) {
-        switch (list3[i].type) {
+    function findNonEmptyIndex(list2) {
+      for (let i = 0; i < list2.length; ++i) {
+        switch (list2[i].type) {
           case "space":
           case "comment":
           case "newline":
@@ -36795,8 +36795,8 @@ var init_client = __esm({
           const given = { apiKey, authToken, ...opts };
           const passed = CREDENTIAL_OPTIONS.filter((name) => given[name] != null);
           if (passed.length > 1) {
-            const list3 = (names) => names.map((name) => `\`${name}\``).join(", ");
-            throw new TypeError(`Pass at most one of ${list3(CREDENTIAL_OPTIONS)}. Received ${list3(passed)}.`);
+            const list2 = (names) => names.map((name) => `\`${name}\``).join(", ");
+            throw new TypeError(`Pass at most one of ${list2(CREDENTIAL_OPTIONS)}. Received ${list2(passed)}.`);
           }
           const [passedName] = passed;
           const env = passedName != null ? null : {
@@ -45161,7 +45161,7 @@ var require__ = __commonJS({
 });
 
 // src/cli.ts
-var import_promises7 = require("node:fs/promises");
+var import_promises6 = require("node:fs/promises");
 var import_node_crypto4 = require("node:crypto");
 var import_node_util2 = require("node:util");
 var import_node_url = require("node:url");
@@ -61371,8 +61371,8 @@ var contributors = {
 function aggregateChecks(schema) {
   const agg = {};
   const def = schema._zod.def;
-  const list3 = schema._zod.traits.has("$ZodCheck") ? [schema, ...def.checks ?? []] : def.checks ?? [];
-  for (const ch of list3)
+  const list2 = schema._zod.traits.has("$ZodCheck") ? [schema, ...def.checks ?? []] : def.checks ?? [];
+  for (const ch of list2)
     contributors[ch._zod.def.check]?.(agg, ch._zod.def);
   const bag = schema._zod.bag;
   if (bag.minimum !== void 0)
@@ -70405,8 +70405,8 @@ function parseMeta(text2) {
       if (number4.test(value)) parsed.task = Number(value);
       else bad.push("`task`");
     } else if (key === "depends-on") {
-      const list3 = value.match(/^\[[ \t]*((?:\d+[ \t]*(?:,[ \t]*\d+[ \t]*)*)?)\]$/);
-      const items = list3 ? list3[1].match(/\d+/g) ?? [] : null;
+      const list2 = value.match(/^\[[ \t]*((?:\d+[ \t]*(?:,[ \t]*\d+[ \t]*)*)?)\]$/);
+      const items = list2 ? list2[1].match(/\d+/g) ?? [] : null;
       if (items && items.every((i) => number4.test(i))) parsed.dependsOn = [...new Set(items.map(Number))];
       else bad.push("`depends-on`");
     } else {
@@ -73632,7 +73632,7 @@ _${consequence(finding.severity)}_` });
   const tail = ["", `${note ? `${note}
 
 ` : ""}_Unabh\xE4ngiges KI-Review der Factory f\xFCr Head \`${head7}\`. Die Entscheidung \xFCber den Merge steht im Kommentar \u201ESoftware Factory \u2013 Mergepr\xFCfung\u201C; dieses Review verlangt oder erteilt selbst keine Freigabe._`];
-  const section = (title, list3) => list3.length ? ["", `**${title}**`, ...list3.map(item)] : [];
+  const section = (title, list2) => list2.length ? ["", `**${title}**`, ...list2.map(item)] : [];
   const body = [
     ...top,
     ...comments.length ? ["", `${comments.length} Befund(e) als Anmerkung an der Codezeile.`] : [],
@@ -74084,7 +74084,7 @@ var GitHubMergePort = class {
   }
   /** The checks of a base commit, read like those of a head (check runs, else the Actions jobs). */
   async baseChecks(base) {
-    const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: "latest", per_page: 100 }).then((list3) => list3.map((c) => ({ name: c.name, state: c.status === "completed" ? c.conclusion ?? "unknown" : c.status }))).catch(async (error62) => {
+    const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: "latest", per_page: 100 }).then((list2) => list2.map((c) => ({ name: c.name, state: c.status === "completed" ? c.conclusion ?? "unknown" : c.status }))).catch(async (error62) => {
       if (!forbidden(error62)) throw error62;
       return (await this.actionJobs(base)).map(({ name, state }) => ({ name, state }));
     });
@@ -74196,203 +74196,6 @@ function dispatchTrigger(source) {
   if (typeof on === "string") return on === "workflow_dispatch";
   if (Array.isArray(on)) return on.includes("workflow_dispatch");
   return !!on && typeof on === "object" && Object.hasOwn(on, "workflow_dispatch");
-}
-
-// src/merge/regenerate-conflict.ts
-var import_node_child_process4 = require("node:child_process");
-var import_promises3 = require("node:fs/promises");
-var import_node_os2 = require("node:os");
-var import_node_path4 = require("node:path");
-
-// src/runtime/regenerate.ts
-var import_promises2 = require("node:fs/promises");
-var import_node_path3 = require("node:path");
-var import_node_child_process3 = require("node:child_process");
-var regenerateCommandSeconds = 300;
-var regenerationFailure = "GENERATED_FILES_FAILED";
-async function regularFile(root, path4) {
-  const full = (0, import_node_path3.resolve)(root, path4), part = (0, import_node_path3.relative)(root, full);
-  if (!part || part.startsWith("..") || (0, import_node_path3.isAbsolute)(part)) throw new Error("INVALID_REGENERATION_PATH");
-  for (let current = (0, import_node_path3.dirname)(full); current !== root; current = (0, import_node_path3.dirname)(current)) if ((await (0, import_promises2.lstat)(current)).isSymbolicLink()) throw new Error("NON_REGULAR_REGENERATION_PATH");
-  return full;
-}
-async function files(root) {
-  const listed = (0, import_node_child_process3.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 5e7 });
-  const result = /* @__PURE__ */ new Map();
-  for (const path4 of listed.split("\0").filter(Boolean)) {
-    try {
-      const full = await regularFile(root, path4), stat3 = await (0, import_promises2.lstat)(full);
-      if (stat3.isSymbolicLink()) throw new Error("NON_REGULAR_REGENERATION_PATH");
-      if (stat3.isFile()) result.set(path4, { data: await (0, import_promises2.readFile)(full), mode: stat3.mode & 73 });
-    } catch (e) {
-      if (!(e && typeof e === "object" && "code" in e && e.code === "ENOENT")) throw e;
-    }
-  }
-  return result;
-}
-function changed(before, after) {
-  return [.../* @__PURE__ */ new Set([...before.keys(), ...after.keys()])].filter((path4) => {
-    const a = before.get(path4), b = after.get(path4);
-    return !a || !b || !a.data.equals(b.data) || a.mode !== b.mode;
-  }).sort();
-}
-var inside = (path4, roots) => roots.some((root) => path4 === root || path4.startsWith(`${root}/`));
-var list = (paths) => `${paths.slice(0, 10).join(", ")}${paths.length > 10 ? ", ..." : ""}`;
-async function regenerateCodingArtifact(options) {
-  const plan = validationPlanSchema.parse(options.plan), original = codingArtifactSchema.parse(options.artifact), log = options.log ?? (() => void 0);
-  const entries = (plan.generated ?? []).filter((e) => e.regenerate);
-  const unchanged = { artifact: original, regenerated: [], commands: [], failure: null };
-  if (!entries.length || original.result.status !== "success" || !original.changes.length) return unchanged;
-  const root = (0, import_node_path3.resolve)(options.target), environment = { ...plan.environment, CI: "true" };
-  const block = (reason) => {
-    log(`::warning::Generated files were not regenerated: ${reason}`);
-    const note = `
-
-Software Factory: the declared generated files could not be regenerated after the run (${reason}). Nothing was adopted.`;
-    return { artifact: codingArtifactSchema.parse({ ...original, result: {
-      ...original.result,
-      status: "blocked",
-      summary: `${original.result.summary.slice(0, 2e3 - Math.min(note.length, 1e3))}${note.slice(0, 1e3)}`,
-      error: `${regenerationFailure}: ${reason}`.slice(0, 2e3)
-    } }), regenerated: [], commands: [], failure: reason };
-  };
-  try {
-    const installed = await options.command("regenerate-install", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], regenerateCommandSeconds, environment).catch(() => -1);
-    if (installed !== 0) {
-      log("::warning::Installing the locked dependencies failed; generated files were not regenerated");
-      return unchanged;
-    }
-    const start = await files(root);
-    let current = start;
-    for (const entry of entries) {
-      const exitCode = await options.command("regenerate", entry.command.split(" "), regenerateCommandSeconds, environment).catch(() => -1);
-      const timedOut = exitCode === 124 || exitCode === 137;
-      if (timedOut) return block(`\`${entry.command}\` timed out after ${regenerateCommandSeconds} s`);
-      if (exitCode !== 0) {
-        const reason = `\`${entry.command}\` failed with exit code ${exitCode}`;
-        log(`::warning::Generated files were not regenerated: ${reason}; validation decides`);
-        return { ...unchanged, failure: reason };
-      }
-      const next = await files(root), outside = changed(current, next).filter((path4) => !inside(path4, entry.paths));
-      if (outside.length) return block(`\`${entry.command}\` changed files outside its declared paths: ${list(outside)}`);
-      current = next;
-    }
-    const regenerated = changed(start, current);
-    if (!regenerated.length) {
-      log("Generated files were already up to date");
-      return { ...unchanged, commands: entries.map((e) => e.command) };
-    }
-    const changes = new Map(original.changes.map((c) => [c.path, c]));
-    for (const path4 of regenerated) {
-      const file2 = current.get(path4);
-      changes.set(path4, { path: path4, content: file2 ? file2.data.toString("base64") : null, mode: file2 && file2.mode ? "100755" : "100644" });
-    }
-    const parsed = codingArtifactSchema.safeParse({ ...original, changes: [...changes.values()] });
-    if (!parsed.success) return block(`the regenerated change exceeds the artifact limits (${changes.size} files)`);
-    try {
-      validateChanges(parsed.data);
-    } catch (e) {
-      return block(e instanceof Error ? e.message : "invalid regenerated change");
-    }
-    const note = `
-
-Software Factory regenerated after the run: ${entries.map((e) => `\`${e.command}\``).join(", ")} (${list(regenerated)}).`;
-    const summary2 = `${original.result.summary.slice(0, 2e3 - Math.min(note.length, 1e3))}${note.slice(0, 1e3)}`;
-    for (const path4 of regenerated) log(`Regenerated ${path4}`);
-    return { artifact: codingArtifactSchema.parse({ ...parsed.data, result: { ...parsed.data.result, summary: summary2 } }), regenerated, commands: entries.map((e) => e.command), failure: null };
-  } catch (e) {
-    return block(e instanceof Error && /^[A-Z_]+$/.test(e.message) ? e.message : "the workspace could not be read");
-  }
-}
-
-// src/merge/regenerate-conflict.ts
-var execCommand = (command, { cwd, env, seconds }) => new Promise((resolve5) => {
-  (0, import_node_child_process4.execFile)(command[0], command.slice(1), { cwd, env, timeout: seconds * 1e3, maxBuffer: 5e7, encoding: "utf8" }, (error62, stdout) => {
-    if (!error62) return resolve5({ code: 0, stdout });
-    const e = error62;
-    resolve5({ code: e.killed ? 124 : typeof e.code === "number" ? e.code : 1, stdout: stdout ?? "" });
-  });
-});
-var inside2 = (path4, roots) => roots.some((root) => path4 === root || path4.startsWith(`${root}/`));
-var list2 = (paths) => `${paths.slice(0, 10).join(", ")}${paths.length > 10 ? ", ..." : ""}`;
-var gitSeconds = 120;
-function gitConflictRegenerator(options) {
-  const exec = options.exec ?? execCommand, url2 = options.url ?? `https://github.com/${options.repository}.git`;
-  return async (f) => {
-    const dir = await (0, import_promises3.mkdtemp)((0, import_node_path4.join)(options.temp ?? (0, import_node_os2.tmpdir)(), "sf-conflict-"));
-    const base = { PATH: process.env.PATH ?? "", HOME: dir, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
-    const git = async (args, extra = []) => exec(["git", "-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", ...extra.flatMap((c) => ["-c", c]), ...args], { cwd: dir, env: base, seconds: gitSeconds });
-    const must = async (args, extra) => {
-      const r = await git(args, extra);
-      if (r.code !== 0) throw new Error(`git ${args[0]} failed`);
-      return r.stdout;
-    };
-    const unresolved = (reason) => ({ outcome: "unresolved", reason });
-    try {
-      const token = typeof options.token === "string" ? options.token : await options.token();
-      const header = `http.extraheader=Authorization: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
-      await must(["init", "-q"]);
-      await must(["remote", "add", "origin", url2]);
-      await must(["fetch", "-q", "origin", `+refs/heads/${f.headBranch}:refs/remotes/origin/head`, `+refs/heads/${f.baseBranch}:refs/remotes/origin/base`], [header]);
-      if ((await git(["cat-file", "-e", `${f.base}^{commit}`])).code !== 0) return unresolved("die Basis ist nicht mehr abrufbar");
-      if ((await must(["rev-parse", "refs/remotes/origin/head"])).trim() !== f.head) return { outcome: "moved" };
-      await must(["checkout", "-q", "--detach", f.head]);
-      const planText = await git(["show", `${f.base}:.github/software-factory.validation.json`]);
-      const plan = planText.code === 0 ? (() => {
-        try {
-          return validationPlanSchema.safeParse(JSON.parse(planText.stdout));
-        } catch {
-          return null;
-        }
-      })() : null;
-      const entries = plan?.success ? (plan.data.generated ?? []).filter((e) => e.regenerate) : [];
-      if (!plan?.success || !entries.length) return unresolved("das Repository deklariert keine regenerierbaren generierten Dateien");
-      const merged = await git(["-c", "user.name=Software Factory", "-c", "user.email=software-factory@users.noreply.github.com", "merge", "--no-commit", "--no-ff", f.base]);
-      const conflicting = (await must(["diff", "--name-only", "--diff-filter=U", "-z"])).split("\0").filter(Boolean);
-      if (merged.code === 0 || !conflicting.length) return unresolved("der Merge der Basis ist nicht in Dateien in Konflikt");
-      const outside = conflicting.filter((path4) => !entries.some((e) => inside2(path4, e.paths)));
-      if (outside.length) return unresolved(`handgeschriebene Dateien in Konflikt: ${list2(outside)}`);
-      for (const path4 of conflicting) {
-        if ((await git(["cat-file", "-e", `${f.base}:${path4}`])).code === 0) await must(["checkout", f.base, "--", path4]);
-        else await must(["rm", "-q", "-f", "--", path4]);
-      }
-      const used = entries.filter((e) => conflicting.some((path4) => inside2(path4, e.paths)));
-      const environment = { ...base, ...plan.data.environment, CI: "true" };
-      const install = await exec(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: dir, env: environment, seconds: regenerateCommandSeconds });
-      if (install.code !== 0) return unresolved("die Installation der Abh\xE4ngigkeiten ist fehlgeschlagen");
-      for (const entry of used) {
-        const result = await exec(entry.command.split(" "), { cwd: dir, env: environment, seconds: regenerateCommandSeconds });
-        if (result.code === 124 || result.code === 137) return unresolved(`\`${entry.command}\` \xFCberschritt ${regenerateCommandSeconds} s`);
-        if (result.code !== 0) return unresolved(`\`${entry.command}\` endete mit Exit-Code ${result.code}`);
-        const status = (await must(["status", "--porcelain", "-z", "--untracked-files=all"])).split("\0").filter(Boolean).map((l) => l.slice(3));
-        const staged = new Set((await must(["diff", "--cached", "--name-only", "-z"])).split("\0").filter(Boolean));
-        const stray = status.filter((path4) => !staged.has(path4) && !inside2(path4, entry.paths));
-        if (stray.length) return unresolved(`\`${entry.command}\` \xE4nderte Dateien au\xDFerhalb von ${list2(entry.paths)}: ${list2(stray)}`);
-      }
-      await must(["add", "-A"]);
-      if ((await must(["diff", "--name-only", "--diff-filter=U", "-z"])).length) return unresolved("Konflikte bleiben ungel\xF6st");
-      await must([
-        "-c",
-        "user.name=Software Factory",
-        "-c",
-        "user.email=software-factory@users.noreply.github.com",
-        "commit",
-        "-q",
-        "-m",
-        `Merge ${f.baseBranch} into ${f.headBranch}, regenerating generated files
-
-Regenerated: ${list2(conflicting)}`
-      ]);
-      const commit = (await must(["rev-parse", "HEAD"])).trim();
-      const pushed = await git(["push", "-q", "origin", `${commit}:refs/heads/${f.headBranch}`], [header]);
-      if (pushed.code !== 0) return { outcome: "moved" };
-      return { outcome: "resolved", head: commit, files: conflicting, commands: used.map((e) => e.command) };
-    } catch (error62) {
-      return unresolved(error62 instanceof Error ? error62.message : "unbekannter Fehler");
-    } finally {
-      await (0, import_promises3.rm)(dir, { recursive: true, force: true }).catch(() => void 0);
-    }
-  };
 }
 
 // src/merge/reviewer.ts
@@ -74613,9 +74416,9 @@ function reviewParts(input2, maxBytes, maxParts) {
   }
   if (bins.length > maxParts) throw new Error(partsLimitError);
   const order = new Map(input2.changes.map((c, i) => [c.path, i]));
-  const parts = bins.map((b) => b.changes.sort((x, y) => order.get(x.path) - order.get(y.path))).sort((a, b) => order.get(a[0].path) - order.get(b[0].path)).map((own2, i, list3) => {
+  const parts = bins.map((b) => b.changes.sort((x, y) => order.get(x.path) - order.get(y.path))).sort((a, b) => order.get(a[0].path) - order.get(b[0].path)).map((own2, i, list2) => {
     const paths = new Set(own2.map((c) => c.path));
-    return { ...input2, changes: own2, part: { index: i + 1, total: list3.length, otherFiles: overview.filter((f) => !paths.has(f.path)) } };
+    return { ...input2, changes: own2, part: { index: i + 1, total: list2.length, otherFiles: overview.filter((f) => !paths.has(f.path)) } };
   });
   if (parts.some((p) => reviewBytes(p) > maxBytes)) throw new Error(contextLimitError);
   return parts;
@@ -74803,7 +74606,7 @@ ${safe2(text2)}`) : Buffer.alloc(0);
     const id = `${this.api.repository.toLowerCase()}@${base}`;
     let known = baseRedCache.get(id);
     if (!known) {
-      known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then((list3) => new Set(list3.filter((c) => c.state === "failure").map((c) => c.name)), () => {
+      known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then((list2) => new Set(list2.filter((c) => c.state === "failure").map((c) => c.name)), () => {
         baseRedCache.delete(id);
         return /* @__PURE__ */ new Set();
       });
@@ -75048,7 +74851,6 @@ ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche F
       await this.explain(f, why2);
       return;
     }
-    if (await this.regenerated(f)) return;
     if (task && executionId2 && this.config.execution.rework && !limit3 && continuable) {
       const key = `merge-changes-requested:${conflictKey}`;
       if (!(snapshot2.comments.get(task.issue.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
@@ -75073,38 +74875,6 @@ ${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Di
     await this.event(f, `merge-handover:${conflictKey}`, { type: "merge_handover", prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: "conflict" });
     await this.needsHuman(f, true, void 0, "conflict");
     await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst aufl\xF6sen; danach folgen Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
-  }
-  /**
-   * A conflict only in generated files is resolved by regenerating them (#515), without an attempt and outside
-   * maxConflictReworks. Tried once per head and base; true when the head branch was updated (the next pass reviews it again).
-   */
-  async regenerated(f) {
-    const regenerate = this.options.regenerateConflict;
-    if (!regenerate) return false;
-    const key = `conflict-regenerate:${hash2({ head: f.head, base: f.base })}`;
-    if (this.events(f).some((e) => e.key === key)) return false;
-    let result;
-    try {
-      result = await regenerate(f);
-    } catch {
-      return false;
-    }
-    if (result.outcome === "moved") return false;
-    if (result.outcome === "unresolved") {
-      await this.event(f, key, { type: "merge_status", head: f.head, base: f.base, reason: `Konflikt nicht durch Regenerieren l\xF6sbar: ${result.reason}`.slice(0, 3e3) });
-      return false;
-    }
-    const files2 = result.files.slice(0, 10).join(", ") + (result.files.length > 10 ? ", ..." : "");
-    await this.event(
-      f,
-      key,
-      { type: "merge_status", head: f.head, base: f.base, reason: `Konflikt durch Regenerieren gel\xF6st: ${files2}`.slice(0, 3e3) },
-      `**Merge-Konflikt durch Regenerieren gel\xF6st.** Die Konflikte lagen nur in generierten Dateien (${files2}); die Factory hat die Basis ${f.base.slice(0, 7)} \xFCbernommen, ${result.commands.map((c) => `\`${c}\``).join(", ")} ausgef\xFChrt und den neuen Head ${result.head.slice(0, 7)} gepusht. Es war keine Nacharbeit und kein Versuch n\xF6tig; der neue Head durchl\xE4uft Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`
-    );
-    this.note(f.number, "branch-update", "Konflikt in generierten Dateien durch Regenerieren gel\xF6st.");
-    const updated = await this.read(f.number);
-    if (updated.head === result.head) await this.dispatch(updated, this.config.merge.validationWorkflow, updated.headBranch, result.head);
-    return true;
   }
   /**
    * Checks or review threads the Factory resolves itself (issue #251): a Factory pull request goes back to the coding worker as
@@ -75702,10 +75472,10 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : "KI-Review";
           this.note(number5, "review", parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
           const asksOnly = (r) => !!r.needsFiles?.length && r.decision !== "request_changes" && !r.findings.some((x) => x.severity === "blocking");
-          const runParts = async (list3) => {
+          const runParts = async (list2) => {
             const reviews = [];
             const wanted = [];
-            for (const part of list3) {
+            for (const part of list2) {
               const reviewed = await this.reviewer.review(part);
               reviewNote = routeNoteDe(routeOutcome(reviewed));
               const parsed = locatedReviewSchema.parse(reviewed);
@@ -76188,8 +75958,8 @@ var GitHubDeployPort = class {
 };
 
 // src/deploy/index.ts
-var import_node_child_process6 = require("node:child_process");
-var import_promises5 = require("node:fs/promises");
+var import_node_child_process4 = require("node:child_process");
+var import_promises3 = require("node:fs/promises");
 var import_node_stream = require("node:stream");
 
 // src/deploy/remote.ts
@@ -76311,14 +76081,14 @@ function remoteValue(output2, key) {
 }
 
 // src/deploy/transport.ts
-var import_node_child_process5 = require("node:child_process");
-var import_promises4 = require("node:fs/promises");
-var import_node_os3 = require("node:os");
-var import_node_path5 = require("node:path");
+var import_node_child_process3 = require("node:child_process");
+var import_promises2 = require("node:fs/promises");
+var import_node_os2 = require("node:os");
+var import_node_path3 = require("node:path");
 var limit2 = (text2) => text2.length > 2e4 ? text2.slice(-2e4) : text2;
 function runProcess(command, args, stdin, timeoutMs = 6e5, env) {
   return new Promise((resolve5, reject) => {
-    const child = (0, import_node_child_process5.spawn)(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ?? process.env });
+    const child = (0, import_node_child_process3.spawn)(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ?? process.env });
     let stdout = "", stderr = "";
     child.stdout.on("data", (chunk) => {
       stdout = limit2(stdout + chunk);
@@ -76358,11 +76128,11 @@ var SshTransport = class {
   files;
   prepare() {
     this.files ??= (async () => {
-      const dir = await (0, import_promises4.mkdtemp)((0, import_node_path5.join)((0, import_node_os3.tmpdir)(), "sf-deploy-"));
-      await (0, import_promises4.chmod)(dir, 448);
-      const key = (0, import_node_path5.join)(dir, "id"), hosts = (0, import_node_path5.join)(dir, "known_hosts");
-      await (0, import_promises4.writeFile)(key, this.target.privateKey.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
-      await (0, import_promises4.writeFile)(hosts, this.target.knownHosts.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
+      const dir = await (0, import_promises2.mkdtemp)((0, import_node_path3.join)((0, import_node_os2.tmpdir)(), "sf-deploy-"));
+      await (0, import_promises2.chmod)(dir, 448);
+      const key = (0, import_node_path3.join)(dir, "id"), hosts = (0, import_node_path3.join)(dir, "known_hosts");
+      await (0, import_promises2.writeFile)(key, this.target.privateKey.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
+      await (0, import_promises2.writeFile)(hosts, this.target.knownHosts.replace(/\r\n/g, "\n").trimEnd() + "\n", { mode: 384 });
       return { dir, key, hosts };
     })();
     return this.files;
@@ -76397,10 +76167,10 @@ var SshTransport = class {
       "--",
       this.target.host,
       bashCommand(script, args)
-    ], stdin, timeoutMs, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? (0, import_node_os3.tmpdir)() });
+    ], stdin, timeoutMs, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? (0, import_node_os2.tmpdir)() });
   }
   async close() {
-    if (this.files) await (0, import_promises4.rm)((await this.files).dir, { recursive: true, force: true });
+    if (this.files) await (0, import_promises2.rm)((await this.files).dir, { recursive: true, force: true });
   }
 };
 
@@ -76410,7 +76180,7 @@ async function readEvent(env = process.env) {
   let payload = {};
   if (env.GITHUB_EVENT_PATH) {
     try {
-      payload = JSON.parse(await (0, import_promises5.readFile)(env.GITHUB_EVENT_PATH, "utf8"));
+      payload = JSON.parse(await (0, import_promises3.readFile)(env.GITHUB_EVENT_PATH, "utf8"));
     } catch {
       payload = {};
     }
@@ -76476,7 +76246,7 @@ function renderDeployEnvironment(environment) {
 `).join("");
 }
 function archive(sourceDir) {
-  const child = (0, import_node_child_process6.spawn)("git", ["-C", sourceDir, "archive", "--format=tar", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
+  const child = (0, import_node_child_process4.spawn)("git", ["-C", sourceDir, "archive", "--format=tar", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
   const stream2 = new import_node_stream.PassThrough({ highWaterMark: 1 << 20 });
   child.stdout.pipe(stream2);
   const done = new Promise((resolve5) => {
@@ -76672,16 +76442,16 @@ var RuntimeHttpClient = class {
 };
 
 // src/runtime/validation.ts
-var import_promises6 = require("node:fs/promises");
-var import_node_path6 = require("node:path");
-var import_node_child_process7 = require("node:child_process");
+var import_promises4 = require("node:fs/promises");
+var import_node_path4 = require("node:path");
+var import_node_child_process5 = require("node:child_process");
 var import_node_net = require("node:net");
 async function regularPath(root, path4) {
-  const full = (0, import_node_path6.resolve)(root, path4), part = (0, import_node_path6.relative)(root, full);
-  if (!part || part.startsWith("..") || (0, import_node_path6.isAbsolute)(part)) throw new Error("INVALID_VALIDATION_PATH");
-  for (let current = full; current !== root; current = (0, import_node_path6.dirname)(current)) {
+  const full = (0, import_node_path4.resolve)(root, path4), part = (0, import_node_path4.relative)(root, full);
+  if (!part || part.startsWith("..") || (0, import_node_path4.isAbsolute)(part)) throw new Error("INVALID_VALIDATION_PATH");
+  for (let current = full; current !== root; current = (0, import_node_path4.dirname)(current)) {
     try {
-      const stat3 = await (0, import_promises6.lstat)(current);
+      const stat3 = await (0, import_promises4.lstat)(current);
       if (stat3.isSymbolicLink() || current !== full && !stat3.isDirectory()) throw new Error("NON_REGULAR_VALIDATION_PATH");
     } catch (e) {
       if (!(e && typeof e === "object" && "code" in e && e.code === "ENOENT")) throw e;
@@ -76693,33 +76463,33 @@ async function materializeCodingArtifact(target, source, request2) {
   const artifact = codingArtifactSchema.parse(source), input2 = codingExecutionSchema.parse(request2);
   validateChanges(artifact);
   if (artifact.baseSha !== input2.baseSha || artifact.result.executionId !== input2.executionId || artifact.result.taskId !== input2.task.id || artifact.result.taskVersion !== input2.task.version) throw new Error("UNRELATED_CODING_ARTIFACT");
-  const root = await (0, import_promises6.realpath)((0, import_node_path6.resolve)(target));
-  const current = (0, import_node_child_process7.execFileSync)("git", ["-c", `safe.directory=${root}`, "rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
-  const dirty = (0, import_node_child_process7.execFileSync)("git", ["-c", `safe.directory=${root}`, "status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim();
+  const root = await (0, import_promises4.realpath)((0, import_node_path4.resolve)(target));
+  const current = (0, import_node_child_process5.execFileSync)("git", ["-c", `safe.directory=${root}`, "rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  const dirty = (0, import_node_child_process5.execFileSync)("git", ["-c", `safe.directory=${root}`, "status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim();
   if (current !== input2.baseSha || dirty) throw new Error("VALIDATION_BASE_MISMATCH");
   for (const change of artifact.changes) {
     const full = await regularPath(root, change.path);
     try {
-      if (!(await (0, import_promises6.lstat)(full)).isFile()) throw new Error("NON_REGULAR_VALIDATION_PATH");
+      if (!(await (0, import_promises4.lstat)(full)).isFile()) throw new Error("NON_REGULAR_VALIDATION_PATH");
     } catch (e) {
       if (!(e && typeof e === "object" && "code" in e && e.code === "ENOENT")) throw e;
     }
-    if (change.content === null) await (0, import_promises6.unlink)(full);
+    if (change.content === null) await (0, import_promises4.unlink)(full);
     else {
-      await (0, import_promises6.mkdir)((0, import_node_path6.dirname)(full), { recursive: true });
-      await (0, import_promises6.writeFile)(full, Buffer.from(change.content, "base64"));
-      await (0, import_promises6.chmod)(full, change.mode === "100755" ? 493 : 420);
+      await (0, import_promises4.mkdir)((0, import_node_path4.dirname)(full), { recursive: true });
+      await (0, import_promises4.writeFile)(full, Buffer.from(change.content, "base64"));
+      await (0, import_promises4.chmod)(full, change.mode === "100755" ? 493 : 420);
     }
   }
   return artifact;
 }
 function hostedWritable(target) {
   return async (work) => {
-    (0, import_node_child_process7.execFileSync)("sudo", ["-n", "chown", "-R", `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`, target]);
+    (0, import_node_child_process5.execFileSync)("sudo", ["-n", "chown", "-R", `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`, target]);
     try {
       await work();
     } finally {
-      (0, import_node_child_process7.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", target]);
+      (0, import_node_child_process5.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", target]);
     }
   };
 }
@@ -76739,9 +76509,9 @@ async function fingerprint(root, paths) {
   for (const path4 of [...new Set(paths)].sort()) {
     const full = await regularPath(root, path4);
     try {
-      const stat3 = await (0, import_promises6.lstat)(full);
+      const stat3 = await (0, import_promises4.lstat)(full);
       if (!stat3.isFile()) throw new Error("NON_REGULAR_VALIDATION_PATH");
-      entries.push([path4, hash2((await (0, import_promises6.readFile)(full)).toString("base64")), stat3.mode & 73]);
+      entries.push([path4, hash2((await (0, import_promises4.readFile)(full)).toString("base64")), stat3.mode & 73]);
     } catch (e) {
       if (e && typeof e === "object" && "code" in e && e.code === "ENOENT") entries.push([path4, null]);
       else throw e;
@@ -76750,13 +76520,13 @@ async function fingerprint(root, paths) {
   return hash2(entries);
 }
 async function snapshot(root, paths) {
-  const listed = (0, import_node_child_process7.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...paths], { cwd: root, encoding: "utf8", maxBuffer: 1e7 });
+  const listed = (0, import_node_child_process5.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...paths], { cwd: root, encoding: "utf8", maxBuffer: 1e7 });
   const files2 = /* @__PURE__ */ new Map();
   for (const path4 of listed.split("\0").filter(Boolean)) {
     const full = await regularPath(root, path4);
     try {
-      const stat3 = await (0, import_promises6.lstat)(full);
-      if (stat3.isFile()) files2.set(path4, { data: await (0, import_promises6.readFile)(full), mode: stat3.mode & 73 });
+      const stat3 = await (0, import_promises4.lstat)(full);
+      if (stat3.isFile()) files2.set(path4, { data: await (0, import_promises4.readFile)(full), mode: stat3.mode & 73 });
     } catch (e) {
       if (!(e && typeof e === "object" && "code" in e && e.code === "ENOENT")) throw e;
     }
@@ -76764,14 +76534,14 @@ async function snapshot(root, paths) {
   return files2;
 }
 async function restore(root, before, after) {
-  for (const path4 of after.keys()) if (!before.has(path4)) await (0, import_promises6.unlink)(await regularPath(root, path4));
+  for (const path4 of after.keys()) if (!before.has(path4)) await (0, import_promises4.unlink)(await regularPath(root, path4));
   for (const [path4, file2] of before) {
     const now = after.get(path4);
     if (now && now.data.equals(file2.data) && now.mode === file2.mode) continue;
     const full = await regularPath(root, path4);
-    await (0, import_promises6.mkdir)((0, import_node_path6.dirname)(full), { recursive: true });
-    await (0, import_promises6.writeFile)(full, file2.data);
-    await (0, import_promises6.chmod)(full, file2.mode ? 493 : 420);
+    await (0, import_promises4.mkdir)((0, import_node_path4.dirname)(full), { recursive: true });
+    await (0, import_promises4.writeFile)(full, file2.data);
+    await (0, import_promises4.chmod)(full, file2.mode ? 493 : 420);
   }
 }
 var databaseUser = "test";
@@ -76820,7 +76590,7 @@ async function startDatabase(name, service, environment, run) {
   return 1;
 }
 async function runCodingValidation(options) {
-  const { artifact, command } = options, plan = validationPlanSchema.parse(options.plan), root = await (0, import_promises6.realpath)((0, import_node_path6.resolve)(options.target));
+  const { artifact, command } = options, plan = validationPlanSchema.parse(options.plan), root = await (0, import_promises4.realpath)((0, import_node_path4.resolve)(options.target));
   const report = {
     version: 1,
     executionId: artifact.result.executionId,
@@ -76860,10 +76630,10 @@ async function runCodingValidation(options) {
     if (plan.services?.postgres && !options.hosted) return { ...report, status: "unsupported", reason: "UNSUPPORTED_PROJECT" };
     if (plan.profile === "npm-docker" && !options.hosted) return { ...report, status: "unsupported", reason: "UNSUPPORTED_PROJECT" };
     if (plan.profile === "maven") {
-      if (!(await (0, import_promises6.lstat)((0, import_node_path6.join)(root, "pom.xml"))).isFile()) return { ...report, status: "unsupported", reason: "UNSUPPORTED_PROJECT" };
-      const wrapper = await (0, import_promises6.lstat)((0, import_node_path6.join)(root, "mvnw")).then((s) => s.isFile() && (s.mode & 64) !== 0, () => false);
+      if (!(await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "pom.xml"))).isFile()) return { ...report, status: "unsupported", reason: "UNSUPPORTED_PROJECT" };
+      const wrapper = await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "mvnw")).then((s) => s.isFile() && (s.mode & 64) !== 0, () => false);
       const mvn = [wrapper ? "./mvnw" : "mvn", "--batch-mode", "--no-transfer-progress"];
-      const listed = (0, import_node_child_process7.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1e6 });
+      const listed = (0, import_node_child_process5.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1e6 });
       paths = [...listed.split("\0").filter(Boolean), ...artifact.changes.map((c) => c.path)];
       before = await fingerprint(root, paths);
       report.status = "failed";
@@ -76873,10 +76643,10 @@ async function runCodingValidation(options) {
         await check2("test", [...mvn, "verify"], 1500);
       }
     } else {
-      const packageFile = JSON.parse(await (0, import_promises6.readFile)((0, import_node_path6.join)(root, "package.json"), "utf8"));
-      await (0, import_promises6.lstat)((0, import_node_path6.join)(root, "package-lock.json"));
+      const packageFile = JSON.parse(await (0, import_promises4.readFile)((0, import_node_path4.join)(root, "package.json"), "utf8"));
+      await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "package-lock.json"));
       if (!packageFile.scripts?.test || !packageFile.scripts?.build) return { ...report, status: "unsupported", reason: "UNSUPPORTED_PROJECT" };
-      const listed = (0, import_node_child_process7.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1e6 });
+      const listed = (0, import_node_child_process5.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1e6 });
       paths = [...listed.split("\0").filter(Boolean), ...artifact.changes.map((c) => c.path)];
       before = await fingerprint(root, paths);
       report.status = "failed";
@@ -76898,7 +76668,7 @@ async function runCodingValidation(options) {
         const built = await check2("build", ["npm", "run", "build"]);
         if (packageFile.scripts["test:e2e"]) {
           if (built) {
-            const playwright = await (0, import_promises6.lstat)((0, import_node_path6.join)(root, "node_modules/playwright/cli.js")).then(() => true, () => false);
+            const playwright = await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "node_modules/playwright/cli.js")).then(() => true, () => false);
             const browserReady = !playwright || await check2("browser-install", ["node", "node_modules/playwright/cli.js", "install", "chromium"], 180);
             if (!browserReady) {
               report.checks.push({ name: "browser", status: "skipped", exitCode: null });
@@ -76984,7 +76754,7 @@ async function runCodingValidation(options) {
 }
 function spawnCaptured(file2, args, options) {
   return new Promise((resolveResult) => {
-    const child = (0, import_node_child_process7.spawn)(file2, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+    const child = (0, import_node_child_process5.spawn)(file2, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
     let text2 = "", tail = "", size = 0, done = false;
     const finish = (code) => {
       if (!done) {
@@ -77013,11 +76783,11 @@ ${logCutMarker}
 }
 function hostedValidationCommand(target, logs) {
   return async (name, args, seconds, values, capture) => {
-    await (0, import_promises6.mkdir)(logs, { recursive: true });
+    await (0, import_promises4.mkdir)(logs, { recursive: true });
     const docker = runnerDockerHost();
     const tool = (value) => value && /^\/[\w./-]+$/.test(value) && !value.includes("..") ? value : void 0;
     const java = tool(process.env.JAVA_HOME), maven = tool(process.env.SF_MAVEN_HOME);
-    const path4 = [java && `${java}/bin`, maven && `${maven}/bin`, (0, import_node_path6.dirname)(process.execPath), "/usr/local/bin", "/usr/bin", "/bin"].filter(Boolean).join(":");
+    const path4 = [java && `${java}/bin`, maven && `${maven}/bin`, (0, import_node_path4.dirname)(process.execPath), "/usr/local/bin", "/usr/bin", "/bin"].filter(Boolean).join(":");
     const argv = [
       "-n",
       "-u",
@@ -77036,16 +76806,117 @@ function hostedValidationCommand(target, logs) {
       ...args
     ];
     const result = await spawnCaptured("sudo", argv, { cwd: target, env: { PATH: process.env.PATH, LANG: "C.UTF-8" } });
-    await (0, import_promises6.appendFile)((0, import_node_path6.join)(logs, `${name}.log`), capturedLog(result)).catch(() => void 0);
+    await (0, import_promises4.appendFile)((0, import_node_path4.join)(logs, `${name}.log`), capturedLog(result)).catch(() => void 0);
     capture?.(result.tail);
     return result.code;
   };
 }
 
+// src/runtime/regenerate.ts
+var import_promises5 = require("node:fs/promises");
+var import_node_path5 = require("node:path");
+var import_node_child_process6 = require("node:child_process");
+var regenerateCommandSeconds = 300;
+var regenerationFailure = "GENERATED_FILES_FAILED";
+async function regularFile(root, path4) {
+  const full = (0, import_node_path5.resolve)(root, path4), part = (0, import_node_path5.relative)(root, full);
+  if (!part || part.startsWith("..") || (0, import_node_path5.isAbsolute)(part)) throw new Error("INVALID_REGENERATION_PATH");
+  for (let current = (0, import_node_path5.dirname)(full); current !== root; current = (0, import_node_path5.dirname)(current)) if ((await (0, import_promises5.lstat)(current)).isSymbolicLink()) throw new Error("NON_REGULAR_REGENERATION_PATH");
+  return full;
+}
+async function files(root) {
+  const listed = (0, import_node_child_process6.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 5e7 });
+  const result = /* @__PURE__ */ new Map();
+  for (const path4 of listed.split("\0").filter(Boolean)) {
+    try {
+      const full = await regularFile(root, path4), stat3 = await (0, import_promises5.lstat)(full);
+      if (stat3.isSymbolicLink()) throw new Error("NON_REGULAR_REGENERATION_PATH");
+      if (stat3.isFile()) result.set(path4, { data: await (0, import_promises5.readFile)(full), mode: stat3.mode & 73 });
+    } catch (e) {
+      if (!(e && typeof e === "object" && "code" in e && e.code === "ENOENT")) throw e;
+    }
+  }
+  return result;
+}
+function changed(before, after) {
+  return [.../* @__PURE__ */ new Set([...before.keys(), ...after.keys()])].filter((path4) => {
+    const a = before.get(path4), b = after.get(path4);
+    return !a || !b || !a.data.equals(b.data) || a.mode !== b.mode;
+  }).sort();
+}
+var inside = (path4, roots) => roots.some((root) => path4 === root || path4.startsWith(`${root}/`));
+var list = (paths) => `${paths.slice(0, 10).join(", ")}${paths.length > 10 ? ", ..." : ""}`;
+async function regenerateCodingArtifact(options) {
+  const plan = validationPlanSchema.parse(options.plan), original = codingArtifactSchema.parse(options.artifact), log = options.log ?? (() => void 0);
+  const entries = (plan.generated ?? []).filter((e) => e.regenerate);
+  const unchanged = { artifact: original, regenerated: [], commands: [], failure: null };
+  if (!entries.length || original.result.status !== "success" || !original.changes.length) return unchanged;
+  const root = (0, import_node_path5.resolve)(options.target), environment = { ...plan.environment, CI: "true" };
+  const block = (reason) => {
+    log(`::warning::Generated files were not regenerated: ${reason}`);
+    const note = `
+
+Software Factory: the declared generated files could not be regenerated after the run (${reason}). Nothing was adopted.`;
+    return { artifact: codingArtifactSchema.parse({ ...original, result: {
+      ...original.result,
+      status: "blocked",
+      summary: `${original.result.summary.slice(0, 2e3 - Math.min(note.length, 1e3))}${note.slice(0, 1e3)}`,
+      error: `${regenerationFailure}: ${reason}`.slice(0, 2e3)
+    } }), regenerated: [], commands: [], failure: reason };
+  };
+  try {
+    const installed = await options.command("regenerate-install", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], regenerateCommandSeconds, environment).catch(() => -1);
+    if (installed !== 0) {
+      log("::warning::Installing the locked dependencies failed; generated files were not regenerated");
+      return unchanged;
+    }
+    const start = await files(root);
+    let current = start;
+    for (const entry of entries) {
+      const exitCode = await options.command("regenerate", entry.command.split(" "), regenerateCommandSeconds, environment).catch(() => -1);
+      const timedOut = exitCode === 124 || exitCode === 137;
+      if (timedOut) return block(`\`${entry.command}\` timed out after ${regenerateCommandSeconds} s`);
+      if (exitCode !== 0) {
+        const reason = `\`${entry.command}\` failed with exit code ${exitCode}`;
+        log(`::warning::Generated files were not regenerated: ${reason}; validation decides`);
+        return { ...unchanged, failure: reason };
+      }
+      const next = await files(root), outside = changed(current, next).filter((path4) => !inside(path4, entry.paths));
+      if (outside.length) return block(`\`${entry.command}\` changed files outside its declared paths: ${list(outside)}`);
+      current = next;
+    }
+    const regenerated = changed(start, current);
+    if (!regenerated.length) {
+      log("Generated files were already up to date");
+      return { ...unchanged, commands: entries.map((e) => e.command) };
+    }
+    const changes = new Map(original.changes.map((c) => [c.path, c]));
+    for (const path4 of regenerated) {
+      const file2 = current.get(path4);
+      changes.set(path4, { path: path4, content: file2 ? file2.data.toString("base64") : null, mode: file2 && file2.mode ? "100755" : "100644" });
+    }
+    const parsed = codingArtifactSchema.safeParse({ ...original, changes: [...changes.values()] });
+    if (!parsed.success) return block(`the regenerated change exceeds the artifact limits (${changes.size} files)`);
+    try {
+      validateChanges(parsed.data);
+    } catch (e) {
+      return block(e instanceof Error ? e.message : "invalid regenerated change");
+    }
+    const note = `
+
+Software Factory regenerated after the run: ${entries.map((e) => `\`${e.command}\``).join(", ")} (${list(regenerated)}).`;
+    const summary2 = `${original.result.summary.slice(0, 2e3 - Math.min(note.length, 1e3))}${note.slice(0, 1e3)}`;
+    for (const path4 of regenerated) log(`Regenerated ${path4}`);
+    return { artifact: codingArtifactSchema.parse({ ...parsed.data, result: { ...parsed.data.result, summary: summary2 } }), regenerated, commands: entries.map((e) => e.command), failure: null };
+  } catch (e) {
+    return block(e instanceof Error && /^[A-Z_]+$/.test(e.message) ? e.message : "the workspace could not be read");
+  }
+}
+
 // src/cli.ts
-var import_promises8 = require("node:fs/promises");
-var import_node_path7 = require("node:path");
-var import_node_child_process8 = require("node:child_process");
+var import_promises7 = require("node:fs/promises");
+var import_node_path6 = require("node:path");
+var import_node_child_process7 = require("node:child_process");
 async function main(args = process.argv.slice(2)) {
   const { values, positionals } = (0, import_node_util2.parseArgs)({ args, allowPositionals: true, options: {
     repository: { type: "string" },
@@ -77066,7 +76937,7 @@ async function main(args = process.argv.slice(2)) {
     let credential2 = "api-key";
     if (request2.fallbacks || request2.probe) {
       const chosen = await selectAgent(request2, providerProbe(process.env));
-      await (0, import_promises7.writeFile)(values.output ?? "coding-agent.json", JSON.stringify(chosen.selection));
+      await (0, import_promises6.writeFile)(values.output ?? "coding-agent.json", JSON.stringify(chosen.selection));
       const label2 = (a) => `${a.worker}${a.credential === "subscription" ? " subscription" : ""}`;
       for (const skipped of chosen.selection.skipped) console.log(`Skipped ${label2(skipped)} (${skipped.model}): ${skipped.reason}`);
       if (!chosen.request || !chosen.selection.selected) throw new Error("No coding agent can run: every provider reported used-up credit or refused the key");
@@ -77076,7 +76947,7 @@ async function main(args = process.argv.slice(2)) {
     }
     const text2 = JSON.stringify(request2);
     const validation = validationPlanSchema.parse(JSON.parse(process.env.SF_VALIDATION_PLAN || "{}"));
-    await (0, import_promises7.appendFile)(process.env.GITHUB_OUTPUT, `request=${text2}
+    await (0, import_promises6.appendFile)(process.env.GITHUB_OUTPUT, `request=${text2}
 execution-id=${request2.executionId}
 base-sha=${request2.baseSha}
 validation=${JSON.stringify(validation)}
@@ -77088,47 +76959,47 @@ credential=${credential2}
     if (process.platform !== "linux" || process.env.GITHUB_ACTIONS !== "true" || !await isFreshValidationRunner() || process.env.GITHUB_RUN_ATTEMPT !== "1") throw new Error("Validation requires a fresh hosted job");
     if (!/^[1-9][0-9]{0,15}$/.test(process.env.GITHUB_RUN_ID ?? "") || !/^[1-9][0-9]{0,15}$/.test(process.env.SF_SOURCE_RUN_ID ?? "")) throw new Error("Invalid validation run identity");
     for (const key of ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AI_API_KEY", "GITHUB_APP_PRIVATE_KEY", "FACTORY_MANAGER_TOKEN"]) if (process.env[key]) throw new Error("Validation secret boundary violation");
-    if (!values.file || !values.source || !values.output || (await (0, import_promises8.stat)(values.file)).size > 7e6) throw new Error("Invalid validation files");
+    if (!values.file || !values.source || !values.output || (await (0, import_promises7.stat)(values.file)).size > 7e6) throw new Error("Invalid validation files");
     const request2 = codingExecutionSchema.parse(JSON.parse(process.env.SF_CODING_REQUEST ?? ""));
     const plan = validationPlanSchema.parse(JSON.parse(process.env.SF_VALIDATION_PLAN ?? "{}"));
-    const artifact = await materializeCodingArtifact(values.source, JSON.parse(await (0, import_promises7.readFile)(values.file, "utf8")), request2);
-    (0, import_node_child_process8.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path7.resolve)(values.source)]);
-    const output2 = (0, import_node_path7.resolve)(values.output);
-    await (0, import_promises8.mkdir)((0, import_node_path7.dirname)(output2), { recursive: true });
+    const artifact = await materializeCodingArtifact(values.source, JSON.parse(await (0, import_promises6.readFile)(values.file, "utf8")), request2);
+    (0, import_node_child_process7.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path6.resolve)(values.source)]);
+    const output2 = (0, import_node_path6.resolve)(values.output);
+    await (0, import_promises7.mkdir)((0, import_node_path6.dirname)(output2), { recursive: true });
     const report = await runCodingValidation({
-      target: (0, import_node_path7.resolve)(values.source),
+      target: (0, import_node_path6.resolve)(values.source),
       artifact,
       plan,
       workflowRunId: Number(process.env.GITHUB_RUN_ID),
       sourceRunId: Number(process.env.SF_SOURCE_RUN_ID),
       hosted: true,
-      command: hostedValidationCommand((0, import_node_path7.resolve)(values.source), (0, import_node_path7.resolve)((0, import_node_path7.dirname)(output2), "logs")),
-      note: (name, text2) => (0, import_promises7.appendFile)((0, import_node_path7.resolve)((0, import_node_path7.dirname)(output2), "logs", `${name}.log`), text2),
-      writable: hostedWritable((0, import_node_path7.resolve)(values.source))
+      command: hostedValidationCommand((0, import_node_path6.resolve)(values.source), (0, import_node_path6.resolve)((0, import_node_path6.dirname)(output2), "logs")),
+      note: (name, text2) => (0, import_promises6.appendFile)((0, import_node_path6.resolve)((0, import_node_path6.dirname)(output2), "logs", `${name}.log`), text2),
+      writable: hostedWritable((0, import_node_path6.resolve)(values.source))
     });
-    await (0, import_promises7.writeFile)(output2, JSON.stringify(report, null, 2));
+    await (0, import_promises6.writeFile)(output2, JSON.stringify(report, null, 2));
     console.log(JSON.stringify({ validation: report.status, executionId: report.executionId, originalModelStatus: artifact.result.status }));
     return;
   }
   if (command === "regenerate-coding-artifact") {
     if (process.platform !== "linux" || process.env.GITHUB_ACTIONS !== "true" || !await isFreshValidationRunner()) throw new Error("Validation requires a fresh hosted job");
     for (const key of ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AI_API_KEY", "GITHUB_APP_PRIVATE_KEY", "FACTORY_MANAGER_TOKEN"]) if (process.env[key]) throw new Error("Validation secret boundary violation");
-    if (!values.file || !values.source || !values.output || (await (0, import_promises8.stat)(values.file)).size > 7e6) throw new Error("Invalid validation files");
+    if (!values.file || !values.source || !values.output || (await (0, import_promises7.stat)(values.file)).size > 7e6) throw new Error("Invalid validation files");
     const request2 = codingExecutionSchema.parse(JSON.parse(process.env.SF_CODING_REQUEST ?? ""));
     const plan = validationPlanSchema.parse(JSON.parse(process.env.SF_VALIDATION_PLAN ?? "{}"));
-    const output2 = (0, import_node_path7.resolve)(values.output);
-    await (0, import_promises8.mkdir)((0, import_node_path7.dirname)(output2), { recursive: true });
-    const artifact = await materializeCodingArtifact(values.source, JSON.parse(await (0, import_promises7.readFile)(values.file, "utf8")), request2);
-    (0, import_node_child_process8.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path7.resolve)(values.source)]);
+    const output2 = (0, import_node_path6.resolve)(values.output);
+    await (0, import_promises7.mkdir)((0, import_node_path6.dirname)(output2), { recursive: true });
+    const artifact = await materializeCodingArtifact(values.source, JSON.parse(await (0, import_promises6.readFile)(values.file, "utf8")), request2);
+    (0, import_node_child_process7.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path6.resolve)(values.source)]);
     const result = await regenerateCodingArtifact({
-      target: (0, import_node_path7.resolve)(values.source),
+      target: (0, import_node_path6.resolve)(values.source),
       artifact,
       plan,
       log: (line) => console.log(line),
-      command: hostedValidationCommand((0, import_node_path7.resolve)(values.source), (0, import_node_path7.resolve)((0, import_node_path7.dirname)(output2), "logs"))
+      command: hostedValidationCommand((0, import_node_path6.resolve)(values.source), (0, import_node_path6.resolve)((0, import_node_path6.dirname)(output2), "logs"))
     });
-    await (0, import_promises7.writeFile)(output2, JSON.stringify(result.artifact));
-    if (process.env.GITHUB_STEP_SUMMARY && (result.regenerated.length || result.failure)) await (0, import_promises7.appendFile)(process.env.GITHUB_STEP_SUMMARY, result.failure ? `### Generated files
+    await (0, import_promises6.writeFile)(output2, JSON.stringify(result.artifact));
+    if (process.env.GITHUB_STEP_SUMMARY && (result.regenerated.length || result.failure)) await (0, import_promises6.appendFile)(process.env.GITHUB_STEP_SUMMARY, result.failure ? `### Generated files
 
 Not regenerated: ${result.failure}
 ` : `### Generated files
@@ -77142,7 +77013,7 @@ ${result.regenerated.map((p) => `- ${p}`).join("\n")}
   }
   if (command === "validate") {
     if (!values.file) throw new Error("validate requires --file");
-    loadConfig(await (0, import_promises7.readFile)(values.file, "utf8"));
+    loadConfig(await (0, import_promises6.readFile)(values.file, "utf8"));
     console.log("Configuration valid");
     return;
   }
@@ -77152,7 +77023,7 @@ ${result.regenerated.map((p) => `- ${p}`).join("\n")}
   let config2 = loadConfig(await github.readConfig(values["config-path"]));
   if (values["dry-run"]) config2 = configSchema.parse({ ...config2, execution: { ...config2.execution, dryRun: true } });
   if (!config2.factory.enabled) {
-    if (values["dry-run"] && process.env.SF_SANITY_REPORT) await (0, import_promises7.writeFile)(
+    if (values["dry-run"] && process.env.SF_SANITY_REPORT) await (0, import_promises6.writeFile)(
       process.env.SF_SANITY_REPORT,
       JSON.stringify({
         formatVersion: 1,
@@ -77165,7 +77036,7 @@ ${result.regenerated.map((p) => `- ${p}`).join("\n")}
       })
     );
     console.log(JSON.stringify({ outcome: "disabled" }));
-    if (process.env.GITHUB_STEP_SUMMARY) await (0, import_promises7.appendFile)(process.env.GITHUB_STEP_SUMMARY, "# Software Factory\n\nGlobally disabled. No repository changes.\n");
+    if (process.env.GITHUB_STEP_SUMMARY) await (0, import_promises6.appendFile)(process.env.GITHUB_STEP_SUMMARY, "# Software Factory\n\nGlobally disabled. No repository changes.\n");
     return;
   }
   if (process.env.GITHUB_ACTIONS !== "true" && !values["allow-local-writes"] && !config2.execution.dryRun && config2.autonomy.profile !== "advisory") {
@@ -77184,7 +77055,7 @@ ${result.regenerated.map((p) => `- ${p}`).join("\n")}
       const mutationFree = config2.execution.dryRun || config2.autonomy.profile === "advisory";
       const target = decision.deploy ? resolveTarget(config2) : null;
       const writeSummary = async (text2) => {
-        if (process.env.GITHUB_STEP_SUMMARY) await (0, import_promises7.appendFile)(process.env.GITHUB_STEP_SUMMARY, text2);
+        if (process.env.GITHUB_STEP_SUMMARY) await (0, import_promises6.appendFile)(process.env.GITHUB_STEP_SUMMARY, text2);
       };
       if (command === "deploy-plan") {
         let reason = decision.deploy ? mutationFree ? "mutation-free" : null : decision.reason;
@@ -77193,7 +77064,7 @@ ${result.regenerated.map((p) => `- ${p}`).join("\n")}
           console.log(`::warning title=Software Factory deploy::Deployment skipped: missing ${target.missing.join(", ")} (Actions secrets or deploy.* configuration).`);
         }
         const ready = decision.deploy && !reason;
-        if (process.env.GITHUB_OUTPUT) await (0, import_promises7.appendFile)(process.env.GITHUB_OUTPUT, `deploy=${ready}
+        if (process.env.GITHUB_OUTPUT) await (0, import_promises6.appendFile)(process.env.GITHUB_OUTPUT, `deploy=${ready}
 sha=${decision.deploy ? decision.sha : ""}
 `);
         if (!ready) await writeSummary(deploySummary(null, decision.deploy ? { deploy: false, reason, sha: decision.sha } : decision, config2.deploy.environment));
@@ -77235,7 +77106,7 @@ sha=${decision.deploy ? decision.sha : ""}
         new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? "", config2),
         correlationId,
         github,
-        { regenerateConflict: gitConflictRegenerator({ repository, token: process.env.GITHUB_TOKEN ?? "" }), assessor: new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? "", config2), objection: new OpenAIObjectionChecker(process.env.OPENAI_API_KEY ?? "", config2) }
+        { assessor: new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? "", config2), objection: new OpenAIObjectionChecker(process.env.OPENAI_API_KEY ?? "", config2) }
       ).run(await github.snapshot(config2.manager.workflow));
       console.log(JSON.stringify({ correlationId, ...report2 }));
       if (report2.errors.length) process.exitCode = 1;
@@ -77277,7 +77148,7 @@ sha=${decision.deploy ? decision.sha : ""}
       if (!/^[1-9]\d*$/.test(issue2) || !/^[a-f0-9]{32}$/.test(id)) throw new Error("Invalid worker issue or execution ID");
       if (command === "prepare-coding") {
         const prepared = await prepareCoding(github, config2, new CodingRepository(repository, process.env.GITHUB_TOKEN ?? ""), Number(issue2), id, correlationId);
-        if (process.env.GITHUB_OUTPUT) await (0, import_promises7.appendFile)(process.env.GITHUB_OUTPUT, prepared ? `ready=true
+        if (process.env.GITHUB_OUTPUT) await (0, import_promises6.appendFile)(process.env.GITHUB_OUTPUT, prepared ? `ready=true
 request=${JSON.stringify(prepared.request)}
 base-sha=${prepared.base.sha}
 base-branch=${prepared.base.branch}
@@ -77288,7 +77159,7 @@ base-branch=${prepared.base.branch}
       if (command === "publish-coding") {
         let artifact = null;
         if (process.env.SF_ARTIFACT) {
-          const source = await (0, import_promises7.readFile)(process.env.SF_ARTIFACT, "utf8").catch(() => "null");
+          const source = await (0, import_promises6.readFile)(process.env.SF_ARTIFACT, "utf8").catch(() => "null");
           if (Buffer.byteLength(source) <= 7e6) {
             try {
               artifact = JSON.parse(source);
@@ -77331,7 +77202,7 @@ base-branch=${prepared.base.branch}
       ) : void 0,
       notifications: new SlackSink(process.env.SLACK_BOT_TOKEN ?? "")
     }).run();
-    if (process.env.GITHUB_STEP_SUMMARY) await (0, import_promises7.appendFile)(process.env.GITHUB_STEP_SUMMARY, summary(report));
+    if (process.env.GITHUB_STEP_SUMMARY) await (0, import_promises6.appendFile)(process.env.GITHUB_STEP_SUMMARY, summary(report));
     console.log(JSON.stringify({
       correlationId,
       outcome: report.outcome,
@@ -77340,7 +77211,7 @@ base-branch=${prepared.base.branch}
       errors: report.errors,
       nextSteps: report.nextSteps
     }));
-    if (config2.execution.dryRun && process.env.SF_SANITY_REPORT) await (0, import_promises7.writeFile)(process.env.SF_SANITY_REPORT, JSON.stringify({
+    if (config2.execution.dryRun && process.env.SF_SANITY_REPORT) await (0, import_promises6.writeFile)(process.env.SF_SANITY_REPORT, JSON.stringify({
       formatVersion: 1,
       mutationFree: true,
       passed: report.errors.length === 0,
@@ -77359,7 +77230,7 @@ base-branch=${prepared.base.branch}
 }
 var runnerPoolMarker = "/etc/sf-runner-pool";
 var runnerPoolMarkerContent = "software-factory ephemeral runner pool\n";
-async function isFreshValidationRunner(env = process.env, readMarker = () => (0, import_promises7.readFile)(runnerPoolMarker, "utf8")) {
+async function isFreshValidationRunner(env = process.env, readMarker = () => (0, import_promises6.readFile)(runnerPoolMarker, "utf8")) {
   if (env.RUNNER_ENVIRONMENT === "github-hosted") return true;
   if (env.RUNNER_ENVIRONMENT !== "self-hosted") return false;
   return readMarker().then((content) => content === runnerPoolMarkerContent, () => false);
@@ -77370,7 +77241,7 @@ async function handleError(error62) {
   const httpStatus2 = error62 instanceof Error && "status" in error62 && typeof error62.status === "number" ? error62.status : null;
   const category = error62 instanceof Error ? error62.name.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80) : "UnknownError";
   console.error(JSON.stringify({ error: safe3, category, httpStatus: httpStatus2 }));
-  if (process.env.GITHUB_STEP_SUMMARY) await (0, import_promises7.appendFile)(process.env.GITHUB_STEP_SUMMARY, `# Software Factory failed
+  if (process.env.GITHUB_STEP_SUMMARY) await (0, import_promises6.appendFile)(process.env.GITHUB_STEP_SUMMARY, `# Software Factory failed
 
 ${safe3.replace(/[<>`]/g, "")}
 
