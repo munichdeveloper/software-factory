@@ -1116,3 +1116,90 @@ it('the review cache key depends on the earlier findings', async () => {
   const key = (x: { f: MergeFacts; cfg: ReturnType<typeof config> }) => x.f.comments.flatMap(c => { const d = decodeEvent(c, x.cfg.manager.trustedActors)?.data; return d?.type === 'merge_review' ? [d.reviewKey] : []; })[0];
   expect(key(a)).toBeDefined(); expect(key(a)).not.toEqual(key(b));
 });
+
+describe('objection check (issue #466)', () => {
+  const reason = { change: 'src/auth.ts Zeile 4', mechanism: 'Die Rollenprüfung entfällt serverseitig.', impact: 'Jeder Nutzer kann Daten anderer Mandanten lesen.', evidence: 'Der Diff entfernt den Aufruf von assertTenant.' };
+  function setup(riskClass: 'high' | 'critical' = 'high', from: 'high' | 'critical' | null = 'high', decision: MergeReview['decision'] = 'merge') {
+    const x = fixture(decision); x.cfg.merge.risk.enabled = true; x.cfg.merge.risk.autoMergeUpTo = 'medium';
+    if (from) x.cfg.merge.risk.objectionCheckFrom = from;
+    const assessor = { assess: vi.fn(async () => ({ class: riskClass, reason: 'Ändert die Autorisierung.', factors: [] })) };
+    const answer = vi.fn(async (_input: unknown): Promise<unknown> => ({ objection: false, reasons: [] }));
+    const objection = { model: 'test-model', check: answer as never };
+    const run = () => x.run({ assessor, objection });
+    const types = () => x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type);
+    return { ...x, assessor, answer, run, types };
+  }
+  it('merges without approval when the check finds no objection, journals it and explains it', async () => {
+    const x = setup();
+    expect((await x.run()).merged).toBe(1);
+    expect(x.api.merge).toHaveBeenCalled(); expect(x.answer).toHaveBeenCalledTimes(1);
+    const e = x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).find(d => d?.type === 'merge_objection_check');
+    expect(e).toMatchObject({ type: 'merge_objection_check', head: 'a'.repeat(40), base: 'b'.repeat(40), riskClass: 'high', model: 'test-model', result: 'no_objection' });
+    expect(x.f.comments.some(c => c.body.includes('Einwandprüfung: kein Einwand') && c.body.includes('ohne menschliche Freigabe'))).toBe(true);
+    expect(x.types()).not.toContain('merge_approval_required');
+    const input = JSON.parse(JSON.stringify(x.answer.mock.calls[0]![0]));
+    expect(input.risk.class).toBe('high'); expect(input.mergeReview.decision).toBe('merge');
+  });
+  it('asks for approval with the reasons and the approve line on an objection, and a person approval still works without another check', async () => {
+    const x = setup(); x.answer.mockResolvedValue({ objection: true, reasons: [reason] });
+    await x.run(); await x.run();
+    expect(x.api.merge).not.toHaveBeenCalled(); expect(x.answer).toHaveBeenCalledTimes(1);
+    const last = x.f.comments.at(-1)!.body;
+    expect(last).toContain('Die Rollenprüfung entfällt serverseitig'); expect(last).toMatch(/\/harness approve [a-f0-9]{64}/);
+    const required = x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).find(d => d?.type === 'merge_approval_required');
+    expect(required).toMatchObject({ objection: [expect.stringContaining('src/auth.ts Zeile 4')] });
+    const id = last.match(/\/harness approve ([a-f0-9]{64})/)![1];
+    x.f.comments.push({ id: 900, author: 'maintainer', body: `/harness approve ${id}`, createdAt: clock.toISOString() });
+    expect((await x.run()).merged).toBe(1); expect(x.answer).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    ['a model error', () => Promise.reject(new Error('boom'))],
+    ['a timeout', () => Promise.reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' }))],
+    ['an unparsable answer', () => Promise.reject(new SyntaxError('Unexpected token'))],
+    ['an empty answer', () => Promise.resolve(undefined)],
+    ['an objection without reasons', () => Promise.resolve({ objection: true, reasons: [] })],
+    ['an incomplete reason', () => Promise.resolve({ objection: false, reasons: [{ ...reason, evidence: ' ' }] })]
+  ])('fails closed on %s', async (_name, answer) => {
+    const x = setup(); x.answer.mockImplementation(async () => { const a = await answer(); if (!a) throw new Error('empty'); return a; });
+    await x.run();
+    expect(x.api.merge).not.toHaveBeenCalled();
+    expect(x.f.comments.at(-1)!.body).toMatch(/\/harness approve [a-f0-9]{64}/);
+  });
+  it('checks only critical pull requests with objectionCheckFrom critical', async () => {
+    const high = setup('high', 'critical'); await high.run();
+    expect(high.answer).not.toHaveBeenCalled(); expect(high.api.merge).not.toHaveBeenCalled();
+    expect(high.f.comments.at(-1)!.body).toMatch(/\/harness approve [a-f0-9]{64}/);
+    const critical = setup('critical', 'critical'); expect((await critical.run()).merged).toBe(1); expect(critical.answer).toHaveBeenCalledTimes(1);
+  });
+  it('does not check without the key', async () => {
+    const x = setup('high', null); await x.run(); expect(x.answer).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+  });
+  it('never checks aboveThreshold block, request_changes or defer', async () => {
+    const block = setup(); block.cfg.merge.risk.aboveThreshold = 'block'; await block.run();
+    expect(block.answer).not.toHaveBeenCalled(); expect(block.api.merge).not.toHaveBeenCalled();
+    for (const decision of ['request_changes', 'defer'] as const) {
+      const x = setup('high', 'high', decision); await x.run(); expect(x.answer).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+    }
+  });
+  it('never checks a failed risk assessment', async () => {
+    const x = setup('critical', 'critical'); x.assessor.assess.mockRejectedValue(new Error('down')); await x.run();
+    expect(x.answer).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+  });
+  it('checks once per head and base across passes', async () => {
+    const x = setup(); x.answer.mockResolvedValue({ objection: true, reasons: [reason] });
+    await x.run(); await x.run(); await x.run(); expect(x.answer).toHaveBeenCalledTimes(1);
+    x.f.base = 'e'.repeat(40); await x.run(); expect(x.answer).toHaveBeenCalledTimes(2);
+  });
+  it('never checks held-back workflow files before a person approves them', async () => {
+    const file = { path: '.github/workflows/test.yml', mode: '100644' as const, content: Buffer.from('on: push\n').toString('base64') };
+    const x = temporal(); x.f.draft = false; x.cfg.merge.risk.enabled = true; x.cfg.merge.risk.objectionCheckFrom = 'critical';
+    const data = { version: 1 as const, id: heldBackId([file]), head: x.f.head, files: [file] };
+    x.f.body = `Closes #7\n${heldBackBodyMarker(data.id)}`;
+    x.f.comments.push({ id: 800, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: heldBackComment(data, new Map()) });
+    Object.assign(x.api, { needsHuman: vi.fn(async () => {}) });
+    const check = vi.fn(async () => ({ objection: false, reasons: [] }));
+    const assessor = { assess: vi.fn(async () => ({ class: 'low' as const, reason: 'Klein.', factors: [] })) };
+    await new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor, objection: { model: 'm', check } }).run(structuredClone(x.snapshot));
+    expect(check).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+  });
+});
