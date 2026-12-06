@@ -53,7 +53,7 @@ import { RemoteRunnerPool, RunnerDispenser, RunnerFallback, startRunnerFallback,
 import { runnerRepository } from './runner-github.js';
 import { ActionsCodingExecutor, codingWorkflow, storedSelection } from './coding-executor.js';
 import { RuntimeEffects } from './effects.js';
-import { RuntimeCodingPublisher, containsCommit } from './publisher.js';
+import { RuntimeCodingPublisher, containsCommit, prReceipt } from './publisher.js';
 import { IssueScopedGitHub } from './issue-scope.js';
 import { defaultValidationPlan, validationPlanSchema } from './validation-contract.js';
 import { RuntimeMerge } from './merge.js';
@@ -277,6 +277,8 @@ export async function main(args = process.argv.slice(2)) {
           throw error;
         }
       };
+      /** The draft PR receipt an earlier attempt's publication confirmed; null where it published none. */
+      const previousPublication = async (executionId: string) => { const receipt = prReceipt.safeParse(await store.effectReceipt(item.repositoryId, executionId, 'draft-pr')); return receipt.success ? receipt.data : null; };
       const effects = (snapshot: Parameters<ActionsCodingExecutor['poll']>[0], binding: string) => new RuntimeEffects(store, repository.repositoryId, snapshot.admission.input.executionId, binding);
       repository.coding = { executor: new ActionsCodingExecutor(api, effects, (snapshot, binding) => controller.authorize(snapshot, binding), async () => (await repository.config()).manager.trustedActors,
         id => store.validation(repository.repositoryId, id),
@@ -292,7 +294,8 @@ export async function main(args = process.argv.slice(2)) {
         { held: () => providerHolds.held(item, 'coding'),
           observe: async (_snapshot, answers, at) => {
             for (const a of answers) if (a.outcome === 'exhausted') providerHolds.exhaustedAnswer(item, 'coding', a, at); else await providerHolds.workingAnswer(item, 'coding', a.account, at);
-          } }),
+          } },
+        previousPublication),
         publish: async (snapshot, binding, artifact, createdAt, validation) => { const config = await repository.config();
           // The agent that ran: the executor's stored choice for a priority list, otherwise the configured agent.
           const chosen = await storedSelection(effects(snapshot, binding), snapshot.admission.input.executionId, () => controller.authorize(snapshot, binding));
@@ -304,7 +307,12 @@ export async function main(args = process.argv.slice(2)) {
             return undefined;
           }) : undefined;
           return new RuntimeCodingPublisher(api, effects(snapshot, binding), () => controller.authorize(snapshot, binding), config.manager.trustedActors,
-            agent, identity).publish(snapshot, artifact, createdAt, validation); } };
+            agent, identity, previousPublication, async (executionId, previousId) => {
+              // The rework context the executor stored for this execution names the head of the branch its worker continued.
+              const stored = z.object({ entries: z.string().array() }).safeParse(await store.effectReceipt(item.repositoryId, executionId, 'coding-context'));
+              return stored.success ? stored.data.entries.map(e => e.match(/^sf-context rework ([a-f0-9]{40}) ([a-f0-9]{32})$/)).find(m => m?.[2] === previousId)?.[1] ?? null : null;
+            })
+            .publish(snapshot, artifact, createdAt, validation); } };
       // Refuse a registry rollout which would orphan any running version, including long human gates.
       await assertRetainedReleases(item.repositoryId, [item.release, ...item.retainedReleases], store, temporal);
       await repository.config(); // An unreadable or invalid configuration fails the start, not the first reconciliation.

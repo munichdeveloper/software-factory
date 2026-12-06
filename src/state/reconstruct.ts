@@ -288,6 +288,10 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // `sf:meta` block naming the task. A mention in the text of a pull request links nothing. A branch name proves
     // nothing in a fork (anyone can name a branch sf/issue-72/…): only a branch of this repository counts.
     const ownBranch = (p: PullRequest) => !p.foreignHead ? p.headRefName : undefined;
+    // The attempt published the pull request: on its own branch, or (a rework continues the pull request it reworks) on the
+    // task's branch of an earlier attempt, which its result names.
+    const publishedBy = (p: PullRequest, e: Execution) => ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}` ||
+      (!!ownBranch(p)?.startsWith(`sf/issue-${issue.number}/`) && !!e.result?.artifacts.some(a => /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)$/.exec(a)?.[1] === String(p.number)));
     const linked = snapshot.prs.filter(p => p.closingIssues.includes(issue.number) || p.metaTask === issue.number ||
       !!ownBranch(p)?.startsWith(`sf/issue-${issue.number}/`));
     const prProblems = issue.state === 'open' ? linked.filter(p => p.state === 'open').flatMap(p => (p.metaProblems ?? []).map(m => `pull request #${p.number}: ${m}`)) : [];
@@ -300,7 +304,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // when that one waited for a rework (issue #188 step 5, variant A): editing the issue no longer drops the rework.
     // Where ready is a person's grant, the revised text needs its own grant first; until then the task waits on its pull request.
     const carried = !latest && hasOpenPR && (!snapshot.readyIsGrant || issue.labels.includes('harness:ready')) ? executions.filter(e => e.input.taskVersion !== version && !e.rejected && !!e.result &&
-      linked.some(p => p.state === 'open' && ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
+      linked.some(p => p.state === 'open' && publishedBy(p, e))).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
     // A rework the runtime lost (SF #458) does not end the rework: its source stays the attempt it reworked, so the next
     // start is that rework again (a conflict rework stays a conflict rework) instead of a retry from scratch.
     const lostReworkOf = latest?.infrastructure && latest.result?.error === lostRunCode ? reworkOf(latest.input) : null;
@@ -312,7 +316,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // variant A): that rework failed, and its grant for the current text carries the next one (software-factory#355).
     const bridges = (e: Execution) => executions.some(x => x.input.taskVersion === version && reworkOf(x.input) === e.input.executionId);
     const publisher = failedLatest && hasOpenPR ? executions.filter(e => e !== latest && (e.input.taskVersion === version || bridges(e)) && !e.rejected && e.result?.status === 'success' &&
-      linked.some(p => p.state === 'open' && ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`) &&
+      linked.some(p => p.state === 'open' && publishedBy(p, e)) &&
       events.some(ev => ev.data.type === 'merge_changes_requested' && ev.data.executionId === e.input.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
     const source = lostReworkSource ?? latest ?? carried;
     const failedValidation = source?.runtime?.validation;
