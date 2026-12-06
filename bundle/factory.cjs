@@ -65610,10 +65610,6 @@ var configSchema = external_exports.strictObject({
     validationWorkflow: external_exports.string().regex(/^[a-zA-Z0-9_-]+\.ya?ml$/).nullable().default("test.yml"),
     maxReviewsPerRun: bounded(1, 5, 2),
     maxActionsPerRun: bounded(1, 3, 1),
-    // A pull request whose head the review deferred is brought up to the current base again after this many hours, at
-    // most once per period, so it gets a fresh review on a newer base (hanging deferrals, letterflow#100). Optional
-    // without a default (off): configurations that leave it out keep their hash. Needs updateBranch.
-    refreshDeferredAfterHours: external_exports.number().int().min(1).max(720).optional(),
     review: external_exports.strictObject({
       // 'llm' follows llm.provider, so a static configuration never approves a merge. 'openai' always reviews with OpenAI,
       // also when planning stays deterministic (llm.provider static).
@@ -74585,15 +74581,6 @@ ${safe2(`Dieser Teil ist mit #${f.number} in den Stack-Branch \`${f.baseBranch}\
           const earlier = rejected.data;
           const wasBlocked = earlier.review.decision === "request_changes" || earlier.review.findings.some((x) => x.severity === "blocking");
           const wasHandedOver = !!owner && !adopted && (wasBlocked && !this.config.execution.rework || earlier.review.decision === "defer");
-          const refreshMs = (this.config.merge.refreshDeferredAfterHours ?? 0) * 36e5;
-          const lastUpdate = this.events(f).filter((e) => e.data.type === "branch_update").map((e) => Date.parse(e.at)).reduce((a, b) => Math.max(a, b), 0);
-          if (refreshMs && earlier.review.decision === "defer" && this.config.merge.updateBranch && behind(f, this.config) && earlier.base !== f.base && Date.now() - Date.parse(rejected.at) >= refreshMs && Date.now() - lastUpdate >= refreshMs && !f.unresolvedThreads.length && !["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(f.reviewDecision ?? "")) {
-            phase = "Branch-Aktualisierung nach Zur\xFCckstellung";
-            const hours = Math.round((Date.now() - Date.parse(rejected.at)) / 36e5);
-            this.note(number5, "branch-update", `Zur\xFCckstellung seit ${hours} h; Branch lag ${f.behindBy ?? "einige"} Commit(s) hinter der Basis.`);
-            if (await this.updateBranch(f, snapshot2, ownership, adopted, `Das KI-Review hatte diesen PR vor ${hours} Stunden zur\xFCckgestellt (defer), seitdem ist die Basis weitergelaufen. Die Factory hat den Branch auf den aktuellen Stand gebracht; Pflichtpr\xFCfungen, Validierung und ein neues KI-Review folgen f\xFCr den neuen Stand.`)) report.updated++;
-            continue;
-          }
           this.note(number5, wasHandedOver ? "handover" : "review-rejected", `KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}). Ein neues Review folgt erst nach einem neuen Commit, einer ge\xE4nderten Aufgabe oder Konfiguration.`);
           await this.event(
             f,
