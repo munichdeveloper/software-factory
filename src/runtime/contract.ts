@@ -80,6 +80,8 @@ export const admissionCode = (error: unknown) => error instanceof Error && /^[A-
 export interface WorkerRuntimePort {
   /** True when harness:ready, applied by an authorized person, is what grants execution. */
   readonly readyIsGrant?: boolean;
+  /** false: the bound worker release predates the issue title in its input (SF #484), so intents leave it out. */
+  readonly issueTitles?: boolean;
   /**
    * Checks grants that must exist before a durable intent is written. Rejects with RuntimeAdmissionRejected.
    * `previousExecutionId` names the attempt a rework continues or a retry repeats; its grant may carry over.

@@ -6,7 +6,7 @@ import { hash } from '../state/identity.js';
 import { policyVersion } from '../policies/engine.js';
 import { authorizeDelegation } from '../workers/execute-delegation.js';
 import { decodeEvent } from '../state/events.js';
-import { workerResultSchema, type WorkerResult } from '../workers/contract.js';
+import { workerResultSchema, type WorkerInput, type WorkerResult } from '../workers/contract.js';
 import { RuntimeStore, type StoredRun } from './store.js';
 import { admissionCode, admissionSchema, codingRouteSchema, RuntimeAdmissionRejected, snapshotSchema, workflowId, type Admission, type RunSnapshot, type RuntimeObservation, type RuntimeRelease, type RuntimeState, type WorkerRuntimePort } from './contract.js';
 import { executorWrapper, type CodingExecutionPort } from './coding-executor.js';
@@ -49,6 +49,24 @@ export interface RuntimeRepository {
   coding?: { executor: CodingExecutionPort; publish(snapshot: RunSnapshot, binding: string, artifact: CodingArtifact, createdAt: string, validation?: ValidationReport): Promise<{ url: string }> };
 }
 export const retainedExpired = 'RETAINED_RELEASE_EXPIRED';
+/**
+ * Worker releases whose strict input schema predates the issue title (software-factory#484): 0.34.0 (pinned) and 0.33.0
+ * (previous). The broker builds from main, so it admitted titles these workers refuse at their first activity
+ * (`Unrecognized key: "title"`), and every start failed. Their snapshot leaves the title out: the run starts, and its
+ * pull request keeps the earlier naming (the publisher's legacy path). A release that knows the title is not listed.
+ */
+const releasesWithoutTitle: ReadonlySet<string> = new Set(['0c4558e9641369ed4ea9ac89abd1ced2d4ecc021', '4762da1e0a4598196ac764d002d91e745a93bece']);
+/** The worker input as the bound release's worker accepts it. */
+export function inputFor(release: RuntimeRelease, input: WorkerInput): WorkerInput {
+  if (!releasesWithoutTitle.has(release.factorySha) || input.title === undefined) return input;
+  const rest = { ...input }; delete rest.title;
+  return rest;
+}
+/** The admission as the bound release's worker accepts it. */
+export function admissionFor(release: RuntimeRelease, admission: Admission): Admission {
+  const input = inputFor(release, admission.input);
+  return input === admission.input ? admission : { ...admission, input };
+}
 /** Codes raised before the executor run was dispatched: nothing ran in the repository. */
 const notDispatched = ['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'CODING_NOT_AUTHORIZED', 'REPOSITORY_ID_MISMATCH', 'EXECUTOR_REF_CONFLICT',
   'EXECUTOR_REQUEST_LIMIT', 'EXECUTOR_RUN_SCAN_LIMIT', 'MULTIPLE_EXECUTOR_RUNS', 'EXECUTOR_RUN_CONFLICT', 'CODING_EXECUTOR_UNAVAILABLE'];
@@ -89,6 +107,7 @@ function failedResult(snapshot: RunSnapshot, code: string): WorkerResult {
 }
 export class RuntimeController implements WorkerRuntimePort {
   constructor(private repo: RuntimeRepository, private store: RuntimeStore, private temporal: Client) {}
+  get issueTitles() { return !releasesWithoutTitle.has(this.repo.release.factorySha); }
   async deployment() {
     const release = this.repo.release;
     const result = await this.temporal.workflow.execute('factoryHealth', {
@@ -159,7 +178,7 @@ export class RuntimeController implements WorkerRuntimePort {
       ![this.repo.release, ...(this.repo.retainedReleases ?? [])].some(r => hash(r) === hash(snapshot.release)) || config.execution.engine !== 'temporal' ||
       hash(config) !== snapshot.configHash || policyVersion(config) !== snapshot.admission.policyHash || !await this.baseCurrent(snapshot)) throw new Error('STALE_SNAPSHOT');
     const auth = await authorizeDelegation(this.repo.github, config, snapshot.admission.input.issueNumber, snapshot.admission.input.executionId);
-    if (auth.cancelled || hash(auth.input) !== hash(snapshot.admission.input)) throw new Error('DELEGATION_REVOKED');
+    if (auth.cancelled || hash(inputFor(snapshot.release, auth.input)) !== hash(snapshot.admission.input)) throw new Error('DELEGATION_REVOKED');
     return config;
   }
   // Work merged into the default branch while a run waits or works does not invalidate it: the pull request is built on
@@ -243,8 +262,10 @@ export class RuntimeController implements WorkerRuntimePort {
     if (admission.input.repository !== this.repo.repository) throw new Error('REPOSITORY_MISMATCH');
     await this.store.locked(this.repo.repositoryId, id, async () => {
       let stored = await this.store.get(this.repo.repositoryId, id);
+      const fitted = admissionFor(this.repo.release, admission);
       if (stored) {
-        if (hash(stored.snapshot.admission) !== hash(admission)) throw new Error('ADMISSION_CONFLICT');
+        // A run stored before the title was left out still matches its own admission.
+        if (hash(stored.snapshot.admission) !== hash(fitted) && hash(stored.snapshot.admission) !== hash(admission)) throw new Error('ADMISSION_CONFLICT');
       } else try {
         const config = await this.repo.config();
         if (policyVersion(config) !== admission.policyHash || config.execution.engine !== 'temporal') throw new Error('POLICY_MISMATCH');
@@ -256,7 +277,7 @@ export class RuntimeController implements WorkerRuntimePort {
         const baseRef = await this.base(admission.input.issueNumber);
         const stacked = !!baseRef && baseRef !== this.repo.baseRef && !!this.repo.stackRef;
         const snapshot = snapshotSchema.parse({ version: 1, repositoryId: this.repo.repositoryId, repository: this.repo.repository,
-          release: this.repo.release, admission, baseSha: stacked ? await this.repo.stackRef!(baseRef) : await this.repo.baseSha(), specHash: admission.input.taskVersion,
+          release: this.repo.release, admission: fitted, baseSha: stacked ? await this.repo.stackRef!(baseRef) : await this.repo.baseSha(), specHash: admission.input.taskVersion,
           ...(baseRef ? { baseRef } : {}), ...(this.repo.executorWorkflow ? { executorWorkflow: this.repo.executorWorkflow } : {}),
           ...(this.repo.allowedPaths ? { allowedPaths: this.repo.allowedPaths } : {}),
           ...(ready ? { readyApproval: await ready(admission.input.issueNumber, undefined, (await this.reworked(admission.input))?.snapshot.readyApproval) } : {}),

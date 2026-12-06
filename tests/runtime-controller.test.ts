@@ -1,7 +1,7 @@
 import { Pool, type PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import { WorkflowExecutionAlreadyStartedError, type Client } from '@temporalio/client';
-import { RuntimeController, workflowFailure, type RuntimeRepository } from '../src/runtime/controller.js';
+import { admissionFor, RuntimeController, workflowFailure, type RuntimeRepository } from '../src/runtime/controller.js';
 import { executorWrapper } from '../src/runtime/coding-executor.js';
 import { RuntimeStore, type StoredRun } from '../src/runtime/store.js';
 import { type Admission, type RuntimeRelease } from '../src/runtime/contract.js';
@@ -96,6 +96,25 @@ describe('Temporal admission, identity and approval', () => {
     delete f.repo.readyApproval;await f.controller.start(f.admission);const row=f.store.row!;
     f.repo.readyApproval=async()=>({eventId:123,actor:'maintainer',createdAt:clock.toISOString()});
     await expect(f.controller.authorize(row.snapshot,row.binding)).rejects.toThrow('APPROVAL_MODE_CHANGED');
+  });
+  it('leaves the issue title out of the snapshot for a worker release whose input schema predates it (SF #484)', async () => {
+    const f = await fixture(false); expect(f.admission.input.title).toBeTruthy();
+    f.repo.release = { ...release, factorySha: '0c4558e9641369ed4ea9ac89abd1ced2d4ecc021' };
+    await f.controller.start(f.admission);
+    expect(f.store.row!.snapshot.admission.input).not.toHaveProperty('title');
+    expect(f.store.row!.snapshot.admission.input.executionId).toBe(f.admission.input.executionId);
+    // The same intent presented again (recovery) matches the stored run instead of conflicting with it.
+    await expect(f.controller.start(f.admission)).resolves.toBeTruthy();
+    // The run authorizes against the journaled intent, which still carries the title.
+    await expect(f.controller.authorize(f.store.row!.snapshot, f.store.row!.binding)).resolves.toBeTruthy();
+    expect(admissionFor(release, f.admission)).toBe(f.admission);
+    expect(f.controller.issueTitles).toBe(false);
+    // The Manager leaves the title out of new intents for such a release.
+    const github = new MemoryGitHub(), cfg = config(); cfg.execution.engine = 'temporal'; github.state.issues.push(issue());
+    let admission!: Admission;
+    await new Manager(github, cfg, new StaticPlanner(), { correlationId: 'prepare', now: () => clock, workerRuntime: { issueTitles: false, observations: async () => [], cancel: async () => {},
+      start: async value => { admission = value; throw new Error('test captures admission'); } } }).run();
+    expect(admission.input).not.toHaveProperty('title');
   });
   it('freezes canary branch/workflow and rejects later target changes', async () => {
     const f = await fixture(); f.repo.baseRef = 'test/temporal-rc'; f.repo.executorWorkflow = 'factory-manager.yml';
