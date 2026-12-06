@@ -298,6 +298,15 @@ that SHA. Upgrades require review of workflow/runtime/config changes and both
 pin updates, validation and dry run. Merging and release publication are not
 performed automatically by this implementation task.
 
+### The committed bundle
+
+`bundle/factory.cjs` is read only at release commits (installations pin the action to a release commit). Ordinary
+pull requests therefore do not touch `bundle/`; this keeps parallel pull requests from conflicting in the 3 MB file.
+The release pull request bumps the version in `package.json` and rebuilds the bundle (`npm run bundle`). Between
+releases `main` may hold an older bundle; nothing runs from `main`, and the runtime image builds its own bundle from
+source. `npm run check:bundle -- <base-ref>` fails when `bundle/` changed without a version change, and when the
+version changed unless `bundle/factory.cjs` equals a fresh `npm run bundle`.
+
 ## Ops agent
 
 The ops agent (`src/runtime/ops-agent.ts`, software-factory#438) is the proactive part of the broker: no other module calls it,
