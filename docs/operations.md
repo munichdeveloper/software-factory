@@ -76,6 +76,20 @@ does not turn a known failure into an uncertain dispatch.
 - The queue lists every open pull request on the task's own branches (`sf/issue-<n>/<executionId>` of any attempt), also
   when the latest attempt published none.
 
+## Stacks: where the executor workflow comes from
+
+A part of a stack builds on the stack branch `sf/stack-<origin>`, but the executor workflow and its release pin are
+always the default branch's. The broker creates the dispatch ref `sf-temporal-executor/<id>` at the head of the default
+branch (stored once as the `executor-base` effect) and the coding request still carries the stack head as `baseSha`, so
+the worker's workspace and the published result build on the stack branch. The wrapper check before a start reads the
+default branch as well. A stack branch created before a rollout therefore needs no update, and the runtime never writes
+workflow files. For a normal task the ref is created at its base, as before.
+
+A refusal before any executor run exists (for example `EXECUTOR_WRAPPER_RELEASE_MISMATCH`) is recorded as a refused
+start: it uses no attempt of `execution.maxRetries`, the backoff of refused starts applies, and the start is offered
+again after it, also where the ready label is not the grant. The runtime decides this from its own facts (no stored
+worker result, no recorded dispatch, a code of the fixed list), never from the text of a worker's result.
+
 ## Uncertain dispatch
 
 Dispatch and comment persistence are not a transaction; GitHub provides no

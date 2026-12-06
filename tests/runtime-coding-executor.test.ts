@@ -80,6 +80,24 @@ it('dispatches once, validates immutable wrapper/run/ZIP and returns only the co
   const f = fixture(); expect(await f.poll()).toBeNull(); expect(await f.poll()).toBeNull(); f.finish();
   expect(await f.poll()).toEqual({ artifact: artifact() }); expect(f.dispatches()).toBe(1);
 });
+it('dispatches a stack part from the default branch while the request keeps the stack head as its base', async () => {
+  const main = '7'.repeat(40), stacked = snapshotSchema.parse({ ...snapshot, baseRef: 'sf/stack-5' });
+  let created = false, completed = false;
+  const f = fixture(stacked, path => {
+    if (path === '/git/ref/heads/main') return { object: { sha: main } };
+    if (path.startsWith('/git/ref/heads/sf-temporal-executor/')) return created ? { object: { sha: main } } : null;
+    if (path === '/git/refs') { created = true; return { object: { sha: main } }; }
+    if (path.endsWith('/runs')) return { total_count: completed ? 1 : 0, workflow_runs: completed ? [{ id: 12, display_title: `SF Temporal ${snapshot.admission.input.executionId} ${hash(stacked)}`, head_sha: main,
+      actor: { login: 'factory[bot]' }, run_attempt: 1, event: 'workflow_dispatch', status: 'completed', conclusion: 'success' }] : [] };
+    return undefined;
+  });
+  expect(await f.poll()).toBeNull();
+  expect(f.requests[0]).toMatchObject({ baseSha: snapshot.baseSha });
+  expect(f.effects.claims.get('executor-ref')!.digest).toBe(hash({ ref: `sf-temporal-executor/${snapshot.admission.input.executionId}`, sha: main }));
+  expect(f.calls).toContain('/git/ref/heads/main');
+  completed = true;
+  expect(await f.poll()).toEqual({ artifact: artifact() }); expect(f.dispatches()).toBe(1);
+});
 it('retrieves a separate bound validation report for blocked code and refuses missing or forged evidence',async()=>{
   const selected=snapshotSchema.parse({...snapshot,validationPlan:defaultValidationPlan()}),f=fixture(selected);f.blocked();await f.poll();f.finish();
   const result=await f.poll();expect(result&&'artifact'in result&&result.artifact.result.status).toBe('blocked');expect(result&&'validation'in result&&result.validation?.status).toBe('passed');expect(f.dispatches()).toBe(1);

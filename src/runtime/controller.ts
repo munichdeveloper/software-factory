@@ -307,8 +307,12 @@ export class RuntimeController implements WorkerRuntimePort {
       const report = row.result?.status === 'blocked' && row.snapshot.validationPlan ? await this.store.validation(this.repo.repositoryId, id) : null;
       // A run that failed without committing a result says why, instead of the Manager's generic failure (software-factory#93).
       const stopped = !row.result && (status === 'failed' || status === 'timed_out') ? failedResult(row.snapshot, await workflowFailure(handle, status)) : null;
+      // Facts only the runtime has: the workflow ended without any stored worker result, with a code of the fixed list of
+      // pre-dispatch refusals, and no dispatch was ever recorded. Nothing ran, so the Manager does not count an attempt.
+      const refused = stopped && notDispatched.includes(stopped.error ?? '') && await this.store.effectReceipt(this.repo.repositoryId, id, 'coding-dispatch') === null ? stopped.error! : undefined;
       const route = await this.route(id), usage = await this.usage(id);
       result.push({ issueNumber: row.snapshot.admission.input.issueNumber, executionId: id, workflowId: row.workflowId, runId: row.runId, status, phase: state.phase, binding: row.binding, createdAt: row.createdAt, result: row.result ?? stopped,
+        ...(refused ? { dispatchRefused: refused } : {}),
         ...(report ? { validation: { status: report.status, reason: report.reason, runId: report.workflowRunId,
           failed: report.checks.filter(c => c.status === 'failed').map(c => ({ name: c.name, exitCode: c.exitCode })),
           ...(report.checks.some(c => c.status === 'failed' && c.output) ? { outputs: report.checks.flatMap(c => c.status === 'failed' && c.output ? [{ name: c.name, output: c.output }] : []).slice(0, 10) } : {}) } } : {}),
