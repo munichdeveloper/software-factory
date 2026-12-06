@@ -631,6 +631,13 @@
                 "block"
               ]
             },
+            "objectionCheckFrom": {
+              "type": "string",
+              "enum": [
+                "high",
+                "critical"
+              ]
+            },
             "maxLowRiskLines": {
               "default": 300,
               "type": "integer",

@@ -52,6 +52,12 @@ export const retainedExpired = 'RETAINED_RELEASE_EXPIRED';
 /** Codes raised before the executor run was dispatched: nothing ran in the repository. */
 const notDispatched = ['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'CODING_NOT_AUTHORIZED', 'REPOSITORY_ID_MISMATCH', 'EXECUTOR_REF_CONFLICT',
   'EXECUTOR_REQUEST_LIMIT', 'EXECUTOR_RUN_SCAN_LIMIT', 'MULTIPLE_EXECUTOR_RUNS', 'EXECUTOR_RUN_CONFLICT', 'CODING_EXECUTOR_UNAVAILABLE'];
+/**
+ * The fixed list of dispatch refusals: codes `poll` raises before it reaches any executor run of this execution (the
+ * wrapper check and the checks before it). Codes that only arise once runs exist (MULTIPLE_EXECUTOR_RUNS,
+ * EXECUTOR_RUN_CONFLICT, EXECUTOR_RUN_SCAN_LIMIT) and limits of the task itself are not refusals.
+ */
+const dispatchRefusals = ['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'CODING_NOT_AUTHORIZED', 'REPOSITORY_ID_MISMATCH', 'CODING_EXECUTOR_UNAVAILABLE'];
 const hints: Record<string, string> = {
   EXECUTOR_WRAPPER_RELEASE_MISMATCH: 'The executor workflow in the repository pins a different Factory release than the runtime; roll the repository out to the runtime release through the SF Manager.',
   STALE_SNAPSHOT: 'The configuration, policy, base branch or runtime release changed while the run was in progress.',
@@ -307,8 +313,13 @@ export class RuntimeController implements WorkerRuntimePort {
       const report = row.result?.status === 'blocked' && row.snapshot.validationPlan ? await this.store.validation(this.repo.repositoryId, id) : null;
       // A run that failed without committing a result says why, instead of the Manager's generic failure (software-factory#93).
       const stopped = !row.result && (status === 'failed' || status === 'timed_out') ? failedResult(row.snapshot, await workflowFailure(handle, status)) : null;
+      // Facts only the runtime has: the workflow ended without any stored worker result, with a code of the fixed list of
+      // dispatch refusals, and no dispatch was ever claimed (not even one without a receipt). Nothing ran, so the Manager
+      // does not count an attempt.
+      const refused = stopped && dispatchRefusals.includes(stopped.error ?? '') && !await this.store.effectClaimed(this.repo.repositoryId, id, 'coding-dispatch') ? stopped.error! : undefined;
       const route = await this.route(id), usage = await this.usage(id);
       result.push({ issueNumber: row.snapshot.admission.input.issueNumber, executionId: id, workflowId: row.workflowId, runId: row.runId, status, phase: state.phase, binding: row.binding, createdAt: row.createdAt, result: row.result ?? stopped,
+        ...(refused ? { dispatchRefused: refused } : {}),
         ...(report ? { validation: { status: report.status, reason: report.reason, runId: report.workflowRunId,
           failed: report.checks.filter(c => c.status === 'failed').map(c => ({ name: c.name, exitCode: c.exitCode })),
           ...(report.checks.some(c => c.status === 'failed' && c.output) ? { outputs: report.checks.flatMap(c => c.status === 'failed' && c.output ? [{ name: c.name, output: c.output }] : []).slice(0, 10) } : {}) } } : {}),

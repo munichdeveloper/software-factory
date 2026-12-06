@@ -40,7 +40,14 @@ export const eventSchema = z.strictObject({
     z.strictObject({ type: z.literal('merge_approval_required'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
       approvalId: z.string().regex(/^[a-f0-9]{64}$/), riskClass: riskClassSchema, autoMergeUpTo: riskClassSchema,
       // Set when an earlier approval of this pull request no longer counts: whose it was and why (Slack says so).
-      lapsed: z.strictObject({ approver: z.string().max(100), reason: z.string().max(500) }).optional() }),
+      lapsed: z.strictObject({ approver: z.string().max(100), reason: z.string().max(500) }).optional(),
+      // The reasons of the objection check (#466) that sent this pull request to a person.
+      objection: z.array(z.string().max(1500)).max(10).optional() }),
+    // Written once per head, base, review and risk key when the objection check ran (#466). `error`: the call failed or the answer was
+    // unusable, which counts as an objection.
+    z.strictObject({ type: z.literal('merge_objection_check'), head: z.string().length(40), base: z.string().length(40), reviewKey: z.string().length(64),
+      riskKey: z.string().length(64), riskClass: riskClassSchema, model: z.string().max(100), result: z.enum(['no_objection', 'objection', 'error']),
+      reasons: z.array(z.strictObject({ change: z.string().max(1000), mechanism: z.string().max(1000), impact: z.string().max(1000), evidence: z.string().max(1000) })).max(10) }),
     // Written once when an approval is granted (or carried over to a new base): what the approval covers, so a later branch update
     // of the base alone keeps it. `fingerprint` is the hash of the pull request's own diff against the merge base; `carriedFrom`
     // names the approval id the person granted when this approval was carried over to a new base.

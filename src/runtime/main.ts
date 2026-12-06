@@ -68,6 +68,7 @@ import { probeClaude, probeCodex, type ProbeOutcome } from './agent-selection.js
 import { exhaustionOf } from '../llm/exhaustion.js';
 import { assertCanaryConfig, bindCanaryRepository, canaryLabel, canaryRepository, runCanary } from './canary.js';
 import { ClaudeMergeReviewer, FallbackMergeReviewer, OpenAIMergeReviewer } from '../merge/reviewer.js';
+import { ClaudeObjectionChecker, FallbackObjectionChecker, OpenAIObjectionChecker } from '../merge/objection.js';
 import { ClaudeRiskAssessor, FallbackRiskAssessor, OpenAIRiskAssessor } from '../merge/risk.js';
 
 const registrySchema = z.strictObject({
@@ -333,6 +334,9 @@ export async function main(args = process.argv.slice(2)) {
       const assessor = (config: Config) => { const plain = new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? '', config);
         const chain = claude ? new FallbackRiskAssessor(new ClaudeRiskAssessor(claude, models.risk, config), plain) : plain;
         return subscription ? new FallbackRiskAssessor(chain, new ClaudeRiskAssessor(subscription, models.risk, config), 'subscription') : chain; };
+      const objectionChecker = (config: Config) => { const plain = new OpenAIObjectionChecker(process.env.OPENAI_API_KEY ?? '', config);
+        const chain = claude ? new FallbackObjectionChecker(new ClaudeObjectionChecker(claude, models.review, config), plain) : plain;
+        return subscription ? new FallbackObjectionChecker(chain, new ClaudeObjectionChecker(subscription, models.review, config), 'subscription') : chain; };
       // The merge pass as a check run on each pull request (issue #208), with its own token limited to checks:write so
       // that an installation without that permission only loses the check run, never the broker's other tokens.
       const checkRuns = item.githubInstallationId ? new GitHubCheckRuns(item.repository, scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
@@ -348,7 +352,7 @@ export async function main(args = process.argv.slice(2)) {
       const mergeManager = (config: Config, observe?: MergeObserver, intervention?: (i: MergeIntervention) => void) => new MergeManager(
         new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi),
         config, reviewer(config), `temporal-merge:${item.repositoryId}`, github,
-        { ownedOnly: !!item.issueNumbers, assessor: assessor(config), ...(observe ? { observe } : {}), ...(intervention ? { intervention } : {}), ...(checkRuns ? { checkRuns, approvals } : {}),
+        { ownedOnly: !!item.issueNumbers, assessor: assessor(config), objection: objectionChecker(config), ...(observe ? { observe } : {}), ...(intervention ? { intervention } : {}), ...(checkRuns ? { checkRuns, approvals } : {}),
           reviewHold: { held: () => providerHolds.reviewHeld(item), exhausted: accounts => providerHolds.reviewExhausted(item, accounts), succeeded: () => providerHolds.reviewSucceeded(item) } });
       const mergePort = (config: Config) => new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi);
       const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe, intervention) => mergeManager(config, observe, intervention).run(snapshot));

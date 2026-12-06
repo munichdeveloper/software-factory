@@ -59,6 +59,13 @@ export const observationSchema = z.strictObject({
   route: z.strictObject({ record: routeRecordSchema, agent: routedAgentSchema.nullable() }).optional(),
   /** Token usage and cost of this execution's agent run, once recorded; broker-internal like route. */
   usage: usageRecordSchema.optional(),
+  /**
+   * Set by the runtime alone: the workflow ended before an executor run was dispatched (no stored result, no recorded
+   * dispatch), with this code of the fixed list of refusals. The Manager records it as a refused start, not an attempt.
+   * Broker-internal like route and usage: the HTTP API leaves it out, so clients of earlier releases keep parsing their
+   * observations; only the broker's own Manager (in-process) sees it, an HTTP client counts such a start as before.
+   */
+  dispatchRefused: z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/).optional(),
 });
 export type RuntimeObservation = z.infer<typeof observationSchema>;
 /**

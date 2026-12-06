@@ -182,7 +182,22 @@ merge_pr == allow, risk.enabled == true:
    class <= autoMergeUpTo und != critical -> autonomer Merge (alle Gates wie bisher)
    sonst, aboveThreshold == approval       -> /harness approve <id>, id bindet zusätzlich riskKey und class
    sonst, aboveThreshold == block          -> kein Merge, Grund im PR, Mensch merged selbst
+   objectionCheckFrom gesetzt, Review merge, class >= objectionCheckFrom, aboveThreshold == approval:
+      Einwandprüfung -> kein Einwand: Merge ohne Mensch; Einwand oder Fehler: /harness approve <id> mit den Einwänden
 ```
+
+**Einwandprüfung (Merge by Default, #466).** Mit `merge.risk.objectionCheckFrom: high | critical` (optional, kein
+Default, ohne Schlüssel unverändertes Verhalten) fragt ein Modell bei einem PR über der Schwelle, dessen Review `merge`
+entschieden hat, genau eine Frage: Gibt es einen konkreten Grund, nicht zu mergen? Eingabe sind der Diff (gleicher
+begrenzter Kontext und gleiche Teile wie im Review), der Aufgabentext, das Review-Ergebnis und der Risiko-Datensatz.
+Ein Einwand nennt die betroffene Änderung, den konkreten Mechanismus, die mögliche Auswirkung und den Beleg; Größe,
+Wichtigkeit oder ein sensibler Pfad allein genügen nicht, eine gewollte Rechteausweitung mit großem Wirkungsradius
+schon. Antwort: `{ objection, reasons: [{ change, mechanism, impact, evidence }] }`. Fehler, Timeout, leere oder
+unlesbare Antwort sowie ein Einwand ohne vollständigen Grund zählen als Einwand (fail closed). Ohne Einwand merged die
+Factory wie nach einer Freigabe und schreibt das Ereignis `merge_objection_check` samt Kommentar; mit Einwand gilt der
+Freigabe-Ablauf, die Gründe stehen im Kommentar und in der Benachrichtigung. Das Ergebnis gilt je Head, Basis, Review und
+Risiko-Schlüssel einmal. Zurückgehaltene Workflow-Änderungen, `aboveThreshold: block`, `request_changes`, `defer` und
+Stack-Teil-PRs erreichen die Prüfung nie; eine Freigabe einer Person gilt weiter und ersetzt die Prüfung.
 
 Die Freigabe nutzt den bestehenden Mechanismus. Die `approvalId` enthält zusätzlich `riskKey`, damit eine Freigabe nur
 für genau die bewertete Fassung gilt.
@@ -220,6 +235,7 @@ merge:
     mode: enforce               # observe = nur bewerten und anzeigen, nichts blockieren
     autoMergeUpTo: medium       # low | medium | high; critical nie
     aboveThreshold: approval    # approval = /harness approve, block = Mensch merged selbst
+    # objectionCheckFrom: high  # optional, high | critical: Einwandprüfung statt Freigabe, siehe oben
     maxLowRiskLines: 300        # mehr geänderte Zeilen: mindestens medium
     maxMediumRiskLines: 5000    # mehr geänderte Zeilen: mindestens high
     maxMediumRiskFiles: 100     # mehr geänderte Dateien: mindestens high (optional)

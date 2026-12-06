@@ -1140,6 +1140,14 @@
                 "reason"
               ],
               "additionalProperties": false
+            },
+            "objection": {
+              "maxItems": 10,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 1500
+              }
             }
           },
           "required": [
@@ -1150,6 +1158,100 @@
             "approvalId",
             "riskClass",
             "autoMergeUpTo"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "merge_objection_check"
+            },
+            "head": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40
+            },
+            "base": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40
+            },
+            "reviewKey": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "riskKey": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "riskClass": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high",
+                "critical"
+              ]
+            },
+            "model": {
+              "type": "string",
+              "maxLength": 100
+            },
+            "result": {
+              "type": "string",
+              "enum": [
+                "no_objection",
+                "objection",
+                "error"
+              ]
+            },
+            "reasons": {
+              "maxItems": 10,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "change": {
+                    "type": "string",
+                    "maxLength": 1000
+                  },
+                  "mechanism": {
+                    "type": "string",
+                    "maxLength": 1000
+                  },
+                  "impact": {
+                    "type": "string",
+                    "maxLength": 1000
+                  },
+                  "evidence": {
+                    "type": "string",
+                    "maxLength": 1000
+                  }
+                },
+                "required": [
+                  "change",
+                  "mechanism",
+                  "impact",
+                  "evidence"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "type",
+            "head",
+            "base",
+            "reviewKey",
+            "riskKey",
+            "riskClass",
+            "model",
+            "result",
+            "reasons"
           ],
           "additionalProperties": false
         },

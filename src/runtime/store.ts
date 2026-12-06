@@ -421,6 +421,11 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       [repositoryId, executionId, effect]);
     return rows[0]?.receipt ?? null;
   }
+  /** Whether an execution ever claimed this runtime effect, in any phase (attempted or confirmed). */
+  async effectClaimed(repositoryId: number, executionId: string, effect: string): Promise<boolean> {
+    const { rows } = await this.db().query('SELECT 1 FROM factory_runtime_effects WHERE repository_id=$1 AND execution_id=$2 AND effect=$3', [repositoryId, executionId, effect]);
+    return rows.length > 0;
+  }
   async artifact(repositoryId: number, executionId: string): Promise<CodingArtifact | null> {
     const { rows } = await this.db().query<{ artifact: unknown; digest: string }>('SELECT artifact,digest FROM factory_runtime_artifacts WHERE repository_id=$1 AND execution_id=$2', [repositoryId, executionId]);
     if (!rows[0]) return null;
