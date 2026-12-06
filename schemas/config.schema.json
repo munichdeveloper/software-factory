@@ -181,6 +181,9 @@
           "minimum": 1,
           "maximum": 20
         },
+        "overlapCheck": {
+          "type": "boolean"
+        },
         "rescue": {
           "type": "object",
           "properties": {

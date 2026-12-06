@@ -13,7 +13,7 @@ const normalizeIssue = (i: RawIssue): Issue => ({ number: i.number, title: i.tit
   state: i.state === 'closed' ? 'closed' : 'open', labels: i.labels.map(l => typeof l === 'string' ? l : l.name ?? ''), updatedAt: i.updated_at,
   createdAt: i.created_at, authorType: i.user?.type });
 type PRNode = { number: number; state: string; merged: boolean; mergedAt: string | null; body: string; title?: string;
-  headRefName?: string; headRefOid?: string; headRepository?: { nameWithOwner: string } | null; author?: { login: string } | null; editor?: { login: string } | null; lastEditedAt?: string | null; mergedBy?: { login: string; __typename: string } | null;
+  headRefName?: string; headRefOid?: string; baseRefName?: string; headRepository?: { nameWithOwner: string } | null; author?: { login: string } | null; editor?: { login: string } | null; lastEditedAt?: string | null; mergedBy?: { login: string; __typename: string } | null;
   closingIssuesReferences: { nodes: { number: number; repository: { nameWithOwner: string } }[]; pageInfo: { hasNextPage: boolean } } };
 
 const settledAfterMs = 48 * 60 * 60 * 1000;
@@ -132,7 +132,7 @@ export class GitHubClient implements GitHubPort {
         query($owner:String!, $repo:String!, $cursor:String) {
           repository(owner:$owner, name:$repo) {
             pullRequests(first:50, after:$cursor, orderBy:{field:UPDATED_AT,direction:DESC}) {
-              nodes { number state merged mergedAt body title headRefName headRefOid headRepository { nameWithOwner } author { login } editor { login } lastEditedAt mergedBy { login __typename } closingIssuesReferences(first:100) {
+              nodes { number state merged mergedAt body title headRefName headRefOid baseRefName headRepository { nameWithOwner } author { login } editor { login } lastEditedAt mergedBy { login __typename } closingIssuesReferences(first:100) {
                 nodes { number repository { nameWithOwner } } pageInfo { hasNextPage }
               }} pageInfo { hasNextPage endCursor }
             }
@@ -151,7 +151,7 @@ export class GitHubClient implements GitHubPort {
           && (!edited || (!!editor && (editor === pr.author.login || await writer(editor))));
         if (pr.closingIssuesReferences.pageInfo.hasNextPage) throw new Error(`PR #${pr.number} has over 100 closing links; refusing incomplete reconciliation`);
         result.push({ number: pr.number, state: pr.state === 'OPEN' ? 'open' : 'closed', merged: pr.merged, mergedAt: pr.mergedAt ?? undefined,
-          title: pr.title, headRefName: pr.headRefName, headSha: pr.headRefOid,
+          title: pr.title, headRefName: pr.headRefName, headSha: pr.headRefOid, ...(pr.baseRefName ? { baseRefName: pr.baseRefName } : {}),
           ...(pr.headRepository?.nameWithOwner.toLowerCase() === this.repository.toLowerCase() ? {} : { foreignHead: true }), mergedBy: pr.mergedBy ? {
             login: pr.mergedBy.__typename === 'Bot' && !pr.mergedBy.login.endsWith('[bot]') ? `${pr.mergedBy.login}[bot]` : pr.mergedBy.login,
             type: pr.mergedBy.__typename } : undefined,
@@ -265,6 +265,20 @@ export class GitHubClient implements GitHubPort {
     // A timeout is ambiguous: callers must keep the durable intent and never blindly retry this request.
     await this.api.actions.createWorkflowDispatch({ ...this.target, workflow_id: workflow, ref,
       inputs: { mode: 'worker', execution_id: id, issue_number: String(issue) } });
+  }
+  async pullRequestFiles(number: number): Promise<string[]> {
+    const rows = await this.api.paginate(this.api.pulls.listFiles, { ...this.target, pull_number: number, per_page: 100 });
+    return [...new Set(rows.flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]))];
+  }
+  /** Paths the validation plan declares as regenerated or summarized output; none without a plan or when it cannot be read. */
+  async generatedPaths(): Promise<string[]> {
+    try {
+      const { data: repo } = await this.api.repos.get(this.target);
+      const { data } = await this.api.repos.getContent({ ...this.target, path: '.github/software-factory.validation.json', ref: repo.default_branch });
+      if (!('content' in data) || data.encoding !== 'base64') return [];
+      const plan = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8')) as { generated?: { paths?: unknown; regenerate?: unknown; summarize?: unknown }[] };
+      return (plan.generated ?? []).filter(e => e.regenerate || e.summarize).flatMap(e => Array.isArray(e.paths) ? e.paths.filter((p): p is string => typeof p === 'string') : []);
+    } catch { return []; }
   }
   async cancelRun(id: number): Promise<void> {
     await this.api.actions.cancelWorkflowRun({ ...this.target, run_id: id });

@@ -5,6 +5,7 @@ import { usageNoteEn } from '../runtime/usage.js';
 import { protectedPathBlockPrefix } from '../state/protected-paths.js';
 import { harnessRequestLimits, requestLimitBlockSuffix } from '../runtime/coding-contract.js';
 import { subscriptionApprovalId, subscriptionApprovalLine } from '../state/subscription-approval.js';
+import { overlapReasonMarkdown } from '../policies/overlap.js';
 
 export const statusMarker = '<!-- software-factory:status -->';
 
@@ -62,6 +63,11 @@ export type QueueStage = typeof queueStages[number];
 export type StatusContext = { repository: string; readyIsGrant: boolean; rejection?: string; queued?: boolean;
   /** The task waits because the repository holds its limit of open Factory pull requests (execution.maxOpenPullRequests). */
   prLimit?: { open: number; max: number };
+  /**
+   * The task waits for files another open pull request or running task occupies (execution.overlapCheck): the reason, e.g.
+   * `wartet auf #412 (gleiche Dateien: a.ts)`. Shown only in the shape overlapReason writes, every path as inline code.
+   */
+  overlapHold?: string;
   /** Why the last reconciliation did not start this startable task (software-factory#313), a fixed code. */
   hold?: string;
   /** The provider hold's reason where the runtime refused the start with PROVIDER_HOLD (SF #393), the Factory's own text. */
@@ -197,6 +203,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   } else if (task.hasOpenPR) { stage = 'awaiting-pr'; state = ['A pull request for this task is open.']; needs = 'Review and merge the pull request.'; }
   else if (context.readyIsGrant && !task.issue.labels.includes('harness:ready')) { state = ['Ready to run. **Waiting only for the grant.**']; needs = grant; awaitsGrant = true; stage = 'awaiting-grant'; }
   else if (context.prLimit) { state = [`Queued: ${prLimitText(context.prLimit)}. It starts after one of them is merged or closed.`]; }
+  else if (context.overlapHold) { state = [`Queued: ${overlapReasonMarkdown(context.overlapHold)}. It starts on the new base once that work has merged or closed.`]; }
   else if (context.hold && !context.queued) {
     const why = holdReasons[context.hold] ?? (context.hold.startsWith('PLANNING_') ? 'planning failed' : 'see the code');
     state = [`Startable, but **not started in the last reconciliation** (\`${context.hold}\`: ${why}). The Factory tries again on every reconciliation.`];
