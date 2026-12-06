@@ -240,7 +240,7 @@ export async function deliverNotifications(github: GitHubPort, config: Config, s
       await deliver(pr.number, { event: 'approval_required', number: pr.number, title: pr.title ?? `PR #${pr.number}`, actor: 'Software Factory',
         url: `https://github.com/${github.repository}/pull/${pr.number}`, repository: github.repository, approvalId: e.data.approvalId,
         detail: `Risiko ${e.data.riskClass} liegt über der Schwelle ${e.data.autoMergeUpTo}. ${e.data.lapsed ? `Die Freigabe von @${e.data.lapsed.approver} gilt nicht mehr, weil ${e.data.lapsed.reason}. ` : ''}Freigabe im PR: /harness approve ${e.data.approvalId}` +
-          riskText(comments, e.data.head, e.data.base) });
+          (e.data.objection?.length ? ` Einwand der Prüfung: ${e.data.objection.join(' | ')}`.slice(0, 1500) : '') + riskText(comments, e.data.head, e.data.base) });
     }
   }
   // A risk class above the threshold with `aboveThreshold: block` stops the PR; a person merges it themselves.
