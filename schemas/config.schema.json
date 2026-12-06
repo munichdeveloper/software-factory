@@ -176,6 +176,11 @@
           "default": false,
           "type": "boolean"
         },
+        "maxOpenPullRequests": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
         "rescue": {
           "type": "object",
           "properties": {

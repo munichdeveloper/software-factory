@@ -60,10 +60,14 @@ function blocked(task: Task, repository: string, readyIsGrant: boolean, config: 
 export const queueStages = ['starting', 'running', 'awaiting-approval', 'awaiting-subscription-approval', 'queued', 'awaiting-grant', 'retry', 'refused', 'blocked', 'awaiting-pr', 'failed', 'closed'] as const;
 export type QueueStage = typeof queueStages[number];
 export type StatusContext = { repository: string; readyIsGrant: boolean; rejection?: string; queued?: boolean;
+  /** The task waits because the repository holds its limit of open Factory pull requests (execution.maxOpenPullRequests). */
+  prLimit?: { open: number; max: number };
   /** Why the last reconciliation did not start this startable task (software-factory#313), a fixed code. */
   hold?: string;
   /** The provider hold's reason where the runtime refused the start with PROVIDER_HOLD (SF #393), the Factory's own text. */
   providerHold?: string };
+/** The reason a start waits for the open pull request limit, in the queue's words. */
+export const prLimitText = (l: { open: number; max: number }) => `wartet: ${l.open} offene Factory-PRs, Grenze ${l.max}`;
 /** What a hold means, in the status comment's words; unknown codes are named as they are. */
 const holdReasons: Record<string, string> = {
   PLANNER_NOT_PROPOSED: 'the planner did not propose this task for a start',
@@ -188,6 +192,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     }
   } else if (task.hasOpenPR) { stage = 'awaiting-pr'; state = ['A pull request for this task is open.']; needs = 'Review and merge the pull request.'; }
   else if (context.readyIsGrant && !task.issue.labels.includes('harness:ready')) { state = ['Ready to run. **Waiting only for the grant.**']; needs = grant; awaitsGrant = true; stage = 'awaiting-grant'; }
+  else if (context.prLimit) { state = [`Queued: ${prLimitText(context.prLimit)}. It starts after one of them is merged or closed.`]; }
   else if (context.hold && !context.queued) {
     const why = holdReasons[context.hold] ?? (context.hold.startsWith('PLANNING_') ? 'planning failed' : 'see the code');
     state = [`Startable, but **not started in the last reconciliation** (\`${context.hold}\`: ${why}). The Factory tries again on every reconciliation.`];

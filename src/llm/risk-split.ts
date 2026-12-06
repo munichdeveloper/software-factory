@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Config } from '../config/index.js';
 import { riskSplitKeyPrefix, riskSplitPartMarker, type Action, type Plan } from '../types.js';
 import type { Task } from '../state/reconstruct.js';
-import { proposal, type Planner } from './provider.js';
+import { proposal, type PlanLoad, type Planner } from './provider.js';
 import { claudeEffort, logFallback, type ClaudeCall, type FallbackTarget } from './claude.js';
 import { openaiTokens, recordLlmCall } from './analytics.js';
 
@@ -143,8 +143,8 @@ export function splitActions(task: Task, split: RiskSplit, origin: 'planner' | '
  */
 export class RiskSplitPlanner implements Planner {
   constructor(private inner: Planner, private splitter: CachedRiskSplitter | undefined) {}
-  async plan(tasks: Task[], config: Config): Promise<Plan> {
-    const plan = await this.inner.plan(tasks, config);
+  async plan(tasks: Task[], config: Config, load?: PlanLoad): Promise<Plan> {
+    const plan = await this.inner.plan(tasks, config, load);
     if (!this.splitter || !isolatesRisk(config)) return plan;
     const task = tasks.find(t => t.issue.state === 'open' && workerAskedForSplit(t) && !t.openFollowups.length && !t.hasOpenPR &&
       !plan.actions.some(a => a.kind === 'create_followup' && a.issueNumber === t.issue.number));

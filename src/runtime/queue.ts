@@ -1,6 +1,7 @@
 import type { Config } from '../config/index.js';
+import { openFactoryPullRequests, openPullRequestsReason } from '../policies/engine.js';
 import type { RunReport } from '../manager/report.js';
-import { statusView, type QueueStage } from '../manager/status.js';
+import { prLimitText, statusView, type QueueStage } from '../manager/status.js';
 import { subscriptionApprovalCode, subscriptionApprovalId, subscriptionApprovalLine } from '../state/subscription-approval.js';
 import { reconstruct, type Task } from '../state/reconstruct.js';
 import { priorityLabels } from '../state/lifecycle.js';
@@ -142,8 +143,8 @@ function runs(task: Task): QueueRun[] {
 }
 
 function entry(task: Task, config: Config, snapshot: Snapshot, repository: string, rejection: string | undefined, waitsForSlot: boolean,
-  merges: ReadonlyMap<number, MergeProgress>, hold?: string, providerHold?: string): QueueEntry {
-  const { stage, reason: viewReason } = statusView(task, config, { repository, readyIsGrant: !!snapshot.readyIsGrant, rejection, queued: waitsForSlot, hold });
+  merges: ReadonlyMap<number, MergeProgress>, hold?: string, providerHold?: string, prLimit?: { open: number; max: number }): QueueEntry {
+  const { stage, reason: viewReason } = statusView(task, config, { repository, readyIsGrant: !!snapshot.readyIsGrant, rejection, queued: waitsForSlot, hold, prLimit });
   const active = task.executions.find(e => e.active), result = task.latest?.result;
   const label = task.issue.labels.find(l => priorityLabels.includes(l));
   const startedAt = active ? active.runtime?.createdAt ?? active.run?.createdAt ?? active.at : null;
@@ -166,6 +167,7 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     : stage === 'awaiting-subscription-approval' ? subscriptionApprovalCode
     // Held by the provider hold (SF #393): the Factory's own reason naming the exhausted accounts.
     : stage === 'queued' && rejection === providerHoldCode ? providerHold ?? providerHoldCode
+    : stage === 'queued' && prLimit ? prLimitText(prLimit)
     : stage === 'queued' && !waitsForSlot ? fixedCode(hold)
     : null;
   return {
@@ -192,9 +194,12 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
 export function queueEntries(snapshot: Snapshot, config: Config, report: RunReport, repository: string, rejections: ReadonlyMap<number, string> = new Map(), now = new Date(),
   merges: ReadonlyMap<number, MergeProgress> = new Map(), holds: ReadonlyMap<number, string> = new Map(), providerHold?: string): QueueEntry[] {
   const slotWaits = new Set(report.decisions.filter(d => d.decision.reason === 'Maximum parallel workers reached').map(d => d.action.issueNumber));
+  const prWaits = new Set(config.execution.maxOpenPullRequests === undefined ? [] : report.decisions.filter(d => d.decision.reason === openPullRequestsReason).map(d => d.action.issueNumber));
   const recent = (t: Task) => t.issue.state === 'open' || (now.getTime() - Date.parse(t.issue.updatedAt) < closedWindowMs && t.executions.some(e => !e.rejected));
-  return reconstruct(snapshot, config, now).filter(recent)
-    .map(t => entry(t, config, snapshot, repository, rejections.get(t.issue.number), slotWaits.has(t.issue.number), merges, holds.get(t.issue.number), providerHold))
+  const all = reconstruct(snapshot, config, now);
+  const prLimit = prWaits.size && config.execution.maxOpenPullRequests !== undefined ? { open: openFactoryPullRequests(all, snapshot.prs), max: config.execution.maxOpenPullRequests } : undefined;
+  return all.filter(recent)
+    .map(t => entry(t, config, snapshot, repository, rejections.get(t.issue.number), slotWaits.has(t.issue.number), merges, holds.get(t.issue.number), providerHold, prWaits.has(t.issue.number) ? prLimit : undefined))
     .sort((a, b) => stageOrder[a.stage] - stageOrder[b.stage] || (priorityOrder[a.priority ?? 'normal'] - priorityOrder[b.priority ?? 'normal'])
       || a.since.localeCompare(b.since) || a.issueNumber - b.issueNumber);
 }
