@@ -70908,7 +70908,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       conflictReworkAllowed,
       ...conflictReworkFor ? { conflictReworkFor } : {},
       opsReworks,
-      ...rejectedNoRework ? { rejectedNoRework } : {},
+      ...rejectedNoRework ? { rejectedNoRework, ...requestedBy ? { rejectedHead: requestedBy.head } : {} } : {},
       nextAttempt,
       attemptLimit,
       ...rescueAvailable ? { rescueDue: true } : {},
