@@ -247,6 +247,10 @@ export const configSchema = z.strictObject({
       mode: z.enum(['enforce', 'observe']).default('enforce'),
       autoMergeUpTo: z.enum(['low', 'medium', 'high']).default('medium'),
       aboveThreshold: z.enum(['approval', 'block']).default('approval'),
+      // Objection check (#466): from this class up, a PR above autoMergeUpTo whose review decided merge is merged without a person
+      // unless a model finds a concrete reason against it. Optional without a default (off): configurations that leave it
+      // out keep their hash.
+      objectionCheckFrom: z.enum(['high', 'critical']).optional(),
       // Size says little about risk: only very large changes are high because of size alone, content decides (#209).
       maxLowRiskLines: bounded(1, 100000, 300), maxMediumRiskLines: bounded(1, 100000, 5000),
       // Optional without a default (100 applies, defaultMaxMediumRiskFiles in merge/risk.ts).

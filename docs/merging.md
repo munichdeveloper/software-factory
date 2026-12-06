@@ -262,7 +262,34 @@ required checks are green. The class only tightens `merge_pr: allow`: within
 `autoMergeUpTo` (default `medium`) the Factory merges on its own, above it a
 person approves with `/harness approve <id>` (the id also binds the assessment)
 or, with `aboveThreshold: block`, merges by hand. `critical` is never merged
-automatically. With `merge_pr: approval` the class is only shown.
+automatically, unless the objection check (below) is switched on. With
+`merge_pr: approval` the class is only shown.
+
+### Objection check (merge by default)
+
+With `merge.risk.objectionCheckFrom: high | critical` (optional, off when absent)
+a pull request above `autoMergeUpTo` whose review decided `merge`, and whose
+class is at or above that value, is looked at once more by a model that asks one
+question: is there a concrete reason not to merge this? It gets the diff (same
+bounded context and parts as the review), the task text, the review result and
+the risk record. A valid objection names the affected change, the concrete
+mechanism, the possible impact and the evidence; size, importance or touching a
+sensitive path alone are no reason, an intended widening of permissions with a
+large blast radius is.
+
+- **No objection:** the Factory merges as if a person had approved. It journals
+  `merge_objection_check` (head, base, class, model, result) and writes a
+  Mergeprüfung comment saying so.
+- **Objection, model error, timeout, unparsable or empty answer, or a reason
+  with missing parts:** the usual `approval-required` flow with the
+  `/harness approve <id>` line; the comment, the Slack notice and the task list
+  the objection reasons.
+
+The result is keyed by head, base, review and risk key, so the check runs once per
+head and base. It never runs for held-back workflow changes, `aboveThreshold:
+block`, `request_changes`, `defer`, failed risk assessments or stack part PRs. A
+person's `/harness approve` still works, and once a valid approval for the head
+exists the check is skipped.
 
 ### When an approval carries over a base update
 
