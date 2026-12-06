@@ -53,7 +53,7 @@ import { RemoteRunnerPool, RunnerDispenser, RunnerFallback, startRunnerFallback,
 import { runnerRepository } from './runner-github.js';
 import { ActionsCodingExecutor, codingWorkflow, storedSelection } from './coding-executor.js';
 import { RuntimeEffects } from './effects.js';
-import { RuntimeCodingPublisher, containsCommit } from './publisher.js';
+import { RuntimeCodingPublisher, containsCommit, prReceipt } from './publisher.js';
 import { IssueScopedGitHub } from './issue-scope.js';
 import { defaultValidationPlan, validationPlanSchema } from './validation-contract.js';
 import { RuntimeMerge } from './merge.js';
@@ -304,7 +304,8 @@ export async function main(args = process.argv.slice(2)) {
             return undefined;
           }) : undefined;
           return new RuntimeCodingPublisher(api, effects(snapshot, binding), () => controller.authorize(snapshot, binding), config.manager.trustedActors,
-            agent, identity).publish(snapshot, artifact, createdAt, validation); } };
+            agent, identity, async previousId => { const receipt = prReceipt.safeParse(await store.effectReceipt(item.repositoryId, previousId, 'draft-pr')); return receipt.success ? receipt.data : null; })
+            .publish(snapshot, artifact, createdAt, validation); } };
       // Refuse a registry rollout which would orphan any running version, including long human gates.
       await assertRetainedReleases(item.repositoryId, [item.release, ...item.retainedReleases], store, temporal);
       await repository.config(); // An unreadable or invalid configuration fails the start, not the first reconciliation.

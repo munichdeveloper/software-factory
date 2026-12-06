@@ -129,7 +129,7 @@ export class World {
   temporalDown = false;
   /** The native label timeline cannot be read. */
   timelineDown = false;
-  private workflows = new Map<string, string>(); private runs = 0;
+  private workflows = new Map<string, string>(); private runs = 0; private publishedPr = new Map<string, number>();
   private outcomes = new Map<string, { artifact: CodingArtifact; validation: ValidationReport }>();
   /** The default branch's head commit; a person's merge elsewhere moves it. */
   base = 'b'.repeat(40);
@@ -183,9 +183,12 @@ export class World {
       this.repo.coding = { executor: { poll: async snapshot => this.outcomes.get(snapshot.admission.input.executionId) ?? null, cancel: async () => {} },
         // The broker's publisher: one draft pull request per attempt; a rework replaces the one it continues.
         publish: async snapshot => {
-          const input = snapshot.admission.input, number = 1000 + this.github.state.prs.length, previous = reworkOf(input);
-          for (const pr of this.github.state.prs) if (previous && pr.state === 'open' && pr.headRefName === `sf/issue-${input.issueNumber}/${previous}`) pr.state = 'closed';
-          this.github.state.prs.push({ number, state: 'open', merged: false, closingIssues: [input.issueNumber], referencedIssues: [input.issueNumber], headRefName: `sf/issue-${input.issueNumber}/${input.executionId}` });
+          const input = snapshot.admission.input, previous = reworkOf(input);
+          // A rework publishes on the branch of the pull request it continues and reuses it; otherwise a new branch and pull request.
+          const continued = previous ? this.github.state.prs.find(pr => pr.number === this.publishedPr.get(previous) && pr.state === 'open') : undefined;
+          const number = continued?.number ?? 1000 + this.github.state.prs.length;
+          this.publishedPr.set(input.executionId, number);
+          if (!continued) this.github.state.prs.push({ number, state: 'open', merged: false, closingIssues: [input.issueNumber], referencedIssues: [input.issueNumber], headRefName: `sf/issue-${input.issueNumber}/${input.executionId}` });
           const url = `https://github.com/${this.github.repository}/pull/${number}`, head = `${input.executionId}00000000`;
           // The pull request's CI ran on the published commit; the publication record names it.
           this.pulls.set(number, { draft: true, head, base: this.base, checks: [{ name: 'test', state: 'success' }], comments: [], mergeSha: null });

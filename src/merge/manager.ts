@@ -112,7 +112,8 @@ export interface ReviewHoldPort {
 /** The journaled decision that a pull request's change is already on its base (software-factory#384). */
 type AlreadyOnBase = Extract<HarnessEvent['data'], { type: 'merge_already_on_base' }>;
 /** A pull request the Factory published for a task, with the outcome it was published with. */
-interface Ownership { task: Snapshot['issues'][number]; status: string; publishedHead: string | null }
+/** `executionId`: the newest attempt that published this pull request (a rework publishes on the branch of the first attempt). */
+interface Ownership { task: Snapshot['issues'][number]; status: string; publishedHead: string | null; executionId: string }
 
 /**
  * Context errors that depend only on the pull request's head and base, not on GitHub or a provider being reachable
@@ -187,7 +188,7 @@ export class MergeManager {
    * review. It is the source a rework answers (with execution.rework), so the pull request does not wait for nobody.
    */
   private async changesRequested(f: MergeFacts, task: Snapshot['issues'][number], snapshot: Snapshot, reviewKey: string, review: MergeReview) {
-    const executionId = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+    const executionId = this.attemptOf(f, snapshot);
     if (!executionId) return;
     const key = `merge-changes-requested:${reviewKey}`;
     if ((snapshot.comments.get(task.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) return;
@@ -332,7 +333,7 @@ export class MergeManager {
    */
   private async conflict(f: MergeFacts, snapshot: Snapshot, ownership: Ownership | undefined, adopted: boolean) {
     const conflictKey = hash({ protocol: 'sf-merge-conflict-v1', repository: this.api.repository.toLowerCase(), head: f.head });
-    const executionId = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+    const executionId = this.attemptOf(f, snapshot);
     const task = ownership && !adopted && executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === ownership.task.number) : undefined;
     // A conflict rework uses no attempt of the task; maxConflictReworks bounds it.
     const limit = !!task && !task.conflictReworkAllowed;
@@ -363,7 +364,7 @@ export class MergeManager {
    */
   private async reworkOrHandOver(f: MergeFacts, snapshot: Snapshot, ownership: Ownership | undefined, adopted: boolean,
     spec: { cause: 'checks' | 'threads'; key: string; review: MergeReview; step: 'checks-failed' | 'review-rejected'; what: string}) {
-    const executionId = f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+    const executionId = this.attemptOf(f, snapshot);
     const task = ownership && !adopted && executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === ownership.task.number) : undefined;
     const limit = !!task && task.attemptsUsed > this.config.execution.maxRetries;
     const blocker = (!ownership || adopted ? 'Der PR wurde nicht von der Factory für eine Aufgabe erstellt.'
@@ -437,17 +438,23 @@ export class MergeManager {
     const open = infos.filter(([, p]) => !p || p.state === 'open').map(([n]) => n);
     return open.length ? { step: 'waiting', detail: `Wartet auf Vorgänger ${open.map(n => `#${n}`).join(', ')}` } : null;
   }
+  /** The attempt a pull request belongs to: the newest one that published it, else the one its branch is named after. */
+  private attemptOf(f: MergeFacts, snapshot: Snapshot) {
+    return this.ownership(f, snapshot)?.executionId ?? f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
+  }
   private ownership(f: MergeFacts, snapshot: Snapshot): Ownership | undefined {
     const url = `https://github.com/${this.api.repository}/pull/${f.number}`;
     for (const task of snapshot.issues) {
       const comments = snapshot.comments.get(task.number) ?? [];
-      for (const c of comments) {
-        const e = decodeEvent(c, this.config.manager.trustedActors);
-        if (e?.data.type !== 'result' || f.headBranch !== `sf/issue-${task.number}/${e.data.result.executionId}` || !e.data.result.artifacts.includes(url)) continue;
-        // The publication record of the Temporal publisher names the commit it published.
-        const published = comments.find(p => this.config.manager.trustedActors.includes(p.author) && p.body.startsWith(`Draft PR: ${url}\n`))?.body.match(/^Head: ([a-f0-9]{40})$/m)?.[1];
-        return { task, status: e.data.result.status, publishedHead: published ?? null };
-      }
+      // A rework publishes on the branch of the attempt it continues, so the branch names the first attempt and the newest
+      // result that names this pull request is the attempt whose status and published commit count.
+      const results = comments.flatMap(c => { const e = decodeEvent(c, this.config.manager.trustedActors); return e?.data.type === 'result' ? [e.data.result] : []; });
+      const branchOwners = new Set(results.map(r => `sf/issue-${task.number}/${r.executionId}`));
+      const latest = results.filter(r => branchOwners.has(f.headBranch ?? '') && r.artifacts.includes(url)).at(-1);
+      if (!latest) continue;
+      // The publication record of the Temporal publisher names the commit it published; the newest one for this pull request.
+      const published = comments.filter(p => this.config.manager.trustedActors.includes(p.author) && p.body.startsWith(`Draft PR: ${url}\n`)).at(-1)?.body.match(/^Head: ([a-f0-9]{40})$/m)?.[1];
+      return { task, status: latest.status, publishedHead: published ?? null, executionId: latest.executionId };
     }
     return undefined;
   }

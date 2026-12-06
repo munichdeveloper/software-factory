@@ -3,7 +3,9 @@ import { actionSchema } from '../types.js';
 
 export const workerInputSchema = z.strictObject({
   contractVersion: z.literal('1.0'), repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
-  issueNumber: z.number().int().positive(), taskVersion: z.string().length(64),
+  issueNumber: z.number().int().positive(),
+  /** The issue's title when the execution was admitted; the pull request is titled with it. Absent before it was recorded. */
+  title: z.string().max(1000).optional(), taskVersion: z.string().length(64),
   description: z.string().min(1).max(20000), acceptanceCriteria: z.array(z.string().min(1)).min(1).max(20),
   contextReferences: z.array(z.string().max(1000)).max(30), executionId: z.string().regex(/^[a-f0-9]{32}$/),
   allowedActions: z.array(z.literal('publish_result')).length(1),
