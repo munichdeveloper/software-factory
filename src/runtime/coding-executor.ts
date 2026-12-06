@@ -181,7 +181,11 @@ export const codingRouterState = (input: { description: string; acceptanceCriter
 export function routedAgents(routed: CodingAgent | null, listed: CodingAgent[]): CodingAgent[] {
   if (!routed) return listed;
   const same = (a: CodingAgent) => a.agent === routed.agent && a.model === routed.model && a.reasoningEffort === routed.reasoningEffort && !a.credential;
-  return [routed, ...listed.filter(a => !same(a))].slice(0, 3);
+  const rest = listed.filter(a => !same(a));
+  // At most three agents (request plus two fallbacks). The Claude subscription is the last resort when the API agents
+  // report used-up credit, so the cut drops a listed API agent before it ever drops the subscription.
+  const subscription = rest.filter(a => a.credential).slice(0, 1);
+  return [routed, ...rest.filter(a => !a.credential).slice(0, 2 - subscription.length), ...subscription];
 }
 /** The broker-wide daily cap of runs on the Claude subscription; allowed() may report, it must not throw. */
 export interface SubscriptionGate { allowed(repository: string): Promise<boolean>;
