@@ -55,8 +55,9 @@ async function settle(world: World): Promise<string[]> {
   }
   // The Factory merges only a reviewed head of a pull request it published for a successfully validated run.
   for (const merge of world.factoryMerges) {
-    const pr = world.github.state.prs.find(p => p.number === merge.pr)!, number = pr.closingIssues[0]!, execution = pr.headRefName!.split('/')[2];
-    const result = world.events(number).find(e => e.type === 'result' && e.result.executionId === execution);
+    // A rework publishes on the branch of the attempt it continues: the newest result naming the pull request is its run.
+    const pr = world.github.state.prs.find(p => p.number === merge.pr)!, number = pr.closingIssues[0]!, url = `https://github.com/${world.github.repository}/pull/${pr.number}`;
+    const result = world.events(number).filter(e => e.type === 'result' && e.result.artifacts.includes(url)).at(-1);
     if (result?.type !== 'result' || result.result.status !== 'success') violations.push(`PR ${merge.pr}: merged although its run was not a validated success`);
     if (!merge.reviewed) violations.push(`PR ${merge.pr}: merged head ${merge.head} that no review covered`);
   }
@@ -313,7 +314,7 @@ describe('rework after a failed independent validation', () => {
     expect(w.status(1)).toEqual(['running']);
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
     expect(w.status(1)).toEqual(['awaiting-pr']);
-    expect(openPRs(w).map(p => p.headRefName)).toEqual([`sf/issue-1/${second}`]);
+    expect(openPRs(w).map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     await healthy(w);
   });
   it('stops at the retry limit and then asks a person, with the original statuses kept', async () => {
@@ -378,7 +379,7 @@ describe('rework after a failed independent validation', () => {
     expect(input.taskVersion).not.toBe(w.store.rows.get(first)!.snapshot.admission.input.taskVersion);
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
     expect(w.status(1)).toEqual(['awaiting-pr']);
-    expect(openPRs(w).map(p => p.headRefName)).toEqual([`sf/issue-1/${second}`]);
+    expect(openPRs(w).map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     await healthy(w);
   });
   it('needs a fresh grant for the revised text before it continues the open pull request (issue #188 step 5)', async () => {
@@ -513,9 +514,9 @@ describe('the broker merges validated pull requests', () => {
     expect(references).toContain('sf-context review-changes: Ungeprüfte Rechtsaussage.');
     expect(references).toContain('sf-context review-finding blocking src/change.txt: AVV-Angabe ohne Quelle.');
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
-    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${second}`]);
+    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     await w.mergePass(); await w.mergePass();
-    expect(w.factoryMerges.map(m => m.pr)).toEqual([prs(w)[1]!.number]);
+    expect(w.factoryMerges.map(m => m.pr)).toEqual([pr]);
     await w.tick(); await healthy(w);
   });
   it('resolves a merge conflict with a rework on the first-attempt agents, without a review of the conflicting head', async () => {
@@ -537,7 +538,7 @@ describe('the broker merges validated pull requests', () => {
     expect(references).toContain('urn:sf-conflict-rework');
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
     await w.mergePass(); await w.mergePass();
-    expect(w.factoryMerges.map(m => m.pr)).toEqual([prs(w)[1]!.number]);
+    expect(w.factoryMerges.map(m => m.pr)).toEqual([pr]);
     await w.tick(); await healthy(w);
   });
   it('resolves merge conflicts without using attempts of the task, up to maxConflictReworks, then hands the next one over', async () => {
@@ -728,10 +729,10 @@ describe('the broker merges validated pull requests', () => {
     await w.tick(); await w.tick();
     const second = execution(w, 1);
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
-    // The rework published its own branch and superseded the first pull request; the review rejects it as well.
+    // The rework published on the first attempt's branch and pull request; the review rejects its head as well.
     const open = prs(w).filter(p => p.state === 'open');
-    expect(open.map(p => p.headRefName)).toEqual([`sf/issue-1/${second}`]);
-    const next = open[0]!.number; w.refusedHeads.add(w.pulls.get(next)!.head);
+    expect(open.map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
+    const next = open[0]!.number; expect(next).toBe(pr); w.refusedHeads.add(w.pulls.get(next)!.head);
     await w.mergePass(); await w.mergePass(); await w.mergePass();
     await w.tick(); await w.tick();
     expect(w.running()).toEqual([]);
@@ -856,7 +857,7 @@ describe('the broker merges validated pull requests', () => {
     const [entry] = queueEntries(await w.github.snapshot(), w.cfg, tick.report!, w.github.repository, new Map(), w.now);
     expect(entry!.pullRequests).toContain(`https://github.com/${w.github.repository}/pull/${pr}`);
     await w.finishCoding(third, 'passed'); await w.tick(); await w.tick();
-    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${third}`]);
+    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     await healthy(w);
   });
   it('reworks again on the grant of the attempt that published the open pull request, without labelling the task ready itself', async () => {
@@ -878,7 +879,7 @@ describe('the broker merges validated pull requests', () => {
     expect(w.github.readyFor(1).filter(e => e.event === 'labeled').map(e => e.actor)).toEqual(['maintainer']);
     expect(w.status(1)).toEqual(['running']);
     await w.finishCoding(third, 'passed'); await w.tick(); await w.tick();
-    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${third}`]);
+    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     await healthy(w);
   });
   it('reworks again after a failed rework of the revised text, on the grant for that text (success, change request, revision, failed rework)', async () => {
@@ -905,7 +906,7 @@ describe('the broker merges validated pull requests', () => {
       if (readyLabel) expect(w.store.rows.get(third)!.snapshot.readyApproval).not.toEqual(w.store.rows.get(first)!.snapshot.readyApproval);
       expect(w.events(1).filter(e => e.type === 'admission_rejected')).toEqual([]);
       await w.finishCoding(third, 'passed'); await w.tick(); await w.tick();
-      expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${third}`]);
+      expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
       await healthy(w);
     }
   });
