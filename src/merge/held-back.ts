@@ -82,6 +82,10 @@ export function unifiedDiff(before: string | null, after: string | null): string
 }
 
 const fence = (text: string) => { let f = '```'; while (text.includes(f)) f += '`'; return f; };
+/** What the objection check sees of the held-back files (#538): the new text (null: deleted) and its diff against the base version. */
+export function heldBackForCheck(data: HeldBackData, base: Map<string, string | null>): { path: string; content: string | null; diff: string }[] {
+  return data.files.map(f => ({ path: f.path, content: decode(f.content), diff: unifiedDiff(base.get(f.path) ?? null, decode(f.content)) }));
+}
 const safePath = (p: string) => p.replaceAll('`', '');
 
 /**

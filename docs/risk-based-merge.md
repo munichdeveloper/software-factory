@@ -196,8 +196,21 @@ schon. Antwort: `{ objection, reasons: [{ change, mechanism, impact, evidence }]
 unlesbare Antwort sowie ein Einwand ohne vollständigen Grund zählen als Einwand (fail closed). Ohne Einwand merged die
 Factory wie nach einer Freigabe und schreibt das Ereignis `merge_objection_check` samt Kommentar; mit Einwand gilt der
 Freigabe-Ablauf, die Gründe stehen im Kommentar und in der Benachrichtigung. Das Ergebnis gilt je Head, Basis, Review und
-Risiko-Schlüssel einmal. Zurückgehaltene Workflow-Änderungen, `aboveThreshold: block`, `request_changes`, `defer` und
-Stack-Teil-PRs erreichen die Prüfung nie; eine Freigabe einer Person gilt weiter und ersetzt die Prüfung.
+Risiko-Schlüssel einmal. `aboveThreshold: block`, `request_changes`, `defer` und Stack-Teil-PRs erreichen die Prüfung
+nie; eine Freigabe einer Person gilt weiter und ersetzt die Prüfung.
+
+**Zurückgehaltene Änderungen im GitHub-Ordner (#538).** Änderungen unter `.github/`, die ein Factory-Lauf selbst
+gemacht hat, hält der Broker zurück (#320, `docs/merging.md`). Mit `objectionCheckFrom` wird ein solcher PR erst
+geprüft und reviewt; hat das Review `merge` entschieden (der PR ist stets `critical`), läuft die Einwandprüfung über die
+zurückgehaltenen Dateien (neuer Text und Diff gegen die Basis) und den übrigen Diff, bevor etwas gepusht wird. Der
+Prompt nennt die zusätzlichen Risiken von Workflow-Änderungen: neue oder erweiterte `permissions`, neue Secrets, neue
+Trigger wie `pull_request_target` oder `workflow_run`, neue oder nicht auf einen Commit gepinnte Actions sowie entfernte
+oder abgeschwächte Pflichtprüfungen; jedes davon ohne Grund im Aufgabentext ist ein Einwand. Kein Einwand: Der Broker
+pusht die Dateien wie nach einer Freigabe (Ereignis `held_back_pushed`, `approver` ist die Kennung der Prüfung
+`einwandpruefung-…`), und der Merge folgt auf diesem Head ohne weitere Person. Einwand, Fehler, Timeout oder
+unvollständige Antwort: unverändert (fail closed), der PR wartet auf `/harness approve <id>`, die Gründe stehen im
+Kommentar. Eine Freigabe einer Person ersetzt die Prüfung jederzeit; ein späterer Commit nach dem Push braucht eine neue
+Prüfung. Ohne den Schlüssel ändert sich nichts.
 
 Die Freigabe nutzt den bestehenden Mechanismus. Die `approvalId` enthält zusätzlich `riskKey`, damit eine Freigabe nur
 für genau die bewertete Fassung gilt.

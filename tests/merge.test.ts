@@ -1246,16 +1246,58 @@ describe('objection check (issue #466)', () => {
     await x.run(); await x.run(); await x.run(); expect(x.answer).toHaveBeenCalledTimes(1);
     x.f.base = 'e'.repeat(40); await x.run(); expect(x.answer).toHaveBeenCalledTimes(2);
   });
-  it('never checks held-back workflow files before a person approves them', async () => {
+  describe('held-back GitHub folder files (#538)', () => {
     const file = { path: '.github/workflows/test.yml', mode: '100644' as const, content: Buffer.from('on: push\n').toString('base64') };
-    const x = temporal(); x.f.draft = false; x.cfg.merge.risk.enabled = true; x.cfg.merge.risk.objectionCheckFrom = 'critical';
-    const data = { version: 1 as const, id: heldBackId([file]), head: x.f.head, files: [file] };
-    x.f.body = `Closes #7\n${heldBackBodyMarker(data.id)}`;
-    x.f.comments.push({ id: 800, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: heldBackComment(data, new Map()) });
-    Object.assign(x.api, { needsHuman: vi.fn(async () => {}) });
-    const check = vi.fn(async () => ({ objection: false, reasons: [] }));
-    const assessor = { assess: vi.fn(async () => ({ class: 'low' as const, reason: 'Klein.', factors: [] })) };
-    await new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor, objection: { model: 'm', check } }).run(structuredClone(x.snapshot));
-    expect(check).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+    type Answer = { objection: boolean; reasons: { change: string; mechanism: string; impact: string; evidence: string }[] };
+    function held(from: 'high' | 'critical' | null = 'critical') {
+      const x = temporal(); x.f.draft = false; x.cfg.merge.risk.enabled = true;
+      if (from) x.cfg.merge.risk.objectionCheckFrom = from;
+      const data = { version: 1 as const, id: heldBackId([file]), head: x.f.head, files: [file] };
+      x.f.body = `Closes #7\n${heldBackBodyMarker(data.id)}`;
+      x.f.comments.push({ id: 800, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: heldBackComment(data, new Map()) });
+      const pushHeldBack = vi.fn(async () => { x.f.head = '9'.repeat(40); return x.f.head; });
+      Object.assign(x.api, { needsHuman: vi.fn(async () => {}), pushHeldBack, pushedSince: vi.fn(async () => ['github-actions[bot]']) });
+      const check = vi.fn(async (_input: unknown): Promise<Answer> => ({ objection: false, reasons: [] }));
+      const assessor = { assess: vi.fn(async () => ({ class: 'low' as const, reason: 'Klein.', factors: [] })) };
+      const run = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor, objection: { model: 'm', check } }).run(structuredClone(x.snapshot));
+      return { ...x, data, check, pushHeldBack, run };
+    }
+    const events = (x: ReturnType<typeof held>) => x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).filter(Boolean);
+    it('pushes the held-back files without objection and merges that head without a person', async () => {
+      const x = held(); await x.run();
+      expect(x.check).toHaveBeenCalledTimes(1);
+      const input = x.check.mock.calls[0]![0] as { heldBack: { path: string; content: string }[] };
+      expect(input.heldBack[0]).toMatchObject({ path: '.github/workflows/test.yml', content: 'on: push\n' });
+      expect(x.pushHeldBack).toHaveBeenCalledWith(expect.objectContaining({ number: 52 }), x.data, expect.stringMatching(/^einwandpruefung-/));
+      expect(events(x)).toContainEqual(expect.objectContaining({ type: 'held_back_pushed', heldBackId: x.data.id, head: '9'.repeat(40), approver: expect.stringMatching(/^einwandpruefung-/) }));
+      expect(x.api.merge).not.toHaveBeenCalled();
+      expect((await x.run()).merged).toBe(1);
+      expect(x.api.merge).toHaveBeenCalledWith(52, '9'.repeat(40), 'squash'); expect(x.check).toHaveBeenCalledTimes(1);
+    });
+    it.each([
+      ['an objection', () => Promise.resolve({ objection: true, reasons: [reason] })],
+      ['an error', () => Promise.reject(new Error('boom'))],
+      ['an incomplete answer', () => Promise.resolve({ objection: false, reasons: [{ ...reason, evidence: '' }] })]
+    ])('waits for a person on %s and a person approval then pushes', async (_n, answer) => {
+      const x = held(); x.check.mockImplementation(answer);
+      await x.run(); await x.run();
+      expect(x.pushHeldBack).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.check).toHaveBeenCalledTimes(1);
+      expect(x.f.comments.some(c => c.body.includes('Einwandprüfung: Einwand'))).toBe(true);
+      expect(x.f.comments.at(-1)!.body).toContain(`/harness approve ${x.data.id}`);
+      x.f.comments.push({ id: 900, author: 'maintainer', body: `/harness approve ${x.data.id}`, createdAt: clock.toISOString() });
+      await x.run();
+      expect(x.pushHeldBack).toHaveBeenCalledWith(expect.anything(), x.data, 'maintainer');
+    });
+    it('keeps today\'s flow without the key', async () => {
+      const x = held(null); await x.run();
+      expect(x.check).not.toHaveBeenCalled(); expect(x.pushHeldBack).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+      expect(x.reviewer.review).not.toHaveBeenCalled();
+    });
+    it('needs a new check for a commit after the push', async () => {
+      const x = held(); await x.run();
+      x.check.mockResolvedValue({ objection: true, reasons: [reason] });
+      x.f.head = '8'.repeat(40); await x.run();
+      expect(x.check).toHaveBeenCalledTimes(2); expect(x.api.merge).not.toHaveBeenCalled();
+    });
   });
 });

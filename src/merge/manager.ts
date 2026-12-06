@@ -17,7 +17,7 @@ import { maxConflictReworks, reconstruct, type Execution } from '../state/recons
 import { reworkOf } from '../runtime/coding-context.js';
 import type { MergeObserver } from '../runtime/merge.js';
 import { dependencies } from '../state/lifecycle.js';
-import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
+import { heldBackForCheck, heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
 import { isGitHubFolderPath } from '../workers/coding.js';
 import { exhaustionOf, type Exhaustion } from '../llm/exhaustion.js';
 import { reviewPausedText } from '../runtime/provider-hold.js';
@@ -257,14 +257,15 @@ export class MergeManager {
     return { id, data };
   }
   /** Asks the objection checker about every review part; the first objection decides. Any failure or an unusable answer is an objection. */
-  private async objectionCheck(load: () => Promise<ReviewInput>, plan: () => Promise<ReviewInput[]>, review: MergeReview, risk: RiskRecord):
+  private async objectionCheck(load: () => Promise<ReviewInput>, plan: () => Promise<ReviewInput[]>, review: MergeReview, risk: RiskRecord,
+    heldBack?: NonNullable<Parameters<ObjectionChecker['check']>[0]['heldBack']>):
     Promise<{ result: ObjectionResult; reasons: ObjectionReason[] }> {
     const checker = this.options.objection!;
     try {
       const parts = await plan().catch(async () => [await load()]);
       const reasons: ObjectionReason[] = [];
       for (const part of parts) {
-        const answer = normalizeAnswer(await checker.check({ review: part, mergeReview: review, risk }));
+        const answer = normalizeAnswer(await checker.check({ review: part, mergeReview: review, risk, ...(heldBack ? { heldBack } : {}) }));
         if (answer.objection) { reasons.push(...answer.reasons); return { result: 'objection', reasons: reasons.slice(0, maxObjectionReasons) }; }
       }
       return { result: 'no_objection', reasons: [] };
@@ -285,13 +286,15 @@ export class MergeManager {
    * Held-back files not pushed yet: wait for a person's approval of exactly their id, then push them (with the workflows
    * token) and let the next pass check, review and merge the new head. Returns whether it pushed.
    */
-  private async holdBack(f: MergeFacts, held: { id: string; data: HeldBackData | null }, task: Snapshot['issues'][number] | undefined, snapshot: Snapshot): Promise<boolean> {
+  private async holdBack(f: MergeFacts, held: { id: string; data: HeldBackData | null }, task: Snapshot['issues'][number] | undefined, snapshot: Snapshot,
+    checked?: string): Promise<boolean> {
     const { id, data } = held;
     if (!data) {
       const why = 'Der PR nennt zurückgehaltene Änderungen im GitHub-Ordner, aber kein Kommentar der Factory enthält sie (passend zur Kennung). Die Factory pusht und mergt nichts; bitte selbst prüfen.';
       this.note(f.number, 'handover', why); await this.needsHuman(f, true, task); await this.explain(f, why); return false;
     }
-    const approver = await this.approverOf(f.comments, id, f.number);
+    // `checked` (#538): the id of an objection check without objection stands in for the person's approval.
+    const approver = checked ?? await this.approverOf(f.comments, id, f.number);
     if (!approver) {
       const line = `/harness approve ${id}`;
       this.note(f.number, 'approval-required', `Änderungen im GitHub-Ordner warten auf Freigabe (critical). Freigeben mit diesem Kommentar am PR: ${line}`, 'critical', { id, overrule: false });
@@ -317,7 +320,7 @@ export class MergeManager {
       this.note(f.number, 'handover', why); await this.needsHuman(f, true, task); await this.explain(f, why); return false;
     }
     await this.event(f, `held-back-pushed:${id}`, { type: 'held_back_pushed', prNumber: f.number, heldBackId: id, head: pushed, approver },
-      `**Freigegeben von @${approver}.** Die zurückgehaltenen Änderungen im GitHub-Ordner sind als Commit \`${pushed}\` auf dem Branch. Pflichtprüfungen und KI-Review folgen; die Freigabe gilt genau für diesen Head.`);
+      `**${checked ? `Einwandprüfung ohne Einwand (${checked})` : `Freigegeben von @${approver}`}.** Die zurückgehaltenen Änderungen im GitHub-Ordner sind als Commit \`${pushed}\` auf dem Branch. Pflichtprüfungen und KI-Review folgen; die ${checked ? 'Prüfung' : 'Freigabe'} gilt genau für diesen Head.`);
     this.note(f.number, 'checks', 'Freigegebene Änderungen im GitHub-Ordner gepusht; Prüfungen folgen.');
     await this.needsHuman(f, false, task);
     return true;
@@ -768,7 +771,13 @@ export class MergeManager {
         // Held-back GitHub folder files (#320): nothing is reviewed or merged before a person approved and the broker pushed them.
         const held = ownership && !adopted ? this.heldBack(f) : null;
         const heldPushed = held ? this.events(f).flatMap(e => e.data.type === 'held_back_pushed' && e.data.heldBackId === held.id ? [e.data] : [])[0] : undefined;
-        if (held && !heldPushed && f.state === 'open' && !f.draft) {
+        // With merge.risk.objectionCheckFrom (#538) a pull request nobody approved yet is reviewed first; the objection check at
+        // the merge gate decides whether the broker pushes (or a person approves, as before). A person's approval replaces it.
+        const objectionConfigured = !!this.options.objection && !!this.config.merge.risk.objectionCheckFrom && this.config.merge.risk.enabled &&
+          this.config.merge.risk.mode === 'enforce' && this.config.merge.risk.aboveThreshold === 'approval' && permission(this.config, 'merge_pr') === 'allow';
+        const heldChecking = !!held?.data && !heldPushed && f.state === 'open' && !f.draft && objectionConfigured &&
+          !(await this.approverOf(f.comments, held.id, f.number));
+        if (held && !heldPushed && f.state === 'open' && !f.draft && !heldChecking) {
           phase = 'Zurückgehaltene Änderungen im GitHub-Ordner';
           if (await this.holdBack(f, held, owner, snapshot)) report.updated++;
           continue;
@@ -1112,6 +1121,32 @@ export class MergeManager {
           this.note(number, 'handover', `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}; bitte selbst mergen.`);
           await this.explain(live, `Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}; die Factory mergt diesen PR nicht. Bitte selbst prüfen und mergen.`); continue;
         }
+        if (held && heldChecking) {
+          // Held-back files not pushed yet (#538): nothing merges here. No objection pushes them; anything else is today's approval request.
+          let checked: string | undefined;
+          if (review.decision === 'merge' && riskGate && risk.aboveThreshold === 'approval' && risk.objectionCheckFrom && this.options.objection &&
+            riskRecord!.source !== 'error' && riskRank(riskRecord!.class) >= riskRank(risk.objectionCheckFrom)) {
+            const checkKey = hash({ head: f.head, base: f.base, reviewKey, riskKey, heldBack: held.id });
+            const journaled = this.events(live).find(e => e.key === `merge-objection-check:${checkKey}`)?.data;
+            let result: ObjectionResult, reasons: ObjectionReason[];
+            if (journaled?.type === 'merge_objection_check') ({ result, reasons } = journaled);
+            else {
+              phase = 'Einwandprüfung'; this.note(number, 'review', 'Einwandprüfung der zurückgehaltenen Änderungen im GitHub-Ordner.');
+              const paths = held.data!.files.map(x => x.path);
+              const base = new Map<string, string | null>();
+              if (this.api.baseFiles) for (const b of await this.api.baseFiles(f, paths, maxContextBytes / 2).catch(() => [])) base.set(b.path, b.content);
+              ({ result, reasons } = await this.objectionCheck(load, plan, review, riskRecord!, heldBackForCheck(held.data!, base)));
+              const text = result === 'no_objection'
+                ? `**Einwandprüfung: kein Einwand** gegen die zurückgehaltenen Änderungen im GitHub-Ordner und den übrigen Diff (${this.options.objection.model}). Die Factory pusht sie und merged ohne menschliche Freigabe.\n\nHead: \`${f.head}\`; Basis: \`${f.base}\`.`
+                : `**Einwandprüfung: Einwand** gegen die zurückgehaltenen Änderungen im GitHub-Ordner. ${result === 'error' ? 'Die Prüfung ist fehlgeschlagen oder lieferte keine brauchbare Antwort; das gilt als Einwand.' : 'Es gibt einen konkreten Grund gegen den Merge:'}${reasons.length ? `\n\n${reasons.map(r => `- ${describeReason(r)}`).join('\n')}` : ''}`;
+              await this.event(live, `merge-objection-check:${checkKey}`, { type: 'merge_objection_check', head: f.head, base: f.base, reviewKey, riskKey: riskKey!,
+                riskClass: riskRecord!.class, model: this.options.objection.model, result, reasons }, text);
+            }
+            if (result === 'no_objection') checked = `einwandpruefung-${checkKey.slice(0, 12)}`;
+          }
+          if (await this.holdBack(live, held, liveOwner, snapshot, checked)) report.updated++;
+          continue;
+        }
         if (permission(this.config, 'merge_pr') === 'approval' || riskGate || heldGate) {
           const approvalId = approvalFor();
           const held_ = (!!heldPushed && f.head === heldPushed.head);
@@ -1154,10 +1189,9 @@ export class MergeManager {
               }
             }
           }
-          // Objection check (#466): merge by default unless a model names a concrete reason against it. Never for held-back
-          // workflow files, a deferral or a failed risk assessment; the result is journaled once per head, base, review and risk key.
+          // Objection check (#466): merge by default unless a model names a concrete reason against it. Never for a deferral or a failed risk assessment; the result is journaled once per head, base, review and risk key.
           let objection: ObjectionReason[] = [];
-          if (!approved && riskGate && !held_ && !heldGate && review.decision === 'merge' && risk.aboveThreshold === 'approval' && risk.objectionCheckFrom &&
+          if (!approved && riskGate && !held_ && review.decision === 'merge' && risk.aboveThreshold === 'approval' && risk.objectionCheckFrom &&
             this.options.objection && riskRecord!.source !== 'error' && riskRank(riskRecord!.class) >= riskRank(risk.objectionCheckFrom)) {
             const checkKey = hash({ head: f.head, base: f.base, reviewKey, riskKey });
             const journaled = this.events(live).find(e => e.key === `merge-objection-check:${checkKey}`)?.data;

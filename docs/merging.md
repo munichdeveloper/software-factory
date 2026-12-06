@@ -432,6 +432,16 @@ with the pull request:
    approval covers exactly the pushed head, so it merges without a second approval. Any later commit needs a new
    `/harness approve` for the then shown id.
 
+With `merge.risk.objectionCheckFrom` set (#538, see `docs/risk-based-merge.md`), step 3 changes: the pull request is
+reviewed first (required checks, AI review and risk assessment run on the head without the held files). If the review
+decided `merge` and the risk class reaches `objectionCheckFrom` (a held-back pull request is always `critical`), the
+objection check sees the held-back files (new text and diff against the base) and the rest of the diff before anything
+is pushed. No objection: the broker pushes exactly as after an approval (`held_back_pushed`, `approver` is the check's
+id `einwandpruefung-…`), and the merge follows on that head without a person. Objection, error, timeout or an
+incomplete answer: the approval flow above, with the reasons in the comment. A person's `/harness approve <id>` still
+works at any time and replaces the check. A later commit after the push needs a new check (or a new approval).
+Without the key nothing changes.
+
 Stacks: a stack pull request that brings GitHub folder files to the default branch is `critical` too.
 
 Required GitHub App permission: repository permission **Workflows: Read and write**, accepted on the installation.
