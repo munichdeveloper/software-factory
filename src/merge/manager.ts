@@ -523,6 +523,32 @@ export class MergeManager {
     }
     return undefined;
   }
+  private note(n: number, step: Parameters<MergeObserver>[1], detail?: string | null, risk?: string | null, button?: { id: string; overrule: boolean }) {
+    try { this.options.observe?.(n, step, detail, risk); } catch { /* display only: never fails the pass */ }
+    const head = this.heads.get(n);
+    // The button of the check run stands for exactly this approval id of this head, never for anything older.
+    if (button && head) this.options.approvals?.set(n, head, button.id); else this.options.approvals?.clear(n);
+    if (!head || this.config.merge.checkRun === false) return;
+    if (risk) this.risks.set(head, risk);
+    try { this.options.checkRuns?.show(n, head, checkRunView(step, detail, risk ?? this.risks.get(head), button && this.options.approvals ? button : null)); } catch { /* display only */ }
+  }
+  /** The head each pull request had when this pass last read it, and the risk class seen for a head (check runs). */
+  private heads = new Map<number, string>();
+  private risks = new Map<string, string>();
+  /** Reads a pull request without the Factory's own check run: it shows the merge pass and must never gate it (issue #208). */
+  private async read(number: number) {
+    const f = await this.api.facts(number);
+    // A token without checks:read reads the Actions jobs only and never lists the check run of the app: the Factory knows
+    // from its own writes that it set one for this head (issue #248).
+    const own = f.checks.some(c => c.name === checkRunName) || (this.config.merge.checkRun !== false && !!this.options.checkRuns?.has?.(f.head));
+    f.checks = f.checks.filter(c => c.name !== checkRunName);
+    // GitHub counts that check run into mergeStateStatus: while it is in progress the pull request reads UNSTABLE. Every
+    // review then saw the state change under it and the gate never saw CLEAN (geschaeftsideen-web#57). UNSTABLE with every
+    // other check passing is the Factory's own check run alone.
+    if (own && f.mergeState === 'UNSTABLE' && f.checks.every(c => passingStates.has(c.state))) f.mergeState = 'CLEAN';
+    this.heads.set(number, f.head);
+    return f;
+  }
   private owned(f: MergeFacts, snapshot: Snapshot) { return this.ownership(f, snapshot)?.task; }
   private eligible(f: MergeFacts, snapshot: Snapshot) {
     const owned = this.config.merge.includeFactoryPRs && !!this.ownership(f, snapshot);
