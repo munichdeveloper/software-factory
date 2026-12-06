@@ -147,9 +147,18 @@ jobs:
       - run: npm run test:integration
         env:
           HARNESS_ENTRYPOINT: ${{ github.workspace }}/.runtime/harness/dist/cli.js
-      - run: |
-          npm run bundle
-          git diff --exit-code -- bundle
+      # Only a release (version bump in package.json) may change bundle/, and then it must equal a fresh build
+      # (software-factory#463). Ordinary pull requests leave bundle/ untouched.
+      - name: Check the committed bundle
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "No base commit (new branch): nothing to compare."
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          npm run check:bundle -- "$BASE"
       - name: Verify generated contracts are committed
         run: |
           npm run schemas

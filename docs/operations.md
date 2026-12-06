@@ -37,6 +37,10 @@ run ends with `WORKSPACE_DEPENDENCIES_FAILED` and costs an attempt, unlike a run
 lockfiles as their list of added, changed and removed packages, not as a raw diff. With a
 validation plan the project's build and tests run in the separate hosted validation job; a worker that reports
 `blocked` only because it could not run those checks counts as successful when that validation passes (controla#63).
+When `node_modules` exists in the workspace, the worker runs the project's offline checks itself (type check and unit
+tests from the `package.json` scripts, each limited by `timeout` to at most 5 minutes, no installs, no network, no
+browser or Docker), fixes what they find and reports which checks it ran; the validation still decides. Executions
+dispatched earlier keep the text they were sent (the stored `coding-guidance` effect).
 
 | Failure | Recovery |
 |---|---|
@@ -75,6 +79,17 @@ does not turn a known failure into an uncertain dispatch.
   says what to do: merge or close the open pull request (the Factory then retries on its own), or revise the task text.
 - The queue lists every open pull request on the task's own branches (`sf/issue-<n>/<executionId>` of any attempt), also
   when the latest attempt published none.
+- **One pull request per task.** The publisher titles a pull request like its issue as admitted (`<issue title> (#n)`,
+  cut at a word boundary with `…` to 256 characters); the validation result is only in the body. A rework whose earlier
+  attempt's pull request is still open publishes on that branch, with the head its worker continued as parent (and the
+  base as second parent where the branch does not contain it yet), and updates title and body of that pull request: no
+  new pull request, no "Superseded by". The branch moves only from that head (never forced); if it moved meanwhile, the
+  publication stops with `EXECUTION_BRANCH_MOVED`. While such a rework runs, or its publication is recorded but its result
+  is not journaled yet, the merge pass neither reviews, merges nor updates the branch (step `waiting`); status and
+  published head always come from the same attempt. A head that a later rework without a result for this pull request
+  could have pushed is never adopted as a later commit. Without an open earlier pull request (closed, or a fresh start) the
+  attempt opens its own branch and pull request. Executions admitted before the issue title was recorded finish with
+  the earlier naming (`Implement #n with <Agent>`, one pull request per attempt).
 
 ## Stacks: where the executor workflow comes from
 

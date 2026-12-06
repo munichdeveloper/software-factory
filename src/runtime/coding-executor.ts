@@ -99,10 +99,17 @@ export function executorStage(jobs: { name: string; status: string }[]): Executo
 /** Sent to executions dispatched before `validationGuidance`; kept verbatim so their requests stay identical. */
 export const legacyValidationGuidance = '\n\nFactory execution context: a separate hosted validation job runs project tests, build, browser and configured Docker checks after coding. Implement the change and run checks available here. Report unavailable and manual checks accurately; never claim an unperformed check. A blocked implementation remains reviewable.';
 /**
- * The coding sandbox has no network, so installing dependencies or running the project's build and tests there only
- * fails and costs time. Those checks run in the independent validation job, whose result decides (controla#63).
+ * Sent to executions dispatched before the worker ran offline checks itself; kept verbatim so their requests stay
+ * identical. It dates from controla#63, when the sandbox had no dependencies: every check was left to the validation job.
  */
-export const validationGuidance = '\n\nFactory execution context: your environment has no network access. After coding, a separate hosted validation job installs the dependencies and runs the project\'s build, tests, browser and configured Docker checks on your change; its result decides whether the change is accepted. Do not install dependencies or try to run the project\'s build, test, lint or browser commands here; if the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone, the Factory resolves the lockfile after your run; acceptance criteria that name such checks are covered by that job. Offline checks such as reading code or `git diff --check` are fine. Report `success` when the implementation is complete, and say which checks you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
+export const noChecksValidationGuidance = '\n\nFactory execution context: your environment has no network access. After coding, a separate hosted validation job installs the dependencies and runs the project\'s build, tests, browser and configured Docker checks on your change; its result decides whether the change is accepted. Do not install dependencies or try to run the project\'s build, test, lint or browser commands here; if the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone, the Factory resolves the lockfile after your run; acceptance criteria that name such checks are covered by that job. Offline checks such as reading code or `git diff --check` are fine. Report `success` when the implementation is complete, and say which checks you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
+/**
+ * The coding sandbox has no network, but the coding executor installs the locked npm dependencies before it closes.
+ * With `node_modules` present the worker runs the offline type check and tests itself and fixes what they find, so
+ * compile and test errors do not each cost a rework; without it every check stays with the independent validation
+ * job, whose result decides either way.
+ */
+export const validationGuidance = '\n\nFactory execution context: your environment has no network access. After coding, a separate hosted validation job installs the dependencies, runs the project\'s build, tests, browser and configured Docker checks on your change, and its result decides whether the change is accepted. Never install or update dependencies and never use the network; skip browser, Docker and any command that needs the network. If `node_modules` exists in the workspace, run the project\'s offline checks from its `package.json` scripts (type check and unit tests, for example `typecheck`, `test`, `lint`, whichever exist) before reporting, each limited with `timeout` (at most 5 minutes), fix the failures and run them again. If `node_modules` is missing, leave all checks to the validation job. If the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone; the Factory resolves the lockfile after your run. Report `success` when the implementation is complete, and say which checks you ran with their result and which you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
 
 type Job = { name: string; conclusion: string | null; runner_id?: number | null; steps?: { name: string; conclusion: string | null }[] };
 /** The step of the code job that runs the coding harness; steps before it only prepare the runner and workspace. */
@@ -212,7 +219,9 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     /** The survey before a first attempt (SF #255): related open and merged work as context; without it none. */
     private reconciler?: Reconciler,
     /** The provider hold (SF #393): told which accounts a run found used up or working; without it nothing is held. */
-    private providerHold?: CodingHoldPort) {}
+    private providerHold?: CodingHoldPort,
+    /** The draft PR receipt of an earlier attempt from the broker's store: a rework that continued an earlier attempt's pull request has no branch of its own. */
+    private previousPublication: (executionId: string) => Promise<{ number: number; head: string } | null> = async () => null) {}
   private async download(target: { owner: string; repo: string }, artifactId: number, limit: number, error: string) {
     const response = await this.api.actions.downloadArtifact({ ...target, artifact_id: artifactId, archive_format: 'zip', request: { parseSuccessResponseBody: false } });
     const reader = (response.data as ReadableStream<Uint8Array>).getReader(); const chunks: Uint8Array[] = []; let size = 0;
@@ -254,7 +263,21 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       try {
         const head = (await this.api.git.getRef({ ...target, ref: `heads/${branch}` })).data.object.sha;
         entries.push(reworkEntry(head, previousId)); seen.add(head);
-      } catch (error) { if (!missing(error)) throw error; entries.push(unavailableEntry('branch', branch)); }
+      } catch (error) {
+        if (!missing(error)) throw error;
+        // The previous attempt published on the branch of the attempt it continued (one pull request per task version):
+        // that pull request's branch as it stands now, else the commit the previous attempt published.
+        const published = await this.previousPublication(previousId);
+        if (published) {
+          let head = published.head;
+          try {
+            const pr = (await this.api.pulls.get({ ...target, pull_number: published.number })).data;
+            if (pr.state === 'open' && pr.head.repo?.full_name?.toLowerCase() === `${target.owner}/${target.repo}`.toLowerCase() && pr.head.ref.startsWith(`sf/issue-${input.issueNumber}/`))
+              head = (await this.api.git.getRef({ ...target, ref: `heads/${pr.head.ref}` })).data.object.sha;
+          } catch (inner) { if (!missing(inner)) throw inner; }
+          entries.push(reworkEntry(head, previousId)); seen.add(head);
+        } else entries.push(unavailableEntry('branch', branch));
+      }
       const failed = report?.checks.filter(c => c.status === 'failed') ?? [];
       if (report && failed.length) entries.push(failedChecksEntry(report));
       if (report && failed.length) {

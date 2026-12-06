@@ -391,6 +391,16 @@ it('does not merge a Factory pull request whose head was changed by someone else
   const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
   await x.owned(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('fremden Änderungen');
 });
+it('checks later commits despite a branch update of an earlier head, and skips the check only after an update of the published head', async () => {
+  // All attempts publish on one pull request: its journal keeps branch updates of an earlier attempt's head.
+  const branchUpdate = (head: string) => ({ id: 90, author: 'github-actions[bot]', createdAt: clock.toISOString(),
+    body: encodeEvent({ version: 1, key: `branch-update:${head}`, at: clock.toISOString(), correlationId: 'c', data: { type: 'branch_update', head, base: 'b'.repeat(40) } }) });
+  const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40); x.f.comments.push(branchUpdate('c'.repeat(40)));
+  await x.owned(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('fremden Änderungen');
+  const y = temporal(); y.f.draft = false; y.f.head = 'f'.repeat(40); y.f.comments.push(branchUpdate('a'.repeat(40)));
+  const pushedSince = vi.fn(async () => ['stranger']); Object.assign(y.api, { pushedSince });
+  expect((await y.owned()).merged).toBe(1); expect(pushedSince).not.toHaveBeenCalled();
+});
 it('adopts commits a person with write access pushed onto a Factory pull request after review findings (controla#124)', async () => {
   const x = temporal(); x.f.draft = false; x.f.head = 'f'.repeat(40);
   const pushedSince = vi.fn(async () => ['maintainer', 'maintainer']); Object.assign(x.api, { pushedSince });
@@ -445,13 +455,59 @@ function blockedRuntime(exec: string, validation: { status: 'failed' | 'passed' 
       summary: 'Done', error: null, artifacts: ['https://github.com/owner/target/pull/52'], proposedActions: [] },
     validation: validation.status === 'failed' ? { status: 'failed' as const, reason: 'CHECK_FAILED', failed: [{ name: 'test', exitCode: 1 }], runId: 1 } : { status: 'passed' as const, reason: 'PASSED', failed: [], runId: 1 } }];
 }
-function addIntent(x: ReturnType<typeof temporal>, exec: string, contextReferences: string[], at = clock.toISOString()) {
+function addIntent(x: ReturnType<typeof temporal>, exec: string, contextReferences: string[], at = clock.toISOString(), title?: string) {
   const task = x.snapshot.issues.find(i => i.number === 7)!;
   x.snapshot.comments.get(7)!.unshift({ id: 100 + x.snapshot.comments.get(7)!.length, author: 'github-actions[bot]', createdAt: at, body: encodeEvent({ version: 1, key: `intent:${exec}`,
     at, correlationId: 'c', data: { type: 'intent', actionId: 'a'.repeat(64), attempt: 0, input: { contractVersion: '1.0', repository: 'owner/target',
-      issueNumber: 7, taskVersion: taskVersion(task), description: task.body, acceptanceCriteria: ['Done'], contextReferences, executionId: exec,
+      issueNumber: 7, ...(title ? { title } : {}), taskVersion: taskVersion(task), description: task.body, acceptanceCriteria: ['Done'], contextReferences, executionId: exec,
       allowedActions: ['publish_result'], limits: { timeoutMinutes: 30, maxOutputBytes: 16000 }, operation: 'sha256', worker: 'test' } } }) });
 }
+/** The journaled result of an attempt on task #7 (the Manager writes it after the run). */
+function addResult(x: ReturnType<typeof temporal>, exec: string, status: 'success' | 'blocked' | 'failed', artifacts: string[]) {
+  x.snapshot.comments.get(7)!.push({ id: 200 + x.snapshot.comments.get(7)!.length, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: encodeEvent({ version: 1, key: `result:${exec}`,
+    at: clock.toISOString(), correlationId: 'c', data: { type: 'result', result: { contractVersion: '1.0', executionId: exec, issueNumber: 7, status, summary: 'Done', error: null, artifacts, proposedActions: [] } } }) });
+}
+it('waits while a rework publication on the ready pull request has no journaled result, then takes status and head from that attempt', async () => {
+  // A rework published its commit on the ready pull request; the Manager has not journaled its result yet.
+  const url = 'https://github.com/owner/target/pull/52', rework = 'd'.repeat(32), head = 'f'.repeat(40);
+  const setup = () => {
+    const x = temporal(); x.f.draft = false; x.f.head = head;
+    const pushedSince = vi.fn(async () => ['github-actions[bot]']); Object.assign(x.api, { pushedSince });
+    x.snapshot.comments.get(7)!.push({ id: 3, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: `Draft PR: ${url}\nHead: ${head}\n<!-- sf-publication:1:${rework}:h:f -->` });
+    return { x, pushedSince };
+  };
+  const a = setup();
+  expect((await a.x.owned()).merged).toBe(0);
+  expect(a.x.api.merge).not.toHaveBeenCalled(); expect(a.x.reviewer.review).not.toHaveBeenCalled(); expect(a.pushedSince).not.toHaveBeenCalled();
+  expect(a.x.f.comments.at(-1)!.body).toContain('Nacharbeit');
+  // Its validation failed: the pull request stops with the rework's status, not the earlier attempt's success.
+  const b = setup(); addResult(b.x, rework, 'blocked', [url]);
+  await b.x.owned(); expect(b.x.api.merge).not.toHaveBeenCalled(); expect(b.x.reviewer.review).not.toHaveBeenCalled();
+  expect(b.x.f.comments.at(-1)!.body).toContain('Status blocked');
+  // Validated: its published head is merged as the Factory's own commit, without adopting it as a later commit.
+  const c = setup(); addResult(c.x, rework, 'success', [url]);
+  expect((await c.x.owned()).merged).toBe(1); expect(c.pushedSince).not.toHaveBeenCalled();
+  expect(c.x.api.merge).toHaveBeenCalledWith(52, head, 'squash');
+});
+it('never adopts a Factory commit on the branch while a rework of the pull request has no publication record or result', async () => {
+  const rework = 'd'.repeat(32), head = 'f'.repeat(40), later = new Date(clock.getTime() + 60000).toISOString();
+  const setup = () => {
+    const x = temporal(); x.f.draft = false; x.f.head = head;
+    const pushedSince = vi.fn(async () => ['github-actions[bot]']); Object.assign(x.api, { pushedSince });
+    addIntent(x, rework, [reworkMarker('e'.repeat(32))], later, 'Task title');
+    return { x, pushedSince };
+  };
+  // The rework moved the branch but its publication record and result are not there yet.
+  const a = setup();
+  expect((await a.x.owned()).merged).toBe(0); expect(a.pushedSince).not.toHaveBeenCalled();
+  expect(a.x.api.merge).not.toHaveBeenCalled(); expect(a.x.reviewer.review).not.toHaveBeenCalled();
+  expect(a.x.f.comments.at(-1)!.body).toContain('Nacharbeit');
+  // The rework ended without a result that names the pull request: the head could be its unvalidated commit.
+  const b = setup(); addResult(b.x, rework, 'failed', []);
+  await b.x.owned(); expect(b.pushedSince).not.toHaveBeenCalled();
+  expect(b.x.api.merge).not.toHaveBeenCalled(); expect(b.x.reviewer.review).not.toHaveBeenCalled();
+  expect(b.x.f.comments.at(-1)!.body).toContain('spätere Nacharbeit');
+});
 it.each([
   ['a ready pull request', {}], ['a draft pull request', { draft: true }], ['a task without attempts left', { maxRetries: 0 }],
   ['a task blocked by its failed validation', { blocked: true, draft: true }], ['a task labelled harness:failed', { taskLabel: 'harness:failed' }],
