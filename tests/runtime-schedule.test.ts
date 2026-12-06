@@ -126,3 +126,33 @@ it('tells the queue view when the next pass starts, counted from the end of the 
   await vi.advanceTimersByTimeAsync(120000); slow.release(); await vi.advanceTimersByTimeAsync(0);
   expect(queue.schedule).toHaveBeenLastCalledWith({ passStartedAt: null, nextPassAt: '2026-11-20T16:08:00.000Z' });
 });
+
+it('leaves repositories whose last reconciliation did nothing alone while the limit is under its reserve, and resumes after the reset', async () => {
+  vi.useFakeTimers();
+  const s = store(); let deferred = false;
+  s.tryLocked.mockImplementation(async (r: number) => ({ decisions: r === 2 ? [{ executed: true, action: { kind: 'start', issueNumber: 1 } }] : [], errors: [], blockers: [], outcome: 'noop' }));
+  start([binding(1), binding(2)], { store: s as unknown as RuntimeStore }, 1000, { deferred: () => deferred });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2]);
+  deferred = true;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 2]);
+  deferred = false;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 2, 1, 2]);
+});
+
+it('keeps reconciling repositories with open tasks or pull requests the merge pass still works on under the reserve', async () => {
+  vi.useFakeTimers();
+  const s = store(); let deferred = false;
+  // Repository 1 has a running task, 2 an adopted pull request waiting for its review, 3 a merged one only, 4 nothing.
+  s.tryLocked.mockImplementation(async (r: number) => ({ tasks: r === 1 ? 1 : 0, decisions: [], errors: [], blockers: [], outcome: 'success' }));
+  const withMerge = (b: RuntimeBinding, step: string) =>
+    ({ ...b, merge: { progress: () => new Map([[7, { pullRequest: 7, step, detail: null, risk: null, at: '' }]]), start: () => null, errors: [] } }) as unknown as RuntimeBinding;
+  start([binding(1), withMerge(binding(2), 'review'), withMerge(binding(3), 'merged'), binding(4)], { store: s as unknown as RuntimeStore }, 1000, { deferred: () => deferred });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 3, 4]);
+  deferred = true;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.tryLocked.mock.calls.map(c => c[0]).slice(4)).toEqual([1, 2]);
+});

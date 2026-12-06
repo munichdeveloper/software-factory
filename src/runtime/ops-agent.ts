@@ -3,6 +3,7 @@ import type { QueueStage } from '../manager/status.js';
 import { needsHumanLabel, type MergeReview } from '../merge/contract.js';
 import type { Status } from '../types.js';
 import { recordLlmCall, withLlmContext, type LlmTokens } from '../llm/analytics.js';
+import { quota } from './quota.js';
 import { opsContextMax } from './coding-context.js';
 import { harnessRequestLimits } from './coding-contract.js';
 import type { OpsInboxEvent, RuntimeEvent } from './events.js';
@@ -510,6 +511,8 @@ export interface OpsAgentOptions {
   home: string; now?: () => Date; intervalMs?: number; log?: (line: Record<string, unknown>) => void;
   /** The approved actions; tests only. The broker always uses `approvedActions`. */
   actions?: readonly OpsActionName[];
+  /** True while the installation's GitHub limit is under its reserve: the observation reads GitHub, so the pass waits (software-factory#530). Default: the broker's quota. */
+  deferred?: () => boolean;
 }
 export class OpsAgent {
   private tracker = new StateTracker();
@@ -544,6 +547,7 @@ export class OpsAgent {
     };
     planInbox();
   }
+  private deferred() { return (this.options.deferred ?? (() => quota.deferred()))(); }
   stop() { this.stopped = true; if (this.timer) clearTimeout(this.timer); if (this.inboxTimer) clearTimeout(this.inboxTimer); }
 
   /**
@@ -552,7 +556,7 @@ export class OpsAgent {
    * agent's stuck item while the observation shows it. The full pass stays the safety net.
    */
   async checkInbox(): Promise<PassReport | null> {
-    if (this.running) return null;
+    if (this.running || this.deferred()) return null;
     this.running = true;
     const now = this.now();
     let pending: OpsInboxEvent[];
@@ -570,7 +574,7 @@ export class OpsAgent {
   async pass(): Promise<PassReport> {
     const now = this.now();
     const report: PassReport = { repositories: 0, stuck: 0, modelCalls: 0, opsRuns: 0, actions: 0, issuesCreated: 0, issuesClosed: 0, skipped: false };
-    if (this.running || now.getTime() - this.lastPass < this.intervalMs) return { ...report, skipped: true };
+    if (this.running || this.deferred() || now.getTime() - this.lastPass < this.intervalMs) return { ...report, skipped: true };
     this.running = true; this.lastPass = now.getTime();
     return this.execute(now, null);
   }

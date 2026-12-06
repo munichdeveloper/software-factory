@@ -20,6 +20,7 @@ import type { OutcomeReader } from './outcomes.js';
 import { loadMetrics } from './metrics.js';
 import { loadIncidents, loadInterventionRate, type IncidentLog } from './incidents.js';
 import type { RemoteRunnerPool } from './runners.js';
+import { rateLimitReset } from './quota.js';
 
 export interface RuntimeBinding { repository: RuntimeRepository; controller: RuntimeController;
   /** A planner, or a choice made from the repository configuration that is current at each reconciliation. */
@@ -73,6 +74,7 @@ async function read(request: IncomingMessage): Promise<unknown> {
  * that failed (for example 403 when the App installation's rate limit is used up), or OPERATION_FAILED.
  */
 export function blockedReason(error: unknown): string {
+  if (rateLimitReset(error) !== null) return 'GITHUB_RATE_LIMITED';
   if (error instanceof Error && /^[A-Z][A-Z0-9_]{1,63}$/.test(error.message)) return error.message;
   const status = error && typeof error === 'object' && 'status' in error && typeof error.status === 'number' ? error.status : undefined;
   return status && Number.isInteger(status) && status >= 100 && status < 600 ? `GITHUB_HTTP_${status}` : 'OPERATION_FAILED';
@@ -301,7 +303,8 @@ export function runtimeServer(options: ServerOptions) {
       // The worker carries the fixed reason code into its Temporal failure, so a failed run can say why it failed
       // (software-factory#93). Only the code leaves the broker, never the error text.
       const worker = (request.url ?? '').startsWith('/v1/worker/');
-      send(response, code === 'INVALID_REQUEST' ? 400 : 409, { code, ...(worker ? { reason } : {}) });
+      const resetAt = rateLimitReset(error);
+      send(response, code === 'INVALID_REQUEST' ? 400 : 409, { code, ...(worker ? { reason, ...(resetAt !== null ? { resetAt } : {}) } : {}) });
     }
   });
 }
