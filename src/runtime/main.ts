@@ -40,7 +40,7 @@ import { RuntimeEvents } from './events.js';
 import { EventWebhooks } from './webhooks.js';
 import { SlackSanityAlerts } from '../notifications/sanity-alerts.js';
 import { CreditAlerts } from './credit-alerts.js';
-import { CodexLogin, CodexLoginError, codexLoginSettings, startCodexLogin } from './codex-login.js';
+import { CodexLogin, CodexLoginError, codexLoginSettings, markRunExhausted, startCodexLogin } from './codex-login.js';
 import { dailyUsageReport, UsageAlerts, usageThresholds } from './usage.js';
 import { CostEvaluator, costEvalSettings, weeklyCostReport } from './cost-eval.js';
 import { SubscriptionCap, subscriptionMaxRunsPerDay } from './subscription.js';
@@ -304,8 +304,10 @@ export async function main(args = process.argv.slice(2)) {
         { held: () => providerHolds.held(item, 'coding'),
           observe: async (_snapshot, answers, at) => {
             for (const a of answers) if (a.outcome === 'exhausted') providerHolds.exhaustedAnswer(item, 'coding', a, at); else await providerHolds.workingAnswer(item, 'coding', a.account, at);
-          } },
-        previousPublication),
+          },
+          // Only a run that met the ChatGPT subscription's usage limit marks it used up in the broker, never a probe's answer.
+          runExhausted: markRunExhausted(codexLogin) },
+        previousPublication, process.env.FACTORY_PUBLIC_URL || undefined),
         publish: async (snapshot, binding, artifact, createdAt, validation) => { const config = await repository.config();
           // The agent that ran: the executor's stored choice for a priority list, otherwise the configured agent.
           const chosen = await storedSelection(effects(snapshot, binding), snapshot.admission.input.executionId, () => controller.authorize(snapshot, binding));

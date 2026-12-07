@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SanityAlertSink } from '../notifications/sanity-alerts.js';
-import type { Exhaustion } from '../llm/exhaustion.js';
+import type { Account, Exhaustion } from '../llm/exhaustion.js';
 import { runProcess, type ProcessRunner } from '../llm/claude-code.js';
 
 /**
@@ -114,6 +114,15 @@ export interface CodexLoginOptions {
 }
 const renewalHolder = 'codex-renewal';
 
+/**
+ * The coding hold's hook for a run whose agent met its account's usage limit during the run: only the ChatGPT
+ * subscription is marked used up in the broker. Probe answers never come here (a 409 is another execution's lease, a
+ * 429 comes from the broker's own mark). Never throws.
+ */
+export const markRunExhausted = (login: Pick<CodexLogin, 'markExhausted'> | undefined) => async (account: Account, resetAt: string | null): Promise<void> => {
+  if (account !== 'chatgpt' || !login) return;
+  try { await login.markExhausted(resetAt); } catch { /* the hold never fails a run */ }
+};
 export class CodexLogin {
   private now: () => number;
   private run: ProcessRunner;
@@ -138,6 +147,11 @@ export class CodexLogin {
       if (stored) this.log('bootstrapped');
       return stored;
     });
+  }
+  /** A coding run met the account's usage limit: marks it used up (until `resetAt` where named, else asked again after an hour). */
+  async markExhausted(resetAt: string | null): Promise<void> {
+    await this.store.markCodexExhausted({ at: new Date(this.now()), until: resetAt ? new Date(resetAt) : null });
+    this.log('exhausted', { resetAt, source: 'run' });
   }
   /** The exhaustion of the account while it lasts, for the provider hold (account ChatGPT-Abo); null otherwise. */
   async exhaustion(): Promise<Exhaustion | null> {
