@@ -33,6 +33,12 @@ export type ProcessRunner = (command: string, args: string[], options: { env: Re
   => Promise<{ code: number; stdout: string; stderr?: string }>;
 /** At most this much output is read from the CLI; a structured answer is far smaller. */
 const maxOutput = 4 << 20;
+/**
+ * The least time one CLI call gets. The CLI answers only at the end (no streaming), and Opus with high effort needs
+ * more than the API path's 120 s for a large review part: the merge review of SF #573 was killed at exactly 120 s on
+ * every pass (2026-12-07, exit 128 without output) and the PR never merged.
+ */
+export const subscriptionMinTimeoutMs = 300000;
 export const runProcess: ProcessRunner = (command, args, { env, cwd, stdin, timeoutMs }) => new Promise((resolve, reject) => {
   const child = spawn(command, args, { env, cwd, stdio: ['pipe', 'pipe', 'pipe'], timeout: timeoutMs, killSignal: 'SIGKILL' });
   let stdout = '', stderr = '';
@@ -67,7 +73,8 @@ export function claudeCodeStructured(settings: ClaudeCodeSettings, run: ProcessR
       const args = ['--print', '--model', request.model, '--output-format', 'json', '--json-schema', schema,
         '--system-prompt-file', systemFile, '--tools', '', '--strict-mcp-config', '--setting-sources', '',
         '--disable-slash-commands', '--no-session-persistence', ...(request.effort ? ['--effort', request.effort] : [])];
-      const result = await run(settings.bin, args, { cwd: home, stdin: request.input, timeoutMs: request.timeoutMs, env: {
+      const timeoutMs = Math.max(request.timeoutMs, subscriptionMinTimeoutMs);
+      const result = await run(settings.bin, args, { cwd: home, stdin: request.input, timeoutMs, env: {
         PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, TMPDIR: home, CLAUDE_CODE_OAUTH_TOKEN: settings.token, CLAUDE_CODE_MAX_RETRIES: '0',
         DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
         ...(process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {}),
@@ -76,8 +83,11 @@ export function claudeCodeStructured(settings: ClaudeCodeSettings, run: ProcessR
       let parsed: z.infer<typeof resultSchema>;
       try { parsed = resultSchema.parse(JSON.parse(result.stdout.trim().split('\n').pop() ?? '')); }
       catch {
-        diagnose(settings, { stage: 'output', exitCode: result.code, stdoutBytes: result.stdout.length, stderr: result.stderr ?? '' });
-        throw new ClaudeError(result.code === 0 ? 'CLAUDE_INVALID_OUTPUT' : 'CLAUDE_CODE_FAILED');
+        // 128: runProcess's code for a process ended by a signal, here the SIGKILL of the timeout.
+        const timedOut = result.code === 128 && !result.stdout;
+        diagnose(settings, { stage: timedOut ? 'timeout' : 'output', exitCode: result.code, stdoutBytes: result.stdout.length,
+          stderr: result.stderr ?? '', ...(timedOut ? { timeoutMs } : {}) });
+        throw new ClaudeError(timedOut ? 'CLAUDE_TIMEOUT' : result.code === 0 ? 'CLAUDE_INVALID_OUTPUT' : 'CLAUDE_CODE_FAILED');
       }
       const usage = parsed.usage;
       const tokens = usage && typeof usage.input_tokens === 'number' && typeof usage.output_tokens === 'number'

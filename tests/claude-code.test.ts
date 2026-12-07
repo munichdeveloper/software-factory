@@ -53,6 +53,15 @@ describe('Claude subscription through Claude Code', () => {
       .rejects.toMatchObject({ code: 'CLAUDE_CODE_FAILED' });
     expect(JSON.parse(String(warn.mock.calls.at(-1)![0]))).toMatchObject({ stage: 'result', message: 'Not logged in · Please run /login' });
   });
+  it('gives the CLI at least five minutes and reports a kill on timeout as CLAUDE_TIMEOUT (SF #573)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const run = vi.fn<ProcessRunner>(async () => ({ code: 128, stdout: '', stderr: '' }));
+    await expect(claudeCodeStructured(settings, run)({ ...request, timeoutMs: 120000 })).rejects.toMatchObject({ code: 'CLAUDE_TIMEOUT' });
+    expect(run.mock.calls[0]![2].timeoutMs).toBe(300000);
+    expect(JSON.parse(String(warn.mock.calls.at(-1)![0]))).toMatchObject({ event: 'factory-claude-code-failed', stage: 'timeout', timeoutMs: 300000 });
+    await claudeCodeStructured(settings, run)({ ...request, timeoutMs: 600000 }).catch(() => {});
+    expect(run.mock.calls[1]![2].timeoutMs).toBe(600000);
+  });
   it('runs in its own executable temporary directory when one is configured', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const { mkdtemp } = await import('node:fs/promises'); const { tmpdir } = await import('node:os'); const { join } = await import('node:path');
