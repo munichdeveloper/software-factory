@@ -1624,6 +1624,29 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "ops_run_requested"
+            },
+            "reviewKey": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "opsContext": {
+              "type": "string",
+              "maxLength": 14000
+            }
+          },
+          "required": [
+            "type",
+            "reviewKey"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "merge_handover"
             },
             "prNumber": {

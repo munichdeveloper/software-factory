@@ -39,6 +39,14 @@ export const conflictRework = (input: { contextReferences: string[] }) => !!rewo
  */
 export const opsReworkMarker = 'urn:sf-ops-rework';
 export const opsRework = (input: { contextReferences: string[] }) => !!reworkOf(input) && input.contextReferences.includes(opsReworkMarker);
+/**
+ * Written by the Manager into the intent of an ops run of a task without an open pull request (software-factory#579): a run of
+ * the task on a new branch from the base, not a rework. Like an ops rework it uses no attempt unless it fails.
+ */
+export const opsRunMarker = 'urn:sf-ops-run';
+export const opsRunOfTask = (input: { contextReferences: string[] }) => input.contextReferences.includes(opsRunMarker);
+/** Any run the ops agent ordered: a rework on a pull request's branch or a run of the task on a new branch. */
+export const opsOrdered = (input: { contextReferences: string[] }) => opsRework(input) || opsRunOfTask(input);
 /** The most characters of hang context the ops agent journals for one ops run (software-factory#540). */
 export const opsContextMax = 14000;
 /** The harness limit of a request's description (harnessRequestLimits.descriptionChars, repeated here to keep this module free of imports). */

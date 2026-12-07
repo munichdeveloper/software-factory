@@ -78,6 +78,9 @@ export const eventSchema = z.strictObject({
       // Cause ops only (software-factory#540): the context of the hang the ops agent collected for the ops run (job-log tails,
       // check output, failed validation), already marked as untrusted data; the Manager appends it to the run's description.
       opsContext: z.string().max(opsContextMax).optional() }),
+    // Written by the ops agent for a stuck task without an open pull request (software-factory#579): the order of an ops run on a new
+    // branch from the base, with the hang context (already marked as untrusted data). The Manager starts it once.
+    z.strictObject({ type: z.literal('ops_run_requested'), reviewKey: z.string().length(64), opsContext: z.string().max(opsContextMax).optional() }),
     // Written once per review that hands a Factory pull request over to a person; the Slack notice handover_required reads it.
     z.strictObject({ type: z.literal('merge_handover'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
       reviewKey: z.string().length(64), decision: z.enum(['request_changes', 'defer', 'conflict']) }),

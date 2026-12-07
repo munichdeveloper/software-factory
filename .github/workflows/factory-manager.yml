@@ -15,6 +15,7 @@ on:
 permissions:
   contents: read
   actions: read
+  id-token: write
 concurrency:
   group: sf-temporal-${{ fromJSON(inputs.request).executionId }}
   cancel-in-progress: false
@@ -23,10 +24,11 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: munichdeveloper/software-factory/.github/workflows/temporal-coding-executor.yml@0c4558e9641369ed4ea9ac89abd1ced2d4ecc021
+      id-token: write
+    uses: munichdeveloper/software-factory/.github/workflows/temporal-coding-executor.yml@689a4d00bb75fc4fecdef1eabf96c6242b82c2fc
     with:
-      factory-ref: 0c4558e9641369ed4ea9ac89abd1ced2d4ecc021
-      harness-ref: 470932c25f42920e01f3efb4599ae47ce568e6b4
+      factory-ref: 689a4d00bb75fc4fecdef1eabf96c6242b82c2fc
+      harness-ref: ef72d93d1322658e4d5ea08a3dbf739915c55ce1
       request: ${{ inputs.request }}
       validation: ${{ inputs.validation }}
     secrets:

@@ -65577,8 +65577,7 @@ async function classifyRisk(changes, risk, assessor, parts = [changes], merge3, 
       testsChanged: changes.some((c) => /(^|\/)(tests?|__tests__|spec)\/|\.(test|spec)\.[a-z]+$/i.test(c.path))
     };
     const touchedAreas = risk.areas.filter((a) => rules.matchedAreas.includes(a.name)).map((a) => ({ name: a.name, class: a.class }));
-    const assessments = [];
-    for (const part of parts) assessments.push(riskAssessmentSchema.parse(await assessor.assess({ changes: part, guidance: risk.guidance, touchedAreas, metrics })));
+    const assessments = await Promise.all(parts.map(async (part) => riskAssessmentSchema.parse(await assessor.assess({ changes: part, guidance: risk.guidance, touchedAreas, metrics }))));
     const aiClass = highest(assessments.map((a) => a.class));
     const reason = assessments.length === 1 ? assessments[0].reason : `Bewertung in ${assessments.length} Teilen; die h\xF6chste Klasse gilt.
 ${assessments.map((a, i) => `Teil ${i + 1} (${a.class}): ${a.reason}`).join("\n")}`.slice(0, 2e3);
@@ -70225,6 +70224,8 @@ var conflictReworkMarker = "urn:sf-conflict-rework";
 var conflictRework = (input2) => !!reworkOf(input2) && input2.contextReferences.includes(conflictReworkMarker);
 var opsReworkMarker = "urn:sf-ops-rework";
 var opsRework = (input2) => !!reworkOf(input2) && input2.contextReferences.includes(opsReworkMarker);
+var opsRunMarker = "urn:sf-ops-run";
+var opsRunOfTask = (input2) => input2.contextReferences.includes(opsRunMarker);
 var opsContextMax = 14e3;
 var descriptionMax = 2e4;
 var descriptionMaxBytes = 4e4;
@@ -70385,6 +70386,9 @@ var eventSchema = external_exports.strictObject({
       // check output, failed validation), already marked as untrusted data; the Manager appends it to the run's description.
       opsContext: external_exports.string().max(opsContextMax).optional()
     }),
+    // Written by the ops agent for a stuck task without an open pull request (software-factory#579): the order of an ops run on a new
+    // branch from the base, with the hang context (already marked as untrusted data). The Manager starts it once.
+    external_exports.strictObject({ type: external_exports.literal("ops_run_requested"), reviewKey: external_exports.string().length(64), opsContext: external_exports.string().max(opsContextMax).optional() }),
     // Written once per review that hands a Factory pull request over to a person; the Slack notice handover_required reads it.
     external_exports.strictObject({
       type: external_exports.literal("merge_handover"),
@@ -70741,8 +70745,9 @@ function evaluate(action, ctx) {
     if (task.subscriptionApproval && !task.subscriptionApproval.approved) return deny("Subscription approval required: the daily cap of the Claude subscription is reached; waiting for /harness approve");
     if (action.kind === "retry_worker") {
       const source = task.latest ?? (rework ? task.reworkFrom : void 0);
-      if (!source?.result || !rework && !["failed", "cancelled"].includes(source.result.status)) return deny("No failed execution to retry");
-      if (task.attemptsUsed >= task.attemptLimit && !(rework && (task.reworkCause === "conflict" || task.reworkCause === "ops"))) return deny("Maximum retries reached");
+      const opsRun = !!task.opsRun;
+      if (!source?.result || !rework && !opsRun && !["failed", "cancelled"].includes(source.result.status)) return deny("No failed execution to retry");
+      if (task.attemptsUsed >= task.attemptLimit && !(rework && (task.reworkCause === "conflict" || task.reworkCause === "ops")) && !opsRun) return deny("Maximum retries reached");
       if (action.attempt !== task.nextAttempt) return deny("Retry proposal is not bound to the next concrete attempt");
     } else {
       if (task.latest) return deny("Current task version already executed; use retry for failures or revise the task");
@@ -70793,7 +70798,7 @@ function harnessRejectedBlockReason(summary2) {
 var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
 var maxConflictReworks = 6;
-var maxOpsReworks = 2;
+var maxOpsReworks = 12;
 var followupOrigin = (body) => body.includes("<!-- harness:followup:") ? Number(body.match(/^Origin: #(\d+)$/m)?.[1] ?? NaN) || null : null;
 var rescueMarker = "urn:sf-rescue";
 var maxProgressAttempts = 2;
@@ -70891,7 +70896,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const latest = real.at(-1);
     for (const e of executions) {
       if (conflictRework(e.input)) e.conflictRework = true;
-      if (opsRework(e.input)) e.opsRework = true;
+      if (opsRework(e.input) || opsRunOfTask(e.input)) e.opsRework = true;
     }
     const attemptsUsed = real.filter((e) => !e.infrastructure && !e.exhausted && !((e.conflictRework || e.opsRework) && (!e.result || e.result.status === "success"))).length;
     const opsReworks = currentExecutions.filter((e) => e.opsRework && !e.rejected && !e.subscriptionHeld).length;
@@ -70949,8 +70954,17 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const failedValidation = source?.runtime?.validation;
     const blockedByChecks = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED";
     const blockedByValidation = source?.result?.status === "blocked" && failedValidation?.status === "failed";
-    const requestedFor = source?.result?.status === "success" ? source : publisher ?? (blockedByValidation ? source : void 0);
-    const requestedAt = requestedFor && hasOpenPR ? events.findLastIndex((e) => e.data.type === "merge_changes_requested" && e.data.executionId === requestedFor.input.executionId && (requestedFor !== source || source?.result?.status === "success" || e.data.cause === "conflict" || e.data.cause === "ops" && blockedByChecks)) : -1;
+    const baseRequestedFor = source?.result?.status === "success" ? source : publisher ?? (blockedByValidation ? source : void 0);
+    const baseRequestedAt = baseRequestedFor && hasOpenPR ? events.findLastIndex((e) => e.data.type === "merge_changes_requested" && e.data.executionId === baseRequestedFor.input.executionId && (baseRequestedFor !== source || source?.result?.status === "success" || e.data.cause === "conflict" || e.data.cause === "ops" && blockedByChecks)) : -1;
+    const orderedAt = hasOpenPR ? events.findLastIndex((ev) => {
+      const d = ev.data;
+      return d.type === "merge_changes_requested" && d.cause === "ops" && executions.some((e) => e.input.executionId === d.executionId && e.input.taskVersion === version2 && linked.some((p) => p.state === "open" && publishedBy(p, e)));
+    }) : -1;
+    const opsPick = orderedAt > baseRequestedAt && orderedAt > events.findLastIndex((e) => e.data.type === "intent");
+    const requestedAt = opsPick ? orderedAt : baseRequestedAt;
+    const orderedEvent = events[orderedAt]?.data;
+    const requestedFor = opsPick && orderedEvent?.type === "merge_changes_requested" ? executions.find((e) => e.input.executionId === orderedEvent.executionId) : baseRequestedFor;
+    const opsSource = opsPick && requestedFor !== latest ? requestedFor : void 0;
     const requestedEvent = events[requestedAt]?.data;
     const requestedBy = requestedEvent?.type === "merge_changes_requested" ? requestedEvent : void 0;
     const requested = requestedBy?.review;
@@ -70977,8 +70991,11 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     repairable && (requestedBy?.cause === "ops" ? !opsOrderSpent && opsReworks < maxOpsReworks : requestedBy?.cause === "conflict" ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     const rejectedNoRework = issue2.state === "open" && !!requested && ["review", "ops"].includes(requestedBy?.cause ?? "review") && requestedFor?.result?.status !== "blocked" && !reworkable && !blockReason && !executions.some((e) => e.active);
     const reworkReview = reworkable && (source?.result?.status === "success" || publisher || requestedBy?.cause === "ops" || requestedBy?.cause === "conflict") ? requested : void 0;
-    const reworkFrom = reworkable ? lostReworkSource ?? (!latest ? carried : publisher) : void 0;
+    const reworkFrom = reworkable ? opsSource ?? lostReworkSource ?? (!latest ? carried : publisher) : void 0;
     const reworkBridge = reworkFrom && reworkFrom === publisher && latest && reworkFrom.input.taskVersion !== version2 ? latest : void 0;
+    const opsRunAt = events.findLastIndex((e) => e.data.type === "ops_run_requested");
+    const opsRunData = events[opsRunAt]?.data;
+    const opsRunOrder = issue2.state === "open" && !hasOpenPR && !hasClosingMerge && !blockReason && !executions.some((e) => e.active) && opsRunAt >= 0 && opsRunAt > events.findLastIndex((e) => e.data.type === "intent") && !refusal?.waiting && !(subscriptionApproval && !subscriptionApproval.approved) && opsReworks < maxOpsReworks && config2.execution.engine === "temporal";
     let desiredStatus = issueStatus(issue2) ?? "backlog";
     if (issue2.state === "closed") desiredStatus = "done";
     else if (explicitBlock) desiredStatus = "blocked";
@@ -70987,7 +71004,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     else if (hasClosingMerge) desiredStatus = "done";
     else if (blockReason && unresolvedNames.length && snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && !latest) desiredStatus = "ready";
     else if (blockReason) desiredStatus = "blocked";
-    else if (reworkable) desiredStatus = reworkFrom && reworkFrom !== publisher && snapshot2.readyIsGrant ? "ready" : "failed";
+    else if (reworkable) desiredStatus = reworkFrom && reworkFrom !== publisher && reworkFrom !== opsSource && snapshot2.readyIsGrant ? "ready" : "failed";
     else if (snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && latest?.result && ["failed", "cancelled"].includes(latest.result.status) && attemptsUsed < attemptLimit) desiredStatus = "ready";
     else if (latest?.result) desiredStatus = { success: "awaiting-pr", failed: "failed", cancelled: "failed", blocked: "blocked", needs_approval: "awaiting-approval" }[latest.result.status];
     else if (hasOpenPR) desiredStatus = "awaiting-pr";
@@ -71013,6 +71030,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       conflictReworkAllowed,
       ...conflictReworkFor ? { conflictReworkFor } : {},
       opsReworks,
+      ...opsRunOrder ? { opsRun: { ...opsRunData?.type === "ops_run_requested" && opsRunData.opsContext ? { context: opsRunData.opsContext } : {} } } : {},
       ...rejectedNoRework ? { rejectedNoRework, ...requestedBy ? { rejectedHead: requestedBy.head } : {} } : {},
       nextAttempt,
       attemptLimit,
@@ -72039,6 +72057,7 @@ function reconciliationPlan(tasks) {
       actions.push(proposal(t, "transition", "Reconcile lifecycle with GitHub facts", { status: t.desiredStatus }));
     }
     if (t.reworkable) actions.push(proposal(t, "retry_worker", t.reworkReview ? "Rework after the independent merge review asked for changes, within the configured limit" : "Rework after a failed independent validation, within the configured limit"));
+    else if (t.opsRun) actions.push(proposal(t, t.latest ? "retry_worker" : "start_worker", "Ops run: the ops agent found the task stuck and orders a run on a new branch from the base"));
     else if (t.issue.state === "open" && !t.blocked && !t.hasClosingMerge && !t.hasOpenPR && t.latest?.result && ["failed", "cancelled"].includes(t.latest.result.status) && !t.executions.some((e) => e.active) && t.attemptsUsed < t.attemptLimit && !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved)) {
       actions.push(proposal(t, "retry_worker", "Retry failed execution within configured limit"));
     }
@@ -72955,9 +72974,11 @@ ${marker2}`;
         const rework = action.kind === "retry_worker" && task.reworkable && this.config.execution.engine === "temporal";
         const retry = action.kind === "retry_worker" && !rework && task.latest?.result?.status === "failed" && this.config.execution.engine === "temporal";
         const release = !rework && task.subscriptionApproval?.approved && this.config.execution.engine === "temporal" ? task.subscriptionApproval : void 0;
-        const previous = rework ? (task.reworkFrom ?? task.latest).input.executionId : release ? release.executionId : retry ? task.latest.input.executionId : void 0;
-        const rescue = !!previous && !!task.rescueDue;
-        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" && task.reworkCause !== "ops" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && !infrastructureFailure(e.result.error) && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
+        const opsRun = !rework && !!task.opsRun && this.config.execution.engine === "temporal";
+        const opsPrevious = opsRun && task.latest?.result && task.latest.input.taskVersion === action.taskVersion ? task.latest.input.executionId : void 0;
+        const previous = rework ? (task.reworkFrom ?? task.latest).input.executionId : release ? release.executionId : retry ? task.latest.input.executionId : opsPrevious;
+        const rescue = !!previous && !!task.rescueDue && !opsRun;
+        const escalate = !opsRun && !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" && task.reworkCause !== "ops" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && !infrastructureFailure(e.result.error) && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         if (this.config.execution.engine === "temporal" && this.options.workerRuntime?.preflight) {
           try {
             await this.options.workerRuntime.preflight(live2.number, rework && task.reworkBridge ? task.reworkBridge.input.executionId : previous, { escalate, released: !!release });
@@ -72975,12 +72996,13 @@ ${marker2}`;
           taskVersion: action.taskVersion,
           acceptanceCriteria: task.criteria,
           // An ops run (software-factory#540) carries the hang context the ops agent collected after the task text, within the harness limit.
-          description: rework && task.reworkCause === "ops" && task.reworkContext ? opsRunDescription(live2.body, task.reworkContext) : live2.body,
+          description: rework && task.reworkCause === "ops" && task.reworkContext ? opsRunDescription(live2.body, task.reworkContext) : opsRun && task.opsRun?.context ? opsRunDescription(live2.body, task.opsRun.context) : live2.body,
           contextReferences: [
             `https://github.com/${this.github.repository}/issues/${live2.number}`,
             ...previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : [],
             ...previous && rework && task.reworkCause === "conflict" ? [conflictReworkMarker] : [],
             ...previous && rework && task.reworkCause === "ops" ? [opsReworkMarker] : [],
+            ...opsRun ? [opsRunMarker] : [],
             ...rework && task.reworkBridge ? [retryMarker(task.reworkBridge.input.executionId)] : [],
             ...escalate ? [escalationMarker] : [],
             ...rescue ? [rescueMarker] : [],
@@ -75622,19 +75644,12 @@ Gepr\xFCfter Head: \`${f.head}\`.`
           this.note(number5, "review", parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
           const asksOnly = (r) => !!r.needsFiles?.length && r.decision !== "request_changes" && !r.findings.some((x) => x.severity === "blocking");
           const runParts = async (list2) => {
-            const reviews = [];
-            const wanted = [];
-            for (const part of list2) {
+            const reviews = await Promise.all(list2.map(async (part) => {
               const reviewed = await this.reviewer.review(part);
               reviewNote = routeNoteDe(routeOutcome(reviewed));
-              const parsed = locatedReviewSchema.parse(reviewed);
-              reviews.push(parsed);
-              if (asksOnly(parsed)) {
-                wanted.push(...parsed.needsFiles);
-                continue;
-              }
-              if (rejects(parsed)) break;
-            }
+              return locatedReviewSchema.parse(reviewed);
+            }));
+            const wanted = reviews.filter(asksOnly).flatMap((r) => r.needsFiles);
             return { reviews, wanted: [...new Set(wanted)].slice(0, maxNeedsFiles) };
           };
           const combine = (reviews, total2) => total2 > 1 ? locatedReviewSchema.parse(combineReviews(reviews, total2)) : reviews[0];
