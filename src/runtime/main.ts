@@ -40,6 +40,7 @@ import { RuntimeEvents } from './events.js';
 import { EventWebhooks } from './webhooks.js';
 import { SlackSanityAlerts } from '../notifications/sanity-alerts.js';
 import { CreditAlerts } from './credit-alerts.js';
+import { CodexLogin, codexLoginSettings, startCodexLogin } from './codex-login.js';
 import { dailyUsageReport, UsageAlerts, usageThresholds } from './usage.js';
 import { CostEvaluator, costEvalSettings, weeklyCostReport } from './cost-eval.js';
 import { SubscriptionCap, subscriptionMaxRunsPerDay } from './subscription.js';
@@ -163,6 +164,9 @@ export async function main(args = process.argv.slice(2)) {
   // last fallback of every broker model call, after the API key and OpenAI (Johannes, 2026-12-02). Not for cost reports.
   const claudeCode = claudeCodeSettings(process.env), subscription = claudeCode ? claudeCodeStructured(claudeCode) : undefined;
   const creditChannel = process.env.FACTORY_CREDIT_ALERT_CHANNEL;
+  // The ChatGPT login (deploy secrets BROKER_CODEX_AUTH_JSON and BROKER_CODEX_AUTH_KEY): kept valid by the Codex CLI; without both nothing runs.
+  const codexSettings = codexLoginSettings(process.env);
+  const codexLogin = codexSettings ? new CodexLogin(store, codexSettings, process.env.SLACK_BOT_TOKEN && creditChannel ? { sink: new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN), channel: creditChannel } : {}) : undefined;
   const creditAlerts = process.env.SLACK_BOT_TOKEN && creditChannel ? new CreditAlerts(store, new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN), creditChannel) : undefined;
   // Runs on the Claude subscription (credential subscription) per 24 hours across all repositories; the cap goes to the credit channel.
   const subscriptionCap = new SubscriptionCap(store, subscriptionMaxRunsPerDay(process.env),
@@ -444,7 +448,8 @@ export async function main(args = process.argv.slice(2)) {
       // Stuck tasks and pull requests get an ops run on the coding executor (software-factory#540): no model call of the agent itself.
       repositories: () => bindings.flatMap(b => b.ops ? [b.ops(queue)] : []) });
     opsAgent?.start();
-    const stopSchedule = () => { opsAgent?.stop(); return schedule.stop(); };
+    const stopCodexLogin = codexLogin ? startCodexLogin(codexLogin) : () => {};
+    const stopSchedule = () => { opsAgent?.stop(); stopCodexLogin(); return schedule.stop(); };
     // Own interval (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.
     const runnerInterval = z.coerce.number().int().min(60).max(3600).parse(process.env.FACTORY_RUNNER_INTERVAL_SECONDS ?? '180');
     const stopRunners = runnerFallback ? startRunnerFallback(runnerFallback.fallback, runnerFallback.dispenser, runnerInterval * 1000) : () => {};

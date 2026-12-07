@@ -7,7 +7,7 @@ import { ClaudeError } from './claude.js';
  * insufficient_quota or "Quota exceeded", and the Claude subscription's usage limit. A timeout, a rate limit without a
  * quota code, a 5xx or a network error never is.
  */
-export type Account = 'anthropic' | 'openai' | 'subscription';
+export type Account = 'anthropic' | 'openai' | 'subscription' | 'chatgpt';
 export interface Exhaustion { account: Account; resetAt: string | null }
 
 /** Every account a fallback chain asked answered with exhaustion. */

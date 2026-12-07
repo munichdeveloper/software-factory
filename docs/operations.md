@@ -218,6 +218,20 @@ and pull requests show the paused step. The broker logs `factory-provider-hold` 
 the report of each reconciliation names `PROVIDER_HOLD` for the held starts. The hold is kept in the broker's memory: after
 a restart the first run or review finds out again.
 
+## ChatGPT subscription login (Codex)
+
+The broker owns one ChatGPT login (Johannes' ChatGPT Plus subscription, private repositories only) and keeps it valid. OpenAI forbids using one `auth.json` from parallel jobs or several machines, so runs never get the file: at most one Codex subscription run holds the lease at a time, across all repositories (`src/runtime/codex-login.ts`).
+
+**Secrets.** `BROKER_CODEX_AUTH_JSON` is the content of an `auth.json`; `BROKER_CODEX_AUTH_KEY` is 32 random bytes (64 hex characters or base64, for example `openssl rand -hex 32`) for AES-256-GCM. The deploy passes them to the broker as `CODEX_AUTH_JSON` and `CODEX_AUTH_KEY` (like `CLAUDE_CODE_OAUTH_TOKEN`; the image sets `CODEX_BIN`). Without both nothing changes. The broker stores the secret encrypted in the table `factory_runtime_codex_login` only when no login is stored yet; afterwards the database copy is the truth and the secret is not read again.
+
+**Setup.** Log in separately, with an own CODEX_HOME, so the broker does not rotate your local login: `CODEX_HOME=$(mktemp -d) codex login` (ChatGPT sign-in; set `cli_auth_credentials_store = "file"` in that home's `config.toml` first so the login is written to `auth.json`). Copy that `auth.json` into the secret, and never use that CODEX_HOME again.
+
+**Renewal.** The official Codex CLI (same version as the harness, in the broker image) renews: the broker writes the login into a private temporary CODEX_HOME (mode 0700, file store), backdates `last_refresh` to force the refresh, runs a one-word request, stores the written-back `auth.json` encrypted and deletes the directory. It renews when the access token (JWT `exp`) expires in under 3 hours, `last_refresh` is older than 6 days, or the last renewal is a week old (hourly check, also without runs). A run's lease renews first when the token would expire before the run's time limit; a lease lapses at the run's limit plus 15 minutes.
+
+**Usage limit.** A limit answer marks the account as used up (with the reset time when the answer names one) and reports it to the provider hold as "ChatGPT-Abo".
+
+**Logging in again.** If the renewal fails for good (token revoked, refresh token used elsewhere), the broker posts once to the credit alert channel, drops the stored login and reads the secret again. Run a fresh `codex login` as above and replace `BROKER_CODEX_AUTH_JSON`, then redeploy. Neither the file nor any token appears in logs, events, errors or Slack; the log event is `factory-codex-login`.
+
 ## Intervention rate (Eingriffsquote)
 
 The central measure of how autonomous the Factory is: how often does someone from outside have to step in? The broker keeps

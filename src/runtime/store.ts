@@ -122,8 +122,39 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
         id bigserial PRIMARY KEY, repository_id bigint NOT NULL, repository text NOT NULL, key text NOT NULL, type text NOT NULL,
         issue_number integer NOT NULL, task_version text NOT NULL, data jsonb NOT NULL, occurred_at timestamptz NOT NULL,
         queued_at timestamptz NOT NULL DEFAULT now(), consumed_at timestamptz, UNIQUE(repository_id, key));
+      CREATE TABLE IF NOT EXISTS factory_runtime_codex_login (
+        id integer PRIMARY KEY CHECK (id = 1), ciphertext text NOT NULL, renewed_at timestamptz NOT NULL,
+        exhausted_at timestamptz, exhausted_until timestamptz, updated_at timestamptz NOT NULL DEFAULT now());
+      CREATE TABLE IF NOT EXISTS factory_runtime_codex_lease (
+        id integer PRIMARY KEY CHECK (id = 1), holder text NOT NULL, expires_at timestamptz NOT NULL);
       CREATE TABLE IF NOT EXISTS factory_ops_seen (key text PRIMARY KEY, fingerprint text NOT NULL, since timestamptz NOT NULL);`);
   }
+  /** The encrypted ChatGPT login (codex-login.ts); null while none is stored. */
+  async codexLogin(): Promise<{ ciphertext: string; renewedAt: Date; exhaustedAt: Date | null; exhaustedUntil: Date | null } | null> {
+    const { rows } = await this.pool.query<{ ciphertext: string; renewed_at: Date; exhausted_at: Date | null; exhausted_until: Date | null }>(
+      'SELECT ciphertext, renewed_at, exhausted_at, exhausted_until FROM factory_runtime_codex_login WHERE id=1');
+    const r = rows[0];
+    return r ? { ciphertext: r.ciphertext, renewedAt: r.renewed_at, exhaustedAt: r.exhausted_at, exhaustedUntil: r.exhausted_until } : null;
+  }
+  /** Stores the first login; false when one is stored already. */
+  async insertCodexLogin(ciphertext: string, at: Date): Promise<boolean> {
+    const { rowCount } = await this.pool.query('INSERT INTO factory_runtime_codex_login(id,ciphertext,renewed_at) VALUES(1,$1,$2) ON CONFLICT DO NOTHING', [ciphertext, at]);
+    return (rowCount ?? 0) > 0;
+  }
+  async saveCodexLogin(ciphertext: string, at: Date): Promise<void> {
+    await this.pool.query('UPDATE factory_runtime_codex_login SET ciphertext=$1, renewed_at=$2, updated_at=now() WHERE id=1', [ciphertext, at]);
+  }
+  async deleteCodexLogin(): Promise<void> { await this.pool.query('DELETE FROM factory_runtime_codex_login WHERE id=1'); }
+  async markCodexExhausted(exhausted: { at: Date; until: Date | null } | null): Promise<void> {
+    await this.pool.query('UPDATE factory_runtime_codex_login SET exhausted_at=$1, exhausted_until=$2 WHERE id=1', [exhausted?.at ?? null, exhausted?.until ?? null]);
+  }
+  /** The one lease of the ChatGPT login: taken when free, expired or already held by the same holder. */
+  async tryCodexLease(holder: string, now: Date, expiresAt: Date): Promise<boolean> {
+    const { rowCount } = await this.pool.query(`INSERT INTO factory_runtime_codex_lease(id,holder,expires_at) VALUES(1,$1,$3)
+      ON CONFLICT (id) DO UPDATE SET holder=$1, expires_at=$3 WHERE factory_runtime_codex_lease.holder=$1 OR factory_runtime_codex_lease.expires_at <= $2`, [holder, now, expiresAt]);
+    return (rowCount ?? 0) > 0;
+  }
+  async releaseCodexLease(holder: string): Promise<void> { await this.pool.query('DELETE FROM factory_runtime_codex_lease WHERE id=1 AND holder=$1', [holder]); }
   /** The broker's own start (software-factory#194); the previous instance when it ended without a clean shutdown. */
   async brokerStarted(instance: string, at: Date): Promise<{ startedAt: Date; seenAt: Date } | null> {
     const { rows } = await this.pool.query<{ started_at: Date; seen_at: Date; ended: boolean }>(
