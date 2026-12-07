@@ -347,15 +347,18 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
     return parsed?.success ? { record: parsed.data, billing: rows[0]!.billing === 'subscription' ? 'subscription' : 'api' } : null;
   }
   /** Spend per repository between two instants, for the daily report. */
-  async usageReport(from: Date, to: Date): Promise<{ repository: string; runs: number; costUsd: number; unknownCost: number; maxCostUsd: number; budgetStops: number; subscriptionRuns: number; subscriptionCostUsd: number }[]> {
-    const { rows } = await this.pool.query<{ repository: string; runs: string; cost: number | null; unknown: string; max: number | null; stops: string; abo: string; abo_cost: number | null }>(
+  async usageReport(from: Date, to: Date): Promise<{ repository: string; runs: number; costUsd: number; unknownCost: number; maxCostUsd: number; budgetStops: number; subscriptionRuns: number; subscriptionCostUsd: number; chatgptRuns: number; chatgptCostUsd: number }[]> {
+    const { rows } = await this.pool.query<{ repository: string; runs: string; cost: number | null; unknown: string; max: number | null; stops: string; abo: string; abo_cost: number | null; chatgpt: string; chatgpt_cost: number | null }>(
       `SELECT repository, count(*) AS runs, sum(cost_usd) FILTER (WHERE billing='api') AS cost,
         count(*) FILTER (WHERE cost_usd IS NULL AND billing='api') AS unknown, max(cost_usd) FILTER (WHERE billing='api') AS max,
         count(*) FILTER (WHERE (record->>'budgetReached')::boolean) AS stops,
-        count(*) FILTER (WHERE billing='subscription') AS abo, sum(cost_usd) FILTER (WHERE billing='subscription') AS abo_cost
+        count(*) FILTER (WHERE billing='subscription') AS abo, sum(cost_usd) FILTER (WHERE billing='subscription') AS abo_cost,
+        count(*) FILTER (WHERE billing='subscription' AND record->>'worker'='codex') AS chatgpt,
+        sum(cost_usd) FILTER (WHERE billing='subscription' AND record->>'worker'='codex') AS chatgpt_cost
         FROM factory_runtime_usage WHERE recorded_at >= $1 AND recorded_at < $2 GROUP BY repository ORDER BY repository`, [from, to]);
     return rows.map(r => ({ repository: r.repository, runs: Number(r.runs), costUsd: Number(r.cost ?? 0), unknownCost: Number(r.unknown),
-      maxCostUsd: Number(r.max ?? 0), budgetStops: Number(r.stops), subscriptionRuns: Number(r.abo), subscriptionCostUsd: Number(r.abo_cost ?? 0) }));
+      maxCostUsd: Number(r.max ?? 0), budgetStops: Number(r.stops), subscriptionRuns: Number(r.abo), subscriptionCostUsd: Number(r.abo_cost ?? 0),
+      chatgptRuns: Number(r.chatgpt ?? 0), chatgptCostUsd: Number(r.chatgpt_cost ?? 0) }));
   }
   /** Runs on the Claude subscription across all repositories since an instant, for the daily cap (SubscriptionCap). */
   async subscriptionRunsSince(from: Date): Promise<number> {
