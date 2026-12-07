@@ -77,10 +77,15 @@ it('reviews a pull request above the limit in parts and merges when all parts ap
   expect(x.api.context).toHaveBeenCalledWith(expect.anything(), 60, 50000 * 4);
   expect(x.f.comments.some(c => c.body.includes('KI-Review in 3 Teilen, alle freigegeben.'))).toBe(true);
 });
-it('rejects the pull request when one part rejects and stops reviewing further parts', async () => {
+it('reviews all parts at the same time and rejects the pull request when one part rejects', async () => {
+  let running = 0, peak = 0;
   const x = managerFixture(large, part => part.part!.index === 1 ? 'request_changes' : 'merge');
+  const answer = x.reviewer.review.getMockImplementation()!;
+  x.reviewer.review.mockImplementation(async (part: ReviewInput) => {
+    running++; peak = Math.max(peak, running); await new Promise(r => setTimeout(r, 5)); running--; return answer(part); });
   await x.run();
-  expect(x.api.merge).not.toHaveBeenCalled(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+  expect(x.api.merge).not.toHaveBeenCalled();
+  expect(x.reviewer.review.mock.calls.length).toBeGreaterThan(1); expect(peak).toBe(x.reviewer.review.mock.calls.length);
 });
 it('keeps the rejection with a hint to smaller pull requests above maxParts', async () => {
   const x = managerFixture(large); x.cfg.merge.review.maxParts = 2;
