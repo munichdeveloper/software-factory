@@ -18,6 +18,7 @@ export function reconciliationPlan(tasks: Task[]): Action[] {
     }
     if (t.reworkable) actions.push(proposal(t, 'retry_worker', t.reworkReview ? 'Rework after the independent merge review asked for changes, within the configured limit'
       : 'Rework after a failed independent validation, within the configured limit'));
+    else if (t.opsRun) actions.push(proposal(t, t.latest ? 'retry_worker' : 'start_worker', 'Ops run: the ops agent found the task stuck and orders a run on a new branch from the base'));
     else if (t.issue.state === 'open' && !t.blocked && !t.hasClosingMerge && !t.hasOpenPR && t.latest?.result &&
       ['failed', 'cancelled'].includes(t.latest.result.status) && !t.executions.some(e => e.active) && t.attemptsUsed < t.attemptLimit &&
       !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved)) {
