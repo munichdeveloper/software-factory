@@ -9,9 +9,9 @@ export interface CreditAlertStore {
   claimCreditAlert(agent: string, kind: CreditAlertKind, executionId: string, limit: number): Promise<number | null>;
   resetCreditAlerts(agent: string, kind: CreditAlertKind): Promise<void>;
 }
-const names: Record<string, string> = { claude: 'Claude', codex: 'Codex', 'claude-subscription': 'das Claude-Abo' };
+const names: Record<string, string> = { claude: 'Claude', codex: 'Codex', 'claude-subscription': 'das Claude-Abo', 'codex-subscription': 'das ChatGPT-Abo' };
 /** The subscription is its own agent for alerts: its limits are not the API key's credit. */
-const key = (agent: { worker: string; credential?: string }) => agent.credential === 'subscription' ? 'claude-subscription' : agent.worker;
+const key = (agent: { worker: string; credential?: string }) => agent.credential === 'subscription' ? `${agent.worker}-subscription` : agent.worker;
 
 /** Slack messages about coding agents whose provider reported used-up credit before a run. */
 export class CreditAlerts {
@@ -26,15 +26,15 @@ export class CreditAlerts {
         : `Kein Agent der Liste hat Guthaben: der Lauf in ${repository} konnte nicht starten.`;
       const subscription = skipped.credential === 'subscription';
       await this.sink.post(this.channel, [subscription
-        ? `SF Guthaben: das Claude-Abo hat sein Nutzungslimit erreicht (5-Stunden- oder Wochenfenster, bei ${skipped.model}).`
+        ? skipped.worker === 'codex' ? `SF Guthaben: das ChatGPT-Abo hat sein Nutzungslimit erreicht oder ist belegt (bei ${skipped.model}).` : `SF Guthaben: das Claude-Abo hat sein Nutzungslimit erreicht (5-Stunden- oder Wochenfenster, bei ${skipped.model}).`
         : `SF Guthaben: ${names[skipped.worker]} hat kein Guthaben mehr (Anbieter meldet aufgebrauchtes Kontingent bei ${skipped.model}).`,
         next, subscription ? 'Das Abo steht wieder zur Verfügung, sobald das Limit zurückgesetzt ist.' : 'Bitte Guthaben aufladen.',
         `(Meldung ${number} von ${this.limit}; danach erst wieder, wenn ${names[key(skipped)]} erneut lief.)`].join('\n'));
     }
     // Every run the subscription takes over is announced: it uses Johannes' own Claude limits.
-    if (selection.selected?.credential === 'subscription')
+    if (selection.selected?.credential === 'subscription' && selection.selected.worker === 'claude')
       await this.sink.post(this.channel, [`SF Claude-Abo springt ein: der Lauf in ${repository} läuft mit dem Claude-Abo (${selection.selected.model}, ${selection.selected.effort}),`,
-        `weil ${selection.skipped.map(s => `${names[key(s)]} (${s.reason === 'exhausted' ? 'kein Guthaben' : s.reason === 'missing-key' ? 'kein Schlüssel' : 'Schlüssel abgelehnt'})`).join(' und ')} nicht laufen konnte.`,
+        `weil ${selection.skipped.map(s => `${names[key(s)]} (${s.reason === 'exhausted' ? 'kein Guthaben' : s.reason === 'missing-key' ? 'kein Schlüssel' : s.reason === 'private-only' ? 'ChatGPT-Abo nur für private Repos' : 'Schlüssel abgelehnt'})`).join(' und ')} nicht laufen konnte.`,
         'Der Lauf zählt gegen dein 5-Stunden- und Wochenlimit; die Kosten im Verbrauchsbericht sind nur rechnerisch.'].join('\n'));
   }
 }
