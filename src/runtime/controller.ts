@@ -147,6 +147,11 @@ export class RuntimeController implements WorkerRuntimePort {
     }
     return previous;
   }
+  /** The Manager journaled on the task that it cancelled exactly this attempt for its time limit. */
+  private async timeoutCancelled(issueNumber: number, executionId: string) {
+    const trusted = (await this.repo.config()).manager.trustedActors;
+    return (await this.repo.github.comments(issueNumber)).some(c => { const e = decodeEvent(c, trusted); return e?.data.type === 'timeout_cancelled' && e.data.executionId === executionId; });
+  }
   /** The merge review journaled on the task that it asked for changes to exactly this attempt's pull request. */
   private async changesRequested(issueNumber: number, executionId: string) {
     const trusted = (await this.repo.config()).manager.trustedActors;
@@ -161,8 +166,12 @@ export class RuntimeController implements WorkerRuntimePort {
     const previousId = retryOf(input);
     if (!previousId) return null;
     const previous = await this.store.get(this.repo.repositoryId, previousId);
+    const ops = opsRunOfTask(input);
     if (!previous || previous.snapshot.admission.input.issueNumber !== input.issueNumber || previous.snapshot.admission.input.taskVersion !== input.taskVersion ||
-      previous.cancelled || !previous.terminal || previous.result && previous.result.status !== 'failed' && !opsRunOfTask(input)) throw new Error('RETRY_SOURCE_INVALID');
+      !previous.terminal && !(ops && previous.cancelled) || previous.result && previous.result.status !== 'failed' && !ops) throw new Error('RETRY_SOURCE_INVALID');
+    // A cancelled attempt keeps no grant (a person's cancellation ends it). An ops run (software-factory#579) may continue one the
+    // Manager cancelled for its time limit, as journaled on the task: that cancellation is the Factory's, not a person's.
+    if (previous.cancelled && !(ops && await this.timeoutCancelled(input.issueNumber, previousId))) throw new Error('RETRY_SOURCE_INVALID');
     return previous;
   }
   private scope(number: number) { if (this.repo.issueNumbers && !this.repo.issueNumbers.includes(number)) throw new Error('ISSUE_OUTSIDE_RUNTIME_SCOPE'); }

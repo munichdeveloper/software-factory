@@ -253,6 +253,22 @@ describe('lifecycle scenarios', () => {
     await expect(w.controller.start({ input, actionId: 'a'.repeat(64), policyHash: source.policyHash })).rejects.toMatchObject({ code: 'RETRY_SOURCE_INVALID' });
     expect(w.store.rows.has(input.executionId)).toBe(false);
   });
+  it('lets an ops run continue an attempt the Manager cancelled for its time limit, but not one cancelled otherwise (SF #579 review)', async () => {
+    for (const journaled of [true, false]) {
+      const w = new World({ readyLabel: true }); w.open(1); w.grant(1); await w.tick();
+      const first = execution(w, 1), source = w.store.rows.get(first)!.snapshot.admission;
+      await w.store.cancel(w.repositoryId, first);
+      if (journaled) await w.github.writeEvent(1, { version: 1, key: `timeout:${first}`, at: w.now.toISOString(), correlationId: 'test',
+        data: { type: 'timeout_cancelled', executionId: first, phase: 'coding', elapsedMinutes: 85, limitMinutes: 80 } });
+      const input = { ...source.input, executionId: 'e'.repeat(32), contextReferences: [...source.input.contextReferences, `urn:sf-retry:${first}`, 'urn:sf-ops-run'] };
+      await w.github.writeEvent(1, { version: 1, key: `intent:${input.executionId}`, at: w.now.toISOString(), correlationId: 'test', data: { type: 'intent', input, actionId: 'a'.repeat(64), attempt: 2 } });
+      const started = w.controller.start({ input, actionId: 'a'.repeat(64), policyHash: source.policyHash });
+      // The hand-written intent has no decision behind it, so the start ends later on its delegation; only the source check matters here.
+      const code = await started.then(() => null, (e: { code?: string }) => e.code ?? null);
+      if (journaled) expect(code).not.toBe('RETRY_SOURCE_INVALID');
+      else expect(code).toBe('RETRY_SOURCE_INVALID');
+    }
+  });
   it('holds a task at the human gate until it is approved', async () => {
     const w = new World({ humanGate: true }); w.open(1);
     await w.tick(); await w.tick();
