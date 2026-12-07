@@ -29,6 +29,12 @@ describe('runner pool gateway (#361)', () => {
     const empty = await start(() => new Response(null, { status: 204 }));
     expect((await empty.request('/v1/runner-pool/release')).status).toBe(204);
   });
+  it('forwards the ChatGPT subscription token route with the job token', async () => {
+    const g = await start(() => Response.json({ accessToken: 'a', accountId: 'b', expiresAt: 'c' }));
+    const response = await g.request('/v1/codex-subscription/token', 'POST', '{"executionId":"x"}');
+    expect(response.status).toBe(200);
+    expect(g.calls.map(c => c.url)).toEqual(['http://broker.internal:8095/v1/codex-subscription/token']);
+  });
   it('answers 404 for every other route and method without asking the broker', async () => {
     const g = await start(() => Response.json({}));
     for (const [path, method] of [['/v1/queue', 'GET'], ['/v1/repositories/1/reconcile', 'POST'], ['/v1/runner-pool/claim', 'GET'], ['/v1/runner-pool/claim?x=1', 'POST'], ['/v1/worker/gate', 'POST']])

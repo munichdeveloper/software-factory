@@ -33,6 +33,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      # The probe of a ChatGPT subscription entry fetches its token from the broker with this job's OIDC token (#545).
+      id-token: write
     # The request itself is no job output: GitHub drops a job output it takes for a secret (an issue that quotes
     # `Authorization: Bearer <key>`, say), and the next job then got an empty request (software-factory#182). It travels
     # as the artifact coding-request-<executionId> instead.
@@ -94,6 +96,8 @@ jobs:
     timeout-minutes: 85
     permissions:
       contents: read
+      # The ChatGPT subscription: the token step below authenticates to the broker with the job's OIDC token.
+      id-token: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -209,6 +213,28 @@ jobs:
         run: |
           node node_modules/playwright/cli.js install chromium
           echo "path=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_OUTPUT"
+      # ChatGPT subscription (codex with credential subscription): the broker hands this execution the short-lived access
+      # token of its ChatGPT login; the refresh token stays with the broker. The token goes only to the harness's proxy.
+      - id: chatgpt
+        name: Fetch the ChatGPT subscription token from the broker
+        if: ${{ needs.validate.outputs.credential == 'subscription' && fromJSON(steps.request.outputs.request).worker == 'codex' }}
+        env:
+          SF_BROKER_URL: ${{ fromJSON(inputs.request).brokerUrl }}
+          SF_EXECUTION_ID: ${{ needs.validate.outputs.execution-id }}
+        run: |
+          [[ "$SF_BROKER_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$ ]] || { echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: no broker address"; exit 1; }
+          [[ "$SF_EXECUTION_ID" =~ ^[a-f0-9]{32}$ ]]
+          oidc="$(curl -fsS --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=software-factory-broker" | jq -r '.value // empty')"
+          [[ -n "$oidc" ]] || { echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: no OIDC token"; exit 1; }
+          echo "::add-mask::$oidc"
+          status="$(curl -sS --max-time 60 -o "$RUNNER_TEMP/chatgpt-token.json" -w '%{http_code}' -X POST -H "Authorization: Bearer $oidc" \
+            -H 'Content-Type: application/json' --data "{\"executionId\":\"$SF_EXECUTION_ID\"}" "${SF_BROKER_URL%/}/v1/codex-subscription/token")"
+          if [[ "$status" != 200 ]]; then rm -f "$RUNNER_TEMP/chatgpt-token.json"; echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: broker answered $status"; exit 1; fi
+          token="$(jq -r '.accessToken // empty' "$RUNNER_TEMP/chatgpt-token.json")"; account="$(jq -r '.accountId // empty' "$RUNNER_TEMP/chatgpt-token.json")"
+          rm -f "$RUNNER_TEMP/chatgpt-token.json"
+          [[ -n "$token" && "$account" =~ ^[A-Za-z0-9_-]{1,100}$ ]] || { echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: incomplete answer"; exit 1; }
+          echo "::add-mask::$token"
+          { echo "access-token=$token"; echo "account-id=$account"; } >> "$GITHUB_OUTPUT"
       - id: agent
         uses: ./.runtime/harness
         with:
@@ -217,7 +243,10 @@ jobs:
           request: ${{ steps.request.outputs.request }}
           execution-id: ${{ needs.validate.outputs.execution-id }}
           workspace: ${{ github.workspace }}/target
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          # Exactly one OpenAI credential: the ChatGPT subscription's token when the step above fetched it, else the API key.
+          openai-api-key: ${{ steps.chatgpt.outputs.access-token == '' && secrets.OPENAI_API_KEY || '' }}
+          chatgpt-access-token: ${{ steps.chatgpt.outputs.access-token }}
+          chatgpt-account-id: ${{ steps.chatgpt.outputs.account-id }}
           # Exactly one Claude credential: the subscription's OAuth token when the validate job chose it, else the API key.
           anthropic-api-key: ${{ needs.validate.outputs.credential != 'subscription' && secrets.ANTHROPIC_API_KEY || '' }}
           claude-oauth-token: ${{ needs.validate.outputs.credential == 'subscription' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
