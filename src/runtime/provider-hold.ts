@@ -17,7 +17,7 @@ export const providerHoldCode = 'PROVIDER_HOLD';
 export const holdProbeIntervalMs = 15 * 60000;
 /** The merge pass's status of a pull request waiting for a review while the review accounts are used up. */
 export const reviewPausedText = 'KI-Review pausiert: alle Review-Konten erschöpft';
-const accountLabels: Record<Account, string> = { anthropic: 'Anthropic API', subscription: 'Abo', openai: 'OpenAI' };
+const accountLabels: Record<Account, string> = { anthropic: 'Anthropic API', subscription: 'Abo', openai: 'OpenAI', chatgpt: 'ChatGPT-Abo' };
 
 /** One configured account of a purpose. capped: the Factory's own daily cap of subscription runs left it out. */
 export interface AccountMark { account: Account; capped?: boolean }
