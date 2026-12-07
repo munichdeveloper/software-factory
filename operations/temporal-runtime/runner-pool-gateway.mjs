@@ -21,7 +21,8 @@ export function gateway(broker, call = fetch) {
       const upstream = await call(`${broker}${path}`, {
         method: 'POST', body: Buffer.concat(chunks),
         headers: { 'Content-Type': 'application/json', Authorization: String(request.headers.authorization ?? '') },
-        signal: AbortSignal.timeout(30000),
+        // The token route may renew the ChatGPT login with the Codex CLI first, which can take longer.
+        signal: AbortSignal.timeout(path === '/v1/codex-subscription/token' ? 90000 : 30000),
       });
       const text = await upstream.text();
       response.writeHead(upstream.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
