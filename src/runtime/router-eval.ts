@@ -17,7 +17,7 @@ import type { AnalyticsCall, AnalyticsIssue, AnalyticsVerdict } from './analytic
 export type ModelTier = 'cheap' | 'mid' | 'strong';
 export interface RouterCase {
   repository: string; issueNumber: number; title: string | null; url: string;
-  /** Jev's candidate id, or null when the configured model ran. */
+  /** The candidate that ran (picked per account from Jev's scores), or null when the configured model ran. */
   choice: string | null; routed: boolean; probability: number | null; model: string; effort: string | null; tier: ModelTier;
   status: 'merged' | 'closed' | 'open'; firstRunOk: boolean; codingRuns: number; reworks: number; retries: number; escalations: number;
   reviews: number; rejections: number; firstPass: boolean; firstRunMs: number | null; firstRunCostUsd: number | null; costUsd: number;

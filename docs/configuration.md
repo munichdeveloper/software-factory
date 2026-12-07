@@ -137,15 +137,15 @@ choice, for example the Claude subscription first to save API credit (see
 [Claude subscription as fallback](#claude-subscription-as-fallback)). A fifth entry is refused with
 `at most 4 agents per list`. Each agent appears once per list; `claude` may appear once more with
 `credential: subscription`. Until Codex has a credential of its own (SF #440) that allows three distinct entries. With the
-[model router](#model-router) the routed agent goes first and the list follows behind it, so a request carries up to
-four agents.
+[model router](#model-router) each entry keeps its place and account and takes the model and effort of the best
+candidate of its provider, so a request carries exactly the configured entries.
 
 An entry may add `enabled: false` to switch it off without deleting it, for example while the credit of its API key is
 empty. It is left out before the coding request, as if it were not in the list: it is neither main agent nor fallback,
 gets no credit probe, does not appear in the `coding-agent-<id>` selection artifact and causes no credit Slack message.
 The field has no default, so configurations without it keep their hash. Each list (`agents`, `retryAgents`) needs at
 least one entry that is not switched off, and the uniqueness rule counts switched-off entries too. With the model router,
-a candidate whose agent has no switched-on API-key entry in the list (switched off or missing) lapses: the switched-on
+only switched-on entries get a candidate per account; when none of them gets one, the choice lapses: the switched-on
 entries run as configured and the router result notes that the choice lapsed.
 
 Neither Anthropic nor OpenAI publishes the remaining prepaid credit of an API key. Before each coding run the
@@ -304,8 +304,18 @@ and TypeSafe's own names (`jev-latest`, `jev-preview`) pass unchanged. The quest
 state is the request in short (a coding task's description and acceptance criteria; a pull request's title, body and
 file list with changed lines, never its patches). Jev answers with a choice and a probability per candidate; the chosen candidate
 then does the actual work with the same instructions, input and schema as the configured model, only model and effort
-differ. A routed coding agent runs first, the configured `agents` stay behind it as the credit fallbacks; the decision
-is stored per execution, so later polls send the identical request. Escalated attempts are not routed: they run
+differ. For coding, Jev scores all candidates of both providers in one request, and the choice is made per account of
+`workers.coding.agents` (an account is agent plus `credential`): each entry, in its configured order, takes model and
+effort of the candidate with the highest probability whose `agent` fits it (Claude candidates for the Anthropic API and the
+Claude subscription, Codex candidates for OpenAI) and keeps its `credential`. A provider without a candidate runs with its
+configured model and effort. No account drops out of the chain, so the validate job still probes them in list order and
+the first one with credit runs with the best candidate of its provider; the subscription's daily cap, the per-run release
+and the provider hold work as before and see the routed models. Below `minConfidence` for Jev's top candidate, or without a
+usable answer, the configured list runs unchanged. The `**Model:**` line of the status comment names the candidate that ran,
+with its account and Jev's probability for it, and the router evaluation counts that candidate; a run on an account
+without a candidate is named and counted as the configured model. The decision, with the
+probabilities of all candidates, is stored per execution, so later polls send the identical request; decisions stored
+before the per-account choice keep their former shape (routed agent first, the list behind it). Escalated attempts are not routed: they run
 `retryAgents`. Broker-side candidates run with the broker's keys: `provider: claude` needs its Anthropic key, `openai`
 its OpenAI key; a candidate that cannot run, or fails, falls back to the configured chain (Claude first, OpenAI second).
 A static configuration (`provider: llm` with `llm.provider: static`) is never routed. A purpose without `candidates` is not

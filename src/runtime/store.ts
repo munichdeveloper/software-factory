@@ -292,9 +292,15 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       SELECT u.repository,
         -- An ops run (a rework the ops agent ordered, software-factory#540) counts under the step ops-agent, not coding.
         CASE WHEN jsonb_exists(r.snapshot->'admission'->'input'->'contextReferences', $3) THEN 'ops-agent' ELSE 'coding' END AS step, u.issue_number, NULL::integer AS pr_number, u.execution_id,
+        -- With the per-account choice (receipt accounts), the run counts as routed only when its account ran the candidate
+        -- picked for it; a run with the configured model (no candidate for its provider) counts as configured.
         CASE WHEN jsonb_exists(r.snapshot->'admission'->'input'->'contextReferences', $2) THEN 'escalation'
+          WHEN jsonb_typeof(e.receipt->'accounts') = 'array' THEN CASE WHEN ra.pick IS NULL THEN 'configured' ELSE 'router' END
           WHEN jsonb_typeof(e.receipt->'agent') = 'object' THEN 'router' ELSE 'configured' END AS selection,
-        e.receipt->'route'->>'choice' AS router_choice, (e.receipt->'route'->>'confidence')::double precision AS router_probability,
+        -- The candidate that ran: the one picked for the run's account; only older receipts (no accounts) fall back to Jev's top choice.
+        CASE WHEN jsonb_typeof(e.receipt->'accounts') = 'array' THEN ra.pick->>'candidate' ELSE e.receipt->'route'->>'choice' END AS router_choice,
+        CASE WHEN jsonb_typeof(e.receipt->'accounts') = 'array' THEN (ra.pick->>'probability')::double precision
+          ELSE (e.receipt->'route'->>'confidence')::double precision END AS router_probability,
         CASE WHEN u.billing='subscription' THEN 'claude-subscription' ELSE u.record->>'worker' END AS agent,
         u.record->>'model' AS model, u.record->>'effort' AS effort, u.record->'tokens' AS tokens,
         -- A run on the Claude subscription is not billed: its estimate stays in the usage report, not in the cost.
@@ -303,6 +309,9 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       FROM factory_runtime_usage u
         LEFT JOIN factory_runtime_effects e ON e.repository_id=u.repository_id AND e.execution_id=u.execution_id AND e.effect='coding-route' AND e.phase='confirmed'
         LEFT JOIN factory_runtime_runs r ON r.repository_id=u.repository_id AND r.execution_id=u.execution_id
+        LEFT JOIN LATERAL (SELECT a AS pick FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.receipt->'accounts')='array' THEN e.receipt->'accounts' ELSE '[]'::jsonb END) a
+          WHERE a->>'agent'=u.record->>'worker' AND COALESCE(a->>'credential','')=CASE WHEN u.billing='subscription' THEN 'subscription' ELSE '' END
+            AND a->>'model'=u.record->>'model' AND a->>'reasoningEffort'=u.record->>'effort' LIMIT 1) ra ON true
       WHERE u.recorded_at >= $1
       UNION ALL
       SELECT repository, step, issue_number, pr_number, NULL, selection, router_choice, router_probability, provider, model, effort, tokens,
@@ -332,10 +341,10 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
     return (rowCount ?? 0) > 0;
   }
   /** The stored usage of one execution, for the status comment. */
-  async usage(repositoryId: number, executionId: string): Promise<UsageRecord | null> {
-    const { rows } = await this.pool.query<{ record: unknown }>('SELECT record FROM factory_runtime_usage WHERE repository_id=$1 AND execution_id=$2', [repositoryId, executionId]);
+  async usage(repositoryId: number, executionId: string): Promise<{ record: UsageRecord; billing: UsageEntry['billing'] } | null> {
+    const { rows } = await this.pool.query<{ record: unknown; billing: string }>('SELECT record, billing FROM factory_runtime_usage WHERE repository_id=$1 AND execution_id=$2', [repositoryId, executionId]);
     const parsed = rows[0] ? usageRecordSchema.safeParse(rows[0].record) : null;
-    return parsed?.success ? parsed.data : null;
+    return parsed?.success ? { record: parsed.data, billing: rows[0]!.billing === 'subscription' ? 'subscription' : 'api' } : null;
   }
   /** Spend per repository between two instants, for the daily report. */
   async usageReport(from: Date, to: Date): Promise<{ repository: string; runs: number; costUsd: number; unknownCost: number; maxCostUsd: number; budgetStops: number; subscriptionRuns: number; subscriptionCostUsd: number }[]> {
