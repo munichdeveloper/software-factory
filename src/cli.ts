@@ -46,7 +46,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     // credential names the secret the Harness gets: the API key, or the Claude subscription's OAuth token.
     let credential = 'api-key';
     if (request.fallbacks || request.probe || request.credential) {
-      const chosen = await selectAgent(request, providerProbe(process.env));
+      const chosen = await selectAgent(request, providerProbe(process.env, { brokerUrl: request.brokerUrl, executionId: request.executionId }));
       await writeFile(values.output ?? 'coding-agent.json', JSON.stringify(chosen.selection));
       const label = (a: { worker: string; credential?: string }) => `${a.worker}${a.credential === 'subscription' ? ' subscription' : ''}`;
       for (const skipped of chosen.selection.skipped) console.log(`Skipped ${label(skipped)} (${skipped.model}): ${skipped.reason}`);

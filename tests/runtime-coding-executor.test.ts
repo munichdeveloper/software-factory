@@ -43,7 +43,7 @@ class Effects implements EffectPort {
     return claim?.receipt ? validate(claim.receipt) : null;
   }
 }
-function fixture(requestSnapshot = snapshot, extra?: (path: string, url: URL) => unknown, previousValidation?: (id: string) => Promise<ValidationReport | null>, onSelection?: (s: RunSnapshot, selection: AgentSelection) => Promise<void>, routing?: Routing, onUsage?: (entry: UsageEntry) => Promise<void>, subscription?: SubscriptionGate, reconciler?: Reconciler, providerHold?: CodingHoldPort) {
+function fixture(requestSnapshot = snapshot, extra?: (path: string, url: URL) => unknown, previousValidation?: (id: string) => Promise<ValidationReport | null>, onSelection?: (s: RunSnapshot, selection: AgentSelection) => Promise<void>, routing?: Routing, onUsage?: (entry: UsageEntry) => Promise<void>, subscription?: SubscriptionGate, reconciler?: Reconciler, providerHold?: CodingHoldPort, brokerUrl?: string) {
   const requests: { task: { description: string; contextReferences: string[] } }[] = [], calls: string[] = [];
   const cfg = config(); cfg.workers.coding = { enabled: true, agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high', validationWorkflow: null, loopback: false, smallPullRequests: true };
   let ref = false, dispatches = 0, lost = false, before = false, complete = false, wrongHead = false, duplicate = false, badWrapper = false;
@@ -76,7 +76,7 @@ function fixture(requestSnapshot = snapshot, extra?: (path: string, url: URL) =>
     const response = status === 204 ? new Response(null, { status }) : Response.json(data, { status }); Object.defineProperty(response, 'url', { value: String(input) }); return response;
   };
   const api = new Octokit({ auth: 'test-only', request: { fetch: fetcher }, log: { debug() {}, info() {}, warn() {}, error() {} } });
-  const executor = new ActionsCodingExecutor(api, () => effects, authorize, async () => ['factory[bot]'], previousValidation, onSelection, routing, onUsage, subscription, reconciler, providerHold);
+  const executor = new ActionsCodingExecutor(api, () => effects, authorize, async () => ['factory[bot]'], previousValidation, onSelection, routing, onUsage, subscription, reconciler, providerHold, undefined, brokerUrl);
   return { effects, cfg, requests, calls, poll: () => executor.poll(requestSnapshot, hash(requestSnapshot), cfg), cancel: () => executor.cancel(requestSnapshot, hash(requestSnapshot)), workflowPaths, authorize, dispatches: () => dispatches, finish: () => { complete = true; },
     lose: () => { lost = true; }, before: () => { before = true; }, wrong: () => { wrongHead = true; }, duplicate: () => { duplicate = true; },
     badWrapper: () => { badWrapper = true; }, unrelated: () => { source = { ...source, baseSha: '9'.repeat(40) }; },missingValidation:()=>{missingValidation=true;},forgeValidation:()=>{forgedValidation=true;},blocked:()=>{source.result.status='blocked';} };
@@ -840,5 +840,49 @@ describe('the provider hold (SF #393)', () => {
     expect(runExhaustion('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}', 'anthropic')).toBeNull();
     expect(runExhaustion('API Error: 529 Overloaded', 'anthropic')).toBeNull();
     expect(runExhaustion('fetch failed: ETIMEDOUT', 'subscription')).toBeNull();
+  });
+});
+
+describe('the ChatGPT subscription entry (codex, credential subscription)', () => {
+  const codexSub = { agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high', credential: 'subscription' };
+  const claudeSub = { agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium', credential: 'subscription' };
+  const api = { agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' };
+  const visible = (isPrivate: boolean) => (path: string) => path === '' ? { id: 42, default_branch: 'main', private: isPrivate } : undefined;
+  const make = (agents: unknown[], isPrivate: boolean, gate?: SubscriptionGate, onSelection?: (s: RunSnapshot, selection: AgentSelection) => Promise<void>) => {
+    const f = fixture(snapshot, visible(isPrivate), undefined, onSelection, undefined, undefined, gate, undefined, undefined, 'https://broker.example');
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
+    return f;
+  };
+  it('carries the credential and the broker address in a private repository, as main agent and as fallback', async () => {
+    const first = make([codexSub, api], true); await first.poll();
+    expect(first.requests[0]).toMatchObject({ worker: 'codex', credential: 'subscription', brokerUrl: 'https://broker.example', fallbacks: [{ worker: 'claude', model: 'claude-opus-5-5' }] });
+    const later = make([api, codexSub], true); await later.poll();
+    expect(later.requests[0]).toMatchObject({ worker: 'claude', brokerUrl: 'https://broker.example', fallbacks: [{ worker: 'codex', credential: 'subscription' }] });
+  });
+  it('is not subject to the Claude subscription daily cap', async () => {
+    const asked: string[] = [];
+    const f = make([codexSub, api], true, { allowed: async name => { asked.push(name); return false; } }); await f.poll();
+    expect(asked).toEqual([]); expect(f.requests[0]).toMatchObject({ worker: 'codex', credential: 'subscription' });
+    const g = make([codexSub, claudeSub], true, { allowed: async () => false }); await g.poll();
+    expect(g.requests[0]).toMatchObject({ worker: 'codex', credential: 'subscription' }); expect(g.requests[0]).not.toHaveProperty('fallbacks');
+  });
+  it('drops out of the request in a public repository', async () => {
+    const f = make([codexSub, api], false); await f.poll();
+    expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-opus-5-5' });
+    expect(f.requests[0]).not.toHaveProperty('credential'); expect(f.requests[0]).not.toHaveProperty('brokerUrl'); expect(f.requests[0]).not.toHaveProperty('fallbacks');
+  });
+  it('names the reason when nothing else is left', async () => {
+    const f = make([codexSub], false);
+    expect(await f.poll()).toEqual({ failed: true, rejected: 'ChatGPT-Abo nur für private Repos' });
+    expect(f.dispatches()).toBe(0);
+  });
+});
+describe('runExhaustion of the ChatGPT subscription', () => {
+  it('reads the usage limit of a Codex run with its reset time', async () => {
+    const { runExhaustion } = await import('../src/runtime/coding-executor.js');
+    const log = `##[group]Run ./.runtime/harness\nstream error: You've hit your usage limit. Upgrade to Pro or try again at Dec 9th, 2026 3:15 PM.\n`;
+    expect(runExhaustion(log, 'chatgpt')).toEqual({ resetAt: '2026-12-09T15:15:00.000Z' });
+    expect(runExhaustion('##[group]Run ./.runtime/harness\nall fine\n', 'chatgpt')).toBeNull();
+    expect(runExhaustion(log, 'openai')).toBeNull();
   });
 });

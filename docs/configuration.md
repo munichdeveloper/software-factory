@@ -45,7 +45,7 @@ Generated JSON schemas share the executable Zod source.
 | `llm.maxCalls` | `1` | Total calls incl. retries, 0–3; zero disables semantic planning only |
 | `workers.test.enabled` | `true` | Bundled non-code-changing worker |
 | `workers.test.operation` | `sha256` | Digest, deterministic `fail`, or deterministic `blocked` |
-| `workers.coding` | `false` | Or `{enabled: true, agent: codex, model: gpt-6.1-sol, reasoningEffort: high}`; requires coding workflow wrapper. `agent: claude` runs Claude Code instead (Temporal engine only): name a Claude `model` such as `claude-opus-5-5` or `claude-sonnet-5-5`, `reasoningEffort` `low`…`max`, and set the repository secret `ANTHROPIC_API_KEY` instead of `OPENAI_API_KEY`. `agents` (instead of `agent`, Temporal engine only) is a priority list of up to four agents, each `{agent, model, reasoningEffort}`: see [Agent priority list](#agent-priority-list). `retryAgents` (optional, same shape) is the list for attempts after the agent failed: see [Escalation on retry](#escalation-on-retry). An entry may add `credential: subscription` to run on a Claude subscription: see [Claude subscription as fallback](#claude-subscription-as-fallback) |
+| `workers.coding` | `false` | Or `{enabled: true, agent: codex, model: gpt-6.1-sol, reasoningEffort: high}`; requires coding workflow wrapper. `agent: claude` runs Claude Code instead (Temporal engine only): name a Claude `model` such as `claude-opus-5-5` or `claude-sonnet-5-5`, `reasoningEffort` `low`…`max`, and set the repository secret `ANTHROPIC_API_KEY` instead of `OPENAI_API_KEY`. `agents` (instead of `agent`, Temporal engine only) is a priority list of up to four agents, each `{agent, model, reasoningEffort}`: see [Agent priority list](#agent-priority-list). `retryAgents` (optional, same shape) is the list for attempts after the agent failed: see [Escalation on retry](#escalation-on-retry). An entry may add `credential: subscription` to run on a Claude subscription ([Claude subscription as fallback](#claude-subscription-as-fallback)) or, for `agent: codex`, on the broker's ChatGPT subscription ([ChatGPT subscription](#chatgpt-subscription-codex)) |
 | `workers.review` | `false` | Must be false; not implemented |
 | `merge.checkRun` | on | Shows the merge pass as the check run `Software Factory / Merge` on each pull request, see [merging](merging.md#check-run-on-the-pull-request); needs the App permission Checks write; optional, leaving it out keeps the configuration hash |
 | `merge.risk.enabled` | `false` | Risk-based auto-merge, see [merging](merging.md#risk-based-auto-merge); requires `merge.enabled` |
@@ -135,8 +135,8 @@ workers:
 `agents` takes one to four entries, in any order: the list is tried from the top, so the order is the repository's
 choice, for example the Claude subscription first to save API credit (see
 [Claude subscription as fallback](#claude-subscription-as-fallback)). A fifth entry is refused with
-`at most 4 agents per list`. Each agent appears once per list; `claude` may appear once more with
-`credential: subscription`. Until Codex has a credential of its own (SF #440) that allows three distinct entries. With the
+`at most 4 agents per list`. Each agent appears once per list; `claude` and `codex` may each appear once more with
+`credential: subscription` (agent and credential pair are unique), so up to four distinct entries exist. With the
 [model router](#model-router) each entry keeps its place and account and takes the model and effort of the best
 candidate of its provider, so a request carries exactly the configured entries.
 
@@ -177,7 +177,7 @@ list. A single `agent` keeps the earlier behaviour without any check.
         credential: subscription
 ```
 
-An entry with `credential: subscription` (agent `claude` only, at any position of `agents` or `retryAgents`) runs Claude
+An entry with `credential: subscription` (agent `claude`, at any position of `agents` or `retryAgents`) runs Claude
 Code with the OAuth token of a Claude Pro/Max subscription instead of the API key, for example when the API credit is
 used up. The entry may also stand first, so the subscription runs before the API key is used:
 
@@ -218,6 +218,45 @@ German message per approval request with the issue link, the count ("12 von 12 L
 no message is sent. The status comment shows the wait ("Wartet auf Freigabe für einen Lauf über das Claude-Abo-Tageslimit") with
 the exact line, and `GET /v1/queue` lists the task at stage `awaiting-subscription-approval` with `subscriptionApproval`
 (repository, issueNumber, taskVersion, approvalId, line, runs, max) for the monitor's approve button.
+
+### ChatGPT subscription (Codex)
+
+```yaml
+workers:
+  coding:
+    agents:
+      - agent: codex
+        model: gpt-6.1-sol
+        credential: subscription
+      - agent: claude
+        model: claude-opus-5-5
+```
+
+An entry `{ agent: codex, credential: subscription }` runs Codex on the broker's ChatGPT subscription (concept #440)
+instead of `OPENAI_API_KEY`, at any position of `agents` or `retryAgents`. There are no defaults: the entry runs only where
+a list names it. It is combined with `agent: codex` without a credential as a second entry (the pair agent + credential is
+unique).
+
+**Private repositories only.** The broker puts the entry into a request only for private repositories; in a public one it
+is left out and the next entry runs (a list with only this entry ends the task with "ChatGPT-Abo nur für private Repos"). The
+agent selection artifact and the credit notice name the same reason. The request carries `credential: subscription` and the
+broker's public address (deploy variable `FACTORY_PUBLIC_URL`), where the job fetches the short-lived access token
+(`POST /v1/codex-subscription/token`).
+
+**Probe.** In the `validate` job the entry is probed by fetching that token with the job's OIDC token (audience
+`software-factory-broker`; the job needs `id-token: write`, without it the entry counts as `missing-key`). 200 means
+available, 409 (the account is busy with another execution) and 429 (usage limit, with the reset time when the answer names
+it) mean exhausted, 401/403 rejected; the next agent is tried in the last three cases. When it is chosen, the selection
+artifact reports `credential: subscription` and the `credential` output of the `validate` job is `subscription`, as with the
+Claude subscription.
+
+**Provider hold and limits.** The account is its own, "ChatGPT-Abo", apart from the Claude subscription and OpenAI API: the
+provider hold and the Slack notices name it so. The daily cap `FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY` and the per-run
+approval apply to the Claude subscription only. A run that meets the subscription's usage limit ends as provider exhaustion
+(no attempt is spent) and marks the account as used up in the broker.
+
+Setting up the ChatGPT login and the broker's token route: see [docs/operations.md](operations.md) (ChatGPT subscription,
+secrets `BROKER_CODEX_AUTH_JSON` and `BROKER_CODEX_AUTH_KEY`).
 
 ## Escalation on retry
 
