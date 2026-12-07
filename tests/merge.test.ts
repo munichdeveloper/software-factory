@@ -1259,3 +1259,45 @@ describe('objection check (issue #466)', () => {
     expect(check).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
   });
 });
+it('reworks a red independent validation of an ops run on its draft pull request without harness:blocked, and blocks only when the attempts are used up (controla #210 / PR #243)', () => {
+  const ops = (maxRetries?: number) => {
+    const x = temporal('blocked'); x.snapshot.runtimeExecutions = blockedRuntime('e'.repeat(32));
+    addIntent(x, 'e'.repeat(32), ['urn:sf-ops-run'], clock.toISOString(), 'Task title');
+    if (maxRetries !== undefined) x.cfg.execution.maxRetries = maxRetries;
+    x.cfg.execution.rework = true;
+    return reconstruct(x.snapshot, x.cfg).find(t => t.issue.number === 7)!;
+  };
+  expect(ops()).toMatchObject({ reworkable: true, desiredStatus: 'failed' });
+  expect(ops(0)).toMatchObject({ reworkable: false, desiredStatus: 'blocked' });
+});
+describe('a review that defers only for a failed independent validation', () => {
+  const setup = () => {
+    const x = temporal('blocked'); x.f.head = 'f'.repeat(40); x.f.draft = false;
+    Object.assign(x.api, { pushedSince: vi.fn(async () => ['maintainer']) });
+    x.review.decision = 'defer'; x.review.reason = 'Die Prüfung "browser" ist in der Validierung fehlgeschlagen.';
+    return x;
+  };
+  it('runs the validation again on the current head instead of asking for /harness approve, then reviews again without that reason', async () => {
+    const x = setup();
+    await x.owned(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+    // The deferral does not ask a person: no approval line, no hand-over label, one more dispatch for this head.
+    const bodies = x.f.comments.map(c => c.body).join('\n');
+    expect(bodies).not.toContain('/harness approve'); expect(bodies).toContain('Validierung wird erneut ausgeführt');
+    expect(x.api.dispatch).toHaveBeenCalledTimes(2); expect(x.f.comments.some(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type === 'merge_handover')).toBe(false);
+    // The validation of the head is green: a new review, which no longer defers, merges.
+    x.review.decision = 'merge'; x.review.reason = 'Code und Tests geprüft.';
+    expect((await x.owned()).merged).toBe(1); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
+    expect(x.reviewer.review.mock.calls[1]![0].validationNote).toContain('ran the validation again');
+    expect(x.api.dispatch).toHaveBeenCalledTimes(2);
+  });
+  it('sends a red validation of the current head back to rework like any red check', async () => {
+    const x = setup(); x.cfg.execution.rework = true; x.snapshot.runtimeExecutions = blockedRuntime('e'.repeat(32)); addIntent(x, 'e'.repeat(32), [], clock.toISOString(), 'Task title');
+    await x.owned();
+    x.f.checks = x.cfg.merge.requiredChecks.map(name => ({ name, state: name === 'test-frontend' ? 'failure' : 'success' }));
+    const comments: string[] = [];
+    vi.mocked(x.api.comment).mockImplementation(async (n, body) => { if (n === 7) comments.push(body); });
+    await x.owned();
+    expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+    expect(comments.map(b => decodeEvent({ id: 1, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: b }, x.cfg.manager.trustedActors)?.data)).toEqual([expect.objectContaining({ type: 'merge_changes_requested', cause: 'checks' })]);
+  });
+});

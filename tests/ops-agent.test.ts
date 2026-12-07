@@ -865,3 +865,62 @@ describe('ops agent adapter', () => {
     expect((await port.context!({ task: 1, pullRequest: 5 })).opsBlocked).toBeNull();
   });
 });
+
+describe('ops agent outcomes (software-factory#594)', () => {
+  const executionId = 'a'.repeat(32);
+  const draftBlocked = () => ({ tasks: [task({ number: 1, stage: 'blocked', status: 'blocked', labels: ['harness:managed', 'harness:blocked'], pullRequests: [5], reason: 'CHECK_FAILED' })],
+    pulls: [pull({ draft: true, labels: [], mergeStep: null })] });
+  function setup(over: { context?: Partial<OpsContext>; obs?: Partial<OpsObservation>; waits?: Map<number, string>[] } = {}) {
+    const st = store(), logs: Record<string, unknown>[] = [], issues: OpsIssue[] = [];
+    const obs = observation({ ...draftBlocked(), ...over.obs });
+    const context: OpsContext = { taskVersion: 'v1', taskText: 'Text', attempts: [], review: null, executionId, deferred: false,
+      latestAttempt: { executionId, status: 'blocked', infrastructure: false }, branchStatus: 'blocked', failedValidation: { checks: [{ name: 'test-backend', excerpt: 'NullPointerException in mock setup' }] }, ...over.context };
+    const rework = vi.fn(async () => undefined);
+    const repo: OpsRepository = { repository: 'o/r', repositoryId: 1, observe: async () => structuredClone(obs), context: async () => context, rework, opsWaits: w => { over.waits?.push(new Map(w)); },
+      issues: { open: async () => issues.map(i => ({ ...i })), create: async (title, body) => { const i = { number: 100 + issues.length, title, body, url: '' }; issues.push(i); return i; },
+        update: async () => undefined, comment: async () => undefined, close: async () => undefined } };
+    const agent = new OpsAgent({ store: st, repositories: () => [repo], home: 'o/r', now: () => new Date(clock), log: l => logs.push(l) });
+    return { st, logs, rework, agent, issues, async pass() { const r = await agent.pass(); advance(16); return r; } };
+  }
+  const items = (logs: Record<string, unknown>[]) => logs.filter(l => l.event === 'factory-ops-item');
+
+  it('orders an ops run for a blocked task with a draft pull request after its failed validation (controla #210 / PR #243)', async () => {
+    const w = setup();
+    expect(await w.pass()).toMatchObject({ stuck: 1, opsRuns: 1, outcomes: { ordered: 1, waiting: 0, 'dead-end': 0, issue: 0 } });
+    expect(w.rework).toHaveBeenCalledTimes(1);
+    expect(items(w.logs)).toEqual([{ event: 'factory-ops-item', repository: 'o/r', task: 1, pullRequest: 5, outcome: 'ordered', reason: 'rework' }]);
+    expect(w.logs.at(-1)).toMatchObject({ event: 'factory-ops-agent', stuck: 1, ordered: 1, waiting: 0, deadEnds: 0, issues: 0, delayed: 0 });
+  });
+  it('logs a wait with its reason: active run, already ordered, waiting for a person', async () => {
+    const active = setup({ context: { activeRun: true } });
+    await active.pass(); expect(items(active.logs)).toMatchObject([{ outcome: 'waiting', reason: 'active-run' }]);
+    const again = setup(); await again.pass(); again.logs.length = 0; await again.pass();
+    expect(items(again.logs)).toMatchObject([{ outcome: 'waiting', reason: 'already-ordered' }]);
+    const person = setup({ context: { deferred: true } }); await person.pass();
+    expect(items(person.logs)).toMatchObject([{ outcome: 'waiting', reason: 'waits-for-person' }]);
+  });
+  it('delays at the daily budget, logs the number of delayed items and names the wait for the monitor, never a dead end', async () => {
+    const waits: Map<number, string>[] = [];
+    const w = setup({ waits });
+    for (let i = 0; i < opsRunLimits.perRepositoryAndDay; i++) await w.st.opsClaim({ repository: 'o/r', kind: 'agent-action', key: `x${i}`, pullRequest: 90 + i, at: new Date(clock).toISOString() });
+    expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 0, delayed: 1, outcomes: { waiting: 1, 'dead-end': 0, issue: 0 } });
+    expect(items(w.logs)).toMatchObject([{ outcome: 'waiting', reason: 'budget-repository' }]);
+    expect(w.logs.at(-1)).toMatchObject({ waiting: 1, delayed: 1 });
+    expect(waits.at(-1)).toEqual(new Map([[1, 'Ops-Lauf wartet auf Tagesbudget']]));
+    const day = setup();
+    for (let i = 0; i < opsRunLimits.perDay; i++) await day.st.opsClaim({ repository: `other/r${i}`, kind: 'agent-action', key: `x${i}`, pullRequest: null, at: new Date(clock).toISOString() });
+    await day.pass(); expect(items(day.logs)).toMatchObject([{ outcome: 'waiting', reason: 'budget-day' }]);
+    advance(25 * 60); await w.pass(); expect(waits.at(-1)).toEqual(new Map());
+  });
+  it('gives every stuck item exactly one outcome, dead ends and issues included', async () => {
+    const w = setup({ obs: { tasks: [task({ number: 1, stage: 'blocked', labels: ['harness:blocked'], pullRequests: [5] }), task({ number: 2, stage: 'failed', labels: ['harness:failed'] })],
+      pulls: [pull({ draft: true }), pull({ number: 6, headBranch: 'sf/issue-3/' + 'c'.repeat(32), labels: ['sf:needs-human'] })], findings: [] },
+      context: { opsBlocked: { executionId: 'c'.repeat(32), explanation: 'Secret fehlt' } } });
+    const report = await w.pass();
+    const logged = items(w.logs);
+    expect(logged).toHaveLength(report.stuck);
+    expect(logged.every(l => ['ordered', 'waiting', 'dead-end', 'issue'].includes(l.outcome as string) && typeof l.reason === 'string')).toBe(true);
+    expect(Object.values(report.outcomes).reduce((a, b) => a + b, 0)).toBe(report.stuck);
+    expect(logged.some(l => l.outcome === 'dead-end')).toBe(true);
+  });
+});

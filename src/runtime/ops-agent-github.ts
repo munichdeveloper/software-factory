@@ -34,7 +34,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
     } catch { return null; }
   };
   return {
-    repository: a.repository, repositoryId: a.repositoryId, ...(a.conflictRun ? { conflictRun: a.conflictRun } : {}),
+    repository: a.repository, repositoryId: a.repositoryId, opsWaits: waits => a.queue.setOpsWaits(a.repositoryId, waits), ...(a.conflictRun ? { conflictRun: a.conflictRun } : {}),
     /** What the agent reads about one item: the task text, its attempts, the latest review and an active run, from the task's own comment log. */
     async context({ task, pullRequest }): Promise<OpsContext> {
       const config = await a.config();
