@@ -7,13 +7,13 @@ COPY tsconfig.json ./
 COPY src ./src
 COPY scripts/bundle.ts ./scripts/bundle.ts
 RUN npm run build && npm run bundle && npm prune --omit=dev --ignore-scripts
-RUN git init /harness && cd /harness && git remote add origin https://github.com/munichdeveloper/dev-agent-harness.git && git fetch --depth=1 origin ef72d93d1322658e4d5ea08a3dbf739915c55ce1 && git checkout --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = ef72d93d1322658e4d5ea08a3dbf739915c55ce1 && npm ci --ignore-scripts && npm run build && npm prune --omit=dev --ignore-scripts
+RUN git init /harness && cd /harness && git remote add origin https://github.com/munichdeveloper/dev-agent-harness.git && git fetch --depth=1 origin 3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59 && git checkout --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = 3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59 && npm ci --ignore-scripts && npm run build && npm prune --omit=dev --ignore-scripts
 
 FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS base-runtime
 WORKDIR /app
 ARG FACTORY_SHA
 RUN node -e "if(!/^[a-f0-9]{40}$/.test(process.env.FACTORY_SHA||''))process.exit(1)"
-LABEL org.opencontainers.image.title="Software Factory Temporal Runtime" org.opencontainers.image.version="0.35.0" org.opencontainers.image.revision=$FACTORY_SHA
+LABEL org.opencontainers.image.title="Software Factory Temporal Runtime" org.opencontainers.image.version="0.36.0" org.opencontainers.image.revision=$FACTORY_SHA
 RUN mkdir -p /run/factory-package && chown node:node /run/factory-package
 COPY --from=build /app/package.json /app/package-lock.json ./
 COPY --from=build /app/node_modules ./node_modules
