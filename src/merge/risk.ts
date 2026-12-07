@@ -183,9 +183,9 @@ export async function classifyRisk(changes: ReviewInput['changes'], risk: Config
     const metrics = { files: changes.length, lines: rules.lines, directories: [...new Set(changes.map(c => c.path.split('/')[0]!))].sort(),
       testsChanged: changes.some(c => /(^|\/)(tests?|__tests__|spec)\/|\.(test|spec)\.[a-z]+$/i.test(c.path)) };
     const touchedAreas = risk.areas.filter(a => rules.matchedAreas.includes(a.name)).map(a => ({ name: a.name, class: a.class }));
-    const assessments: RiskAssessment[] = [];
-    // Sequential: a failed part makes the whole assessment fail (critical) without paying for the remaining parts.
-    for (const part of parts) assessments.push(riskAssessmentSchema.parse(await assessor.assess({ changes: part, guidance: risk.guidance, touchedAreas, metrics })));
+    // All parts at the same time; a failed part makes the whole assessment fail (critical).
+    const assessments: RiskAssessment[] = await Promise.all(parts.map(async part =>
+      riskAssessmentSchema.parse(await assessor.assess({ changes: part, guidance: risk.guidance, touchedAreas, metrics }))));
     const aiClass = highest(assessments.map(a => a.class));
     const reason = assessments.length === 1 ? assessments[0]!.reason
       : `Bewertung in ${assessments.length} Teilen; die höchste Klasse gilt.\n${assessments.map((a, i) => `Teil ${i + 1} (${a.class}): ${a.reason}`).join('\n')}`.slice(0, 2000);

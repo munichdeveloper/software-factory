@@ -16,6 +16,7 @@
     "validate:workflows": "tsx scripts/validate-workflows.ts",
     "bundle": "tsx scripts/bundle.ts",
     "check:bundle": "node scripts/check-bundle.mjs",
+    "check:bundle:validation": "node scripts/check-bundle-validation.mjs",
     "test:integration": "vitest run tests/harness-integration.test.ts",
     "contract": "tsx scripts/installation-contract.ts",
     "runtime:serve": "node dist/runtime/main.js serve",

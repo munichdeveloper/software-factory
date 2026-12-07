@@ -338,6 +338,11 @@ releases `main` may hold an older bundle; nothing runs from `main`, and the runt
 source. `npm run check:bundle -- <base-ref>` fails when `bundle/` changed without a version change, and when the
 version changed unless `bundle/factory.cjs` equals a fresh `npm run bundle`.
 
+The validation plan names the bundle as a summarised, check-only generated entry
+(`{ "command": "npm run check:bundle:validation", "paths": ["bundle"], "summarize": true }`, see
+[configuration](configuration.md)). The AI merge review then sees `bundle/` as a short summary instead of failing on the
+3 MB file, so release pull requests pass the AI review without a person, provided the bundle is fresh.
+
 ## Ops agent
 
 The ops agent (`src/runtime/ops-agent.ts`, software-factory#438) is the proactive part of the broker: no other module calls it,
