@@ -1257,7 +1257,7 @@ describe('objection check (issue #466)', () => {
       x.f.comments.push({ id: 800, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: heldBackComment(data, new Map()) });
       const pushHeldBack = vi.fn(async () => { x.f.head = '9'.repeat(40); return x.f.head; });
       Object.assign(x.api, { needsHuman: vi.fn(async () => {}), pushHeldBack, pushedSince: vi.fn(async () => ['github-actions[bot]']) });
-      const check = vi.fn(async (_input: unknown): Promise<Answer> => ({ objection: false, reasons: [] }));
+      const check = vi.fn(async (input: unknown): Promise<Answer> => { void input; return { objection: false, reasons: [] }; });
       const assessor = { assess: vi.fn(async () => ({ class: 'low' as const, reason: 'Klein.', factors: [] })) };
       const run = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor, objection: { model: 'm', check } }).run(structuredClone(x.snapshot));
       return { ...x, data, check, pushHeldBack, run };
