@@ -20,8 +20,28 @@ import type { Reconciler } from './reconcile.js';
 import { failedChecksEntry, escalated, loopbackEntry, maxContextRefs, namedRefs, outputEntries, refEntry, reworkEntry, reworkOf, unavailableEntry } from './coding-context.js';
 
 export const codingWorkflow = 'factory-temporal-executor.yml';
-export function executorWrapper(factorySha: string, harnessSha: string, validated = false) {
+/**
+ * The executor wrapper of a release. oidc grants `id-token: write`, which the ChatGPT subscription needs (the jobs fetch its
+ * token from the broker with their GitHub OIDC token, #440); wrappers rolled out before that lack it and stay valid.
+ */
+export function executorWrapper(factorySha: string, harnessSha: string, validated = false, oidc = true) {
   for (const sha of [factorySha, harnessSha]) if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('INVALID_EXECUTOR_RELEASE');
+  const text = legacyExecutorWrapper(factorySha, harnessSha, validated);
+  if (!oidc) return text;
+  // After each permissions block (contents, then actions where granted), at the block's own indentation.
+  const lines = text.split('\n'), result: string[] = [];
+  lines.forEach((line, i) => {
+    result.push(line);
+    const grant = /^( +)(contents|actions): read$/.exec(line);
+    if (grant && !new RegExp(`^${grant[1]}actions: read$`).test(lines[i + 1] ?? '')) result.push(`${grant[1]}id-token: write`);
+  });
+  return result.join('\n');
+}
+/** True when a repository's wrapper is the release's, with or without the OIDC grant. */
+export function executorWrapperMatches(content: string | null, factorySha: string, harnessSha: string, validated = false): boolean {
+  return content === executorWrapper(factorySha, harnessSha, validated) || content === executorWrapper(factorySha, harnessSha, validated, false);
+}
+function legacyExecutorWrapper(factorySha: string, harnessSha: string, validated: boolean) {
   if (!validated) return `name: Factory Temporal executor\nrun-name: SF Temporal \${{ fromJSON(inputs.request).executionId }} \${{ inputs.binding }}\non:\n  workflow_dispatch:\n    inputs:\n      request:\n        type: string\n        required: true\n      binding:\n        type: string\n        required: true\npermissions:\n  contents: read\nconcurrency:\n  group: sf-temporal-\${{ fromJSON(inputs.request).executionId }}\n  cancel-in-progress: false\njobs:\n  code:\n    permissions:\n      contents: read\n    uses: munichdeveloper/software-factory/.github/workflows/temporal-coding-executor.yml@${factorySha}\n    with:\n      factory-ref: ${factorySha}\n      harness-ref: ${harnessSha}\n      request: \${{ inputs.request }}\n    secrets:\n      OPENAI_API_KEY: \${{ secrets.OPENAI_API_KEY }}\n      ANTHROPIC_API_KEY: \${{ secrets.ANTHROPIC_API_KEY }}\n      CLAUDE_CODE_OAUTH_TOKEN: \${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n`;
   return `name: Factory Temporal executor\nrun-name: SF Temporal \${{ fromJSON(inputs.request).executionId }} \${{ inputs.binding }}\non:\n  workflow_dispatch:\n    inputs:\n      request:\n        type: string\n        required: true\n      binding:\n        type: string\n        required: true\n      validation:\n        type: string\n        required: true\npermissions:\n  contents: read\n  actions: read\nconcurrency:\n  group: sf-temporal-\${{ fromJSON(inputs.request).executionId }}\n  cancel-in-progress: false\njobs:\n  code:\n    permissions:\n      contents: read\n      actions: read\n    uses: munichdeveloper/software-factory/.github/workflows/temporal-coding-executor.yml@${factorySha}\n    with:\n      factory-ref: ${factorySha}\n      harness-ref: ${harnessSha}\n      request: \${{ inputs.request }}\n      validation: \${{ inputs.validation }}\n    secrets:\n      OPENAI_API_KEY: \${{ secrets.OPENAI_API_KEY }}\n      ANTHROPIC_API_KEY: \${{ secrets.ANTHROPIC_API_KEY }}\n      CLAUDE_CODE_OAUTH_TOKEN: \${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n`;
 }
@@ -499,7 +519,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         return { sha: (await this.api.git.getRef({ ...target, ref: `heads/${metadata.default_branch}` })).data.object.sha };
       } })).sha : snapshot.baseSha;
     const wrapper = (await this.api.repos.getContent({ ...target, path: `.github/workflows/${workflow}`, ref: origin })).data;
-    if (!('content' in wrapper) || wrapper.encoding !== 'base64' || Buffer.from(wrapper.content, 'base64').toString('utf8') !== executorWrapper(snapshot.release.factorySha, snapshot.release.harnessSha, !!snapshot.validationPlan)) throw new Error('EXECUTOR_WRAPPER_RELEASE_MISMATCH');
+    if (!('content' in wrapper) || wrapper.encoding !== 'base64' || !executorWrapperMatches(Buffer.from(wrapper.content, 'base64').toString('utf8'), snapshot.release.factorySha, snapshot.release.harnessSha, !!snapshot.validationPlan)) throw new Error('EXECUTOR_WRAPPER_RELEASE_MISMATCH');
     // Resolved once and stored, like the coding context below: an execution dispatched before this guidance existed
     // keeps the text it was sent, so its later polls rebuild the identical request.
     const guidance = snapshot.validationPlan ? (await effects.perform({ key: 'coding-guidance', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
