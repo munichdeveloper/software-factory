@@ -8,7 +8,7 @@ import type { Account } from '../llm/exhaustion.js';
 import { codingArtifactSchema, scopeGuidance, testSecretGuidance, validateChanges, type CodingArtifact } from '../workers/coding.js';
 import { attemptAgents, type CodingAgent, type Config } from '../config/index.js';
 import type { Routing } from '../llm/router.js';
-import { codingRouteSchema, type RunSnapshot } from './contract.js';
+import { codingRouteSchema, routedAccountSchema, type RoutedAccount, type RunSnapshot } from './contract.js';
 import type { EffectPort } from './effects.js';
 import { hash } from '../state/identity.js';
 import { stackBranchOrigin } from '../state/stack.js';
@@ -193,7 +193,32 @@ export const codingRouterState = (input: { description: string; acceptanceCriter
  * request they reject. Raise to 4 once every repository runs an executor that takes three fallbacks.
  */
 export const routedAgentLimit = 3;
-/** The routed agent first, then the configured agents that differ from it; at most routedAgentLimit. */
+/**
+ * The per-account choice from Jev's scores: for each entry of the list (an account is agent + credential) the candidate of
+ * its provider with the highest probability. An entry whose provider has no scored candidate is left out of the result and
+ * runs as configured. Ties go to the earlier candidate.
+ */
+export function routedAccounts(listed: CodingAgent[], candidates: { id: string; agent: string; model: string; reasoningEffort: string }[],
+  probabilities: Record<string, number>): RoutedAccount[] {
+  const accounts: RoutedAccount[] = [];
+  for (const entry of listed) {
+    if (accounts.some(a => a.agent === entry.agent && a.credential === entry.credential)) continue;
+    let best: { id: string; agent: string; model: string; reasoningEffort: string } | undefined;
+    for (const c of candidates) {
+      const p = probabilities[c.id];
+      if (c.agent === entry.agent && typeof p === 'number' && Number.isFinite(p) && (!best || p > probabilities[best.id]!)) best = c;
+    }
+    if (best) accounts.push(routedAccountSchema.parse({ agent: entry.agent, ...(entry.credential ? { credential: entry.credential } : {}), candidate: best.id,
+      model: best.model, reasoningEffort: best.reasoningEffort, probability: Math.min(1, Math.max(0, probabilities[best.id]!)) }));
+  }
+  return accounts;
+}
+/** Every configured account, in the configured order and none dropped, with the model and effort of its picked candidate. */
+export const withAccountChoice = (listed: CodingAgent[], accounts: RoutedAccount[]): CodingAgent[] => listed.map(entry => {
+  const pick = accounts.find(a => a.agent === entry.agent && a.credential === entry.credential);
+  return pick ? { ...entry, model: pick.model, reasoningEffort: pick.reasoningEffort } : entry;
+});
+/** The routed agent first, then the configured agents that differ from it; at most routedAgentLimit. Only for decisions stored before the per-account choice. */
 export function routedAgents(routed: CodingAgent | null, listed: CodingAgent[]): CodingAgent[] {
   if (!routed) return listed;
   const same = (a: CodingAgent) => a.agent === routed.agent && a.model === routed.model && a.reasoningEffort === routed.reasoningEffort && !a.credential;
@@ -478,17 +503,22 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         if (!this.routing || !router || !candidates || escalated(input)) return { route: null, agent: null };
         try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { route: null, agent: null }; }
         catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
-        const route = await this.routing.route(snapshot.repository, 'coding', codingRouterState(input), candidates, router,
+        const decision = await this.routing.routeWithScores(snapshot.repository, 'coding', codingRouterState(input), candidates, router,
           { kind: 'issue', number: input.issueNumber });
-        const chosen = route.used ? candidates.find(c => c.id === route.choice) : undefined;
-        return { route, agent: chosen ? { agent: chosen.agent, model: chosen.model, reasoningEffort: chosen.reasoningEffort } : null };
+        const route = decision.record, chosen = route.used ? candidates.find(c => c.id === route.choice) : undefined;
+        if (!chosen) return { route, agent: null };
+        // Jev's scores for all candidates; without them its choice alone counts, with its probability.
+        const probabilities = decision.probabilities && Object.keys(decision.probabilities).length ? decision.probabilities : { [chosen.id]: route.used ? route.confidence : 0 };
+        const accounts = routedAccounts(attemptAgents(coding, false), candidates, probabilities);
+        return { route, agent: { agent: chosen.agent, model: chosen.model, reasoningEffort: chosen.reasoningEffort }, probabilities, accounts };
       } });
     // The admission's worker "codex" names the isolated coding worker; which agent runs comes from workers.coding: the
     // first agent of the list, with the others as fallbacks the executor tries when a provider reports used-up credit.
     // An escalated attempt (see escalationMarker) uses retryAgents when configured: a cheap first attempt escalates to a
     // stronger model only after the agent itself failed, not after a runner failure. A routed agent goes first, the
     // configured list stays behind it as the fallbacks.
-    let agents = routedAgents(routed.agent, attemptAgents(coding, escalated(input)));
+    const configured = attemptAgents(coding, escalated(input));
+    let agents = routed.accounts ? withAccountChoice(configured, routed.accounts) : routedAgents(routed.agent, configured);
     // The Claude subscription's daily cap, decided once per execution and stored like the budget below, so later polls
     // rebuild the identical request; only asked when the list names the subscription at all.
     // An execution an approval released (its context names it) takes the subscription although the cap is reached.

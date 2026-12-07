@@ -205,7 +205,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   else state = [context.queued ? 'Queued: all worker slots are in use. It starts when one is free.' : 'Queued; starts on the next reconciliation.'];
   // Which agent the running or latest coding execution uses, when the model router was asked (router.coding).
   const routed = (running ?? task.latest)?.runtime?.route;
-  const model = routed && task.issue.state === 'open' ? ['', routeNoteEn(routed.record, routed.agent)] : [];
+  const model = routed && task.issue.state === 'open' ? ['', routeNoteEn(routed.record, routed.agent, routed.accounts, (running ?? task.latest)?.runtime?.usage)] : [];
   // What the latest finished agent run cost, once the broker recorded its usage.
   const spent = task.latest?.runtime?.usage;
   if (spent && task.issue.state === 'open') model.push(...(model.length ? [] : ['']), usageNoteEn(spent));
