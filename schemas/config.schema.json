@@ -334,6 +334,10 @@
                       "credential": {
                         "type": "string",
                         "const": "subscription"
+                      },
+                      "enabled": {
+                        "type": "boolean",
+                        "const": false
                       }
                     },
                     "required": [
@@ -375,6 +379,10 @@
                       "credential": {
                         "type": "string",
                         "const": "subscription"
+                      },
+                      "enabled": {
+                        "type": "boolean",
+                        "const": false
                       }
                     },
                     "required": [
