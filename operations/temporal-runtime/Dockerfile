@@ -89,8 +89,17 @@ ARG CLAUDE_CODE_VERSION=2.1.318
 RUN npm install --prefix /opt/claude-code --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
   && HOME=/tmp /opt/claude-code/node_modules/@anthropic-ai/claude-code/bin/claude.exe --version
 
+# The official Codex CLI, in the version of the harness (codex-version 0.167.0), renews the broker's ChatGPT login (runtime/codex-login.ts).
+FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS codex-cli
+ARG CODEX_VERSION=0.167.0
+RUN npm install --prefix /opt/codex --no-audit --no-fund "@openai/codex@${CODEX_VERSION}" \
+  && HOME=/tmp /opt/codex/node_modules/.bin/codex --version
+
 FROM base-runtime AS broker
 COPY --from=claude-code /opt/claude-code /opt/claude-code
+COPY --from=codex-cli /opt/codex /opt/codex
+# Used only with the deploy secrets BROKER_CODEX_AUTH_JSON and BROKER_CODEX_AUTH_KEY (CODEX_AUTH_JSON, CODEX_AUTH_KEY); without them nothing runs.
+ENV CODEX_BIN=/opt/codex/node_modules/.bin/codex
 # Used only with the deploy secret BROKER_CLAUDE_CODE_OAUTH_TOKEN (CLAUDE_CODE_OAUTH_TOKEN); without it nothing runs.
 ENV CLAUDE_CODE_BIN=/opt/claude-code/node_modules/@anthropic-ai/claude-code/bin/claude.exe
 COPY --from=worker-build /app/package/worker-package.json /app/worker-release.json

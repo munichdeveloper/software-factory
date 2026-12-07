@@ -33,7 +33,7 @@ export type ProcessRunner = (command: string, args: string[], options: { env: Re
   => Promise<{ code: number; stdout: string; stderr?: string }>;
 /** At most this much output is read from the CLI; a structured answer is far smaller. */
 const maxOutput = 4 << 20;
-const runProcess: ProcessRunner = (command, args, { env, cwd, stdin, timeoutMs }) => new Promise((resolve, reject) => {
+export const runProcess: ProcessRunner = (command, args, { env, cwd, stdin, timeoutMs }) => new Promise((resolve, reject) => {
   const child = spawn(command, args, { env, cwd, stdio: ['pipe', 'pipe', 'pipe'], timeout: timeoutMs, killSignal: 'SIGKILL' });
   let stdout = '', stderr = '';
   child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
