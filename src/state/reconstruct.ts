@@ -351,9 +351,12 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
         (e.data.cause === 'ops' && blockedByChecks))) : -1;
     // An order of the ops agent names the attempt that published the open pull request, whatever the latest attempt's status was
     // (software-factory#579): a failed or infrastructure-failed later attempt does not matter, the run continues that branch.
+    // Only an attempt at the current text: an order for an attempt at an earlier text would carry that text's grant over to the
+    // revised one; that case keeps the carried path, which needs a grant for the revised text (#188 step 5, SF #355).
     const orderedAt = hasOpenPR ? events.findLastIndex(ev => { const d = ev.data; return d.type === 'merge_changes_requested' && d.cause === 'ops' &&
-      executions.some(e => e.input.executionId === d.executionId && linked.some(p => p.state === 'open' && publishedBy(p, e))); }) : -1;
-    const opsPick = orderedAt > baseRequestedAt;
+      executions.some(e => e.input.executionId === d.executionId && e.input.taskVersion === version && linked.some(p => p.state === 'open' && publishedBy(p, e))); }) : -1;
+    // An order is spent once a run started after it (the ops rework it ordered): from then on the latest attempt decides again.
+    const opsPick = orderedAt > baseRequestedAt && orderedAt > events.findLastIndex(e => e.data.type === 'intent');
     const requestedAt = opsPick ? orderedAt : baseRequestedAt;
     const orderedEvent = events[orderedAt]?.data;
     const requestedFor = opsPick && orderedEvent?.type === 'merge_changes_requested' ? executions.find(e => e.input.executionId === orderedEvent.executionId) : baseRequestedFor;

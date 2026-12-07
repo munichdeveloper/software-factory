@@ -332,7 +332,9 @@ export class Manager {
         // An ops run of a task without a pull request (software-factory#579) is a run on a new branch from the base: no rework, no rescue,
         // no escalation. After a failed attempt it names that one like a retry, so its grant carries over.
         const opsRun = !rework && !!task.opsRun && this.config.execution.engine === 'temporal';
-        const previous = rework ? (task.reworkFrom ?? task.latest)!.input.executionId : release ? release.executionId : retry ? task.latest!.input.executionId : undefined;
+        // An ops run names the latest attempt at the current text whatever its status (blocked, cancelled, a timeout), so its grant carries over.
+        const opsPrevious = opsRun && task.latest?.result && task.latest.input.taskVersion === action.taskVersion ? task.latest.input.executionId : undefined;
+        const previous = rework ? (task.reworkFrom ?? task.latest)!.input.executionId : release ? release.executionId : retry ? task.latest!.input.executionId : opsPrevious;
         // Escalate to workers.coding.retryAgents only when an earlier attempt failed for a reason the agent owns: a
         // rework, or a failed, blocked or cancelled result other than a runner failure before the agent started.
         // A conflict with the base is mechanical work and stays on the first-attempt agents (Johannes, 2026-11-19).

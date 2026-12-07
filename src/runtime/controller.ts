@@ -13,7 +13,7 @@ import { executorWrapperMatches, type CodingExecutionPort } from './coding-execu
 import type { CodingArtifact } from '../workers/coding.js';
 import type { ReadyApproval } from './contract.js';
 import { bindValidation, type ValidationPlan, type ValidationReport } from './validation-contract.js';
-import { retryOf, reworkOf } from './coding-context.js';
+import { opsRunOfTask, retryOf, reworkOf } from './coding-context.js';
 import { subscriptionApprovalCode, subscriptionApprovalSummary } from '../state/subscription-approval.js';
 import { dependenciesFailureCode, dependenciesFailureSummary, harnessRejectedCode, harnessRejectedSummary, infrastructureFailureCode, infrastructureFailureSummary, lostRunCode, providerExhaustedCode, providerExhaustedSummary } from '../state/reconstruct.js';
 import { blockedOnProtectedPath } from '../state/protected-paths.js';
@@ -162,7 +162,7 @@ export class RuntimeController implements WorkerRuntimePort {
     if (!previousId) return null;
     const previous = await this.store.get(this.repo.repositoryId, previousId);
     if (!previous || previous.snapshot.admission.input.issueNumber !== input.issueNumber || previous.snapshot.admission.input.taskVersion !== input.taskVersion ||
-      previous.cancelled || !previous.terminal || previous.result && previous.result.status !== 'failed') throw new Error('RETRY_SOURCE_INVALID');
+      previous.cancelled || !previous.terminal || previous.result && previous.result.status !== 'failed' && !opsRunOfTask(input)) throw new Error('RETRY_SOURCE_INVALID');
     return previous;
   }
   private scope(number: number) { if (this.repo.issueNumbers && !this.repo.issueNumbers.includes(number)) throw new Error('ISSUE_OUTSIDE_RUNTIME_SCOPE'); }

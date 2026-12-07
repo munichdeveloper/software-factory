@@ -785,6 +785,17 @@ describe('the broker merges validated pull requests', () => {
     expect(task).toMatchObject({ attemptsUsed: 1, opsReworks: 1 });
     expect(task!.opsRun).toBeUndefined();
   });
+  it('starts an ops run after a blocked attempt too and names that attempt, so its grant carries over (SF #579 review)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finish(first, 'blocked', 'WORKER_BLOCKED'); await w.tick(); await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    orderOpsRun(w);
+    await w.tick(); await w.tick();
+    expect(w.running()).toHaveLength(1);
+    const input = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input;
+    expect(input.contextReferences).toEqual(expect.arrayContaining([`urn:sf-retry:${first}`, 'urn:sf-ops-run']));
+  });
   it('starts exactly one ops run per order of a task without a pull request: a failed run starts none by itself (SF #579)', async () => {
     const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);
@@ -799,6 +810,22 @@ describe('the broker merges validated pull requests', () => {
     orderOpsRun(w);
     await w.tick(); await w.tick();
     expect(w.running()).toHaveLength(1);
+  });
+  it('lets the latest attempt decide again once an ops rework started: a successful ops rework is not reported as rejected (SF #579 review)', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number; w.refusedHeads.add(w.pulls.get(pr)!.head);
+    await w.mergePass(); await w.mergePass(); await w.mergePass();
+    await w.tick(); await w.tick();
+    orderOpsRework(w, pr, first);
+    await w.tick(); await w.tick();
+    const second = execution(w, 1);
+    await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
+    const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
+    // The spent order for the first attempt no longer decides: the validated ops rework waits for its merge review.
+    expect(task!.rejectedNoRework).toBeUndefined();
+    expect(task!.conflictReworkFor).toBe(second);
   });
   it('orders a second ops rework on the pull request a successful ops rework published, when the review rejects that one too (SF #467)', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
