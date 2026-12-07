@@ -65034,7 +65034,7 @@ var model = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
 var effort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
 var agentValid = (r) => (r.worker === "claude" || r.effort !== "max") && r.worker === "claude" === /^claude-/.test(r.model);
 var credential = external_exports.literal("subscription").optional();
-var codingFallbackSchema = external_exports.strictObject({ worker, model, effort, credential }).refine(agentValid).refine((r) => !r.credential || r.worker === "claude");
+var codingFallbackSchema = external_exports.strictObject({ worker, model, effort, credential }).refine(agentValid);
 var codingExecutionSchema = external_exports.strictObject({
   contractVersion: external_exports.literal("3.0"),
   executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
@@ -65050,6 +65050,10 @@ var codingExecutionSchema = external_exports.strictObject({
   allowedActions: external_exports.tuple([external_exports.literal("edit_workspace"), external_exports.literal("run_commands")]),
   model,
   effort,
+  /** Broker to executor only: the main agent runs on the Claude subscription (it may stand first in the list); the executor removes it. */
+  credential,
+  /** Broker to executor only: the broker's public address, where a Codex subscription entry fetches its token (POST /v1/codex-subscription/token); the Harness gets a plain request without it. */
+  brokerUrl: external_exports.url().max(300).optional(),
   limits: external_exports.strictObject({
     timeoutMinutes: external_exports.number().int().min(1).max(60),
     maxFiles: external_exports.literal(100),
@@ -65061,7 +65065,7 @@ var codingExecutionSchema = external_exports.strictObject({
    * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
    * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
    */
-  fallbacks: codingFallbackSchema.array().min(1).max(2).optional(),
+  fallbacks: codingFallbackSchema.array().min(1).max(3).optional(),
   /** Broker to executor only: probe the credit of the agent although no fallback follows (the daily cap removed the subscription). Absent for executions dispatched before. */
   probe: external_exports.literal(true).optional()
 }).refine((r) => r.worker === "claude" || r.effort !== "max", { path: ["effort"] }).refine((r) => r.worker === "claude" === /^claude-/.test(r.model), { path: ["model"] });
@@ -65071,7 +65075,7 @@ var agentSchema = external_exports.strictObject({
   worker: external_exports.enum(["codex", "claude"]),
   model: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/),
   effort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]),
-  /** subscription: Claude Code with the Claude subscription's OAuth token instead of the API key. */
+  /** subscription: Claude Code with the Claude subscription's OAuth token, or Codex with the ChatGPT subscription's token, instead of the API key. */
   credential: external_exports.literal("subscription").optional()
 });
 var agentSelectionSchema = external_exports.strictObject({
@@ -65080,21 +65084,23 @@ var agentSelectionSchema = external_exports.strictObject({
   selected: agentSchema.nullable(),
   skipped: external_exports.strictObject({
     ...agentSchema.shape,
-    reason: external_exports.enum(["exhausted", "missing-key", "rejected"]),
+    reason: external_exports.enum(["exhausted", "missing-key", "rejected", "private-only"]),
     /** When an exhausted account works again, where its answer named it (the subscription's usage window, SF #393). */
     resetAt: external_exports.iso.datetime().optional()
-  }).array().max(3)
+  }).array().max(4)
 });
 async function selectAgent(input2, probe) {
   const { fallbacks, ...plain } = input2;
   delete plain.probe;
-  const candidates = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...fallbacks ?? []];
+  delete plain.brokerUrl;
+  const { credential: mainCredential, ...rest } = plain;
+  const candidates = [{ worker: plain.worker, model: plain.model, effort: plain.effort, ...mainCredential ? { credential: mainCredential } : {} }, ...fallbacks ?? []];
   const skipped = [];
   for (const candidate of candidates) {
     const answer = await probe(candidate), outcome = typeof answer === "string" ? answer : answer.outcome;
     const resetAt = typeof answer === "string" || outcome !== "exhausted" ? void 0 : answer.resetAt;
     if (outcome === "available") {
-      const request2 = codingExecutionSchema.parse({ ...plain, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
+      const request2 = codingExecutionSchema.parse({ ...rest, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
       return { request: request2, selection: { version: 1, executionId: plain.executionId, selected: candidate, skipped } };
     }
     skipped.push({ ...candidate, reason: outcome, ...resetAt ? { resetAt } : {} });
@@ -65204,8 +65210,48 @@ async function probeClaudeSubscription(token, model2, version2, run = runCommand
     await (0, import_promises.rm)(home, { recursive: true, force: true });
   }
 }
-function providerProbe(env) {
-  return (agent) => agent.credential === "subscription" ? probeClaudeSubscription(env.CLAUDE_CODE_OAUTH_TOKEN, agent.model, env.CLAUDE_CODE_VERSION ?? "") : agent.worker === "claude" ? probeClaude(env.ANTHROPIC_API_KEY, agent.model) : probeCodex(env.OPENAI_API_KEY, agent.model);
+var brokerAudience = "software-factory-broker";
+async function probeCodexSubscription(broker, env, fetcher = fetch) {
+  const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL, requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!requestUrl || !requestToken || !broker.brokerUrl) return "missing-key";
+  let oidc;
+  try {
+    const url2 = new URL(requestUrl);
+    url2.searchParams.set("audience", brokerAudience);
+    const answer = await fetcher(url2.toString(), { signal: AbortSignal.timeout(probeTimeout), headers: { authorization: `Bearer ${requestToken}` } });
+    if (!answer.ok) return "missing-key";
+    const value = (await answer.json()).value;
+    if (typeof value !== "string" || !value) return "missing-key";
+    oidc = value;
+  } catch {
+    return "available";
+  }
+  let response;
+  try {
+    response = await fetcher(`${broker.brokerUrl.replace(/\/+$/, "")}/v1/codex-subscription/token`, {
+      method: "POST",
+      signal: AbortSignal.timeout(probeTimeout),
+      headers: { authorization: `Bearer ${oidc}`, "content-type": "application/json" },
+      body: JSON.stringify({ executionId: broker.executionId })
+    });
+  } catch {
+    return "available";
+  }
+  if (response.ok) return "available";
+  if (response.status === 401 || response.status === 403) return "rejected";
+  if (response.status === 409) return "exhausted";
+  if (response.status === 429) {
+    try {
+      const resetAt = (await response.json()).resetAt;
+      if (typeof resetAt === "string" && external_exports.iso.datetime({ offset: true }).safeParse(resetAt).success) return { outcome: "exhausted", resetAt: new Date(resetAt).toISOString() };
+    } catch {
+    }
+    return "exhausted";
+  }
+  return "available";
+}
+function providerProbe(env, broker = {}) {
+  return (agent) => agent.credential === "subscription" ? agent.worker === "codex" ? probeCodexSubscription({ brokerUrl: broker.brokerUrl, executionId: broker.executionId ?? "" }, env) : probeClaudeSubscription(env.CLAUDE_CODE_OAUTH_TOKEN, agent.model, env.CLAUDE_CODE_VERSION ?? "") : agent.worker === "claude" ? probeClaude(env.ANTHROPIC_API_KEY, agent.model) : probeCodex(env.OPENAI_API_KEY, agent.model);
 }
 
 // src/llm/exhaustion.ts
@@ -65686,11 +65732,14 @@ var codingAgentSchema = external_exports.strictObject({
   agent: codingAgentName,
   model: codingModel,
   reasoningEffort: codingEffort.default("high"),
-  credential: external_exports.literal("subscription").optional()
+  credential: external_exports.literal("subscription").optional(),
+  /** enabled: false switches the entry off without deleting it: it is left out as if it were not in the list. Optional without a default, so entries that leave it out keep their hash. */
+  enabled: external_exports.literal(false).optional()
 }).superRefine((entry, context2) => {
   agentRules(entry, context2);
-  if (entry.credential && entry.agent !== "claude") context2.addIssue({ code: "custom", path: ["credential"], message: "credential subscription is available for agent claude only" });
 });
+var maxCodingAgents = 4;
+var codingAgentList = () => external_exports.array(codingAgentSchema).min(1).meta({ maxItems: maxCodingAgents });
 var routerOptionId = external_exports.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/);
 var routerDescription = external_exports.string().min(1).max(300).optional();
 var codingCandidateSchema = external_exports.strictObject({
@@ -65812,13 +65861,13 @@ var configSchema = external_exports.strictObject({
        * whether its credit is used up, and runs the first one that still has credit. Optional without a default, so
        * configurations that leave it out keep their hash and in-flight runs stay current.
        */
-      agents: external_exports.array(codingAgentSchema).min(1).max(3).optional(),
+      agents: codingAgentList().optional(),
       /**
        * Optional priority list for escalated attempts, Temporal engine only: a further attempt after an earlier attempt
        * failed for a reason the agent owns (failed validation, requested changes, failed or timed-out agent run). A retry
        * after the runner failed before the agent started keeps agents. Without it every attempt uses agents (or agent). Optional without a default, so configurations that leave it out keep their hash.
        */
-      retryAgents: external_exports.array(codingAgentSchema).min(1).max(3).optional(),
+      retryAgents: codingAgentList().optional(),
       /** The default is a Codex model; with agent claude name a Claude model such as claude-opus-5-5 or claude-sonnet-5-5. */
       model: codingModel.default("gpt-6.1-sol"),
       /** max is available for Claude only. */
@@ -65836,12 +65885,13 @@ var configSchema = external_exports.strictObject({
     }).superRefine((coding, context2) => {
       for (const key of ["agents", "retryAgents"]) {
         const seen = /* @__PURE__ */ new Set();
+        if ((coding[key]?.length ?? 0) > maxCodingAgents) context2.addIssue({ code: "custom", path: [key], message: `at most ${maxCodingAgents} agents per list (got ${coding[key].length})` });
+        if (coding[key]?.length && coding[key].every((entry) => entry.enabled === false)) context2.addIssue({ code: "custom", path: [key], message: `${key} needs at least one entry that is not switched off (enabled: false)` });
         coding[key]?.forEach((entry, index) => {
           const id = `${entry.agent}:${entry.credential ?? "api-key"}`;
-          if (seen.has(id)) context2.addIssue({ code: "custom", path: [key, index, "agent"], message: "each agent may appear once (claude may appear once more with credential subscription)" });
+          if (seen.has(id)) context2.addIssue({ code: "custom", path: [key, index, "agent"], message: "each agent may appear once (claude or codex may appear once more with credential subscription)" });
           seen.add(id);
         });
-        if (coding[key]?.[0]?.credential) context2.addIssue({ code: "custom", path: [key, 0, "credential"], message: "the subscription is a fallback: list an agent with its API key first" });
       }
       if (coding.agents) {
         if (coding.agent) context2.addIssue({ code: "custom", path: ["agent"], message: "name either agent or agents, not both" });
@@ -66009,9 +66059,11 @@ var configSchema = external_exports.strictObject({
     else if (config2.workers.coding.agent === "claude") context2.addIssue({ code: "custom", path: ["workers", "coding", "agent"], message: "agent claude requires execution.engine temporal" });
   }
 });
+var switchedOn = (agents) => agents.filter((a) => a.enabled !== false);
 function codingAgents(coding) {
-  return coding.agents ?? [{ agent: coding.agent ?? "codex", model: coding.model, reasoningEffort: coding.reasoningEffort }];
+  return switchedOn(allCodingAgents(coding));
 }
+var allCodingAgents = (coding) => coding.agents ?? [{ agent: coding.agent ?? "codex", model: coding.model, reasoningEffort: coding.reasoningEffort }];
 function loadConfig(source) {
   const doc = (0, import_yaml2.parseDocument)(source, { uniqueKeys: true });
   if (doc.errors.length) throw new Error(`Invalid YAML: ${doc.errors.map((e) => e.message).join("; ")}`);
@@ -70161,6 +70213,39 @@ var plainReview = (review) => ({
 });
 var emptyChangeError = "Change set is empty";
 
+// src/runtime/coding-context.ts
+var reworkMarker = (previousExecutionId) => `urn:sf-rework:${previousExecutionId}`;
+function reworkOf(input2) {
+  const ids = input2.contextReferences.flatMap((r) => r.match(/^urn:sf-rework:([a-f0-9]{32})$/)?.[1] ?? []);
+  return ids.length === 1 ? ids[0] : null;
+}
+var retryMarker = (previousExecutionId) => `urn:sf-retry:${previousExecutionId}`;
+var escalationMarker = "urn:sf-escalate";
+var conflictReworkMarker = "urn:sf-conflict-rework";
+var conflictRework = (input2) => !!reworkOf(input2) && input2.contextReferences.includes(conflictReworkMarker);
+var opsReworkMarker = "urn:sf-ops-rework";
+var opsRework = (input2) => !!reworkOf(input2) && input2.contextReferences.includes(opsReworkMarker);
+var opsContextMax = 14e3;
+var descriptionMax = 2e4;
+var descriptionMaxBytes = 4e4;
+var opsCut = "\n[\u2026 gek\xFCrzt: die Beschreibung des Ops-Laufs h\xE4lt das Limit des Harness von 20000 Zeichen ein]";
+function opsRunDescription(description, context2) {
+  const separator = "\n\n---\n\n";
+  const room = descriptionMax - description.length - separator.length;
+  if (!context2.trim() || room <= opsCut.length + 200) return description;
+  const bytes = (text2) => new TextEncoder().encode(text2).length;
+  let keep = Math.min(context2.length, room);
+  const fit = () => keep >= context2.length ? context2 : `${context2.slice(0, Math.max(0, keep - opsCut.length)).replace(/[\uD800-\uDBFF]$/, "")}${opsCut}`;
+  while (keep > 0 && bytes(`${description}${separator}${fit()}`) > descriptionMaxBytes) keep = Math.floor(keep * 0.9);
+  return keep > opsCut.length ? `${description}${separator}${fit()}` : description;
+}
+var label = (value) => value.replace(/[^A-Za-z0-9._/#-]/g, "").slice(0, 200);
+function reviewEntries(review, limit3 = 8) {
+  const inert = (s) => [...s].filter((c) => c === "\n" || c >= " " && c !== String.fromCharCode(127)).join("").replace(/\s+/g, " ").trim();
+  const findings = [...review.findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).slice(0, limit3);
+  return [`sf-context review-changes: ${inert(review.reason)}`, ...findings.map((f) => `sf-context review-finding ${f.severity === "blocking" ? "blocking" : "warning"} ${label(f.path) || "-"}: ${inert(f.explanation)}`)].map((entry) => entry.slice(0, 1e3));
+}
+
 // src/state/events.ts
 var marker = "<!-- software-factory:v1 -->";
 var legacyMarker = "<!-- dev-agent-harness:v1 -->";
@@ -70295,7 +70380,10 @@ var eventSchema = external_exports.strictObject({
       executionId: external_exports.string().regex(/^[a-f0-9]{32}$/),
       reviewKey: external_exports.string().length(64),
       review: mergeReviewSchema,
-      cause: external_exports.enum(["review", "conflict", "checks", "threads", "ops"]).optional()
+      cause: external_exports.enum(["review", "conflict", "checks", "threads", "ops"]).optional(),
+      // Cause ops only (software-factory#540): the context of the hang the ops agent collected for the ops run (job-log tails,
+      // check output, failed validation), already marked as untrusted data; the Manager appends it to the run's description.
+      opsContext: external_exports.string().max(opsContextMax).optional()
     }),
     // Written once per review that hands a Factory pull request over to a person; the Slack notice handover_required reads it.
     external_exports.strictObject({
@@ -70687,25 +70775,6 @@ function evaluate(action, ctx) {
   return decide("allow", ctx.approved ? "Concrete action approved by a repository maintainer" : "Permitted by configured autonomy policy");
 }
 
-// src/runtime/coding-context.ts
-var reworkMarker = (previousExecutionId) => `urn:sf-rework:${previousExecutionId}`;
-function reworkOf(input2) {
-  const ids = input2.contextReferences.flatMap((r) => r.match(/^urn:sf-rework:([a-f0-9]{32})$/)?.[1] ?? []);
-  return ids.length === 1 ? ids[0] : null;
-}
-var retryMarker = (previousExecutionId) => `urn:sf-retry:${previousExecutionId}`;
-var escalationMarker = "urn:sf-escalate";
-var conflictReworkMarker = "urn:sf-conflict-rework";
-var conflictRework = (input2) => !!reworkOf(input2) && input2.contextReferences.includes(conflictReworkMarker);
-var opsReworkMarker = "urn:sf-ops-rework";
-var opsRework = (input2) => !!reworkOf(input2) && input2.contextReferences.includes(opsReworkMarker);
-var label = (value) => value.replace(/[^A-Za-z0-9._/#-]/g, "").slice(0, 200);
-function reviewEntries(review, limit3 = 8) {
-  const inert = (s) => [...s].filter((c) => c === "\n" || c >= " " && c !== String.fromCharCode(127)).join("").replace(/\s+/g, " ").trim();
-  const findings = [...review.findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).slice(0, limit3);
-  return [`sf-context review-changes: ${inert(review.reason)}`, ...findings.map((f) => `sf-context review-finding ${f.severity === "blocking" ? "blocking" : "warning"} ${label(f.path) || "-"}: ${inert(f.explanation)}`)].map((entry) => entry.slice(0, 1e3));
-}
-
 // src/state/reconstruct.ts
 var admissionRejectedSummary = "Runtime admission rejected before start";
 var infrastructureFailureCode = "EXECUTOR_INFRASTRUCTURE_FAILURE";
@@ -70964,7 +71033,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       dependsOn: deps,
       metaProblems: [...metaProblems, ...prProblems],
       reworkable,
-      ...reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? "review" } : {},
+      ...reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? "review", ...requestedBy?.cause === "ops" && requestedBy.opsContext ? { reworkContext: requestedBy.opsContext } : {} } : {},
       ...reworkFrom ? { reworkFrom } : {},
       ...reworkBridge ? { reworkBridge } : {},
       ...member ? { stack: member.origin } : {}
@@ -71301,9 +71370,16 @@ function routeNoteDe(outcome) {
   if (record2.used) return `Modellwahl: Der Model Router w\xE4hlte \`${record2.choice}\`, der Kandidat konnte nicht laufen; gepr\xFCft haben die konfigurierten Modelle.`;
   return `Modellwahl: ohne Model Router (${skipDe[record2.reason]}${record2.reason === "low-confidence" && record2.confidence !== null ? `, ${pct(record2.confidence)}` : ""}); gepr\xFCft haben die konfigurierten Modelle.`;
 }
-function routeNoteEn(record2, agent) {
+var accountName = (a) => a.credential === "subscription" ? "Claude subscription" : a.agent === "claude" ? "Anthropic API" : "OpenAI API";
+function routeNoteEn(record2, agent, accounts, ran, billing) {
+  if (record2.used && accounts?.length) {
+    const credential2 = billing === "subscription" ? "subscription" : void 0;
+    const hit = ran ? accounts.find((a) => a.agent === ran.worker && a.credential === credential2 && a.model === ran.model && a.reasoningEffort === ran.effort) : accounts[0];
+    if (!hit) return `**Model:** the configured model ran (${ran.worker}, ${ran.model}, ${ran.effort}) on ${accountName({ agent: ran.worker, credential: credential2 })}; the model router (Jev) picked no candidate for this account.`;
+    return `**Model:** chosen by the model router (Jev) per account: \`${hit.candidate}\` (${hit.agent}, ${hit.model}, ${hit.reasoningEffort}) on ${accountName(hit)}, ${pct(hit.probability)} probability.`;
+  }
   if (record2.used && agent) return `**Model:** chosen by the model router (Jev): \`${record2.choice}\` (${agent.agent}, ${agent.model}, ${agent.reasoningEffort}), ${pct(record2.confidence)} probability.`;
-  if (record2.used) return `**Model:** the model router chose \`${record2.choice}\`; the configured agents run.`;
+  if (record2.used) return `**Model:** the model router chose \`${record2.choice}\`, but the choice lapsed (its agent is not switched on in the list); the configured agents run.`;
   return `**Model:** the configured agents; the model router was not used (${skipEn[record2.reason]}${record2.reason === "low-confidence" && record2.confidence !== null ? `, ${pct(record2.confidence)}` : ""}).`;
 }
 
@@ -71384,7 +71460,20 @@ var snapshotSchema = external_exports.strictObject({
   requireHumanGate: external_exports.boolean()
 });
 var routedAgentSchema = external_exports.strictObject({ agent: external_exports.enum(["codex", "claude"]), model: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/), reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]) });
-var codingRouteSchema = external_exports.strictObject({ route: routeRecordSchema.nullable(), agent: routedAgentSchema.nullable() });
+var routedAccountSchema = external_exports.strictObject({
+  agent: external_exports.enum(["codex", "claude"]),
+  credential: external_exports.literal("subscription").optional(),
+  candidate: external_exports.string().min(1).max(40),
+  model: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/),
+  reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]),
+  probability: external_exports.number().min(0).max(1)
+});
+var codingRouteSchema = external_exports.strictObject({
+  route: routeRecordSchema.nullable(),
+  agent: routedAgentSchema.nullable(),
+  probabilities: external_exports.record(external_exports.string(), external_exports.number()).optional(),
+  accounts: routedAccountSchema.array().max(8).optional()
+});
 var observationSchema = external_exports.strictObject({
   issueNumber: external_exports.number().int().positive(),
   executionId: executionKey,
@@ -71408,9 +71497,11 @@ var observationSchema = external_exports.strictObject({
    * The model router's decision for this coding execution (router.coding), for the status comment. Broker-internal: the
    * HTTP API leaves it out, so clients of earlier releases keep parsing their observations.
    */
-  route: external_exports.strictObject({ record: routeRecordSchema, agent: routedAgentSchema.nullable() }).optional(),
+  route: external_exports.strictObject({ record: routeRecordSchema, agent: routedAgentSchema.nullable(), accounts: routedAccountSchema.array().max(8).optional() }).optional(),
   /** Token usage and cost of this execution's agent run, once recorded; broker-internal like route. */
   usage: usageRecordSchema.optional(),
+  /** How that run was billed: on the Claude subscription or an API key; with usage, broker-internal like it. */
+  billing: external_exports.enum(["api", "subscription"]).optional(),
   /**
    * Set by the runtime alone: the workflow ended before an executor run was dispatched (no stored result, no recorded
    * dispatch), with this code of the fixed list of refusals. The Manager records it as a refused start, not an attempt.
@@ -72480,8 +72571,8 @@ function statusView(task, config2, context2) {
     state = [`Startable, but **not started in the last reconciliation** (\`${context2.hold}\`: ${why}). The Factory tries again on every reconciliation.`];
     needs = "Nothing yet. If this stays for long, the broker reports it as needing attention.";
   } else state = [context2.queued ? "Queued: all worker slots are in use. It starts when one is free." : "Queued; starts on the next reconciliation."];
-  const routed = (running ?? task.latest)?.runtime?.route;
-  const model2 = routed && task.issue.state === "open" ? ["", routeNoteEn(routed.record, routed.agent)] : [];
+  const routedRuntime = (running ?? task.latest)?.runtime, routed = routedRuntime?.route;
+  const model2 = routed && task.issue.state === "open" ? ["", routeNoteEn(routed.record, routed.agent, routed.accounts, routedRuntime?.usage, routedRuntime?.billing)] : [];
   const spent = task.latest?.runtime?.usage;
   if (spent && task.issue.state === "open") model2.push(...model2.length ? [] : [""], usageNoteEn(spent));
   const extra = [];
@@ -72880,10 +72971,11 @@ ${marker2}`;
           contractVersion: "1.0",
           repository: this.github.repository,
           issueNumber: live2.number,
-          title: live2.title,
+          ...this.options.workerRuntime?.issueTitles === false ? {} : { title: live2.title },
           taskVersion: action.taskVersion,
-          description: live2.body,
           acceptanceCriteria: task.criteria,
+          // An ops run (software-factory#540) carries the hang context the ops agent collected after the task text, within the harness limit.
+          description: rework && task.reworkCause === "ops" && task.reworkContext ? opsRunDescription(live2.body, task.reworkContext) : live2.body,
           contextReferences: [
             `https://github.com/${this.github.repository}/issues/${live2.number}`,
             ...previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : [],
@@ -76992,8 +77084,8 @@ async function main(args = process.argv.slice(2)) {
     let request2 = codingExecutionSchema.parse(JSON.parse(process.env.SF_CODING_REQUEST ?? ""));
     if (Buffer.byteLength(JSON.stringify(request2)) > 6e4 || !process.env.GITHUB_OUTPUT) throw new Error("Invalid coding executor request");
     let credential2 = "api-key";
-    if (request2.fallbacks || request2.probe) {
-      const chosen = await selectAgent(request2, providerProbe(process.env));
+    if (request2.fallbacks || request2.probe || request2.credential) {
+      const chosen = await selectAgent(request2, providerProbe(process.env, { brokerUrl: request2.brokerUrl, executionId: request2.executionId }));
       await (0, import_promises6.writeFile)(values.output ?? "coding-agent.json", JSON.stringify(chosen.selection));
       const label2 = (a) => `${a.worker}${a.credential === "subscription" ? " subscription" : ""}`;
       for (const skipped of chosen.selection.skipped) console.log(`Skipped ${label2(skipped)} (${skipped.model}): ${skipped.reason}`);
