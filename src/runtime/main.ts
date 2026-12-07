@@ -303,9 +303,9 @@ export async function main(args = process.argv.slice(2)) {
         process.env.FACTORY_RECONCILE === 'off' ? undefined : new Reconciler(api, claudeWithSubscription(claude, subscription)),
         { held: () => providerHolds.held(item, 'coding'),
           observe: async (_snapshot, answers, at) => {
-            for (const a of answers) if (a.outcome === 'exhausted') providerHolds.exhaustedAnswer(item, 'coding', a, at); else await providerHolds.workingAnswer(item, 'coding', a.account, at);
+            for (const a of answers) if (a.outcome === 'exhausted') { providerHolds.exhaustedAnswer(item, 'coding', a, at); if (a.account === 'chatgpt') await codexLogin?.markExhausted(a.resetAt).catch(() => undefined); } else await providerHolds.workingAnswer(item, 'coding', a.account, at);
           } },
-        previousPublication),
+        previousPublication, process.env.FACTORY_PUBLIC_URL || undefined),
         publish: async (snapshot, binding, artifact, createdAt, validation) => { const config = await repository.config();
           // The agent that ran: the executor's stored choice for a priority list, otherwise the configured agent.
           const chosen = await storedSelection(effects(snapshot, binding), snapshot.admission.input.executionId, () => controller.authorize(snapshot, binding));

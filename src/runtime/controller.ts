@@ -237,8 +237,8 @@ export class RuntimeController implements WorkerRuntimePort {
     const listed = attemptAgents(coding, !!start.escalate);
     const routed = !start.escalate && config.router?.enabled ? config.router.coding?.candidates ?? [] : [];
     // An approved run beyond the daily cap takes the subscription although the cap is reached.
-    const capped = !start.released && listed.some(a => a.credential) && await this.repo.subscriptionCapped?.().catch(() => false) === true;
-    const decision = await this.repo.providerHold([...listed.map(a => ({ account: accountOf(a), ...(a.credential && capped ? { capped: true } : {}) })),
+    const capped = !start.released && listed.some(a => a.credential && a.agent === 'claude') && await this.repo.subscriptionCapped?.().catch(() => false) === true;
+    const decision = await this.repo.providerHold([...listed.map(a => ({ account: accountOf(a), ...(a.credential && a.agent === 'claude' && capped ? { capped: true } : {}) })),
       ...routed.map(c => ({ account: accountOf(c) }))]);
     if (decision.held && !decision.probe) throw new RuntimeAdmissionRejected(providerHoldCode, decision.reason);
   }

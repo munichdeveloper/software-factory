@@ -484,3 +484,5 @@ the marker in each issue). Only the once-per-minute pause of the wake-up is kept
 **Conflict run not wired yet.** `resolveConflict` needs a `ConflictRunner` on the repository view. `main.ts` passes none yet, so
 even with the action in `approvedActions` a conflict would become an issue with the note that the broker cannot start a coding
 run here. Approving the action therefore needs two changes: the runner and the entry in `approvedActions`.
+
+**Public address for coding jobs.** The coding request names the broker's public address from the deploy variable `FACTORY_PUBLIC_URL` (for example `https://broker.example`, no path) so the `validate` job can reach `POST /v1/codex-subscription/token`. Without it the request carries none and the probe counts a Codex subscription entry as `missing-key`. A Codex subscription entry is only sent for private repositories (see [Configuration](configuration.md#chatgpt-subscription-codex)).

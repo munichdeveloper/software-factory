@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { codingExecutionSchema, fitContextReferences } from './coding-contract.js';
 import { agentSelectionSchema, subscriptionResetAt, type AgentSelection } from './agent-selection.js';
 import { accountOf } from './provider-hold.js';
+import { codexResetAt } from './codex-login.js';
 import type { Account } from '../llm/exhaustion.js';
 import { codingArtifactSchema, scopeGuidance, testSecretGuidance, validateChanges, type CodingArtifact } from '../workers/coding.js';
 import { allAttemptAgents, type CodingAgent, type Config } from '../config/index.js';
@@ -124,6 +125,8 @@ export function runExhaustion(log: string, account: Account): { resetAt: string 
   const start = log.indexOf(`##[group]${harnessStep}`), text = start >= 0 ? log.slice(start) : log;
   if (account === 'anthropic') return /(?:API Error: 4(?:00|02|29)|"message"\s*:\s*")[^\n]{0,300}?(?:credit balance is too low|reached your specified API usage limits|enforced_spend_limit_reached)/i.test(text) ? { resetAt: null } : null;
   if (account === 'openai') return /"code"\s*:\s*"insufficient_quota"|Quota exceeded\. Check your plan and billing details/i.test(text) ? { resetAt: null } : null;
+  // The ChatGPT subscription's usage limit as Codex prints it ("You've hit your usage limit ... try again at ...", usage_limit_reached).
+  if (account === 'chatgpt') return /usage limit|usage_limit_reached/i.test(text) ? { resetAt: codexResetAt(text, Date.now()) } : null;
   return /Claude AI usage limit reached\|[0-9]{9,11}|(?:You've hit your (?:usage )?limit|(?:5-hour|weekly) limit reached)\s*[·∙•-]\s*resets/i.test(text) ? { resetAt: subscriptionResetAt(text) } : null;
 }
 /** A run counts as stopped by its provider only when it did hardly anything: at most two turns and a few cents (or no record). */
@@ -214,8 +217,13 @@ export interface SubscriptionGate { allowed(repository: string): Promise<boolean
   usage?(): Promise<{ runs: number; max: number }>;
   /** A run beyond the cap needs a person's approval: told once per approval request (the gate dedupes by id). Must not throw. */
   approvalRequested?(request: { repository: string; issueNumber: number; approvalId: string; runs: number; max: number }): Promise<void> }
-/** Agents with credential subscription leave the list when the daily cap is reached; the subscription may stand anywhere in the list. */
-export const withoutSubscription = (agents: CodingAgent[]) => agents.filter(a => !a.credential);
+/** The Claude subscription: the only entry the daily cap and the per-run approval apply to. */
+export const isClaudeSubscription = (agent: { agent?: string; worker?: string; credential?: string }) => agent.credential === 'subscription' && (agent.agent ?? agent.worker) === 'claude';
+/** The ChatGPT subscription (Codex): private repositories only, no daily cap. */
+export const isCodexSubscription = (agent: { agent?: string; worker?: string; credential?: string }) => agent.credential === 'subscription' && (agent.agent ?? agent.worker) === 'codex';
+export const chatgptPrivateOnlyReason = 'ChatGPT-Abo nur für private Repos';
+/** Claude subscription entries leave the list when the daily cap is reached; the subscription may stand anywhere in the list. */
+export const withoutSubscription = (agents: CodingAgent[]) => agents.filter(a => !isClaudeSubscription(a));
 export class ActionsCodingExecutor implements CodingExecutionPort {
   constructor(private api: Octokit, private effects: (snapshot: RunSnapshot, binding: string) => EffectPort,
     private authorize: (snapshot: RunSnapshot, binding: string) => Promise<unknown>,
@@ -236,7 +244,9 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     /** The provider hold (SF #393): told which accounts a run found used up or working; without it nothing is held. */
     private providerHold?: CodingHoldPort,
     /** The draft PR receipt of an earlier attempt from the broker's store: a rework that continued an earlier attempt's pull request has no branch of its own. */
-    private previousPublication: (executionId: string) => Promise<{ number: number; head: string } | null> = async () => null) {}
+    private previousPublication: (executionId: string) => Promise<{ number: number; head: string } | null> = async () => null,
+    /** The broker's public address, where a Codex subscription entry fetches its token; without it the request names none and the probe finds the entry without a key. */
+    private brokerUrl?: string) {}
   private async download(target: { owner: string; repo: string }, artifactId: number, limit: number, error: string) {
     const response = await this.api.actions.downloadArtifact({ ...target, artifact_id: artifactId, archive_format: 'zip', request: { parseSuccessResponseBody: false } });
     const reader = (response.data as ReadableStream<Uint8Array>).getReader(); const chunks: Uint8Array[] = []; let size = 0;
@@ -407,7 +417,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       return text.length > 5000000 ? null : runExhaustion(text, account);
     } catch { return null; }
   }
-  private async selection(snapshot: RunSnapshot, binding: string, target: { owner: string; repo: string }, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[]) {
+  private async selection(snapshot: RunSnapshot, binding: string, target: { owner: string; repo: string }, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[], dropped: CodingAgent[] = []) {
     const id = snapshot.admission.input.executionId;
     const selection = await storedSelection(this.effects(snapshot, binding), id, () => this.authorize(snapshot, binding), async () => {
       const match = artifacts.filter(a => a.name === `coding-agent-${id}`);
@@ -417,7 +427,9 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         return value.executionId === id ? value : null;
       } catch { return null; }
     });
-    if (selection && this.onSelection) await this.onSelection(snapshot, selection);
+    // Entries the broker left out of the request (ChatGPT subscription in a public repository) show in the notice, not in the stored choice.
+    const shown = selection && dropped.length ? { ...selection, skipped: [...selection.skipped, ...dropped.map(d => ({ worker: d.agent, model: d.model, effort: d.reasoningEffort, credential: 'subscription' as const, reason: 'private-only' as const }))] } : selection;
+    if (shown && this.onSelection) await this.onSelection(snapshot, shown);
     return selection;
   }
   async poll(snapshot: RunSnapshot, binding: string, config: Config) {
@@ -518,7 +530,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     // rebuild the identical request; only asked when the list names the subscription at all.
     // An execution an approval released (its context names it) takes the subscription although the cap is reached.
     let capped: { runs: number; max: number } | null = null;
-    if (agents.some(a => a.credential)) {
+    if (agents.some(isClaudeSubscription)) {
       const released = !!subscriptionApprovalOf(input);
       const gate = await effects.perform({ key: 'coding-subscription', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
         validate: z.strictObject({ allowed: z.boolean(), runs: z.number().int().nonnegative().optional(), max: z.number().int().nonnegative().optional() }).parse,
@@ -529,6 +541,15 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
           return allowed ? { allowed } : { allowed, ...(await this.subscription.usage?.().catch(() => undefined) ?? {}) };
         } });
       if (!gate.allowed) { agents = withoutSubscription(agents); capped = { runs: gate.runs ?? 0, max: gate.max ?? 0 }; }
+    }
+    // The ChatGPT subscription is for private repositories only: in a public one the entry leaves the request (decided once, stored).
+    let dropped: CodingAgent[] = [];
+    if (agents.some(isCodexSubscription)) {
+      const visibility = await effects.perform({ key: 'coding-visibility', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
+        validate: z.strictObject({ private: z.boolean() }).parse, reconcile: async () => null,
+        apply: async () => ({ private: (await this.api.repos.get(target)).data.private === true }) });
+      if (!visibility.private) { dropped = agents.filter(isCodexSubscription); agents = agents.filter(a => !isCodexSubscription(a)); }
+      if (!agents.length) return { failed: true as const, rejected: chatgptPrivateOnlyReason };
     }
     // The list named only the subscription and the cap removed it: no other entry is left that could run, so the task is
     // held for approval right away, without dispatching a run.
@@ -569,6 +590,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       // The cap removed the subscription and nothing is left behind the first agent: still probe its credit, so an empty
       // balance holds for the subscription approval instead of failing.
       ...(first!.credential ? { credential: first!.credential } : {}),
+      ...(this.brokerUrl && agents.some(isCodexSubscription) ? { brokerUrl: this.brokerUrl } : {}),
       ...(probe ? { probe: true } : {}),
       ...(others.length ? { fallbacks: others.map(a => ({ worker: a.agent, model: a.model, effort: a.reasoningEffort, ...(a.credential ? { credential: a.credential } : {}) })) } : {}) });
     const serialized = JSON.stringify(request); if (Buffer.byteLength(serialized) > 60000) throw new Error('EXECUTOR_REQUEST_LIMIT');
@@ -598,7 +620,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     }
     if (!run || run.status !== 'completed') return null;
     const artifacts = run.conclusion === 'success' || request.fallbacks || request.probe || request.credential || this.onUsage ? await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: run.id, per_page: 100 }) : [];
-    const selection = request.fallbacks || request.probe || request.credential ? await this.selection(snapshot, binding, target, artifacts) : null;
+    const selection = request.fallbacks || request.probe || request.credential ? await this.selection(snapshot, binding, target, artifacts, dropped) : null;
     const usage = await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api');
     // The accounts this run found used up or working, for the provider hold (SF #393): the credit probe's answers, and the
     // agent that ran. A probed run whose choice is unreadable names no agent.

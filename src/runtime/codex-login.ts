@@ -139,6 +139,11 @@ export class CodexLogin {
       return stored;
     });
   }
+  /** A coding run met the account's usage limit: marks it used up (until `resetAt` where named, else asked again after an hour). */
+  async markExhausted(resetAt: string | null): Promise<void> {
+    await this.store.markCodexExhausted({ at: new Date(this.now()), until: resetAt ? new Date(resetAt) : null });
+    this.log('exhausted', { resetAt, source: 'run' });
+  }
   /** The exhaustion of the account while it lasts, for the provider hold (account ChatGPT-Abo); null otherwise. */
   async exhaustion(): Promise<Exhaustion | null> {
     const login = await this.store.codexLogin();
