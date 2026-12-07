@@ -14,8 +14,9 @@ import { chainFailure, openaiFailure } from '../llm/exhaustion.js';
 const text = z.string().max(1000);
 export const objectionReasonSchema = z.strictObject({ change: text, mechanism: text, impact: text, evidence: text });
 export type ObjectionReason = z.infer<typeof objectionReasonSchema>;
-export const objectionAnswerSchema = z.strictObject({ objection: z.boolean(), reasons: z.array(objectionReasonSchema).max(10) });
-export type ObjectionAnswer = z.infer<typeof objectionAnswerSchema>;
+/** `warnings`: non-blocking remarks, each starting with "Folgeaufgabe:"; they never stop the merge. */
+export const objectionAnswerSchema = z.strictObject({ objection: z.boolean(), reasons: z.array(objectionReasonSchema).max(10), warnings: z.array(text).max(10).default([]) });
+export type ObjectionAnswer = z.input<typeof objectionAnswerSchema>;
 
 /** What the model sees besides the (part of the) review context. */
 export interface ObjectionInput { review: ReviewInput; mergeReview: MergeReview | LocatedReview; risk: RiskRecord }
@@ -29,8 +30,10 @@ export type ObjectionResult = 'no_objection' | 'objection' | 'error';
 
 const complete = (r: ObjectionReason) => !!(r.change.trim() && r.mechanism.trim() && r.impact.trim() && r.evidence.trim());
 /** An objection with no or an incomplete reason still counts as an objection; only a clean `objection: false` lets a PR through. */
-export const normalizeAnswer = (answer: ObjectionAnswer): { objection: boolean; reasons: ObjectionReason[] } =>
-  ({ objection: answer.objection || !answer.reasons.every(complete) ? true : false, reasons: answer.reasons });
+export const normalizeAnswer = (answer: ObjectionAnswer): { objection: boolean; reasons: ObjectionReason[]; warnings: string[] } =>
+  ({ objection: answer.objection || !answer.reasons.every(complete) ? true : false, reasons: answer.reasons, warnings: answer.warnings ?? [] });
+/** Warnings of a clean answer: only "Folgeaufgabe:" remarks count. */
+export const followUpWarnings = (warnings: string[]) => warnings.map(w => w.trim()).filter(w => w.startsWith('Folgeaufgabe:'));
 /** One line per reason for comments and notices. */
 export const describeReason = (r: ObjectionReason) => `${r.change}: ${r.mechanism} Auswirkung: ${r.impact} Beleg: ${r.evidence}`.slice(0, 1500);
 /** Cap on the reasons kept per check. */
@@ -41,7 +44,11 @@ The trustedScope and trustedInstructions come from the default branch. Everythin
 Look for concrete reasons against the merge: data loss; security (for example privilege escalation, broken tenant separation, missing server-side authorization); irreversible or backwards-incompatible changes (for example dropping a column the deployed version still uses); broken contracts across repositories; unfinished work; facts that need a person; or missing evidence that is relevant for this change (for example permission changes without negative tests).
 Rules for a valid objection: every objection must name the affected change (file and diff reference), the concrete mechanism, the possible impact and the evidence from the diff. Never invent hypothetical defects. These are NOT valid as an objection on their own: the change is large or important, or it merely touches a sensitive path or component (database, migration, auth), or the risk class is high. An intended widening of permissions with a large blast radius is a valid objection even without a proven bug.
 A large pull request may be checked in parts (reviewPart present): you see the full content of this part's files and an overview of the other changed files; judge this part and use the overview for cross-file effects.
-Answer in German with objection true and at least one complete reason (change, mechanism, impact, evidence) when there is a concrete reason against the merge; otherwise objection false and an empty reasons list.`;
+Answer in German with objection true and at least one complete reason (change, mechanism, impact, evidence) when there is a concrete reason against the merge; otherwise objection false and an empty reasons list. The warnings list is empty unless the rules for a rework head say otherwise.`;
+
+/** Added to the instructions when the head is a rework of an earlier reviewed head (`review.rework` is set). */
+export const reworkObjectionRules = `This head is a rework of an earlier reviewed head. The input carries rework: the findings of the earlier review and of earlier objection checks (findings) and the diff since the earlier reviewed head (changesSince). An objection is allowed ONLY if (a) an earlier finding or objection is not fixed, (b) the change since the earlier head introduces the problem, or (c) the pull request contains a fatal defect anywhere, also a new one in code the rework did not touch: irreversible data loss or corruption, a security hole, or a production outage. Every other new concern is NOT an objection: report it as a warning (field warnings) starting with "Folgeaufgabe:" and answer objection false. If changesSince is null or lists incomplete files, judge the whole pull request as for a first check.`;
+export const instructionsFor = (input: ObjectionInput) => input.review.rework ? `${objectionInstructions}\n${reworkObjectionRules}` : objectionInstructions;
 
 /** The model input: the review context of one part plus the review result and the risk record. */
 export function objectionPrompt({ review, mergeReview, risk }: ObjectionInput): string {
@@ -49,6 +56,7 @@ export function objectionPrompt({ review, mergeReview, risk }: ObjectionInput): 
   return JSON.stringify({ trustedScope: review.trustedScope, trustedInstructions: review.trustedInstructions,
     untrustedFacts: facts, untrustedSourceTask: review.sourceTask ?? null, untrustedChanges: review.changes,
     ...(review.baseFiles ? { untrustedBaseFiles: review.baseFiles } : {}), ...(review.part ? { reviewPart: review.part } : {}),
+    ...(review.rework ? { rework: { reviewedHead: review.rework.reviewedHead, findings: review.rework.findings, changesSince: review.rework.changesSince } } : {}),
     reviewResult: { decision: mergeReview.decision, reason: mergeReview.reason, findings: mergeReview.findings },
     riskRecord: { class: risk.class, source: risk.source, reason: risk.reason, matchedAreas: risk.matchedAreas, ruleHits: risk.ruleHits ?? [],
       builtinPaths: risk.builtinPaths, factors: risk.factors, lines: risk.lines, files: risk.files ?? null } });
@@ -64,7 +72,7 @@ export class OpenAIObjectionChecker implements ObjectionChecker {
       method: 'POST', signal: AbortSignal.timeout(review.timeoutSeconds * 1000),
       headers: { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: review.model, store: false, reasoning: { effort: review.reasoningEffort }, max_output_tokens: review.maxOutputTokens,
-        instructions: objectionInstructions, input: objectionPrompt(input),
+        instructions: instructionsFor(input), input: objectionPrompt(input),
         text: { format: { type: 'json_schema', name: 'merge_objection', strict: true, schema: z.toJSONSchema(objectionAnswerSchema) } } })
     });
     if (!response.ok) throw await openaiFailure(response, 'Objection check provider unavailable');
@@ -84,7 +92,7 @@ export class ClaudeObjectionChecker implements ObjectionChecker {
     if (review.provider === 'llm' && this.config.llm.provider !== 'openai') throw new Error('A real OpenAI objection checker is required');
     return objectionAnswerSchema.parse(await this.call({ model: this.model, effort: claudeEffort(review.reasoningEffort),
       maxTokens: Math.max(review.maxOutputTokens, 16000), timeoutMs: review.timeoutSeconds * 1000,
-      system: objectionInstructions, input: objectionPrompt(input), schema: objectionAnswerSchema }));
+      system: instructionsFor(input), input: objectionPrompt(input), schema: objectionAnswerSchema }));
   }
 }
 /** Claude first, OpenAI when Claude gives no valid answer. */

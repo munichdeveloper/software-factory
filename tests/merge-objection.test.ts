@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { objectionInstructions, objectionPrompt, normalizeAnswer } from '../src/merge/objection.js';
+import { objectionInstructions, objectionPrompt, normalizeAnswer, instructionsFor, followUpWarnings } from '../src/merge/objection.js';
 import { configSchema } from '../src/config/index.js';
 import { config } from './helpers.js';
 
@@ -29,4 +29,18 @@ it('accepts the config key high and critical, optional without a default', () =>
   expect(parse({ objectionCheckFrom: 'high' }).data?.merge.risk.objectionCheckFrom).toBe('high');
   expect(parse({ objectionCheckFrom: 'critical' }).data?.merge.risk.objectionCheckFrom).toBe('critical');
   expect(parse({ objectionCheckFrom: 'medium' }).success).toBe(false);
+});
+it('gives a rework head the rework context and the rule for a valid objection', () => {
+  const risk = { class: 'high', source: 'ai', aiClass: 'high', matchedAreas: [], builtinPaths: [], lines: 1, reason: 'r', factors: [] } as never;
+  const review = { facts: { comments: [] } as never, trustedScope: 's', trustedInstructions: 'i', changes: [] };
+  const first = { review, mergeReview: { decision: 'merge' as const, reason: 'ok', findings: [] }, risk };
+  expect(instructionsFor(first)).toBe(objectionInstructions); expect(JSON.parse(objectionPrompt(first))).not.toHaveProperty('rework');
+  const rework = { reviewedHead: 'f'.repeat(40), findings: [{ path: 'a.ts', severity: 'blocking' as const, explanation: 'Alt' }], changesSince: { files: [], incomplete: [] } };
+  const input = { ...first, review: { ...review, rework } };
+  for (const text of ['not fixed', 'introduces the problem', 'fatal defect anywhere', 'irreversible data loss', 'security hole', 'production outage', 'Folgeaufgabe:']) expect(instructionsFor(input)).toContain(text);
+  expect(JSON.parse(objectionPrompt(input)).rework).toEqual(rework);
+});
+it('keeps only follow-up warnings', () => {
+  expect(followUpWarnings(['Folgeaufgabe: a', ' Folgeaufgabe: b ', 'c'])).toEqual(['Folgeaufgabe: a', 'Folgeaufgabe: b']);
+  expect(normalizeAnswer({ objection: false, reasons: [] }).warnings).toEqual([]);
 });
