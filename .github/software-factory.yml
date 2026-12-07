@@ -50,12 +50,13 @@ workers:
         model: claude-sonnet-5-5
         reasoningEffort: medium
         credential: subscription
+    # Johannes 2026-12-07: reworks on Sonnet instead of Opus high (Opus reworks hit the 30-minute limit, ~28 s per turn).
     retryAgents:
       - agent: claude
-        model: claude-opus-5-5
+        model: claude-sonnet-5-5
         reasoningEffort: high
       - agent: claude
-        model: claude-opus-5-5
+        model: claude-sonnet-5-5
         reasoningEffort: high
         credential: subscription
     validationWorkflow: null

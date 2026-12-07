@@ -962,18 +962,17 @@ export class MergeManager {
           const parts = await plan();
           phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : 'KI-Review';
           this.note(number, 'review', parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
-          // Reviews every part; a part that does not approve decides for the whole pull request (the rest is not reviewed).
-          // A part that only asks for unchanged base files (needsFiles, no blocking finding) does not stop the others.
+          // Reviews every part at the same time (Johannes 2026-12-07: sequential parts cost ~2 min each); a part that does
+          // not approve decides for the whole pull request, and the findings of all parts reach the rework at once.
+          // A part that only asks for unchanged base files (needsFiles, no blocking finding) does not decide.
           const asksOnly = (r: LocatedReview) => !!r.needsFiles?.length && r.decision !== 'request_changes' && !r.findings.some(x => x.severity === 'blocking');
           const runParts = async (list: ReviewInput[]) => {
-            const reviews: LocatedReview[] = []; const wanted: string[] = [];
-            for (const part of list) {
+            const reviews = await Promise.all(list.map(async part => {
               const reviewed = await this.reviewer.review(part);
               reviewNote = routeNoteDe(routeOutcome(reviewed));
-              const parsed = locatedReviewSchema.parse(reviewed); reviews.push(parsed);
-              if (asksOnly(parsed)) { wanted.push(...parsed.needsFiles!); continue; }
-              if (rejects(parsed)) break;
-            }
+              return locatedReviewSchema.parse(reviewed);
+            }));
+            const wanted = reviews.filter(asksOnly).flatMap(r => r.needsFiles!);
             return { reviews, wanted: [...new Set(wanted)].slice(0, maxNeedsFiles) };
           };
           const combine = (reviews: LocatedReview[], total: number) => total > 1 ? locatedReviewSchema.parse(combineReviews(reviews, total)) : reviews[0]!;
