@@ -45,7 +45,7 @@ Generated JSON schemas share the executable Zod source.
 | `llm.maxCalls` | `1` | Total calls incl. retries, 0–3; zero disables semantic planning only |
 | `workers.test.enabled` | `true` | Bundled non-code-changing worker |
 | `workers.test.operation` | `sha256` | Digest, deterministic `fail`, or deterministic `blocked` |
-| `workers.coding` | `false` | Or `{enabled: true, agent: codex, model: gpt-6.1-sol, reasoningEffort: high}`; requires coding workflow wrapper. `agent: claude` runs Claude Code instead (Temporal engine only): name a Claude `model` such as `claude-opus-5-5` or `claude-sonnet-5-5`, `reasoningEffort` `low`…`max`, and set the repository secret `ANTHROPIC_API_KEY` instead of `OPENAI_API_KEY`. `agents` (instead of `agent`, Temporal engine only) is a priority list of up to three agents, each `{agent, model, reasoningEffort}`: see [Agent priority list](#agent-priority-list). `retryAgents` (optional, same shape) is the list for attempts after the agent failed: see [Escalation on retry](#escalation-on-retry). An entry may add `credential: subscription` to run on a Claude subscription: see [Claude subscription as fallback](#claude-subscription-as-fallback) |
+| `workers.coding` | `false` | Or `{enabled: true, agent: codex, model: gpt-6.1-sol, reasoningEffort: high}`; requires coding workflow wrapper. `agent: claude` runs Claude Code instead (Temporal engine only): name a Claude `model` such as `claude-opus-5-5` or `claude-sonnet-5-5`, `reasoningEffort` `low`…`max`, and set the repository secret `ANTHROPIC_API_KEY` instead of `OPENAI_API_KEY`. `agents` (instead of `agent`, Temporal engine only) is a priority list of up to four agents, each `{agent, model, reasoningEffort}`: see [Agent priority list](#agent-priority-list). `retryAgents` (optional, same shape) is the list for attempts after the agent failed: see [Escalation on retry](#escalation-on-retry). An entry may add `credential: subscription` to run on a Claude subscription: see [Claude subscription as fallback](#claude-subscription-as-fallback) |
 | `workers.review` | `false` | Must be false; not implemented |
 | `merge.checkRun` | on | Shows the merge pass as the check run `Software Factory / Merge` on each pull request, see [merging](merging.md#check-run-on-the-pull-request); needs the App permission Checks write; optional, leaving it out keeps the configuration hash |
 | `merge.risk.enabled` | `false` | Risk-based auto-merge, see [merging](merging.md#risk-based-auto-merge); requires `merge.enabled` |
@@ -132,6 +132,14 @@ workers:
         reasoningEffort: high
 ```
 
+`agents` takes one to four entries, in any order: the list is tried from the top, so the order is the repository's
+choice, for example the Claude subscription first to save API credit (see
+[Claude subscription as fallback](#claude-subscription-as-fallback)). A fifth entry is refused with
+`at most 4 agents per list`. Each agent appears once per list; `claude` may appear once more with
+`credential: subscription`. Until Codex has a credential of its own (SF #440) that allows three distinct entries. With the
+[model router](#model-router) the routed agent goes first and the list follows behind it, so a request carries up to
+four agents.
+
 Neither Anthropic nor OpenAI publishes the remaining prepaid credit of an API key. Before each coding run the
 executor's `validate` job therefore sends each agent's provider a minimal request (a few tokens, a fraction of a cent)
 with the repository's key and the agent's model, in list order, and runs the first agent that can be used:
@@ -161,9 +169,21 @@ list. A single `agent` keeps the earlier behaviour without any check.
         credential: subscription
 ```
 
-An entry with `credential: subscription` (agent `claude` only, never first in `agents` or `retryAgents`) runs Claude
+An entry with `credential: subscription` (agent `claude` only, at any position of `agents` or `retryAgents`) runs Claude
 Code with the OAuth token of a Claude Pro/Max subscription instead of the API key, for example when the API credit is
-used up. Create the token once with `claude setup-token` and store it as the repository secret
+used up. The entry may also stand first, so the subscription runs before the API key is used:
+
+```yaml
+    agents:
+      - agent: claude
+        model: claude-sonnet-5-5
+        reasoningEffort: medium
+        credential: subscription
+      - agent: claude
+        model: claude-sonnet-5-5
+        reasoningEffort: medium
+```
+ Create the token once with `claude setup-token` and store it as the repository secret
 `CLAUDE_CODE_OAUTH_TOKEN` (the SF Manager checks it like the API keys). Its credit check is one print-mode call of the
 pinned Claude Code in the `validate` job: an HTTP 429 means the subscription's 5-hour or weekly limit is reached, 401/403
 a token that no longer works; either way the next agent is tried. The harness hands the token only to its credential
@@ -172,13 +192,14 @@ proxy (dev-agent-harness#16); the worker sees a placeholder, and GitHub masks th
 The subscription shares its limits with the owner's own Claude use, so the broker takes at most
 `FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY` runs on it in any 24 hours across all repositories (deploy variable: a number,
 or `unlimited`; unset or empty means `unlimited` since 2026-12-02, before that the default was 12; finished runs count).
-Unlimited leaves only the subscription's own 5-hour and weekly limits, which the credit check sees. At the cap the entry is left out of new requests and Slack hears it once a day. With
+Unlimited leaves only the subscription's own 5-hour and weekly limits, which the credit check sees. At the cap the entry is left out of new requests, wherever it stands in the list, and the next entry runs; Slack hears it once a day. With
 `FACTORY_CREDIT_ALERT_CHANNEL` every run the subscription takes over is announced. Its usage is stored with
 `billing = subscription`: `cost_usd` is Claude Code's list-price estimate, left out of the daily spend threshold and
 listed separately in the daily report. Check the subscription's terms before using it for unattended runs.
 
-**Runs beyond the cap need a person's approval (SF #330).** When the cap is reached and the agents before the subscription
-report used-up credit, the task is not retried on the refusal backoff: the run ends with the fixed code
+**Runs beyond the cap need a person's approval (SF #330).** When the cap is reached and all other agents of the list
+report used-up credit, independent of the subscription's position (a list with only the subscription has no other agent
+and is held right away), the task is not retried on the refusal backoff: the run ends with the fixed code
 `SUBSCRIPTION_APPROVAL_REQUIRED`, costs no attempt, and the task is held. The hold has a 64-hex approval id bound to
 repository, issue, task version and the held run. A person with write access releases exactly one run with the comment
 `/harness approve <id>` on the issue (a bot's comment never counts); the approval is recorded as an event with the approver.
@@ -218,6 +239,8 @@ rework after a failed validation or a merge review's requested changes, or a fai
 agent run. A retry after the runner failed before the agent started (`EXECUTOR_INFRASTRUCTURE_FAILURE`, e.g. a setup
 step) keeps `agents`, since a stronger model would not change that outcome. The Manager marks an escalated intent with
 `urn:sf-escalate`. Most tasks then cost the cheaper model, and only those the agent could not finish escalate.
+`retryAgents` follows the same rules as `agents`: one to four entries in any order (a subscription entry may stand
+first), each agent once, a fifth entry refused with `at most 4 agents per list`.
 `retryAgents` is optional without a default: a configuration without it keeps its hash and every attempt uses `agents`.
 Each repository needs the secret of every agent in both lists.
 

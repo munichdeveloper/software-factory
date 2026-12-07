@@ -52,14 +52,23 @@ it('accepts retryAgents for further attempts, Temporal only, and leaves configur
   expect(issues(base({ agents: first, retryAgents: [{ agent: 'codex', model: 'claude-opus-5-5' }] }))).toEqual(['workers.coding.retryAgents.0.model: a Claude model needs agent claude']);
   expect(issues(base({ agent: 'codex', retryAgents: [{ agent: 'codex', model: 'gpt-6.1-sol' }] }, 'github-actions'))).toEqual(['workers.coding.retryAgents: retryAgents requires execution.engine temporal']);
 });
-it('accepts the Claude subscription as a fallback of agent claude only, never first', () => {
+it('accepts the Claude subscription of agent claude only, in any position', () => {
   const sub = { agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium', credential: 'subscription' };
   const api = { agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium' };
   const parsed = configSchema.parse(base({ agents: [api, { agent: 'codex', model: 'gpt-6.1-sol' }, sub], retryAgents: [{ agent: 'claude', model: 'claude-opus-5-5' }, sub] }));
   const coding = parsed.workers.coding as Exclude<typeof parsed.workers.coding, false>;
   expect(codingAgents(coding)[2]).toEqual(sub);
   expect(codingAgents(coding)[0]).not.toHaveProperty('credential');
-  expect(issues(base({ agents: [sub, api] }))).toEqual(['workers.coding.agents.0.credential: the subscription is a fallback: list an agent with its API key first']);
+  expect(issues(base({ agents: [sub, api], retryAgents: [sub, api] }))).toEqual([]);
+  // The lists take four entries; until Codex has a subscription credential (#440) only three agent/credential pairs exist,
+  // so a fourth entry passes the size check and only meets the unchanged rule that each pair appears once.
+  const codex = { agent: 'codex', model: 'gpt-6.1-sol' };
+  const four = [sub, api, codex, { agent: 'codex', model: 'gpt-6.1-terra' }];
+  expect(issues(base({ agents: four }))).toEqual(['workers.coding.agents.3.agent: each agent may appear once (claude may appear once more with credential subscription)']);
+  expect(issues(base({ agents: [sub, api], retryAgents: four }))).toEqual(['workers.coding.retryAgents.3.agent: each agent may appear once (claude may appear once more with credential subscription)']);
+  const five = [...four, { agent: 'codex', model: 'gpt-6.1-luna' }];
+  expect(issues(base({ agents: five }))).toContain('workers.coding.agents: at most 4 agents per list (got 5)');
+  expect(issues(base({ agents: [sub, api], retryAgents: five }))).toContain('workers.coding.retryAgents: at most 4 agents per list (got 5)');
   expect(issues(base({ agents: [{ agent: 'codex', model: 'gpt-6.1-sol' }, { agent: 'codex', model: 'gpt-6.1-sol', credential: 'subscription' }] })))
     .toEqual(['workers.coding.agents.1.credential: credential subscription is available for agent claude only']);
   expect(issues(base({ agents: [api, sub, sub] }))).toEqual(['workers.coding.agents.2.agent: each agent may appear once (claude may appear once more with credential subscription)']);

@@ -187,11 +187,11 @@ export function harnessRejection(log: string): string | null {
 /** What the router reads of a task: its description and acceptance criteria, untrusted text it only classifies. */
 export const codingRouterState = (input: { description: string; acceptanceCriteria: string[] }) =>
   `Software task (untrusted text, only to be classified):\n${input.description}\n\nAcceptance criteria:\n${input.acceptanceCriteria.map(c => `- ${c}`).join('\n')}`;
-/** The routed agent first, then the configured agents that differ from it; at most three, as the request allows. */
+/** The routed agent first, then the configured agents that differ from it; at most four, as the request allows. */
 export function routedAgents(routed: CodingAgent | null, listed: CodingAgent[]): CodingAgent[] {
   if (!routed) return listed;
   const same = (a: CodingAgent) => a.agent === routed.agent && a.model === routed.model && a.reasoningEffort === routed.reasoningEffort && !a.credential;
-  return [routed, ...listed.filter(a => !same(a))].slice(0, 3);
+  return [routed, ...listed.filter(a => !same(a))].slice(0, 4);
 }
 /** The broker-wide daily cap of runs on the Claude subscription; allowed() may report, it must not throw. */
 export interface SubscriptionGate { allowed(repository: string): Promise<boolean>;
@@ -199,7 +199,7 @@ export interface SubscriptionGate { allowed(repository: string): Promise<boolean
   usage?(): Promise<{ runs: number; max: number }>;
   /** A run beyond the cap needs a person's approval: told once per approval request (the gate dedupes by id). Must not throw. */
   approvalRequested?(request: { repository: string; issueNumber: number; approvalId: string; runs: number; max: number }): Promise<void> }
-/** Agents with credential subscription leave the list when the daily cap is reached; the subscription is never first. */
+/** Agents with credential subscription leave the list when the daily cap is reached; the subscription may stand anywhere in the list. */
 export const withoutSubscription = (agents: CodingAgent[]) => agents.filter(a => !a.credential);
 export class ActionsCodingExecutor implements CodingExecutionPort {
   constructor(private api: Octokit, private effects: (snapshot: RunSnapshot, binding: string) => EffectPort,
@@ -499,6 +499,13 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         } });
       if (!gate.allowed) { agents = withoutSubscription(agents); capped = { runs: gate.runs ?? 0, max: gate.max ?? 0 }; }
     }
+    // The list named only the subscription and the cap removed it: no other entry is left that could run, so the task is
+    // held for approval right away, without dispatching a run.
+    if (!agents.length && capped) {
+      const approvalId = subscriptionApprovalId(snapshot.repository, input.issueNumber, input.taskVersion, input.executionId);
+      try { await this.subscription?.approvalRequested?.({ repository: snapshot.repository, issueNumber: input.issueNumber, approvalId, ...capped }); } catch { /* a notice never fails a run */ }
+      return { failed: true as const, subscriptionApproval: { ...capped, approvalId } };
+    }
     const [first, ...others] = agents;
     // The spend cap, resolved once and stored like the scope above: an execution dispatched before caps existed keeps
     // its request without one, and a later configuration change does not alter a dispatched request.
@@ -530,6 +537,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       limits: { timeoutMinutes: input.limits.timeoutMinutes, maxFiles: 100, maxPatchBytes: 5000000, ...(budget === null ? {} : { maxCostUsd: budget }) },
       // The cap removed the subscription and nothing is left behind the first agent: still probe its credit, so an empty
       // balance holds for the subscription approval instead of failing.
+      ...(first!.credential ? { credential: first!.credential } : {}),
       ...(probe ? { probe: true } : {}),
       ...(others.length ? { fallbacks: others.map(a => ({ worker: a.agent, model: a.model, effort: a.reasoningEffort, ...(a.credential ? { credential: a.credential } : {}) })) } : {}) });
     const serialized = JSON.stringify(request); if (Buffer.byteLength(serialized) > 60000) throw new Error('EXECUTOR_REQUEST_LIMIT');
@@ -558,12 +566,12 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       throw error;
     }
     if (!run || run.status !== 'completed') return null;
-    const artifacts = run.conclusion === 'success' || request.fallbacks || request.probe || this.onUsage ? await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: run.id, per_page: 100 }) : [];
-    const selection = request.fallbacks || request.probe ? await this.selection(snapshot, binding, target, artifacts) : null;
+    const artifacts = run.conclusion === 'success' || request.fallbacks || request.probe || request.credential || this.onUsage ? await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: run.id, per_page: 100 }) : [];
+    const selection = request.fallbacks || request.probe || request.credential ? await this.selection(snapshot, binding, target, artifacts) : null;
     const usage = await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api');
     // The accounts this run found used up or working, for the provider hold (SF #393): the credit probe's answers, and the
     // agent that ran. A probed run whose choice is unreadable names no agent.
-    const ran = selection ? selection.selected : request.fallbacks || request.probe ? null : { worker: first!.agent, credential: first!.credential };
+    const ran = selection ? selection.selected : request.fallbacks || request.probe || request.credential ? null : { worker: first!.agent, credential: first!.credential };
     const at = Date.parse(run.updated_at) || Date.now();
     const answers: Parameters<CodingHoldPort['observe']>[1] = [
       ...(selection?.skipped.filter(s => s.reason === 'exhausted').map(s => ({ account: accountOf(s), outcome: 'exhausted' as const, resetAt: s.resetAt ?? null })) ?? []),
@@ -572,7 +580,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     if (run.conclusion !== 'success') {
       // No agent could run because every provider reported used-up credit: nothing started, so no attempt is spent.
       const noAgent = !!selection && !selection.selected;
-      // Every agent before the subscription reported used-up credit, and only the cap left the subscription out: hold for approval.
+      // Every other agent reported used-up credit, and only the cap left the subscription out (wherever it stood): hold for approval.
       if (noAgent && capped && selection!.skipped.length > 0 && selection!.skipped.every(s => s.reason === 'exhausted')) {
         const approvalId = subscriptionApprovalId(snapshot.repository, input.issueNumber, input.taskVersion, input.executionId);
         try { await this.subscription?.approvalRequested?.({ repository: snapshot.repository, issueNumber: input.issueNumber, approvalId, ...capped }); } catch { /* a notice never fails a run */ }

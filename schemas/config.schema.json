@@ -305,7 +305,6 @@
                 },
                 "agents": {
                   "minItems": 1,
-                  "maxItems": 3,
                   "type": "array",
                   "items": {
                     "type": "object",
@@ -342,11 +341,11 @@
                       "model"
                     ],
                     "additionalProperties": false
-                  }
+                  },
+                  "maxItems": 4
                 },
                 "retryAgents": {
                   "minItems": 1,
-                  "maxItems": 3,
                   "type": "array",
                   "items": {
                     "type": "object",
@@ -383,7 +382,8 @@
                       "model"
                     ],
                     "additionalProperties": false
-                  }
+                  },
+                  "maxItems": 4
                 },
                 "model": {
                   "default": "gpt-6.1-sol",

@@ -1,7 +1,7 @@
 import { Octokit } from '@octokit/rest';
 import { zipSync, strToU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
-import { ActionsCodingExecutor, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, legacyValidationGuidance, noChecksValidationGuidance, storedSelection, validationGuidance } from '../src/runtime/coding-executor.js';
+import { ActionsCodingExecutor, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, legacyValidationGuidance, noChecksValidationGuidance, routedAgents, storedSelection, validationGuidance } from '../src/runtime/coding-executor.js';
 import type { AgentSelection } from '../src/runtime/agent-selection.js';
 import { smallPullRequestGuidance, testSecretGuidance } from '../src/workers/coding.js';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
@@ -399,6 +399,64 @@ describe('the executor\'s agent choice', () => {
   });
 });
 
+describe('routedAgents', () => {
+  it('puts the routed agent before three configured ones, four in all', () => {
+    const sub = { agent: 'claude' as const, model: 'claude-sonnet-5-5', reasoningEffort: 'medium' as const, credential: 'subscription' as const };
+    const sonnet = { agent: 'claude' as const, model: 'claude-sonnet-5-5', reasoningEffort: 'medium' as const }, codex = { agent: 'codex' as const, model: 'gpt-6.1-sol', reasoningEffort: 'high' as const };
+    const opus = { agent: 'claude' as const, model: 'claude-opus-5-5', reasoningEffort: 'high' as const };
+    expect(routedAgents(opus, [sub, sonnet, codex])).toEqual([opus, sub, sonnet, codex]);
+    expect(routedAgents(opus, [sub, sonnet, codex, { ...codex, model: 'gpt-6.1-terra' }])).toHaveLength(4);
+    expect(routedAgents(null, [sub, sonnet, codex])).toEqual([sub, sonnet, codex]);
+  });
+});
+describe('the subscription first in a list of four', () => {
+  const id = snapshot.admission.input.executionId, approvalId = subscriptionApprovalId('owner/target', 2, snapshot.admission.input.taskVersion, id);
+  const sub = { agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium', credential: 'subscription' };
+  const agents = [sub, { agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' }, { agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high' },
+    { agent: 'codex', model: 'gpt-6.1-terra', reasoningEffort: 'medium' }];
+  const dispatch = async (allowed: boolean) => {
+    const f = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, { allowed: async () => allowed, usage: async () => ({ runs: 12, max: 12 }) });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
+    await f.poll(); return f;
+  };
+  it('sends the subscription as the main agent and three fallbacks below the cap', async () => {
+    const f = await dispatch(true);
+    expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5', credential: 'subscription' });
+    expect((f.requests[0] as { fallbacks: unknown[] }).fallbacks).toHaveLength(3);
+  });
+  it('drops the subscription at the cap and runs the next entry', async () => {
+    const f = await dispatch(false);
+    expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-opus-5-5' });
+    expect((f.requests[0] as { fallbacks: unknown[] }).fallbacks).toHaveLength(2);
+    expect(f.requests[0]).not.toHaveProperty('probe'); expect(f.requests[0]).not.toHaveProperty('credential');
+  });
+  it('holds for approval only when every other entry is exhausted', async () => {
+    const skipped = (list: typeof agents) => list.map(a => ({ worker: a.agent as 'claude' | 'codex', model: a.model, effort: a.reasoningEffort as 'high', reason: 'exhausted' as const }));
+    const poll = async (reasons: ('exhausted' | 'missing-key')[]) => {
+      const rest = skipped(agents.slice(1)).map((s, i) => ({ ...s, reason: reasons[i]! }));
+      const runs = { total_count: 1, workflow_runs: [{ id: 12, display_title: `SF Temporal ${id} ${hash(snapshot)}`, head_sha: snapshot.baseSha, actor: { login: 'factory[bot]' },
+        run_attempt: 1, event: 'workflow_dispatch', status: 'completed', conclusion: 'failure' }] };
+      const selection = { version: 1, executionId: id, selected: null, skipped: rest };
+      const f = fixture(snapshot, path => path.endsWith('/runs') ? runs
+        : path === '/actions/runs/12/artifacts' ? { total_count: 1, artifacts: [{ id: 17, name: `coding-agent-${id}`, size_in_bytes: 300, expired: false }] }
+        : path === '/actions/artifacts/17/zip' ? new Response(zipSync({ 'coding-agent.json': strToU8(JSON.stringify(selection)) }) as BodyInit) : undefined,
+        undefined, undefined, undefined, undefined, { allowed: async () => false, usage: async () => ({ runs: 12, max: 12 }) });
+      f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
+      return f.poll();
+    };
+    expect(await poll(['exhausted', 'exhausted', 'exhausted'])).toEqual({ failed: true, subscriptionApproval: { runs: 12, max: 12, approvalId } });
+    expect(await poll(['exhausted', 'missing-key', 'exhausted'])).not.toHaveProperty('subscriptionApproval');
+  });
+  it('holds for approval without a run when the cap removes the only entry', async () => {
+    const requested: unknown[] = [];
+    const f = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, { allowed: async () => false, usage: async () => ({ runs: 12, max: 12 }),
+      approvalRequested: async request => { requested.push(request); } });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents: [sub] } as typeof f.cfg.workers.coding;
+    expect(await f.poll()).toEqual({ failed: true, subscriptionApproval: { runs: 12, max: 12, approvalId } });
+    expect(f.requests).toEqual([]);
+    expect(requested).toEqual([{ repository: 'owner/target', issueNumber: 2, approvalId, runs: 12, max: 12 }]);
+  });
+});
 describe('a capped run whose list is only the API agent and the subscription', () => {
   const id = snapshot.admission.input.executionId, approvalId = subscriptionApprovalId('owner/target', 2, snapshot.admission.input.taskVersion, id);
   const agents = [{ agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium' }, { agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high', credential: 'subscription' }];
