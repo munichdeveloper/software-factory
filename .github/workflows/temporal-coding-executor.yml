@@ -249,7 +249,7 @@ jobs:
           chatgpt-account-id: ${{ steps.chatgpt.outputs.account-id }}
           # Exactly one Claude credential: the subscription's OAuth token when the validate job chose it, else the API key.
           anthropic-api-key: ${{ needs.validate.outputs.credential != 'subscription' && secrets.ANTHROPIC_API_KEY || '' }}
-          claude-oauth-token: ${{ needs.validate.outputs.credential == 'subscription' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          claude-oauth-token: ${{ needs.validate.outputs.credential == 'subscription' && fromJSON(steps.request.outputs.request).worker == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           trusted-bot-users: munichdeveloper-sf-manager-local[bot]
       # Generated outputs the validation plan declares with `regenerate: true` (a bundle built from src/, say): the
       # offline agent cannot build them, so they are rebuilt here with network and the locked dependencies, on a fresh
