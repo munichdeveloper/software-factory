@@ -217,7 +217,10 @@ jobs:
           sudo install -d -o sf-validator -g sf-validator /home/sf-validator "$PLAYWRIGHT_BROWSERS_PATH"
           sudo chmod o+x /home/runner /home/runner/work "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           sudo -n -u sf-validator -- env -i HOME=/home/sf-validator PATH="$PATH" PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_PATH" \
-            node node_modules/playwright/cli.js install chromium
+            node node_modules/playwright/cli.js install chromium || status=$?
+          # Nothing it started may outlive the step (the ChatGPT token step follows).
+          sudo pkill -KILL -u sf-validator || true
+          [[ -z "${status:-}" ]] || exit "$status"
           echo "path=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_OUTPUT"
       # ChatGPT subscription (codex with credential subscription): the broker hands this execution the short-lived access
       # token of its ChatGPT login; the refresh token stays with the broker. The token goes only to the harness's proxy.
@@ -234,14 +237,15 @@ jobs:
         run: |
           [[ "$SF_BROKER_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$ ]] || { echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: no broker address"; exit 1; }
           [[ "$SF_EXECUTION_ID" =~ ^[a-f0-9]{32}$ ]]
+          umask 077; private="$(mktemp -d)"; answer="$private/token.json"
           oidc="$(curl -fsS --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=software-factory-broker" | jq -r '.value // empty')"
           [[ -n "$oidc" ]] || { echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: no OIDC token"; exit 1; }
           echo "::add-mask::$oidc"
-          status="$(curl -sS --max-time 100 -o "$RUNNER_TEMP/chatgpt-token.json" -w '%{http_code}' -X POST -H "Authorization: Bearer $oidc" \
+          status="$(curl -sS --max-time 100 -o "$answer" -w '%{http_code}' -X POST -H "Authorization: Bearer $oidc" \
             -H 'Content-Type: application/json' --data "{\"executionId\":\"$SF_EXECUTION_ID\"}" "${SF_BROKER_URL%/}/v1/codex-subscription/token")" || status="${status:-000}"
-          if [[ "$status" != 200 ]]; then rm -f "$RUNNER_TEMP/chatgpt-token.json"; echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: broker answered $status"; exit 1; fi
-          token="$(jq -r '.accessToken // empty' "$RUNNER_TEMP/chatgpt-token.json")"; account="$(jq -r '.accountId // empty' "$RUNNER_TEMP/chatgpt-token.json")"
-          rm -f "$RUNNER_TEMP/chatgpt-token.json"
+          if [[ "$status" != 200 ]]; then rm -rf "$private"; echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: broker answered $status"; exit 1; fi
+          token="$(jq -r '.accessToken // empty' "$answer")"; account="$(jq -r '.accountId // empty' "$answer")"
+          rm -rf "$private"
           [[ -n "$token" && "$account" =~ ^[A-Za-z0-9_-]{1,100}$ ]] || { echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: incomplete answer"; exit 1; }
           echo "::add-mask::$token"
           { echo "access-token=$token"; echo "account-id=$account"; } >> "$GITHUB_OUTPUT"
