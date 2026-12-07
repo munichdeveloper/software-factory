@@ -107,8 +107,6 @@ jobs:
       - id: request
         name: Read the validated request
         env:
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_EXECUTION_ID: ${{ needs.validate.outputs.execution-id }}
         run: |
           file="$RUNNER_TEMP/sf-request/coding-request.json"
@@ -127,8 +125,6 @@ jobs:
         working-directory: target
         timeout-minutes: 5
         env:
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_CODING_REQUEST: ${{ steps.request.outputs.request }}
           SF_BASE_SHA: ${{ needs.validate.outputs.base-sha }}
           SF_FETCH_TOKEN: ${{ github.token }}
@@ -176,8 +172,6 @@ jobs:
         working-directory: target
         timeout-minutes: 5
         env:
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_BASE_SHA: ${{ needs.validate.outputs.base-sha }}
         run: |
           set -uo pipefail
@@ -200,15 +194,10 @@ jobs:
         if: ${{ hashFiles('target/package-lock.json') != '' }}
         working-directory: target
         timeout-minutes: 5
-        env:
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
         run: npm ci --ignore-scripts --no-audit --no-fund
       # Opt-in per repository (workers.coding.loopback), passed on by the broker: local servers and browser tests for the worker.
       - id: sandbox
         env:
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_CODING_REQUEST: ${{ steps.request.outputs.request }}
         run: |
           loopback=false
@@ -221,15 +210,21 @@ jobs:
         timeout-minutes: 5
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/sf-browsers
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+        # Package code from the target's lockfile (a rework may have changed it): runs as sf-validator with an empty
+        # environment, so it never sees the job's runtime token and cannot request OIDC tokens (id-token: write).
         run: |
-          node node_modules/playwright/cli.js install chromium
+          getent passwd sf-validator >/dev/null || sudo adduser --system --home /home/sf-validator --shell /bin/bash --group sf-validator
+          sudo install -d -o sf-validator -g sf-validator /home/sf-validator "$PLAYWRIGHT_BROWSERS_PATH"
+          sudo chmod o+x /home/runner /home/runner/work "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          sudo -n -u sf-validator -- env -i HOME=/home/sf-validator PATH="$PATH" PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_PATH" \
+            node node_modules/playwright/cli.js install chromium
           echo "path=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_OUTPUT"
       # ChatGPT subscription (codex with credential subscription): the broker hands this execution the short-lived access
       # token of its ChatGPT login; the refresh token stays with the broker. The token goes only to the harness's proxy.
-      # The job may request OIDC tokens only for this step: every other step that runs a command, and the harness, gets
-      # empty ACTIONS_ID_TOKEN_REQUEST_* (tests/executor-oidc.test.ts), so target-repository or agent code cannot.
+      # The job holds id-token: write for this step. Hiding the request variables from other steps would not help (the
+      # runner sets them, and ACTIONS_RUNTIME_TOKEN is the same bearer), so no code of the target repository or of the
+      # agent runs with the runner's environment in this job: npm runs with --ignore-scripts, the Playwright install and
+      # the regeneration run as sf-validator with env -i, the agent runs as its own account with env -i (harness).
       - id: chatgpt
         name: Fetch the ChatGPT subscription token from the broker
         if: ${{ needs.validate.outputs.credential == 'subscription' && fromJSON(steps.request.outputs.request).worker == 'codex' }}
@@ -252,9 +247,6 @@ jobs:
           { echo "access-token=$token"; echo "account-id=$account"; } >> "$GITHUB_OUTPUT"
       - id: agent
         uses: ./.runtime/harness
-        env:
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
         with:
           loopback: ${{ steps.sandbox.outputs.loopback }}
           browser-cache: ${{ steps.browsers.outputs.path }}
@@ -276,8 +268,6 @@ jobs:
       # step itself breaks, the agent's artifact is published unchanged and the validation's generated check reports it.
       - id: regenerating
         env:
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_VALIDATION_PLAN: ${{ needs.validate.outputs.validation }}
         run: |
           regenerate=false
@@ -302,8 +292,6 @@ jobs:
         continue-on-error: true
         timeout-minutes: 15
         env:
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_CODING_REQUEST: ${{ steps.request.outputs.request }}
           SF_VALIDATION_PLAN: ${{ needs.validate.outputs.validation }}
           SF_ARTIFACT: ${{ steps.agent.outputs.artifact }}
@@ -315,9 +303,6 @@ jobs:
           echo "artifact=$RUNNER_TEMP/sf-regenerated/artifact.json" >> "$GITHUB_OUTPUT"
       - if: ${{ always() && steps.regenerating.outputs.regenerate == 'true' }}
         name: Stop remaining regeneration processes
-        env:
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
         run: sudo pkill -KILL -u sf-validator || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
