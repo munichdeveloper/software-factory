@@ -1197,7 +1197,11 @@ export class MergeManager {
               if (handOver) await this.event(live, `merge-handover:${objectionKey}`, { type: 'merge_handover', prNumber: number, head: f.head, base: f.base,
                 reviewKey: objectionKey, decision: 'request_changes' });
               await this.needsHuman(live, handOver, liveOwner);
-              const reworks = !!owner && !adopted && this.config.execution.rework;
+              // Like reworkOrHandOver: a rework starts only while attempts are left and for the task's latest attempt.
+              const executionId = owner && !adopted ? this.attemptOf(f, snapshot) : undefined;
+              const taskState = executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === owner!.number) : undefined;
+              const reworks = !!owner && !adopted && this.config.execution.rework && !!taskState && taskState.attemptsUsed <= this.config.execution.maxRetries
+                && taskState.latest?.input.executionId === executionId;
               const status = reworks ? 'Einwandprüfung: Einwand, Nacharbeit läuft' : 'Die Einwandprüfung hat einen Einwand gefunden und keine Nacharbeit ist übrig; das KI-Review gilt als abgelehnt';
               this.note(number, handOver ? 'handover' : 'review-rejected', status);
               await this.explain(live, `${status}: ${rejection.findings.map(x => `${x.path}: ${x.explanation}`).join(' | ')}`.slice(0, 3000)); continue;

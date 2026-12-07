@@ -1268,6 +1268,28 @@ describe('objection as a review finding (issue #593)', () => {
     expect(x.handovers()).toEqual([expect.objectContaining({ type: 'merge_handover', decision: 'request_changes', head: 'a'.repeat(40) })]);
     expect(x.observed.at(-1)![1]).toBe('handover');
   });
+  it('an objection with the attempts used up is a rejected review without rework: the status says so and the task journals it for the ops agent', async () => {
+    const x = objecting(); x.cfg.execution.maxRetries = 0; x.answer.mockResolvedValue({ objection: true, reasons: [reason] });
+    await x.run();
+    expect(x.api.merge).not.toHaveBeenCalled(); x.noApproval(); expect(x.handovers()).toEqual([]);
+    expect(x.journaled()).toEqual([expect.objectContaining({ type: 'merge_changes_requested', head: 'a'.repeat(40) })]);
+    expect(x.journaled()[0]).not.toHaveProperty('cause');
+    expect(x.observed.at(-1)![1]).toBe('review-rejected'); expect(x.observed.at(-1)![2]).not.toContain('Nacharbeit läuft');
+    expect(x.f.comments.at(-1)!.body).not.toContain('Nacharbeit läuft');
+  });
+  it('an objection journaled under the old key with an approval request is reworked in the next pass, without a model call', async () => {
+    const x = objecting(); x.answer.mockResolvedValue({ objection: true, reasons: [reason] });
+    await x.run();
+    const issued = x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)).find(e => e?.data.type === 'merge_objection_check')!;
+    x.f.comments = x.f.comments.filter(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type !== 'merge_objection_check');
+    const key = issued.key.replace(/:objection$/, '');
+    x.f.comments.push({ id: 700, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: encodeEvent({ ...issued, key }) });
+    x.f.labels = [...x.f.labels, 'sf:needs-human']; x.answer.mockRejectedValue(new Error('not called')); x.tasks.length = 0;
+    await x.run();
+    expect(x.answer).toHaveBeenCalledTimes(1);
+    expect(x.journaled()).toEqual([expect.objectContaining({ type: 'merge_changes_requested', head: 'a'.repeat(40) })]);
+    expect(x.f.labels).not.toContain('sf:needs-human'); x.noApproval();
+  });
   it('an objection journaled before this change is reworked on the next pass, without another check', async () => {
     const x = objecting(); x.answer.mockResolvedValue({ objection: true, reasons: [reason] });
     await x.run(); x.answer.mockRejectedValue(new Error('not called'));

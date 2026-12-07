@@ -15,8 +15,9 @@ const text = z.string().max(1000);
 export const objectionReasonSchema = z.strictObject({ change: text, mechanism: text, impact: text, evidence: text });
 export type ObjectionReason = z.infer<typeof objectionReasonSchema>;
 /** `warnings`: non-blocking remarks, each starting with "Folgeaufgabe:"; they never stop the merge. */
-export const objectionAnswerSchema = z.strictObject({ objection: z.boolean(), reasons: z.array(objectionReasonSchema).max(10), warnings: z.array(text).max(10).default([]) });
-export type ObjectionAnswer = z.input<typeof objectionAnswerSchema>;
+export const objectionAnswerSchema = z.strictObject({ objection: z.boolean(), reasons: z.array(objectionReasonSchema).max(10), warnings: z.array(text).max(10) });
+/** `warnings` may be missing (an older checker); the schema itself has no default, strict structured outputs reject one. */
+export type ObjectionAnswer = Omit<z.infer<typeof objectionAnswerSchema>, 'warnings'> & { warnings?: string[] };
 
 /** What the model sees besides the (part of the) review context. */
 export interface ObjectionInput { review: ReviewInput; mergeReview: MergeReview | LocatedReview; risk: RiskRecord }
