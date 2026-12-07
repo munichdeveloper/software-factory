@@ -47,6 +47,32 @@ describe('selectAgent', () => {
     expect(result.selection.skipped.map(s => s.worker)).toEqual(['claude', 'codex']);
   });
 });
+describe('selectAgent with the subscription first and four entries', () => {
+  const sub = { worker: 'claude' as const, model: 'claude-sonnet-5-5', effort: 'medium' as const, credential: 'subscription' as const };
+  const opus = { worker: 'claude' as const, model: 'claude-opus-5-5', effort: 'high' as const };
+  const terra = { worker: 'codex' as const, model: 'gpt-6.1-terra', effort: 'medium' as const };
+  const four = () => codingExecutionSchema.parse({ ...request([opus, codex, terra]), worker: 'claude', model: 'claude-sonnet-5-5', effort: 'medium', credential: 'subscription' });
+  it('accepts four entries and runs the subscription when it is available', async () => {
+    const asked: unknown[] = [];
+    const result = await selectAgent(four(), async agent => { asked.push(agent.credential); return 'available'; });
+    expect(asked).toEqual(['subscription']);
+    expect(result.selection.selected).toEqual(sub);
+  });
+  it('moves on when the subscription is exhausted', async () => {
+    const result = await selectAgent(four(), async agent => agent.credential ? 'exhausted' : 'available');
+    expect(result.request).toMatchObject({ worker: 'claude', model: 'claude-opus-5-5' });
+    expect(result.selection.skipped).toEqual([{ ...sub, reason: 'exhausted' }]);
+  });
+  it('has no request left when all four are used up, and the list of five is refused', async () => {
+    const none = await selectAgent(four(), async () => 'exhausted');
+    expect(none.request).toBeNull(); expect(none.selection.skipped).toHaveLength(4);
+    expect(() => codingExecutionSchema.parse({ ...four(), fallbacks: [opus, codex, terra, terra] })).toThrow();
+  });
+  it('a subscription dropped by the daily cap leaves the next entry as the main agent', async () => {
+    const capped = codingExecutionSchema.parse({ ...request([codex, terra]), worker: 'claude', model: 'claude-opus-5-5', effort: 'high' });
+    expect((await selectAgent(capped, async () => 'available')).selection.selected).toEqual(opus);
+  });
+});
 describe('probeClaudeSubscription', () => {
   const runner = (stdout: string, seen?: { args: string[]; env: Record<string, string> }[]): CommandRunner => async (_c, args, env) => { seen?.push({ args, env }); return { code: 0, stdout }; };
   it('runs the pinned Claude Code with only the OAuth token and reads the API status of its result', async () => {

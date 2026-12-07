@@ -45,6 +45,8 @@ export const codingExecutionSchema = z.strictObject({ contractVersion: z.literal
     contextReferences: z.string().max(limits.contextReferenceChars).array().max(limits.contextReferences) }),
   baseSha: z.string().regex(/^[a-f0-9]{40}$/), allowedActions: z.tuple([z.literal('edit_workspace'), z.literal('run_commands')]),
   model, effort,
+  /** Broker to executor only: the main agent runs on the Claude subscription (it may stand first in the list); the executor removes it. */
+  credential,
   limits: z.strictObject({ timeoutMinutes: z.number().int().min(1).max(60), maxFiles: z.literal(100), maxPatchBytes: z.literal(5000000),
     /** Spend cap of the attempt (harness: Claude Code --max-budget-usd); absent for executions dispatched before caps existed. */
     maxCostUsd: z.number().positive().max(1000).optional() }),
@@ -52,9 +54,10 @@ export const codingExecutionSchema = z.strictObject({ contractVersion: z.literal
    * Broker to executor only: the executor's agent selection removes it and may swap in the first fallback whose
    * provider still has credit, so the Harness always receives a plain 3.0 request. Absent for a single agent.
    */
-  fallbacks: codingFallbackSchema.array().min(1).max(2).optional(),
+  fallbacks: codingFallbackSchema.array().min(1).max(3).optional(),
   /** Broker to executor only: probe the credit of the agent although no fallback follows (the daily cap removed the subscription). Absent for executions dispatched before. */
   probe: z.literal(true).optional() })
   .refine(r => r.worker === 'claude' || r.effort !== 'max', { path: ['effort'] })
+  .refine(r => !r.credential || r.worker === 'claude', { path: ['credential'] })
   .refine(r => (r.worker === 'claude') === /^claude-/.test(r.model), { path: ['model'] });
 export type CodingExecutionRequest = z.infer<typeof codingExecutionSchema>;

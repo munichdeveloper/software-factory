@@ -25,7 +25,7 @@ export const agentSelectionSchema = z.strictObject({ version: z.literal(1), exec
   selected: agentSchema.nullable(),
   skipped: z.strictObject({ ...agentSchema.shape, reason: z.enum(['exhausted', 'missing-key', 'rejected']),
     /** When an exhausted account works again, where its answer named it (the subscription's usage window, SF #393). */
-    resetAt: z.iso.datetime().optional() }).array().max(3) });
+    resetAt: z.iso.datetime().optional() }).array().max(4) });
 export type AgentSelection = z.infer<typeof agentSelectionSchema>;
 
 /**
@@ -35,13 +35,14 @@ export type AgentSelection = z.infer<typeof agentSelectionSchema>;
 export async function selectAgent(input: CodingExecutionRequest, probe: Probe): Promise<{ request: CodingExecutionRequest | null; selection: AgentSelection }> {
   const { fallbacks, ...plain } = input;
   delete plain.probe; // a broker hint only; the Harness gets a plain request
-  const candidates: CodingFallback[] = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...(fallbacks ?? [])];
+  const { credential: mainCredential, ...rest } = plain;
+  const candidates: CodingFallback[] = [{ worker: plain.worker, model: plain.model, effort: plain.effort, ...(mainCredential ? { credential: mainCredential } : {}) }, ...(fallbacks ?? [])];
   const skipped: AgentSelection['skipped'] = [];
   for (const candidate of candidates) {
     const answer = await probe(candidate), outcome = typeof answer === 'string' ? answer : answer.outcome;
     const resetAt = typeof answer === 'string' || outcome !== 'exhausted' ? undefined : answer.resetAt;
     if (outcome === 'available') {
-      const request = codingExecutionSchema.parse({ ...plain, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
+      const request = codingExecutionSchema.parse({ ...rest, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
       return { request, selection: { version: 1, executionId: plain.executionId, selected: candidate, skipped } };
     }
     skipped.push({ ...candidate, reason: outcome, ...(resetAt ? { resetAt } : {}) });
