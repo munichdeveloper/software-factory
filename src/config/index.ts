@@ -49,7 +49,9 @@ function agentRules(entry: { agent: 'codex' | 'claude'; model: string; reasoning
  * stand anywhere in a list, also first. Optional without a default, so entries that leave it out keep their hash.
  */
 const codingAgentSchema = z.strictObject({ agent: codingAgentName, model: codingModel, reasoningEffort: codingEffort.default('high'),
-  credential: z.literal('subscription').optional() })
+  credential: z.literal('subscription').optional(),
+  /** enabled: false switches the entry off without deleting it: it is left out as if it were not in the list. Optional without a default, so entries that leave it out keep their hash. */
+  enabled: z.literal(false).optional() })
   .superRefine((entry, context) => {
     agentRules(entry, context);
     if (entry.credential && entry.agent !== 'claude') context.addIssue({ code: 'custom', path: ['credential'], message: 'credential subscription is available for agent claude only' });
@@ -199,6 +201,7 @@ export const configSchema = z.strictObject({
       for (const key of ['agents', 'retryAgents'] as const) {
         const seen = new Set<string>();
         if ((coding[key]?.length ?? 0) > maxCodingAgents) context.addIssue({ code: 'custom', path: [key], message: `at most ${maxCodingAgents} agents per list (got ${coding[key]!.length})` });
+        if (coding[key]?.length && coding[key]!.every(entry => entry.enabled === false)) context.addIssue({ code: 'custom', path: [key], message: `${key} needs at least one entry that is not switched off (enabled: false)` });
         coding[key]?.forEach((entry, index) => {
           const id = `${entry.agent}:${entry.credential ?? 'api-key'}`;
           if (seen.has(id)) context.addIssue({ code: 'custom', path: [key, index, 'agent'], message: 'each agent may appear once (claude may appear once more with credential subscription)' });
@@ -360,13 +363,20 @@ export const configSchema = z.strictObject({
   }
 });
 export type Config = z.infer<typeof configSchema>;
-/** The repository's coding agents in priority order: agents, or the single agent with model and reasoningEffort. */
+const switchedOn = (agents: CodingAgent[]) => agents.filter(a => a.enabled !== false);
+/** The repository's coding agents in priority order, entries with enabled: false left out: agents, or the single agent with model and reasoningEffort. */
 export function codingAgents(coding: Exclude<Config['workers']['coding'], false>): CodingAgent[] {
-  return coding.agents ?? [{ agent: coding.agent ?? 'codex', model: coding.model, reasoningEffort: coding.reasoningEffort }];
+  return switchedOn(allCodingAgents(coding));
 }
-/** The agents of one attempt: retryAgents for an escalated attempt when configured, otherwise the regular list. */
+/** The configured list of one attempt including the entries switched off: the router must know whether an agent's API-key entry is off. */
+export function allAttemptAgents(coding: Exclude<Config['workers']['coding'], false>, escalate: boolean): CodingAgent[] {
+  return escalate && coding.retryAgents ? coding.retryAgents : allCodingAgents(coding);
+}
+const allCodingAgents = (coding: Exclude<Config['workers']['coding'], false>): CodingAgent[] =>
+  coding.agents ?? [{ agent: coding.agent ?? 'codex', model: coding.model, reasoningEffort: coding.reasoningEffort }];
+/** The agents of one attempt: retryAgents for an escalated attempt when configured, otherwise the regular list; entries with enabled: false are left out. */
 export function attemptAgents(coding: Exclude<Config['workers']['coding'], false>, escalate: boolean): CodingAgent[] {
-  return escalate && coding.retryAgents ? coding.retryAgents : codingAgents(coding);
+  return switchedOn(allAttemptAgents(coding, escalate));
 }
 export function loadConfig(source: string): Config {
   const doc = parseDocument(source, { uniqueKeys: true });

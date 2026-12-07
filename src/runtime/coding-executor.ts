@@ -6,7 +6,7 @@ import { agentSelectionSchema, subscriptionResetAt, type AgentSelection } from '
 import { accountOf } from './provider-hold.js';
 import type { Account } from '../llm/exhaustion.js';
 import { codingArtifactSchema, scopeGuidance, testSecretGuidance, validateChanges, type CodingArtifact } from '../workers/coding.js';
-import { attemptAgents, type CodingAgent, type Config } from '../config/index.js';
+import { allAttemptAgents, attemptAgents, type CodingAgent, type Config } from '../config/index.js';
 import type { Routing } from '../llm/router.js';
 import { codingRouteSchema, type RunSnapshot } from './contract.js';
 import type { EffectPort } from './effects.js';
@@ -187,9 +187,18 @@ export function harnessRejection(log: string): string | null {
 /** What the router reads of a task: its description and acceptance criteria, untrusted text it only classifies. */
 export const codingRouterState = (input: { description: string; acceptanceCriteria: string[] }) =>
   `Software task (untrusted text, only to be classified):\n${input.description}\n\nAcceptance criteria:\n${input.acceptanceCriteria.map(c => `- ${c}`).join('\n')}`;
-/** The routed agent first, then the configured agents that differ from it; at most four, as the request allows. */
+/** Whether the configured list holds a switched-on API-key entry of the routed agent; without one the routed choice lapses. */
+export const routedChoiceHolds = (routed: CodingAgent, configured: CodingAgent[]) =>
+  configured.some(a => a.agent === routed.agent && !a.credential && a.enabled !== false);
+/**
+ * The routed agent first, then the configured agents that differ from it; at most four, as the request allows. `listed`
+ * is the whole configured list, entries with enabled: false included: a routed candidate whose API-key entry is switched
+ * off (or missing) lapses and the switched-on entries run as configured.
+ */
 export function routedAgents(routed: CodingAgent | null, listed: CodingAgent[]): CodingAgent[] {
-  if (!routed) return listed;
+  const enabled = listed.filter(a => a.enabled !== false);
+  if (!routed || !routedChoiceHolds(routed, listed)) return enabled;
+  listed = enabled;
   const same = (a: CodingAgent) => a.agent === routed.agent && a.model === routed.model && a.reasoningEffort === routed.reasoningEffort && !a.credential;
   return [routed, ...listed.filter(a => !same(a))].slice(0, 4);
 }
@@ -475,14 +484,16 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         const route = await this.routing.route(snapshot.repository, 'coding', codingRouterState(input), candidates, router,
           { kind: 'issue', number: input.issueNumber });
         const chosen = route.used ? candidates.find(c => c.id === route.choice) : undefined;
-        return { route, agent: chosen ? { agent: chosen.agent, model: chosen.model, reasoningEffort: chosen.reasoningEffort } : null };
+        const agent = chosen ? { agent: chosen.agent, model: chosen.model, reasoningEffort: chosen.reasoningEffort } : null;
+        // A choice whose API-key entry is switched off (enabled: false) or missing lapses: the configured agents run.
+        return { route, agent: agent && routedChoiceHolds(agent, allAttemptAgents(coding, false)) ? agent : null };
       } });
     // The admission's worker "codex" names the isolated coding worker; which agent runs comes from workers.coding: the
     // first agent of the list, with the others as fallbacks the executor tries when a provider reports used-up credit.
     // An escalated attempt (see escalationMarker) uses retryAgents when configured: a cheap first attempt escalates to a
     // stronger model only after the agent itself failed, not after a runner failure. A routed agent goes first, the
     // configured list stays behind it as the fallbacks.
-    let agents = routedAgents(routed.agent, attemptAgents(coding, escalated(input)));
+    let agents = routedAgents(routed.agent, allAttemptAgents(coding, escalated(input)));
     // The Claude subscription's daily cap, decided once per execution and stored like the budget below, so later polls
     // rebuild the identical request; only asked when the list names the subscription at all.
     // An execution an approval released (its context names it) takes the subscription although the cap is reached.
