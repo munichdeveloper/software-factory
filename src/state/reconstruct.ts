@@ -13,7 +13,7 @@ import { stackOf } from './stack.js';
 import { subscriptionApprovalCode, subscriptionApprovalUsage } from './subscription-approval.js';
 import { policyVersion } from '../policies/engine.js';
 import type { MergeReview } from '../merge/contract.js';
-import { conflictRework, opsRework, reworkOf } from '../runtime/coding-context.js';
+import { conflictRework, opsRework, opsRunOfTask, reworkOf } from '../runtime/coding-context.js';
 
 /** Summary of the cancelled result the Manager writes when the runtime definitely refused a start. */
 export const admissionRejectedSummary = 'Runtime admission rejected before start';
@@ -65,8 +65,11 @@ export const clearableRefusals = ['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'UNKNOWN_
  * on) and a successful, validated previous attempt; a failed conflict rework ends the series.
  */
 export const maxConflictReworks = 6;
-/** Reworks the ops agent may order per task version (software-factory#467); they use no attempt and are no rescue attempt. */
-export const maxOpsReworks = 2;
+/**
+ * Safety net for the ops runs of one task version (software-factory#467, #579): they use no attempt and are no rescue attempt. The ops agent's
+ * own budget (a run per changed state, the cost ceiling of the task version) is what ends them; this only bounds a runaway journal.
+ */
+export const maxOpsReworks = 12;
 export interface Execution { input: WorkerInput; attempt: number; actionId: string; at: string; run?: WorkflowRun; runtime?: import('../runtime/contract.js').RuntimeObservation; result?: WorkerResult; active: boolean; ambiguous: boolean; timedOut: boolean;
   /** A Temporal run whose task was closed or revised underneath it: its result can no longer be published. */
   orphaned: boolean;
@@ -80,7 +83,7 @@ export interface Execution { input: WorkerInput; attempt: number; actionId: stri
   exhausted?: boolean;
   /** A rework that resolves a merge conflict with the base: it uses no attempt (maxConflictReworks bounds it). */
   conflictRework?: boolean;
-  /** A rework the ops agent ordered for a pull request the merge review rejected: it uses no attempt (maxOpsReworks bounds it). */
+  /** A run the ops agent ordered (a rework on a pull request's branch, or a run of the task on a new branch): it uses no attempt unless it fails (maxOpsReworks bounds it). */
   opsRework?: boolean;
   /** The run ended held for a person's approval of a run beyond the Claude subscription's daily cap (SF #330): no attempt. */
   subscriptionHeld?: boolean }
@@ -109,8 +112,10 @@ export interface Task {
    * failed. A conflict of any other attempt's pull request goes to a person.
    */
   conflictReworkFor?: string;
-  /** Ops reworks of the current task version; at maxOpsReworks the agent orders no further one. */
+  /** Ops runs of the current task version; at maxOpsReworks the agent orders no further one. */
   opsReworks: number;
+  /** An ops run of a task without an open pull request is ordered and not started yet (software-factory#579): it runs on a new branch from the base. */
+  opsRun?: { context?: string };
   /** The merge review rejected the open pull request of the task and no rework is left: it waits for a person (or the ops agent). */
   rejectedNoRework?: boolean;
   /** The head of the pull request the rejection in `rejectedNoRework` is for. */
@@ -246,7 +251,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // hands the pull request over and the ops agent reports it.
     // The intent keeps the review it reworks (sf-context review-changes), so the cause is bound to it and later events
     // on the old pull request cannot change it. All task versions count: a revised text does not reset the safety net.
-    for (const e of executions) { if (conflictRework(e.input)) e.conflictRework = true; if (opsRework(e.input)) e.opsRework = true; }
+    for (const e of executions) { if (conflictRework(e.input)) e.conflictRework = true; if (opsRework(e.input) || opsRunOfTask(e.input)) e.opsRework = true; }
     // A conflict rework uses no attempt unless it fails: its failure is the agent's and counts like any other attempt.
     const attemptsUsed = real.filter(e => !e.infrastructure && !e.exhausted && !((e.conflictRework || e.opsRework) && (!e.result || e.result.status === 'success'))).length;
     const opsReworks = currentExecutions.filter(e => e.opsRework && !e.rejected && !e.subscriptionHeld).length;
@@ -340,10 +345,19 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // A merge conflict of such an attempt's pull request gets its conflict rework (software-factory#495), also when its validation
     // failed for another reason (a timeout): the runtime continues any attempt blocked by a failed validation.
     const blockedByValidation = source?.result?.status === 'blocked' && failedValidation?.status === 'failed';
-    const requestedFor = source?.result?.status === 'success' ? source : publisher ?? (blockedByValidation ? source : undefined);
-    const requestedAt = requestedFor && hasOpenPR ? events.findLastIndex(e => e.data.type === 'merge_changes_requested' &&
-      e.data.executionId === requestedFor.input.executionId && (requestedFor !== source || source?.result?.status === 'success' || e.data.cause === 'conflict' ||
+    const baseRequestedFor = source?.result?.status === 'success' ? source : publisher ?? (blockedByValidation ? source : undefined);
+    const baseRequestedAt = baseRequestedFor && hasOpenPR ? events.findLastIndex(e => e.data.type === 'merge_changes_requested' &&
+      e.data.executionId === baseRequestedFor.input.executionId && (baseRequestedFor !== source || source?.result?.status === 'success' || e.data.cause === 'conflict' ||
         (e.data.cause === 'ops' && blockedByChecks))) : -1;
+    // An order of the ops agent names the attempt that published the open pull request, whatever the latest attempt's status was
+    // (software-factory#579): a failed or infrastructure-failed later attempt does not matter, the run continues that branch.
+    const orderedAt = hasOpenPR ? events.findLastIndex(ev => { const d = ev.data; return d.type === 'merge_changes_requested' && d.cause === 'ops' &&
+      executions.some(e => e.input.executionId === d.executionId && linked.some(p => p.state === 'open' && publishedBy(p, e))); }) : -1;
+    const opsPick = orderedAt > baseRequestedAt;
+    const requestedAt = opsPick ? orderedAt : baseRequestedAt;
+    const orderedEvent = events[orderedAt]?.data;
+    const requestedFor = opsPick && orderedEvent?.type === 'merge_changes_requested' ? executions.find(e => e.input.executionId === orderedEvent.executionId) : baseRequestedFor;
+    const opsSource = opsPick && requestedFor !== latest ? requestedFor : undefined;
     const requestedEvent = events[requestedAt]?.data;
     const requestedBy = requestedEvent?.type === 'merge_changes_requested' ? requestedEvent : undefined;
     const requested = requestedBy?.review;
@@ -385,10 +399,17 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const rejectedNoRework = issue.state === 'open' && !!requested && ['review', 'ops'].includes(requestedBy?.cause ?? 'review') && requestedFor?.result?.status !== 'blocked' &&
       !reworkable && !blockReason && !executions.some(e => e.active);
     const reworkReview = reworkable && (source?.result?.status === 'success' || publisher || requestedBy?.cause === 'ops' || requestedBy?.cause === 'conflict') ? requested : undefined;
-    const reworkFrom = reworkable ? lostReworkSource ?? (!latest ? carried : publisher) : undefined;
+    const reworkFrom = reworkable ? opsSource ?? lostReworkSource ?? (!latest ? carried : publisher) : undefined;
     // The failed attempt at the current text that reworked an attempt at an earlier text: the next rework names it, so
     // the runtime keeps its grant for the current text instead of the earlier attempt's grant (software-factory#355).
     const reworkBridge = reworkFrom && reworkFrom === publisher && latest && reworkFrom.input.taskVersion !== version ? latest : undefined;
+    // An ops run of a task without an open pull request (software-factory#579): ordered after the task's latest start, started once, on a
+    // new branch from the base. Not while something runs, the task text is not startable, or a refused start or a held run waits.
+    const opsRunAt = events.findLastIndex(e => e.data.type === 'ops_run_requested');
+    const opsRunData = events[opsRunAt]?.data;
+    const opsRunOrder = issue.state === 'open' && !hasOpenPR && !hasClosingMerge && !blockReason && !executions.some(e => e.active) && opsRunAt >= 0 &&
+      opsRunAt > events.findLastIndex(e => e.data.type === 'intent') && !refusal?.waiting && !(subscriptionApproval && !subscriptionApproval.approved) &&
+      opsReworks < maxOpsReworks && config.execution.engine === 'temporal';
     let desiredStatus: Status = issueStatus(issue) ?? 'backlog';
     if (issue.state === 'closed') desiredStatus = 'done';
     else if (explicitBlock) desiredStatus = 'blocked';
@@ -403,7 +424,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // A rework of revised text runs on a grant for that text (issue #188 step 5): the label stays until the rework started.
     // A rework from the attempt that published the open pull request (same task version) is covered by that attempt's
     // grant: it never moves the task to ready, so the Manager does not grant it itself (software-factory#355).
-    else if (reworkable) desiredStatus = reworkFrom && reworkFrom !== publisher && snapshot.readyIsGrant ? 'ready' : 'failed';
+    else if (reworkable) desiredStatus = reworkFrom && reworkFrom !== publisher && reworkFrom !== opsSource && snapshot.readyIsGrant ? 'ready' : 'failed';
     // Where ready is a person's grant, a fresh grant on a task whose last attempt failed is what admits the retry.
     // The Manager must leave that label alone until the retry has started; replacing it with `failed` would
     // consume the grant it is waiting for.
@@ -422,7 +443,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const member = stackOf(issue);
     // The attempt whose pull request a conflict event of the merge pass is honoured for: the merge pass journals none for another.
     const conflictReworkFor = requestedFor && hasOpenPR ? requestedFor.input.executionId : undefined;
-    return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, conflictReworks, conflictReworkAllowed, ...(conflictReworkFor ? { conflictReworkFor } : {}), opsReworks, ...(rejectedNoRework ? { rejectedNoRework, ...(requestedBy ? { rejectedHead: requestedBy.head } : {}) } : {}), nextAttempt, attemptLimit,
+    return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, conflictReworks, conflictReworkAllowed, ...(conflictReworkFor ? { conflictReworkFor } : {}), opsReworks, ...(opsRunOrder ? { opsRun: { ...(opsRunData?.type === 'ops_run_requested' && opsRunData.opsContext ? { context: opsRunData.opsContext } : {}) } } : {}), ...(rejectedNoRework ? { rejectedNoRework, ...(requestedBy ? { rejectedHead: requestedBy.head } : {}) } : {}), nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
       ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
       ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),

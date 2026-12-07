@@ -201,6 +201,13 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       judgement=$10, error=$11, state='done', recorded_at=now() WHERE execution_id=$1 AND eval_model=$2`, [row.executionId, row.evalModel, row.repository, row.issueNumber,
       row.model, row.effort, row.costUsd, row.outcome, JSON.stringify(row.metrics), row.judgement ? JSON.stringify(row.judgement) : null, row.error]);
   }
+  /** The recorded cost (USD, subscription runs at their list-price estimate) of these executions of one task: what the ops agent's cost ceiling sums (software-factory#579). */
+  async usageCost(repositoryId: number, issueNumber: number, executionIds: string[]): Promise<number> {
+    if (!executionIds.length) return 0;
+    const { rows } = await this.pool.query<{ total: number | null }>(
+      'SELECT sum(cost_usd) AS total FROM factory_runtime_usage WHERE repository_id=$1 AND issue_number=$2 AND execution_id = ANY($3::text[])', [repositoryId, issueNumber, executionIds]);
+    return Number(rows[0]?.total ?? 0);
+  }
   async previousAttempts(repositoryId: number, issueNumber: number, executionId: string): Promise<CostEvalInput['previous']> {
     const { rows } = await this.pool.query<{ model: string; effort: string; cost_usd: number | null; outcome: string | null }>(
       `SELECT record->>'model' AS model, record->>'effort' AS effort, cost_usd, record->>'outcome' AS outcome FROM factory_runtime_usage

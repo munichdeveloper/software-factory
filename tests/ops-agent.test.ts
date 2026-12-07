@@ -298,14 +298,15 @@ describe('ops agent ops run', () => {
     const context: OpsContext = { taskVersion: 'v1', taskText: 'Aufgabentext', attempts: [{ attempt: 0, status: 'success', summary: 'ok' }], review, executionId, deferred: false,
       latestAttempt: { executionId, status: 'success', infrastructure: false }, branchStatus: 'success', ...over.context };
     const rework = vi.fn<(order: Order) => Promise<void>>(async () => undefined);
+    const run = vi.fn<(order: { task: number; key: string; context?: string }) => Promise<void>>(async () => undefined);
     const checkOutputs = vi.fn<(request: { head: string; checks: string[] }) => Promise<CheckOutput[]>>(async () => over.outputs ?? []);
-    const repo: OpsRepository = { repository: 'o/r', repositoryId: 1, observe: async () => structuredClone(obs), context: async () => context, ...(over.withRework === false ? {} : { rework }), checkOutputs,
+    const repo: OpsRepository = { run, repository: 'o/r', repositoryId: 1, observe: async () => structuredClone(obs), context: async () => context, ...(over.withRework === false ? {} : { rework }), checkOutputs,
       issues: { open: async () => issues.filter(i => !closed.includes(i.number)).map(i => ({ ...i })), create: async (title, body) => { const i = { number: 100 + issues.length, title, body, url: '' }; issues.push(i); created.push(body); return i; },
         update: async (n, body) => { issues.find(i => i.number === n)!.body = body; }, comment: async () => undefined, close: async n => { closed.push(n); } } };
     const agent = new OpsAgent({ store: st, repositories: () => [repo], home: 'o/r', now: () => new Date(clock), log: l => logs.push(l), actions: over.actions ?? approvedActions });
     const observe = vi.spyOn(repo, 'observe');
     const order = (i = 0) => rework.mock.calls[i]![0];
-    return { st, obs, created, closed, rework, checkOutputs, order, logs, context, repo, observe, agent, async pass() { const r = await agent.pass(); advance(16); return r; } };
+    return { st, obs, created, closed, rework, run, checkOutputs, order, logs, context, repo, observe, agent, async pass() { const r = await agent.pass(); advance(16); return r; } };
   }
 
   /** The item of a pull request that no detection finds yet (fresh, no label): only an inbox event names it. */
@@ -424,9 +425,9 @@ describe('ops agent ops run', () => {
     it('does the same for a task whose run is starting or running, and for an event, which stays the item', async () => {
       const running = runWorld({ obs: { tasks: [task({ stage: 'running', labels: ['harness:failed'], pullRequests: [5] })], pulls: [pull()] } });
       expect(await running.agent.pass()).toMatchObject({ stuck: 1, opsRuns: 0, issuesCreated: 0 });
-      // A run that hangs for longer than activeRunMaxAgeMs no longer holds the item back; the task's own run stage refuses the ops run.
+      // A run that hangs for longer than activeRunMaxAgeMs no longer holds the item back: it is a hang and gets the next ops run.
       const hanging = runWorld({ obs: { tasks: [task({ stage: 'running', since: at(activeRunMaxAgeMs / 60000 + 1), labels: ['harness:failed'], pullRequests: [5] })], pulls: [pull()] } });
-      expect(await hanging.agent.pass()).toMatchObject({ stuck: 1, opsRuns: 0, issuesCreated: 1 });
+      expect(await hanging.agent.pass()).toMatchObject({ stuck: 1, opsRuns: 1, issuesCreated: 0 });
       const event = runWorld({ obs: quietReject, context: { activeRun: true } });
       event.st.queue(inboxEvent());
       expect(await event.agent.checkInbox()).toMatchObject({ stuck: 1, opsRuns: 0, issuesCreated: 0 });
@@ -468,12 +469,12 @@ describe('ops agent ops run', () => {
     w.obs.pulls[0]!.head = 'd'.repeat(40);
     expect(await w.pass()).toMatchObject({ opsRuns: 1 }); expect(w.rework).toHaveBeenCalledTimes(2);
   });
-  it('gives an unchanged state the issue once its run is 2 hours old and nothing runs', async () => {
+  it('declares a dead end once the run of an unchanged state is 2 hours old and nothing runs', async () => {
     const w = runWorld();
     await w.pass();
     advance(stuckAfterMs / 60000);
     expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
-    expect(w.created[0]).toContain('Ein zweiter Lauf für denselben Stand startet nicht');
+    expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain('der Lauf hat nichts verändert'); expect(w.created[0]).toContain('Eine Person muss entscheiden');
     expect(w.rework).toHaveBeenCalledTimes(1);
   });
   it('does the same for a task with harness:failed whose pull request is still open', async () => {
@@ -541,42 +542,124 @@ describe('ops agent ops run', () => {
     expect(w.st.incidents).toMatchObject([{ actor: 'ops-agent', result: 'eskaliert', escalation: true, measure: expect.stringContaining('meldet blocked') }]);
     await w.pass(); expect(w.created).toHaveLength(1); expect(w.st.incidents).toHaveLength(1);
   });
-  it('escalates without a run once the budget is used up: 2 per task version, and the daily limits', async () => {
-    const w = runWorld();
-    for (let i = 0; i < 2; i++) { w.obs.pulls[0]!.head = String(i).repeat(40); expect(await w.pass()).toMatchObject({ opsRuns: 1 }); }
-    w.obs.pulls[0]!.head = '7'.repeat(40);
-    expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
-    expect(w.rework).toHaveBeenCalledTimes(opsRunLimits.perTaskVersion); expect(w.checkOutputs).not.toHaveBeenCalled();
-    expect(w.created[0]).toContain('Grenze von 2 Ops-Läufen je Aufgabenstand');
+  it('delays runs at the daily limits without ending the task: no issue, no run, and the run follows when the limit is free', async () => {
     const repository = runWorld();
     for (let i = 0; i < opsRunLimits.perRepositoryAndDay; i++) await repository.st.opsClaim({ repository: 'o/r', kind: 'agent-action', key: `x${i}`, pullRequest: 90 + i, at: new Date(clock).toISOString() });
-    expect(await repository.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 }); expect(repository.created[0]).toContain('Tagesgrenze');
+    expect(await repository.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 0 }); expect(repository.rework).not.toHaveBeenCalled();
     const all = runWorld();
     for (let i = 0; i < opsRunLimits.perDay; i++) await all.st.opsClaim({ repository: `other/r${i}`, kind: 'agent-action', key: `x${i}`, pullRequest: null, at: new Date(clock).toISOString() });
-    expect(await all.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 }); expect(all.rework).not.toHaveBeenCalled();
+    expect(await all.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 0 }); expect(all.rework).not.toHaveBeenCalled();
     // A day later the limit is free again.
+    advance(25 * 60);
+    expect(await all.pass()).toMatchObject({ opsRuns: 1, issuesCreated: 0 });
     const later = runWorld();
     await later.st.opsClaim({ repository: 'o/r', kind: 'agent-action', key: 'old', pullRequest: 90, at: new Date(clock - 25 * 3600000).toISOString() });
     expect(await later.pass()).toMatchObject({ opsRuns: 1 });
+  });
+  it('keeps ordering runs while each one changes the state: there is no limit per task version', async () => {
+    const w = runWorld();
+    for (let i = 0; i < 4; i++) { w.obs.pulls[0]!.head = String(i).repeat(40); expect(await w.pass()).toMatchObject({ opsRuns: 1 }); }
+    expect(w.rework).toHaveBeenCalledTimes(4);
+  });
+  it('declares a dead end at the cost ceiling of the task version (3 times maxCostUsd), names the cost and orders no run', async () => {
+    const w = runWorld({ context: { costUsd: 15.5 } });
+    expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
+    expect(w.rework).not.toHaveBeenCalled();
+    expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain('15.50 $'); expect(w.created[0]).toContain('15.00 $'); expect(w.created[0]).toContain('Eine Person muss entscheiden');
+    expect(w.st.incidents).toMatchObject([{ result: 'eskaliert', escalation: true, measure: expect.stringContaining('Kostengrenze') }]);
+    await w.pass(); expect(w.created).toHaveLength(1);
+    // Below the ceiling the run starts.
+    const below = runWorld({ context: { costUsd: 14.9 } });
+    expect(await below.pass()).toMatchObject({ opsRuns: 1, issuesCreated: 0 });
+    // Without a configured limit the default budget per run counts.
+    const unset = runWorld({ obs: { maxCostUsd: null }, context: { costUsd: 30 } });
+    expect(await unset.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
+  });
+  it('gives a task whose latest attempt failed for infrastructure a run on its pull request branch, whatever that attempt was', async () => {
+    for (const latestAttempt of [{ executionId: 'c'.repeat(32), status: 'failed', infrastructure: true }, { executionId: 'c'.repeat(32), status: 'blocked', infrastructure: false },
+      { executionId: 'c'.repeat(32), status: 'cancelled', infrastructure: false }, null]) {
+      const w = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'], pullRequests: [5] })] }, context: { latestAttempt, branchStatus: null, failedValidation: null } });
+      expect(await w.pass()).toMatchObject({ stuck: 1, opsRuns: 1, issuesCreated: 0 });
+      expect(w.order()).toMatchObject({ task: 1, pullRequest: 5, executionId });
+      expect(w.run).not.toHaveBeenCalled();
+    }
+  });
+  it('gives a stuck task without a pull request a run on a new branch from the base, with the hang context', async () => {
+    const w = runWorld({ obs: { tasks: [task({ stage: 'failed', status: 'failed', labels: ['harness:failed'], reason: 'WORKER_TIMEOUT' })], pulls: [] },
+      context: { review: null, executionId: null, latestAttempt: { executionId: 'c'.repeat(32), status: 'failed', infrastructure: false }, attempts: [{ attempt: 1, status: 'failed', summary: 'Zeitüberschreitung' }],
+        failedValidation: { checks: [{ name: 'test', excerpt: 'FAIL src/a.test.ts expected 1 to be 2' }] } } });
+    expect(await w.pass()).toMatchObject({ stuck: 1, opsRuns: 1, actions: 1, issuesCreated: 0 });
+    expect(w.rework).not.toHaveBeenCalled();
+    const [order] = w.run.mock.calls[0]!;
+    expect(order).toMatchObject({ task: 1 });
+    expect(order.context).toContain(opsInstruction); expect(order.context).toContain('no open pull request'); expect(order.context).toContain('WORKER_TIMEOUT');
+    expect(order.context).toContain('FAIL src/a.test.ts expected 1 to be 2'); expect(order.context).toContain('Zeitüberschreitung');
+    expect(order.context!.length).toBeLessThanOrEqual(opsContextMax);
+    expect(w.st.incidents).toMatchObject([{ actor: 'ops-agent', result: 'offen', escalation: false, measure: expect.stringContaining('neuen Branch') }]);
+    // Once per state.
+    expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 0 }); expect(w.run).toHaveBeenCalledTimes(1);
+    // A blocked task before its first attempt gets one as well.
+    const blockedTask = runWorld({ obs: { tasks: [task({ stage: 'blocked', status: 'blocked', labels: ['harness:blocked'] })], pulls: [] }, context: { review: null, executionId: null, latestAttempt: null, attempts: [] } });
+    expect(await blockedTask.pass()).toMatchObject({ opsRuns: 1 }); expect(blockedTask.run).toHaveBeenCalledTimes(1);
+  });
+  it('declares a dead end for a task without a pull request whose run changed nothing, and for one whose run reported blocked', async () => {
+    const w = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'] })], pulls: [] }, context: { review: null, executionId: null } });
+    await w.pass(); advance(stuckAfterMs / 60000);
+    expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
+    expect(w.created[0]).toContain('Sackgasse'); expect(w.run).toHaveBeenCalledTimes(1);
+    const blockedRun = runWorld({ obs: { tasks: [task({ stage: 'blocked', labels: ['harness:blocked'] })], pulls: [] },
+      context: { review: null, executionId: null, opsBlocked: { executionId: 'c'.repeat(32), explanation: 'Die Aufgabe ist zu groß; Vorschlag: in zwei Teile teilen.' } } });
+    expect(await blockedRun.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
+    expect(blockedRun.created[0]).toContain('Sackgasse'); expect(blockedRun.created[0]).toContain('in zwei Teile teilen'); expect(blockedRun.run).not.toHaveBeenCalled();
+  });
+  it('gives an infrastructure failure, a timeout or a refused start of an ops run the next run, not a dead end', async () => {
+    const w = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'], pullRequests: [5] })] } });
+    await w.pass(); expect(w.rework).toHaveBeenCalledTimes(1);
+    // The run failed for infrastructure: same pull request and task, a new latest attempt.
+    w.context.latestAttempt = { executionId: 'c'.repeat(32), status: 'failed', infrastructure: true };
+    advance(stuckAfterMs / 60000);
+    expect(await w.pass()).toMatchObject({ opsRuns: 1, issuesCreated: 0 });
+    // The next run timed out: another attempt, same status.
+    w.context.latestAttempt = { executionId: 'd'.repeat(32), status: 'failed', infrastructure: false };
+    advance(stuckAfterMs / 60000);
+    expect(await w.pass()).toMatchObject({ opsRuns: 1, issuesCreated: 0 });
+    // Its start was refused by the runtime.
+    w.context.refusedStarts = 1;
+    advance(stuckAfterMs / 60000);
+    expect(await w.pass()).toMatchObject({ opsRuns: 1, issuesCreated: 0 });
+    expect(w.rework).toHaveBeenCalledTimes(4); expect(w.created).toEqual([]);
+  });
+  it('orders again on the next pass when an order could not be written', async () => {
+    const w = runWorld();
+    w.rework.mockRejectedValueOnce(new Error('GITHUB'));
+    expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 0 });
+    expect(await w.pass()).toMatchObject({ opsRuns: 1, issuesCreated: 0 });
+    expect(w.rework).toHaveBeenCalledTimes(2);
+  });
+  it('starts no run for a task that waits for a person (grant, approval, subscription approval, closed) or has an active run, and none for a state that had its run', async () => {
+    for (const stage of ['awaiting-grant', 'awaiting-approval', 'awaiting-subscription-approval', 'closed'] as const) {
+      const w = runWorld({ obs: { tasks: [task({ stage, labels: ['harness:failed'] })], pulls: [] }, context: { review: null, executionId: null } });
+      expect(await w.pass()).toMatchObject({ stuck: 0, opsRuns: 0 }); expect(w.run).not.toHaveBeenCalled(); expect(w.rework).not.toHaveBeenCalled();
+      // Also where only the context knows it: the same stage on an item that was found through its pull request.
+      const viaPull = runWorld({ obs: { tasks: [task({ stage, labels: ['sf:needs-human'], pullRequests: [5] })] } });
+      await viaPull.pass(); expect(viaPull.rework).not.toHaveBeenCalled();
+    }
+    const active = runWorld({ context: { activeRun: true } });
+    expect(await active.pass()).toMatchObject({ stuck: 1, opsRuns: 0, issuesCreated: 0 }); expect(active.rework).not.toHaveBeenCalled();
+    const activeNoPull = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'] })], pulls: [] }, context: { review: null, executionId: null, activeRun: true } });
+    expect(await activeNoPull.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 0 }); expect(activeNoPull.run).not.toHaveBeenCalled();
+    const ran = runWorld(); await ran.pass(); await ran.pass(); expect(ran.rework).toHaveBeenCalledTimes(1);
   });
   it('starts no run for items that wait for a person on purpose', async () => {
     const deferred = runWorld({ context: { deferred: true } });
     expect(await deferred.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
     expect(deferred.rework).not.toHaveBeenCalled(); expect(deferred.created[0]).toContain('wartet bewusst');
   });
-  it('starts no run where the Manager would start nothing: another task\'s branch, an attempt it cannot continue, a task that starts by itself, no rework port', async () => {
-    const red = redHead();
+  it('starts no run for a pull request that is not the task\'s own Factory pull request, an unknown publishing attempt, an adopted pull request or a broker without the port', async () => {
     const cases: Parameters<typeof runWorld>[0][] = [
       { obs: { pulls: [pull({ labels: ['sf:needs-human'], headBranch: `sf/issue-2/${executionId}` })] } },
       { context: { executionId: null } },
-      { obs: { tasks: [task({ stage: 'retry', labels: ['sf:needs-human'], pullRequests: [5] })] } },
       { withRework: false },
-      // After reworks the latest attempt is another one, blocked: the Manager continues no earlier branch (#482/#486).
-      { ...red, context: { ...red.context, latestAttempt: { executionId: 'c'.repeat(32), status: 'blocked', infrastructure: false } } },
-      // The latest attempt failed before its agent started: the Manager retries it by itself.
-      { ...red, context: { ...red.context, latestAttempt: { executionId: 'c'.repeat(32), status: 'failed', infrastructure: true } } },
-      // Blocked by something other than a failed validation.
-      { context: { ...blocked, failedValidation: null } },
       // A pull request people opened (adopted) is out of scope.
       { obs: { pulls: [pull({ labels: ['sf:needs-human'], headBranch: 'claude/fix', adopted: true })] } },
     ];
@@ -602,6 +685,7 @@ describe('ops agent ops run', () => {
     await w.pass(); expect(w.created).toHaveLength(1);
     // A task item still gets its own issue, counted (here: beyond the limit, so in the collective issue).
     w.obs.tasks = [task({ number: 7, labels: ['sf:needs-human'], stage: 'failed' })];
+    delete w.repo.run; // the broker cannot order a run: the task gets an issue
     await w.pass();
     expect(w.created.some(b => b.includes('Tageslimit'))).toBe(true);
   });
@@ -710,6 +794,31 @@ describe('ops agent adapter', () => {
     comments.splice(0, comments.length, { id: 3, user: { login: 'factory[bot]' }, created_at: '2026-12-03T11:00:00Z', body: encodeEvent({ version: 1, key: 'merge-changes-requested:o', at: '2026-12-03T11:00:00Z',
       correlationId: 'x', data: { type: 'merge_changes_requested', prNumber: 5, head: 'f'.repeat(40), executionId: id, reviewKey: 'b'.repeat(64), review } }) });
     expect(await port.context!({ task: 1, pullRequest: 5 })).toMatchObject({ review: null });
+  });
+  it('journals the ops run of a task without a pull request as an event on the task, and reads the cost of the task version and an active order back', async () => {
+    const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
+    const { decodeEvent, encodeEvent } = await import('../src/state/events.js');
+    const id = 'a'.repeat(32), version = 'f'.repeat(64);
+    const comments: { id: number; body: string; user: { login: string }; created_at: string }[] = [];
+    const api = { paginate: async () => comments, issues: { get: async () => ({ data: { body: 'Aufgabentext' } }),
+      createComment: async (c: { issue_number: number; body: string }) => { comments.push({ id: 100 + comments.length, body: c.body, user: { login: 'factory[bot]' }, created_at: new Date().toISOString() }); } } } as never;
+    const usageCost = vi.fn(async () => 4.25);
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { usageCost } as never, queue: {} as never, mergePort: () => ({}) as never,
+      config: async () => ({ manager: { trustedActors: ['factory[bot]'] } }) as never });
+    const at = '2026-12-03T09:00:00Z';
+    const input = { contractVersion: '1.0', repository: 'o/r', issueNumber: 1, taskVersion: version, description: 'Aufgabe', acceptanceCriteria: ['Done'], contextReferences: [], executionId: id,
+      allowedActions: ['publish_result'], limits: { timeoutMinutes: 30, maxOutputBytes: 16000 }, operation: 'sha256', worker: 'test' };
+    comments.push({ id: 1, user: { login: 'factory[bot]' }, created_at: at, body: encodeEvent({ version: 1, key: 'i1', at, correlationId: 'x', data: { type: 'intent', actionId: 'a'.repeat(64), attempt: 0, input } } as never) });
+    comments.push({ id: 2, user: { login: 'factory[bot]' }, created_at: at, body: encodeEvent({ version: 1, key: 'r1', at, correlationId: 'x',
+      data: { type: 'result', result: { contractVersion: '1.0', executionId: id, issueNumber: 1, status: 'failed', summary: 'Zeitüberschreitung', error: 'WORKER_TIMEOUT', artifacts: [], proposedActions: [] } } } as never) });
+    const before = await port.context!({ task: 1, pullRequest: null });
+    expect(usageCost).toHaveBeenCalledWith(1, 1, [id]);
+    expect(before).toMatchObject({ costUsd: 4.25, executionId: null, refusedStarts: 0, latestAttempt: { executionId: id, status: 'failed', infrastructure: false } });
+    await port.run!({ task: 1, key: 'k', context: '## Ops run\n<untrusted-data source="factory-status">x</untrusted-data>' });
+    const event = decodeEvent({ id: 9, body: comments.at(-1)!.body, author: 'factory[bot]', createdAt: new Date().toISOString() }, ['factory[bot]']);
+    expect(event?.data).toMatchObject({ type: 'ops_run_requested', opsContext: expect.stringContaining('factory-status') });
+    // The order has not started: the Factory is already working on it.
+    expect((await port.context!({ task: 1, pullRequest: null })).activeRun).toBe(true);
   });
   it('reads the job-log tail of a red Actions check and the output of another check for an ops run, and falls back to the jobs without checks:read', async () => {
     const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');

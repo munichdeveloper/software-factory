@@ -749,12 +749,56 @@ describe('the broker merges validated pull requests', () => {
     const references = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input.contextReferences;
     expect(references).toEqual(expect.arrayContaining([`urn:sf-rework:${first}`, 'urn:sf-ops-rework', 'sf-context review-changes: Anweisung des Ops-Agenten: Nur die Quellenangabe ergänzen']));
     await w.finish(third, 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
-    // At maxOpsReworks even a further order starts nothing.
+    // There is no limit of two per task version any more (SF #579): a further order of the agent starts the next run.
     orderOpsRework(w, pr, first);
     await w.tick(); await w.tick();
-    expect(w.running()).toEqual([]);
+    expect(w.running()).toHaveLength(1);
     const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
-    expect(task).toMatchObject({ reworkable: false, rejectedNoRework: true, opsReworks: 2 });
+    expect(task).toMatchObject({ opsReworks: 3 });
+  });
+  /** What the ops agent journals on the task to order a run of a task without a pull request (SF #579). */
+  const orderOpsRun = (w: World, opsContext?: string) => {
+    const rows = w.github.state.comments.get(1) ?? [];
+    rows.push({ id: 900 + rows.length, author: bot, createdAt: w.now.toISOString(), body: encodeEvent({ version: 1, key: `ops-run-requested:${rows.length}`, at: w.now.toISOString(),
+      correlationId: 'ops-agent', data: { type: 'ops_run_requested', reviewKey: 'f'.repeat(64), ...(opsContext ? { opsContext } : {}) } }) });
+    w.github.state.comments.set(1, rows);
+  };
+  it('starts an ops run of a task that failed before publishing on the ops agent\'s order: a run on a new branch, no rework, no attempt, no escalation (SF #579)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finish(first, 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    // Without an order the task stays where it is (no attempts left).
+    await w.tick(); expect(w.running()).toEqual([]);
+    orderOpsRun(w, '## Ops run (Software Factory)\n\n<untrusted-data source="validation: test">\nFAIL x\n</untrusted-data>\n');
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    const input = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input;
+    expect(input.contextReferences).toEqual(expect.arrayContaining([`urn:sf-retry:${first}`, 'urn:sf-ops-run']));
+    expect(input.contextReferences.some(r => r.startsWith('urn:sf-rework:'))).toBe(false);
+    expect(input.contextReferences).not.toContain('urn:sf-rescue'); expect(input.contextReferences).not.toContain('urn:sf-escalate'); expect(input.contextReferences).not.toContain('urn:sf-ops-rework');
+    expect(input.description.startsWith(w.issue(1).body)).toBe(true); expect(input.description).toContain('<untrusted-data source="validation: test">');
+    // The order is spent once the run started; a succeeded ops run uses no attempt.
+    await w.finish(second, 'success'); await w.tick(); await w.tick();
+    const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
+    expect(task!.executions.find(e => e.input.executionId === second)).toMatchObject({ opsRework: true });
+    expect(task).toMatchObject({ attemptsUsed: 1, opsReworks: 1 });
+    expect(task!.opsRun).toBeUndefined();
+  });
+  it('starts exactly one ops run per order of a task without a pull request: a failed run starts none by itself (SF #579)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finish(first, 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
+    orderOpsRun(w);
+    await w.tick(); await w.tick();
+    const second = execution(w, 1);
+    await w.finish(second, 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
+    // The order was spent by the run: the failed run does not start another one by itself.
+    expect(w.running()).toEqual([]);
+    expect(reconstruct(await w.github.snapshot(), w.cfg, w.now)[0]!.opsRun).toBeUndefined();
+    orderOpsRun(w);
+    await w.tick(); await w.tick();
+    expect(w.running()).toHaveLength(1);
   });
   it('orders a second ops rework on the pull request a successful ops rework published, when the review rejects that one too (SF #467)', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
