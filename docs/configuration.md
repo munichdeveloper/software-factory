@@ -140,6 +140,14 @@ choice, for example the Claude subscription first to save API credit (see
 [model router](#model-router) the routed agent goes first and the list follows behind it, so a request carries up to
 four agents.
 
+An entry may add `enabled: false` to switch it off without deleting it, for example while the credit of its API key is
+empty. It is left out before the coding request, as if it were not in the list: it is neither main agent nor fallback,
+gets no credit probe, does not appear in the `coding-agent-<id>` selection artifact and causes no credit Slack message.
+The field has no default, so configurations without it keep their hash. Each list (`agents`, `retryAgents`) needs at
+least one entry that is not switched off, and the uniqueness rule counts switched-off entries too. With the model router,
+a candidate whose agent has no switched-on API-key entry in the list (switched off or missing) lapses: the switched-on
+entries run as configured and the router result notes that the choice lapsed.
+
 Neither Anthropic nor OpenAI publishes the remaining prepaid credit of an API key. Before each coding run the
 executor's `validate` job therefore sends each agent's provider a minimal request (a few tokens, a fraction of a cent)
 with the repository's key and the agent's model, in list order, and runs the first agent that can be used:
