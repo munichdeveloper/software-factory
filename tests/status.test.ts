@@ -133,5 +133,15 @@ describe('status comment: the model router of a coding run', () => {
     expect(text).toContain('**Usage:** $1.23, 322k input / 8k output tokens, 11 turns.');
     expect(statusComment(task, cfg, context)).not.toContain('**Usage:**');
   });
+  it('names the account that ran with the per-account choice, from the run\'s billing', async () => {
+    const { task, cfg } = await blockedTask('Done.', []);
+    const usage = { contractVersion: '1.0' as const, executionId: 'a'.repeat(32), worker: 'claude' as const, model: 'claude-sonnet-5-5', effort: 'high' as const, source: 'proxy' as const,
+      requests: 1, tokens: null, costUsd: null, turns: null, durationMs: null, outcome: null, budgetUsd: null, budgetReached: false };
+    const pick = { agent: 'claude' as const, candidate: 'sonnet-high', model: 'claude-sonnet-5-5', reasoningEffort: 'high' as const, probability: 0.6 };
+    const route = { record: { used: true as const, purpose: 'coding' as const, choice: 'sonnet-high', confidence: 0.6, model: 'typesafe/jev-1.14' },
+      agent: { agent: 'claude' as const, model: 'claude-sonnet-5-5', reasoningEffort: 'high' as const }, accounts: [pick, { ...pick, credential: 'subscription' as const }] };
+    const text = statusComment({ ...task, latest: { ...task.latest!, runtime: { ...task.latest!.runtime!, route, usage, billing: 'subscription' } } }, cfg, context);
+    expect(text).toContain('**Model:** chosen by the model router (Jev) per account: `sonnet-high` (claude, claude-sonnet-5-5, high) on Claude subscription, 60 % probability.');
+  });
 });
 
