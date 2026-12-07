@@ -255,8 +255,8 @@ describe('durable result outbox', () => {
   it('reports the recorded token usage of a run, and leaves it out when none is stored or the store fails', async () => {
     const f = await fixture(false, true); await f.controller.start(f.admission); const id = f.admission.input.executionId;
     expect((await f.controller.observations([id]))[0]).not.toHaveProperty('usage');
-    f.store.usageRecord = { executionId: id, costUsd: 2 };
-    expect((await f.controller.observations([id]))[0]!.usage).toEqual({ executionId: id, costUsd: 2 });
+    f.store.usageRecord = { record: { executionId: id, costUsd: 2 }, billing: 'subscription' };
+    expect((await f.controller.observations([id]))[0]).toMatchObject({ usage: { executionId: id, costUsd: 2 }, billing: 'subscription' });
     f.store.usageRecord = 'broken';
     expect((await f.controller.observations([id]))[0]).not.toHaveProperty('usage');
   });

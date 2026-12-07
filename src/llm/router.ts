@@ -206,8 +206,13 @@ export class RouterAlerts {
 export class Routing {
   constructor(private router: ModelRouter, private alerts?: RouterAlerts) {}
   async route(repository: string, purpose: RouterPurpose, state: string, options: RouterOption[], settings: RouterSettings, subject?: RouteSubject): Promise<RouteRecord> {
+    return (await this.routeWithScores(repository, purpose, state, options, settings, subject)).record;
+  }
+  /** Like route, with Jev's probability per option too (the coding router picks the best candidate per account). */
+  async routeWithScores(repository: string, purpose: RouterPurpose, state: string, options: RouterOption[], settings: RouterSettings, subject?: RouteSubject): Promise<Decision> {
     const decision = await this.router.decide(purpose, questions[purpose], state, options, settings);
-    return this.observed(repository, decision.record, options, decision.probabilities, subject);
+    await this.observed(repository, decision.record, options, decision.probabilities, subject);
+    return decision;
   }
   /** A choice question of the caller's own (the Jev planner), logged and reported like a routing decision. */
   async decide(repository: string, purpose: RouterPurpose, question: string, state: string, options: RouterOption[], settings: RouterSettings,
@@ -244,8 +249,22 @@ export function routeNoteDe(outcome: RouteOutcome | undefined): string {
   if (record.used) return `Modellwahl: Der Model Router wählte \`${record.choice}\`, der Kandidat konnte nicht laufen; geprüft haben die konfigurierten Modelle.`;
   return `Modellwahl: ohne Model Router (${skipDe[record.reason]}${record.reason === 'low-confidence' && record.confidence !== null ? `, ${pct(record.confidence)}` : ''}); geprüft haben die konfigurierten Modelle.`;
 }
-/** One English line for a task's status comment: which agent a coding execution runs and why. */
-export function routeNoteEn(record: RouteRecord, agent: { agent: string; model: string; reasoningEffort: string } | null): string {
+export interface RouteAccountNote { agent: string; credential?: string; candidate: string; model: string; reasoningEffort: string; probability: number }
+const accountName = (a: { agent: string; credential?: string }) => a.credential === 'subscription' ? 'Claude subscription' : a.agent === 'claude' ? 'Anthropic API' : 'OpenAI API';
+/**
+ * One English line for a task's status comment: which agent a coding execution runs and why. With the per-account choice
+ * (`accounts`), the candidate that ran with its account: `ran` is the recorded run (agent, model, effort and billing, which
+ * tells the Claude subscription from the Anthropic API). Before a run is recorded, the first account's candidate; once one
+ * is, a run no candidate was picked for (its provider had none) is named as the configured model.
+ */
+export function routeNoteEn(record: RouteRecord, agent: { agent: string; model: string; reasoningEffort: string } | null,
+  accounts?: RouteAccountNote[], ran?: { worker: string; model: string; effort: string }, billing?: 'api' | 'subscription'): string {
+  if (record.used && accounts?.length) {
+    const credential = billing === 'subscription' ? 'subscription' : undefined;
+    const hit = ran ? accounts.find(a => a.agent === ran.worker && a.credential === credential && a.model === ran.model && a.reasoningEffort === ran.effort) : accounts[0]!;
+    if (!hit) return `**Model:** the configured model ran (${ran!.worker}, ${ran!.model}, ${ran!.effort}) on ${accountName({ agent: ran!.worker, credential })}; the model router (Jev) picked no candidate for this account.`;
+    return `**Model:** chosen by the model router (Jev) per account: \`${hit.candidate}\` (${hit.agent}, ${hit.model}, ${hit.reasoningEffort}) on ${accountName(hit)}, ${pct(hit.probability)} probability.`;
+  }
   if (record.used && agent) return `**Model:** chosen by the model router (Jev): \`${record.choice}\` (${agent.agent}, ${agent.model}, ${agent.reasoningEffort}), ${pct(record.confidence)} probability.`;
   if (record.used) return `**Model:** the model router chose \`${record.choice}\`; the configured agents run.`;
   return `**Model:** the configured agents; the model router was not used (${skipEn[record.reason]}${record.reason === 'low-confidence' && record.confidence !== null ? `, ${pct(record.confidence)}` : ''}).`;

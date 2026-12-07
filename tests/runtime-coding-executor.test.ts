@@ -1,7 +1,7 @@
 import { Octokit } from '@octokit/rest';
 import { zipSync, strToU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
-import { ActionsCodingExecutor, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, legacyValidationGuidance, noChecksValidationGuidance, routedAgents, storedSelection, validationGuidance } from '../src/runtime/coding-executor.js';
+import { ActionsCodingExecutor, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, legacyValidationGuidance, noChecksValidationGuidance, routedAgents, routedAccounts, withAccountChoice, storedSelection, validationGuidance } from '../src/runtime/coding-executor.js';
 import type { AgentSelection } from '../src/runtime/agent-selection.js';
 import { smallPullRequestGuidance, testSecretGuidance } from '../src/workers/coding.js';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
@@ -399,6 +399,16 @@ describe('the executor\'s agent choice', () => {
   });
 });
 
+describe('routedAccounts', () => {
+  it('picks the best candidate per account and leaves providers without candidates out', () => {
+    const list = [{ agent: 'claude' as const, model: 'm', reasoningEffort: 'medium' as const }, { agent: 'codex' as const, model: 'x', reasoningEffort: 'high' as const },
+      { agent: 'claude' as const, model: 'm', reasoningEffort: 'medium' as const, credential: 'subscription' as const }];
+    const candidates = [{ id: 'a', agent: 'claude', model: 'm1', reasoningEffort: 'low' }, { id: 'b', agent: 'claude', model: 'm2', reasoningEffort: 'high' }];
+    const accounts = routedAccounts(list, candidates, { a: 0.3, b: 0.7 });
+    expect(accounts.map(a => [a.agent, a.credential, a.candidate, a.probability])).toEqual([['claude', undefined, 'b', 0.7], ['claude', 'subscription', 'b', 0.7]]);
+    expect(withAccountChoice(list, accounts)).toEqual([{ ...list[0], model: 'm2', reasoningEffort: 'high' }, list[1], { ...list[2], model: 'm2', reasoningEffort: 'high' }]);
+  });
+});
 describe('routedAgents', () => {
   it('puts the routed agent first and keeps three in all while older executors take two fallbacks', () => {
     const sub = { agent: 'claude' as const, model: 'claude-sonnet-5-5', reasoningEffort: 'medium' as const, credential: 'subscription' as const };
@@ -564,11 +574,12 @@ describe('the model router for coding', () => {
     return { asked, routing };
   };
   const configure = (f: ReturnType<typeof fixture>) => { f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), ...lists } as typeof f.cfg.workers.coding; f.cfg.router = router; };
-  it('runs the routed candidate first with the configured list behind it, and asks once per execution', async () => {
+  it('runs the routed candidate on the configured account, the list otherwise unchanged, and asks once per execution', async () => {
     const { asked, routing } = jev('opus-high', 0.9), f = fixture(snapshot, undefined, undefined, undefined, routing); configure(f);
     await f.poll(); await f.poll();
     expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-opus-5-5', effort: 'high',
-      fallbacks: [{ worker: 'claude', model: 'claude-sonnet-5-5', effort: 'medium' }, { worker: 'codex', model: 'gpt-6.1-sol', effort: 'high' }] });
+      fallbacks: [{ worker: 'codex', model: 'gpt-6.1-sol', effort: 'high' }] });
+    expect((f.requests[0] as { fallbacks: unknown[] }).fallbacks).toHaveLength(1);
     expect(asked).toHaveLength(1);
     expect(asked[0]).toMatchObject({ model: 'typesafe/jev-1.14', questions: { route: { type: 'choice', criteria: { 'sonnet-medium': 'Model claude-sonnet-5-5, run by the claude coding agent, reasoning effort medium. Small, well specified changes',
       'opus-high': 'Model claude-opus-5-5, run by the claude coding agent, reasoning effort high. Broad or difficult changes' } } } });
@@ -579,6 +590,68 @@ describe('the model router for coding', () => {
     expect(low.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5', effort: 'medium' });
     const keyless = fixture(snapshot, undefined, undefined, undefined, new Routing(new ModelRouter(undefined))); configure(keyless); await keyless.poll();
     expect(keyless.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5', effort: 'medium' });
+  });
+  describe('per account', () => {
+    const sonnet = (effort: string, id: string) => ({ id, agent: 'claude' as const, model: 'claude-sonnet-5-5', reasoningEffort: effort as 'medium' });
+    const candidates = [sonnet('medium', 'sonnet-medium'), { ...sonnet('high', 'sonnet-high') },
+      { id: 'codex-medium', agent: 'codex' as const, model: 'gpt-6.1-sol', reasoningEffort: 'medium' as const }, { id: 'codex-high', agent: 'codex' as const, model: 'gpt-6.1-sol', reasoningEffort: 'high' as const }];
+    const chain = [{ agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium' }, { agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high' },
+      { agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium', credential: 'subscription' }];
+    const scored = (choice: string, probabilities?: Record<string, number>, confidence = 0.6) => {
+      const asked: unknown[] = [];
+      return { asked, routing: new Routing(new ModelRouter('router-key', async (_url, init) => { asked.push(JSON.parse(String(init.body)));
+        return Response.json({ answers: { route: { type: 'choice', choice, confidence, ...(probabilities ? { probabilities } : {}) } } }); })) };
+    };
+    const setup = (routing: Routing, list = candidates, over: Partial<typeof router> = {}, subscription?: SubscriptionGate) => {
+      const f = fixture(snapshot, undefined, undefined, undefined, routing, undefined, subscription);
+      f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents: chain } as typeof f.cfg.workers.coding;
+      f.cfg.router = { ...router, ...over, coding: { candidates: list } } as typeof router; return f;
+    };
+    const all = { 'sonnet-medium': 0.1, 'sonnet-high': 0.5, 'codex-medium': 0.25, 'codex-high': 0.15 };
+    it('gives every configured account the best candidate of its provider, keeping the subscription', async () => {
+      const { routing } = scored('sonnet-high', all), f = setup(routing);
+      await f.poll(); await f.poll();
+      expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5', effort: 'high',
+        fallbacks: [{ worker: 'codex', model: 'gpt-6.1-sol', effort: 'medium' }, { worker: 'claude', model: 'claude-sonnet-5-5', effort: 'high', credential: 'subscription' }] });
+      expect(f.requests[0]).not.toHaveProperty('credential');
+    });
+    it('runs a provider without a candidate as configured', async () => {
+      const { routing } = scored('sonnet-high', { 'sonnet-medium': 0.2, 'sonnet-high': 0.8 }), f = setup(routing, candidates.slice(0, 2));
+      await f.poll();
+      expect(f.requests[0]).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'high', fallbacks: [{ worker: 'codex', model: 'gpt-6.1-sol', effort: 'high' }, { worker: 'claude', effort: 'high', credential: 'subscription' }] });
+    });
+    it('keeps the configured chain below the minimum confidence', async () => {
+      const { routing } = scored('sonnet-high', { ...all, 'sonnet-high': 0.3 }, 0.3), f = setup(routing, candidates, { minConfidence: 0.7 });
+      await f.poll();
+      expect(f.requests[0]).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'medium',
+        fallbacks: [{ worker: 'codex', effort: 'high' }, { worker: 'claude', effort: 'medium', credential: 'subscription' }] });
+    });
+    it('drops the subscription at the daily cap and keeps the others routed', async () => {
+      const { routing } = scored('sonnet-high', all), f = setup(routing, candidates, {}, { allowed: async () => false });
+      await f.poll();
+      expect(f.requests[0]).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'high', fallbacks: [{ worker: 'codex', model: 'gpt-6.1-sol', effort: 'medium' }] });
+      expect((f.requests[0] as { fallbacks: unknown[] }).fallbacks).toHaveLength(1);
+    });
+    it("uses Jev's choice alone when it gave no scores", async () => {
+      const { routing } = scored('sonnet-high'), f = setup(routing);
+      await f.poll();
+      // Jev gave only its choice: the scores hold that candidate alone, the codex entry stays as configured.
+      expect(f.requests[0]).toMatchObject({ effort: 'high', fallbacks: [{ worker: 'codex', effort: 'high' }, { worker: 'claude', effort: 'high', credential: 'subscription' }] });
+    });
+    it('rebuilds the former request from a decision stored before the per-account choice', async () => {
+      const first = setup(scored('sonnet-high', all).routing); await first.poll();
+      const stored = first.effects.claims.get('coding-route')!;
+      expect(stored.receipt).toMatchObject({ probabilities: all, agent: { agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'high' } });
+      const old = { ...(stored.receipt as Record<string, unknown>) }; delete old.probabilities; delete old.accounts;
+      const { asked, routing } = scored('codex-high', all), f = setup(routing);
+      f.effects.claims.set('coding-route', { digest: stored.digest, receipt: old });
+      await f.poll();
+      expect(asked).toHaveLength(0);
+      // The routed agent first, the configured list behind it, three agents in all as before.
+      expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5', effort: 'high',
+        fallbacks: [{ worker: 'claude', model: 'claude-sonnet-5-5', effort: 'medium' }, { worker: 'codex', model: 'gpt-6.1-sol', effort: 'high' }] });
+      expect((f.requests[0] as { fallbacks: unknown[] }).fallbacks).toHaveLength(2);
+    });
   });
   it('does not route an escalated attempt: it runs retryAgents', async () => {
     const retried = { ...snapshot, admission: { ...snapshot.admission, input: { ...snapshot.admission.input, contextReferences: [`urn:sf-retry:${'c'.repeat(32)}`, 'urn:sf-escalate'] } } };
