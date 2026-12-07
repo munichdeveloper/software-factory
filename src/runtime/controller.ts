@@ -9,7 +9,7 @@ import { decodeEvent } from '../state/events.js';
 import { workerResultSchema, type WorkerInput, type WorkerResult } from '../workers/contract.js';
 import { RuntimeStore, type StoredRun } from './store.js';
 import { admissionCode, admissionSchema, codingRouteSchema, RuntimeAdmissionRejected, snapshotSchema, workflowId, type Admission, type RunSnapshot, type RuntimeObservation, type RuntimeRelease, type RuntimeState, type WorkerRuntimePort } from './contract.js';
-import { executorWrapper, type CodingExecutionPort } from './coding-executor.js';
+import { executorWrapperMatches, type CodingExecutionPort } from './coding-executor.js';
 import type { CodingArtifact } from '../workers/coding.js';
 import type { ReadyApproval } from './contract.js';
 import { bindValidation, type ValidationPlan, type ValidationReport } from './validation-contract.js';
@@ -223,7 +223,7 @@ export class RuntimeController implements WorkerRuntimePort {
   async executorWrapperCurrent(): Promise<boolean> {
     const coding = this.repo.coding && this.repo.executorWrapper ? (await this.repo.config()).workers.coding : false;
     return !(coding && coding.enabled && this.repo.executorWrapper &&
-      await this.repo.executorWrapper() !== executorWrapper(this.repo.release.factorySha, this.repo.release.harnessSha, !!this.repo.validationPlan));
+      !executorWrapperMatches(await this.repo.executorWrapper(), this.repo.release.factorySha, this.repo.release.harnessSha, !!this.repo.validationPlan));
   }
   /**
    * The provider hold (SF #393): when every account of the agents this start would use (workers.coding.agents, or
