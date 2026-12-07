@@ -43,10 +43,11 @@ function agentRules(entry: { agent: 'codex' | 'claude'; model: string; reasoning
   }
 }
 /**
- * One entry of workers.coding.agents. credential subscription (agent claude only): Claude Code runs with the OAuth token
+ * One entry of workers.coding.agents. credential subscription (agent claude): Claude Code runs with the OAuth token
  * of a Claude subscription (repository secret CLAUDE_CODE_OAUTH_TOKEN, from `claude setup-token`) instead of the API
  * key, within the subscription's usage limits and the broker's daily cap (FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY). It may
- * stand anywhere in a list, also first. Optional without a default, so entries that leave it out keep their hash.
+ * stand anywhere in a list, also first. With agent codex it is the broker's ChatGPT subscription (private repositories only,
+ * token from the broker's token route; no daily cap). Optional without a default, so entries that leave it out keep their hash.
  */
 const codingAgentSchema = z.strictObject({ agent: codingAgentName, model: codingModel, reasoningEffort: codingEffort.default('high'),
   credential: z.literal('subscription').optional(),
@@ -54,7 +55,6 @@ const codingAgentSchema = z.strictObject({ agent: codingAgentName, model: coding
   enabled: z.literal(false).optional() })
   .superRefine((entry, context) => {
     agentRules(entry, context);
-    if (entry.credential && entry.agent !== 'claude') context.addIssue({ code: 'custom', path: ['credential'], message: 'credential subscription is available for agent claude only' });
   });
 export type CodingAgent = z.infer<typeof codingAgentSchema>;
 /** The most entries of workers.coding.agents and retryAgents; the executor request (main agent plus fallbacks) carries as many. */
@@ -204,7 +204,7 @@ export const configSchema = z.strictObject({
         if (coding[key]?.length && coding[key]!.every(entry => entry.enabled === false)) context.addIssue({ code: 'custom', path: [key], message: `${key} needs at least one entry that is not switched off (enabled: false)` });
         coding[key]?.forEach((entry, index) => {
           const id = `${entry.agent}:${entry.credential ?? 'api-key'}`;
-          if (seen.has(id)) context.addIssue({ code: 'custom', path: [key, index, 'agent'], message: 'each agent may appear once (claude may appear once more with credential subscription)' });
+          if (seen.has(id)) context.addIssue({ code: 'custom', path: [key, index, 'agent'], message: 'each agent may appear once (claude or codex may appear once more with credential subscription)' });
           seen.add(id);
         });
       }
