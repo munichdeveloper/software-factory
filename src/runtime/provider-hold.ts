@@ -21,9 +21,9 @@ const accountLabels: Record<Account, string> = { anthropic: 'Anthropic API', sub
 
 /** One configured account of a purpose. capped: the Factory's own daily cap of subscription runs left it out. */
 export interface AccountMark { account: Account; capped?: boolean }
-/** The account of a coding agent: the Claude subscription, the Anthropic API key or OpenAI (Codex). */
+/** The account of a coding agent: the Claude subscription, the ChatGPT subscription (Codex), the Anthropic API key or OpenAI (Codex). */
 export const accountOf = (agent: { agent?: string; worker?: string; credential?: string }): Account =>
-  agent.credential === 'subscription' ? 'subscription' : (agent.agent ?? agent.worker) === 'claude' ? 'anthropic' : 'openai';
+  agent.credential === 'subscription' ? (agent.agent ?? agent.worker) === 'codex' ? 'chatgpt' : 'subscription' : (agent.agent ?? agent.worker) === 'claude' ? 'anthropic' : 'openai';
 const label = (mark: AccountMark & { resetAt?: string | null }) => mark.account !== 'subscription' ? accountLabels[mark.account]
   : mark.capped ? 'Abo (Tageslimit)' : mark.resetAt ? `Abo (Nutzungslimit bis ${mark.resetAt.slice(11, 16)} UTC)` : 'Abo (Nutzungslimit)';
 /** The hold reason a held task shows, e.g. "Alle konfigurierten Konten erschöpft: Anthropic API, Abo (Tageslimit), OpenAI". */

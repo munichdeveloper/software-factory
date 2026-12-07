@@ -101,7 +101,7 @@ export class UsageAlerts {
     if (!inserted || !this.sink || !this.channel) return;
     const r = entry.record, link = `https://github.com/${entry.repository}/actions/runs/${entry.runId}`;
     const subscription = entry.billing === 'subscription';
-    const where = `${entry.repository}#${entry.issueNumber} (${r.worker}${subscription ? ' über das Claude-Abo' : ''}, ${r.model}, ${r.effort})`;
+    const where = `${entry.repository}#${entry.issueNumber} (${r.worker}${subscription ? r.worker === 'codex' ? ' über das ChatGPT-Abo' : ' über das Claude-Abo' : ''}, ${r.model}, ${r.effort})`;
     const cost = r.costUsd === null ? 'Kosten unbekannt' : subscription ? `rechnerisch ${usd(r.costUsd)} (Abo, nicht abgerechnet)` : usd(r.costUsd);
     const facts = `${cost}, ${tokenSummary(r)}${r.turns === null ? '' : `, ${r.turns} Runden`}${r.durationMs === null ? '' : `, ${Math.round(r.durationMs / 60000)} min`}.`;
     const reasons: string[] = [];

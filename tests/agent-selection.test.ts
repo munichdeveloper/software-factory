@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { describe, expect, it } from 'vitest';
-import { probeClaude, probeClaudeSubscription, probeCodex, providerProbe, selectAgent, type CommandRunner, type ProbeOutcome } from '../src/runtime/agent-selection.js';
+import { probeClaude, probeClaudeSubscription, probeCodex, probeCodexSubscription, providerProbe, selectAgent, type CommandRunner, type ProbeOutcome } from '../src/runtime/agent-selection.js';
 import { codingExecutionSchema, type CodingExecutionRequest } from '../src/runtime/coding-contract.js';
 
 const request = (fallbacks?: CodingExecutionRequest['fallbacks']): CodingExecutionRequest => codingExecutionSchema.parse({
@@ -124,5 +124,54 @@ describe('probeCodex', () => {
     expect(await probeCodex('sk-x', 'gpt-6.1-sol', reply(401, { error: { code: 'invalid_api_key' } }))).toBe('rejected');
     expect(await probeCodex('sk-x', 'gpt-6.1-sol', reply(500, {}))).toBe('available');
     expect(await probeCodex('sk-x', 'gpt-6.1-sol', async () => { throw new Error('network'); })).toBe('available');
+  });
+});
+
+describe('the ChatGPT subscription (codex, credential subscription)', () => {
+  const codexSub = { worker: 'codex' as const, model: 'gpt-6.1-sol', effort: 'high' as const, credential: 'subscription' as const };
+  const env = { ACTIONS_ID_TOKEN_REQUEST_URL: 'https://actions.example/token?x=1', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'test-request-token' };
+  const broker = { brokerUrl: 'https://broker.example/', executionId: 'a'.repeat(32) };
+  /** The OIDC request answers with a token, the broker route with the given status and body. */
+  const fetcher = (status: number, body: unknown = {}, seen: { url: string; init?: RequestInit }[] = []) => (async (url: string, init?: RequestInit) => {
+    seen.push({ url, init });
+    return url.startsWith('https://actions.example') ? Response.json({ value: 'test-oidc-token' }) : Response.json(body, { status });
+  }) as unknown as Parameters<typeof probeCodexSubscription>[2];
+  it('asks the broker with the OIDC token of the job and maps the answers', async () => {
+    const seen: { url: string; init?: RequestInit }[] = [];
+    expect(await probeCodexSubscription(broker, env, fetcher(200, { accessToken: 'x' }, seen))).toBe('available');
+    expect(seen[0]!.url).toContain('audience=software-factory-broker');
+    expect(seen[1]!.url).toBe('https://broker.example/v1/codex-subscription/token');
+    expect(seen[1]!.init).toMatchObject({ method: 'POST', body: JSON.stringify({ executionId: 'a'.repeat(32) }) });
+    expect((seen[1]!.init!.headers as Record<string, string>).authorization).toBe('Bearer test-oidc-token');
+    expect(await probeCodexSubscription(broker, env, fetcher(409, { code: 'CODEX_SUBSCRIPTION_BUSY' }))).toBe('exhausted');
+    expect(await probeCodexSubscription(broker, env, fetcher(429, { code: 'CODEX_SUBSCRIPTION_EXHAUSTED' }))).toBe('exhausted');
+    expect(await probeCodexSubscription(broker, env, fetcher(429, { code: 'CODEX_SUBSCRIPTION_EXHAUSTED', resetAt: '2026-12-09T15:15:00.000Z' })))
+      .toEqual({ outcome: 'exhausted', resetAt: '2026-12-09T15:15:00.000Z' });
+    expect(await probeCodexSubscription(broker, env, fetcher(401))).toBe('rejected');
+    expect(await probeCodexSubscription(broker, env, fetcher(403))).toBe('rejected');
+    expect(await probeCodexSubscription(broker, env, fetcher(503))).toBe('available');
+  });
+  it('counts the entry as missing-key without OIDC permission or a broker address', async () => {
+    expect(await probeCodexSubscription(broker, {}, fetcher(200))).toBe('missing-key');
+    expect(await probeCodexSubscription({ ...broker, brokerUrl: undefined }, env, fetcher(200))).toBe('missing-key');
+    const denied = (async () => new Response('no', { status: 403 })) as unknown as Parameters<typeof probeCodexSubscription>[2];
+    expect(await probeCodexSubscription(broker, env, denied)).toBe('missing-key');
+  });
+  it('providerProbe routes the entry to the broker, not to the API key or the Claude token', async () => {
+    expect(await providerProbe({ OPENAI_API_KEY: 'k', CLAUDE_CODE_OAUTH_TOKEN: 't' }, broker)(codexSub)).toBe('missing-key');
+  });
+  const base = () => codingExecutionSchema.parse({ ...request([codex]), worker: 'codex', model: 'gpt-6.1-sol', effort: 'high', credential: 'subscription', brokerUrl: 'https://broker.example',
+    fallbacks: [{ worker: 'claude', model: 'claude-opus-5-5', effort: 'high' }, { ...codexSub, model: 'gpt-6.1-terra' }] });
+  it('selects it first, reports the credential and hands the Harness a plain request', async () => {
+    const result = await selectAgent(base(), async () => 'available');
+    expect(result.selection.selected).toEqual({ ...codexSub });
+    expect(result.request).toMatchObject({ worker: 'codex', model: 'gpt-6.1-sol' });
+    expect(result.request).not.toHaveProperty('credential'); expect(result.request).not.toHaveProperty('brokerUrl'); expect(result.request).not.toHaveProperty('fallbacks');
+  });
+  it('selects it at a later position after the earlier entries are skipped', async () => {
+    const plain = codingExecutionSchema.parse({ ...request([{ worker: 'codex', model: 'gpt-6.1-sol', effort: 'high' }, codexSub]), brokerUrl: 'https://broker.example' });
+    const result = await selectAgent(plain, async agent => agent.credential ? { outcome: 'available' as const } .outcome : 'exhausted');
+    expect(result.selection.selected).toMatchObject({ worker: 'codex', credential: 'subscription' });
+    expect(result.selection.skipped.map(s => [s.worker, s.reason])).toEqual([['claude', 'exhausted'], ['codex', 'exhausted']]);
   });
 });

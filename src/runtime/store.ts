@@ -301,7 +301,7 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
         CASE WHEN jsonb_typeof(e.receipt->'accounts') = 'array' THEN ra.pick->>'candidate' ELSE e.receipt->'route'->>'choice' END AS router_choice,
         CASE WHEN jsonb_typeof(e.receipt->'accounts') = 'array' THEN (ra.pick->>'probability')::double precision
           ELSE (e.receipt->'route'->>'confidence')::double precision END AS router_probability,
-        CASE WHEN u.billing='subscription' THEN 'claude-subscription' ELSE u.record->>'worker' END AS agent,
+        CASE WHEN u.billing='subscription' THEN (u.record->>'worker') || '-subscription' ELSE u.record->>'worker' END AS agent,
         u.record->>'model' AS model, u.record->>'effort' AS effort, u.record->'tokens' AS tokens,
         -- A run on the Claude subscription is not billed: its estimate stays in the usage report, not in the cost.
         CASE WHEN u.billing='subscription' THEN 0 ELSE u.cost_usd END AS cost_usd, u.price_source, u.record->>'outcome' AS outcome, u.recorded_at,
@@ -359,7 +359,7 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
   }
   /** Runs on the Claude subscription across all repositories since an instant, for the daily cap (SubscriptionCap). */
   async subscriptionRunsSince(from: Date): Promise<number> {
-    const { rows } = await this.pool.query<{ runs: string }>(`SELECT count(*) AS runs FROM factory_runtime_usage WHERE billing='subscription' AND recorded_at >= $1`, [from]);
+    const { rows } = await this.pool.query<{ runs: string }>(`SELECT count(*) AS runs FROM factory_runtime_usage WHERE billing='subscription' AND record->>'worker'='claude' AND recorded_at >= $1`, [from]);
     return Number(rows[0]?.runs ?? 0);
   }
   /** Claims the next credit alert of an agent (CreditAlerts); null at the limit or when this execution already had one. */
