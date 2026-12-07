@@ -25,6 +25,7 @@ class Memory implements CodexLoginStore {
     if (this.lease && this.lease.holder !== holder && this.lease.expiresAt > now.getTime()) return false;
     this.lease = { holder, expiresAt: expiresAt.getTime() }; return true;
   }
+  async codexLeaseHolder(now: Date) { return this.lease && this.lease.expiresAt > now.getTime() ? this.lease.holder : null; }
   async releaseCodexLease(holder: string) { if (this.lease?.holder === holder) this.lease = null; }
   async claimUsageAlert(k: string, kind: string) { const id = `${k}:${kind}`; if (this.alerts.has(id)) return false; this.alerts.add(id); return true; }
 }
