@@ -179,3 +179,15 @@ describe('the review hold', () => {
     expect(h.notices).toHaveLength(1);
   });
 });
+
+describe('the ChatGPT subscription as its own account', () => {
+  it('names codex with credential subscription ChatGPT-Abo, apart from the Claude subscription and OpenAI', async () => {
+    const { accountOf } = await import('../src/runtime/provider-hold.js');
+    expect(accountOf({ agent: 'codex', credential: 'subscription' })).toBe('chatgpt');
+    expect(accountOf({ worker: 'codex', credential: 'subscription' })).toBe('chatgpt');
+    expect(accountOf({ agent: 'claude', credential: 'subscription' })).toBe('subscription');
+    expect(accountOf({ agent: 'codex' })).toBe('openai');
+    const { holdReason } = await import('../src/runtime/provider-hold.js');
+    expect(holdReason([{ account: 'subscription', capped: true }, { account: 'chatgpt' }, { account: 'openai' }])).toBe('Alle konfigurierten Konten erschöpft: Abo (Tageslimit), ChatGPT-Abo, OpenAI');
+  });
+});

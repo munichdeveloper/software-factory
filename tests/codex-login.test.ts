@@ -2,7 +2,7 @@ import { chmod, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CodexLogin, CodexLoginError, codexLoginSettings, codexResetAt, decryptLogin, encryptLogin, renewalNeeded, type CodexLoginStore } from '../src/runtime/codex-login.js';
+import { CodexLogin, CodexLoginError, codexLoginSettings, codexResetAt, decryptLogin, encryptLogin, markRunExhausted, renewalNeeded, type CodexLoginStore } from '../src/runtime/codex-login.js';
 import { ProviderHolds } from '../src/runtime/provider-hold.js';
 
 const key = Buffer.alloc(32, 7);
@@ -123,6 +123,18 @@ describe('limit', () => {
     expect((decision as { reason: string }).reason).toContain('ChatGPT-Abo');
     await expect(login.acquire('exec-1', hour)).rejects.toMatchObject({ code: 'CODEX_EXHAUSTED' });
     expect(store.lease).toBeNull();
+  });
+  it('a coding run at the usage limit marks only the ChatGPT subscription, and never fails the run', async () => {
+    const store = new Memory(), login = make(store, await stub('ok'));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await store.insertCodexLogin(encryptLogin(JSON.stringify(authOf(NOW + 5 * day, NOW - day)), key), new Date(NOW - day));
+    const hook = markRunExhausted(login);
+    await hook('openai', null); await hook('subscription', null);
+    expect(await login.exhaustion()).toBeNull();
+    await hook('chatgpt', '2026-12-09T15:15:00.000Z');
+    expect(await login.exhaustion()).toEqual({ account: 'chatgpt', resetAt: '2026-12-09T15:15:00.000Z' });
+    await expect(markRunExhausted({ markExhausted: async () => { throw new Error('store down'); } })('chatgpt', null)).resolves.toBeUndefined();
+    await expect(markRunExhausted(undefined)('chatgpt', null)).resolves.toBeUndefined();
   });
   it('parses reset times', () => {
     expect(codexResetAt('try again in 1 day 2 hours 30 minutes', NOW)).toBe(new Date(NOW + day + 2.5 * hour).toISOString());
