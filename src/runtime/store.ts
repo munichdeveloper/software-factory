@@ -154,6 +154,10 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       ON CONFLICT (id) DO UPDATE SET holder=$1, expires_at=$3 WHERE factory_runtime_codex_lease.holder=$1 OR factory_runtime_codex_lease.expires_at <= $2`, [holder, now, expiresAt]);
     return (rowCount ?? 0) > 0;
   }
+  async codexLeaseHolder(now: Date): Promise<string | null> {
+    const { rows } = await this.pool.query<{ holder: string }>('SELECT holder FROM factory_runtime_codex_lease WHERE id=1 AND expires_at > $1', [now]);
+    return rows[0]?.holder ?? null;
+  }
   async releaseCodexLease(holder: string): Promise<void> { await this.pool.query('DELETE FROM factory_runtime_codex_lease WHERE id=1 AND holder=$1', [holder]); }
   /** The broker's own start (software-factory#194); the previous instance when it ended without a clean shutdown. */
   async brokerStarted(instance: string, at: Date): Promise<{ startedAt: Date; seenAt: Date } | null> {
@@ -450,12 +454,15 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
   }
   async cancel(repositoryId: number, executionId: string) {
     await this.db().query('UPDATE factory_runtime_runs SET cancelled=true,approved=false WHERE repository_id=$1 AND execution_id=$2 AND NOT terminal', [repositoryId, executionId]);
+    await this.releaseCodexLease(executionId);
   }
   async complete(repositoryId: number, executionId: string, result: WorkerResult) {
     await this.db().query('UPDATE factory_runtime_runs SET result=$3,terminal=true WHERE repository_id=$1 AND execution_id=$2', [repositoryId, executionId, JSON.stringify(result)]);
+    await this.releaseCodexLease(executionId);
   }
   async terminal(repositoryId: number, executionId: string) {
     await this.db().query('UPDATE factory_runtime_runs SET terminal=true WHERE repository_id=$1 AND execution_id=$2', [repositoryId, executionId]);
+    await this.releaseCodexLease(executionId);
   }
   /** The confirmed receipt of one runtime effect of an execution, or null when it has none (yet). */
   async effectReceipt(repositoryId: number, executionId: string, effect: string): Promise<unknown> {

@@ -8,7 +8,7 @@ import type { Snapshot } from '../types.js';
 import { admissionSchema, executionKey, snapshotSchema } from './contract.js';
 import { workerResultSchema } from '../workers/contract.js';
 import { RuntimeController, type RuntimeRepository } from './controller.js';
-import type { Registration, RuntimeStore } from './store.js';
+import type { Registration, RuntimeStore, StoredRun } from './store.js';
 import type { RuntimeMerge } from './merge.js';
 import type { NotificationSink } from '../notifications/slack.js';
 import type { SanityMonitor } from './sanity.js';
@@ -21,6 +21,9 @@ import { loadMetrics } from './metrics.js';
 import { loadIncidents, loadInterventionRate, type IncidentLog } from './incidents.js';
 import type { RemoteRunnerPool } from './runners.js';
 import { rateLimitReset } from './quota.js';
+import { CodexLoginError, type CodexLogin } from './codex-login.js';
+import { OidcError, type GithubOidcVerifier } from './oidc.js';
+import { codingWorkflow } from './coding-executor.js';
 
 export interface RuntimeBinding { repository: RuntimeRepository; controller: RuntimeController;
   /** A planner, or a choice made from the repository configuration that is current at each reconciliation. */
@@ -51,7 +54,15 @@ export interface ServerOptions { managerToken: string; workerToken: string; bind
   /** Asks the schedule for a reconciliation soon (POST …/nudge, GitHub webhooks through the SF Manager); see ReconcileSchedule. */
   nudge?: (repositoryId: number) => boolean;
   /** Remote runner pool (POST /v1/runner-pool/claim|release, software-factory#359): its own token opens these routes and nothing else. */
-  runnerPool?: { token: string; pool: RemoteRunnerPool } }
+  runnerPool?: { token: string; pool: RemoteRunnerPool };
+  /**
+   * POST /v1/codex-subscription/token: a coding job fetches the ChatGPT login's access token with its GitHub OIDC token
+   * (no shared secret). `assigned` tells whether the broker commissioned the execution with a Codex subscription entry;
+   * `executorRun` gives the GitHub Actions run id of the execution's running executor run (null: none), which the job's
+   * `run_id` claim must name (see ActionsCodingExecutor.executorRunId).
+   */
+  codexSubscription?: { verifier: GithubOidcVerifier; login: CodexLogin; assigned: (run: StoredRun) => boolean | Promise<boolean>;
+    executorRun: (run: StoredRun) => Promise<number | null> } }
 /** `since` of an events request: an ISO time, default the last 24 hours, never more than 30 days back. */
 function eventsSince(url: string | undefined): Date {
   const value = new URL(url ?? '/', 'http://localhost').searchParams.get('since');
@@ -118,6 +129,52 @@ export async function reconcileBinding(binding: RuntimeBinding, options: Pick<Se
   await options.analytics?.observed(binding.repository.repository, manager.settledSnapshot, binding.merge?.progress(), binding.outcomes);
   await options.incidents?.observed(binding.repository.repository, config, manager.settledSnapshot, binding.merge);
   return report;
+}
+
+/** The overall time limit of a run, as the worker computes it (the validation adds its own budget). */
+const runLimitMs = (run: StoredRun) => (run.snapshot.admission.input.limits.timeoutMinutes + (run.snapshot.validationPlan ? 40 : 0)) * 60000;
+async function codexToken(request: IncomingMessage, response: ServerResponse, bearer: string,
+  codex: NonNullable<ServerOptions['codexSubscription']>, options: Pick<ServerOptions, 'bindings' | 'store'>) {
+  let repository = '-', executionId = '-';
+  const done = (status: number, outcome: string, body: unknown) => {
+    console.log(JSON.stringify({ event: 'factory-codex-subscription-token', repository, executionId, outcome }));
+    send(response, status, body);
+  };
+  let claims;
+  try { claims = await codex.verifier.verify(bearer); } catch (error) {
+    if (error instanceof OidcError && error.code === 'OIDC_UNAVAILABLE') { done(503, 'oidc-unavailable', { code: 'OIDC_UNAVAILABLE' }); return; }
+    done(401, 'unauthorized', { code: 'UNAUTHORIZED' }); return;
+  }
+  repository = claims.repository;
+  const input = z.strictObject({ executionId: executionKey }).safeParse(await read(request));
+  if (!input.success) { done(400, 'invalid-request', { code: 'INVALID_REQUEST' }); return; }
+  executionId = input.data.executionId;
+  const binding = options.bindings.find(b => b.repository.repository.toLowerCase() === claims.repository.toLowerCase());
+  if (!binding) { done(403, 'repository-not-registered', { code: 'REPOSITORY_NOT_REGISTERED' }); return; }
+  if (claims.repositoryVisibility !== 'private') { done(403, 'repository-not-private', { code: 'REPOSITORY_NOT_PRIVATE' }); return; }
+  const run = await options.store.get(binding.repository.repositoryId, executionId);
+  if (!run) { done(403, 'execution-unknown', { code: 'EXECUTION_NOT_FOUND' }); return; }
+  if (run.terminal || run.cancelled) { done(403, 'execution-ended', { code: 'EXECUTION_NOT_RUNNING' }); return; }
+  if (!await codex.assigned(run)) { done(403, 'not-assigned', { code: 'CODEX_SUBSCRIPTION_NOT_ASSIGNED' }); return; }
+  // Bound to the execution's own executor run: the registered wrapper on its executor ref, in the run the broker dispatched.
+  // Any other workflow or run of the repository (a pull_request run on the Factory branch, too) is refused.
+  const workflowRef = `${binding.repository.repository}/.github/workflows/${run.snapshot.executorWorkflow ?? codingWorkflow}@refs/heads/sf-temporal-executor/${executionId}`;
+  if (claims.workflowRef.toLowerCase() !== workflowRef.toLowerCase()) { done(403, 'run-mismatch', { code: 'EXECUTION_RUN_MISMATCH' }); return; }
+  let executorRun: number | null;
+  try { executorRun = await codex.executorRun(run); } catch { done(503, 'executor-run-unavailable', { code: 'CODEX_SUBSCRIPTION_UNAVAILABLE' }); return; }
+  if (executorRun === null || String(executorRun) !== claims.runId) { done(403, 'run-mismatch', { code: 'EXECUTION_RUN_MISMATCH' }); return; }
+  try {
+    const grant = await codex.login.grant(executionId, runLimitMs(run));
+    done(200, 'granted', { accessToken: grant.accessToken, accountId: grant.accountId, expiresAt: grant.expiresAt });
+  } catch (error) {
+    const code = error instanceof CodexLoginError ? error.code : 'OPERATION_FAILED';
+    if (code === 'CODEX_LEASE_BUSY') { done(409, 'busy', { code: 'CODEX_SUBSCRIPTION_BUSY' }); return; }
+    if (code === 'CODEX_EXHAUSTED' || code === 'CODEX_USAGE_LIMIT') {
+      const exhaustion = await codex.login.exhaustion().catch(() => null);
+      done(429, 'exhausted', { code: 'CODEX_SUBSCRIPTION_EXHAUSTED', ...(exhaustion?.resetAt ? { resetAt: exhaustion.resetAt } : {}) }); return;
+    }
+    done(503, `unavailable:${code}`, { code: 'CODEX_SUBSCRIPTION_UNAVAILABLE' });
+  }
 }
 
 export function runtimeServer(options: ServerOptions) {
@@ -190,6 +247,13 @@ export function runtimeServer(options: ServerOptions) {
         }
         if (path === '/v1/runner-pool/release') { options.runnerPool.pool.release(slot); send(response, 200, { ok: true }); return; }
         throw new Error('NOT_FOUND');
+      }
+      if (path === '/v1/codex-subscription/token') {
+        // Authenticated by the job's GitHub OIDC token alone; the token never appears in a log, an event or an error.
+        if (!options.codexSubscription) { send(response, 404, { code: 'NOT_FOUND' }); return; }
+        if (request.method !== 'POST') throw new Error('METHOD');
+        await codexToken(request, response, token, options.codexSubscription, options);
+        return;
       }
       const worker = path.startsWith('/v1/worker/');
       if (!secureEqual(token, worker ? options.workerToken : options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }
