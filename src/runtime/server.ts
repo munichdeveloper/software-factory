@@ -41,6 +41,11 @@ export interface ServerOptions { managerToken: string; workerToken: string; bind
   notifications?: NotificationSink;
   /** The broker's sanity check, told about every completed reconciliation. */
   monitor?: SanityMonitor;
+  /**
+   * Reactivates a deactivated API account (SF #590), POST /v1/limits/reactivate {"account"}: open to the manager and the monitor token,
+   * since it only lets the Factory use an account again after a person topped it up.
+   */
+  limits?: { reactivate(account: 'anthropic' | 'openai' | 'subscription' | 'chatgpt', actor: string): boolean };
   /** The job queue view, told about every reconciliation; served at GET /v1/queue. */
   queue?: QueueBoard;
   /** Read-only credential for GET /v1/queue and GET /v1/analytics (software-factory-monitor); it grants nothing else. */
@@ -195,6 +200,15 @@ export function runtimeServer(options: ServerOptions) {
         if (request.method !== 'GET') throw new Error('METHOD');
         if (!options.queue) { send(response, 404, { code: 'NOT_FOUND' }); return; }
         send(response, 200, options.queue.view(options.bindings.map(b => b.repository))); return;
+      }
+      if (path === '/v1/limits/reactivate') {
+        if (!(monitorToken && secureEqual(token, monitorToken)) && !secureEqual(token, options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }
+        if (request.method !== 'POST') throw new Error('METHOD');
+        if (!options.limits) { send(response, 404, { code: 'NOT_FOUND' }); return; }
+        const input = z.strictObject({ account: z.enum(['anthropic', 'openai', 'subscription', 'chatgpt']) }).safeParse(await read(request));
+        if (!input.success) { send(response, 400, { code: 'INVALID_REQUEST' }); return; }
+        const actor = monitorToken && secureEqual(token, monitorToken) ? 'monitor' : 'manager';
+        send(response, 200, { account: input.data.account, reactivated: options.limits.reactivate(input.data.account, actor) }); return;
       }
       if (path === '/v1/events') {
         // Read-only, like the queue: the runtime events of all repositories since a point in time (monitor, subscribers).

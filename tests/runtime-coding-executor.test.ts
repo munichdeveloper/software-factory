@@ -850,6 +850,11 @@ describe('the provider hold (SF #393)', () => {
     expect(runExhaustion('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}', 'anthropic')).toBeNull();
     expect(runExhaustion('API Error: 529 Overloaded', 'anthropic')).toBeNull();
     expect(runExhaustion('fetch failed: ETIMEDOUT', 'subscription')).toBeNull();
+    // SF #590: the 5-hour limit without any further text, as Claude Code's own result or error line.
+    expect(runExhaustion("##[group]Run ./.runtime/harness\n2026-12-07T18:24:10.1Z You've hit your 5-hour limit\n", 'subscription')).toEqual({ resetAt: null });
+    expect(runExhaustion('{"type":"result","is_error":true,"result":"You\'ve hit your 5-hour limit"}', 'subscription')).toEqual({ resetAt: null });
+    expect(runExhaustion("Error: You've hit your weekly limit", 'subscription')).toEqual({ resetAt: null });
+    expect(runExhaustion("diff: + // the message says You've hit your 5-hour limit when quota is gone", 'subscription')).toBeNull();
   });
 });
 
@@ -989,5 +994,41 @@ describe('runExhaustion of the ChatGPT subscription', () => {
     expect(runExhaustion(log, 'chatgpt')).toEqual({ resetAt: '2026-12-09T15:15:00.000Z' });
     expect(runExhaustion('##[group]Run ./.runtime/harness\nall fine\n', 'chatgpt')).toBeNull();
     expect(runExhaustion(log, 'openai')).toBeNull();
+  });
+});
+
+describe('a Claude subscription run that ends at the limit (SF #590)', () => {
+  const id = snapshot.admission.input.executionId;
+  const claudeSub = { agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium', credential: 'subscription' };
+  it('counts as exhaustion, not as a rejected specification, however many turns it made', async () => {
+    const seen: Parameters<CodingHoldPort['observe']>[1][] = [], marked: [string, string | null][] = [];
+    const port: CodingHoldPort = { held: () => false, observe: async (_s, answers) => { seen.push(answers); }, runExhausted: async (account, resetAt) => { marked.push([account, resetAt]); } };
+    const log = `##[group]Run ./.runtime/harness\n2026-12-07T18:24:10Z You've hit your 5-hour limit\n2026-12-07T18:24:11Z Coding request or artifact rejected: result is an error, please shorten the request\n`;
+    const f = fixture(snapshot, path => path === '' ? { id: 42, default_branch: 'main', private: true }
+      : path.endsWith('/runs') ? { total_count: 1, workflow_runs: [{ id: 12, display_title: `SF Temporal ${id} ${hash(snapshot)}`, head_sha: snapshot.baseSha,
+        actor: { login: 'factory[bot]' }, run_attempt: 1, event: 'workflow_dispatch', status: 'completed', conclusion: 'failure', updated_at: '2026-12-07T18:24:30Z' }] }
+      : path === '/actions/runs/12/artifacts' ? { total_count: 1, artifacts: [{ id: 17, name: `coding-agent-${id}`, size_in_bytes: 400, expired: false }] }
+      : path === '/actions/artifacts/17/zip' ? new Response(zipSync({ 'coding-agent.json': strToU8(JSON.stringify({ version: 1, executionId: id,
+        selected: { worker: 'claude', model: 'claude-sonnet-5-5', effort: 'medium', credential: 'subscription' }, skipped: [] })) }) as BodyInit)
+      : path === '/actions/runs/12/jobs' ? { total_count: 1, jobs: [{ id: 21, name: 'code', conclusion: 'failure', runner_id: 3, steps: [{ name: 'Run ./.runtime/harness', conclusion: 'failure' }] }] }
+      : path === '/actions/jobs/21/logs' ? new Response(log, { headers: { 'content-type': 'text/plain' } }) : undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, port);
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents: [claudeSub] } as typeof f.cfg.workers.coding;
+    expect(await f.poll()).toEqual({ failed: true, exhausted: true });
+    expect(seen[0]).toContainEqual({ account: 'subscription', outcome: 'exhausted', resetAt: null });
+    expect(marked).toEqual([['subscription', null]]);
+  });
+  it('leaves out the accounts the global limit state marks as used up, unless all are', async () => {
+    const api = { agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' };
+    const port = (skipped: ('subscription' | 'anthropic')[]): CodingHoldPort => ({ held: () => false, observe: async () => {}, skipped: () => skipped });
+    const some = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, undefined, undefined, port(['subscription']));
+    some.cfg.workers.coding = { ...(some.cfg.workers.coding as object), agent: undefined, agents: [claudeSub, api] } as typeof some.cfg.workers.coding;
+    await some.poll();
+    expect(some.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-opus-5-5' });
+    expect(some.requests[0]).not.toHaveProperty('credential'); expect(some.requests[0]).not.toHaveProperty('fallbacks');
+    const all = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, undefined, undefined, port(['subscription', 'anthropic']));
+    all.cfg.workers.coding = { ...(all.cfg.workers.coding as object), agent: undefined, agents: [claudeSub, api] } as typeof all.cfg.workers.coding;
+    await all.poll();
+    expect(all.requests[0]).toMatchObject({ worker: 'claude', credential: 'subscription', fallbacks: [{ worker: 'claude', model: 'claude-opus-5-5' }] });
   });
 });

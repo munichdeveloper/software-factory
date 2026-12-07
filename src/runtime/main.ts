@@ -16,7 +16,7 @@ import { ClaudePlanner, FallbackPlanner, StaticPlanner, OpenAIPlanner, type Plan
 import { JevPlanner } from '../llm/jev-planner.js';
 import { CachedRiskSplitter, ClaudeRiskSplitter, FallbackRiskSplitter, OpenAIRiskSplitter, RiskSplitPlanner } from '../llm/risk-split.js';
 import { CachedSizeSplitter, ClaudeSizeSplitter, FallbackSizeSplitter, OpenAISizeSplitter, SizeSplitPlanner } from '../llm/size-split.js';
-import { claudeModels, claudeStructured } from '../llm/claude.js';
+import { claudeModels, claudeStructured, type ClaudeCall } from '../llm/claude.js';
 import { claudeCodeSettings, claudeCodeStructured, claudeWithSubscription } from '../llm/claude-code.js';
 import { Reconciler } from './reconcile.js';
 import { ModelRouter, RouterAlerts, Routing, routerEndpoint } from '../llm/router.js';
@@ -65,7 +65,7 @@ import type { MergeObserver } from './merge.js';
 import { BrokerLife, WorkerWatch } from './broker-health.js';
 import { ProviderHolds } from './provider-hold.js';
 import { probeClaude, probeCodex, type ProbeOutcome } from './agent-selection.js';
-import { exhaustionOf } from '../llm/exhaustion.js';
+import { exhaustionOf, ProvidersExhausted, type Account } from '../llm/exhaustion.js';
 import { assertCanaryConfig, bindCanaryRepository, canaryLabel, canaryRepository, runCanary } from './canary.js';
 import { ClaudeMergeReviewer, FallbackMergeReviewer, OpenAIMergeReviewer } from '../merge/reviewer.js';
 import { ClaudeObjectionChecker, FallbackObjectionChecker, OpenAIObjectionChecker } from '../merge/objection.js';
@@ -202,6 +202,8 @@ export async function main(args = process.argv.slice(2)) {
   const holdAlerts = process.env.SLACK_BOT_TOKEN ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined;
   const probeAnswer = (outcome: ProbeOutcome) => outcome === 'exhausted' ? 'exhausted' as const : outcome === 'available' ? 'available' as const : 'unknown' as const;
   const providerHolds = new ProviderHolds({
+    // The global limit state survives a broker restart (SF #590).
+    ledger: { load: () => store.accountLimits(), save: record => store.saveAccountLimit(record), remove: account => store.removeAccountLimit(account) },
     notice: async (target, text) => {
       const config = await holdConfigs.get(target.repositoryId)?.(), slack = config?.notifications.slack, rule = slack?.events.attention_required;
       const channel = rule?.channel ?? slack?.channel;
@@ -218,6 +220,13 @@ export async function main(args = process.argv.slice(2)) {
       try { await subscription({ model: models.risk, maxTokens: 16, timeoutMs: 120000, system: 'Reply with ok true.', input: 'OK', schema: z.object({ ok: z.boolean() }) }); return 'available'; }
       catch (error) { return exhaustionOf(error) ? 'exhausted' : 'unknown'; }
     } });
+  // Review, risk and objection calls leave out an account the global limit state marks as used up (SF #590): its call answers at once
+  // with the exhaustion the chain understands, so the next link runs, and where all are out the review hold starts without any request.
+  const guarded = (call: ClaudeCall, account: Account): ClaudeCall => (request => providerHolds.skip(account)
+    ? Promise.reject(new ProvidersExhausted([{ account, resetAt: null }])) : call(request));
+  const openaiFetch: typeof fetch = (input, init) => providerHolds.skip('openai')
+    ? Promise.resolve(new Response(JSON.stringify({ error: { code: 'insufficient_quota', type: 'insufficient_quota', message: 'account deactivated by the Factory' } }), { status: 429 }))
+    : fetch(input, init);
   const routerChannel = process.env.FACTORY_ROUTER_ALERT_CHANNEL;
   const endpoint = routerEndpoint(process.env);
   console.log(JSON.stringify({ event: 'factory-router-endpoint', api: endpoint.api, key: !!endpoint.key }));
@@ -225,6 +234,7 @@ export async function main(args = process.argv.slice(2)) {
     process.env.SLACK_BOT_TOKEN && routerChannel ? new RouterAlerts(new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN), routerChannel) : undefined);
   try {
     await store.migrate();
+    await providerHolds.restore();
     type Item = z.infer<typeof registrySchema>['repositories'][number];
     // Self-hosted runner fallback (software-factory#110): every App-bound repository; public ones are skipped by the
     // fallback itself. The admin token is limited to this repository and to runners and variables.
@@ -301,7 +311,7 @@ export async function main(args = process.argv.slice(2)) {
         // Survey of related work before a first attempt (SF #255): GitHub facts, condensed by Claude Haiku with the
         // broker's key; without the key only the overlap facts. FACTORY_RECONCILE=off turns it off.
         process.env.FACTORY_RECONCILE === 'off' ? undefined : new Reconciler(api, claudeWithSubscription(claude, subscription)),
-        { held: () => providerHolds.held(item, 'coding'),
+        { held: () => providerHolds.held(item, 'coding'), skipped: () => providerHolds.skipped(),
           observe: async (_snapshot, answers, at) => {
             for (const a of answers) if (a.outcome === 'exhausted') providerHolds.exhaustedAnswer(item, 'coding', a, at); else await providerHolds.workingAnswer(item, 'coding', a.account, at);
           },
@@ -347,15 +357,15 @@ export async function main(args = process.argv.slice(2)) {
       // Every configured chain ends with the subscription when the broker has one: API key, OpenAI, then the subscription.
       const plannerChain = claude ? new FallbackPlanner(new ClaudePlanner(claude, models.planner), openai) : openai;
       const planner = new SizeSplitPlanner(routedPlanner(routed, subscription ? new FallbackPlanner(plannerChain, new ClaudePlanner(subscription, models.planner), 'subscription') : plannerChain), sizeSplitter);
-      const reviewer = (config: Config) => { const plain = new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? '', config);
-        const chain = claude ? new FallbackMergeReviewer(new ClaudeMergeReviewer(claude, models.review, config), plain) : plain;
-        return routedReviewer(routed, config, subscription ? new FallbackMergeReviewer(chain, new ClaudeMergeReviewer(subscription, models.review, config), 'subscription') : chain); };
-      const assessor = (config: Config) => { const plain = new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? '', config);
-        const chain = claude ? new FallbackRiskAssessor(new ClaudeRiskAssessor(claude, models.risk, config), plain) : plain;
-        return subscription ? new FallbackRiskAssessor(chain, new ClaudeRiskAssessor(subscription, models.risk, config), 'subscription') : chain; };
-      const objectionChecker = (config: Config) => { const plain = new OpenAIObjectionChecker(process.env.OPENAI_API_KEY ?? '', config);
-        const chain = claude ? new FallbackObjectionChecker(new ClaudeObjectionChecker(claude, models.review, config), plain) : plain;
-        return subscription ? new FallbackObjectionChecker(chain, new ClaudeObjectionChecker(subscription, models.review, config), 'subscription') : chain; };
+      const reviewer = (config: Config) => { const plain = new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? '', config, openaiFetch);
+        const chain = claude ? new FallbackMergeReviewer(new ClaudeMergeReviewer(guarded(claude, 'anthropic'), models.review, config), plain) : plain;
+        return routedReviewer(routed, config, subscription ? new FallbackMergeReviewer(chain, new ClaudeMergeReviewer(guarded(subscription, 'subscription'), models.review, config), 'subscription') : chain); };
+      const assessor = (config: Config) => { const plain = new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? '', config, openaiFetch);
+        const chain = claude ? new FallbackRiskAssessor(new ClaudeRiskAssessor(guarded(claude, 'anthropic'), models.risk, config), plain) : plain;
+        return subscription ? new FallbackRiskAssessor(chain, new ClaudeRiskAssessor(guarded(subscription, 'subscription'), models.risk, config), 'subscription') : chain; };
+      const objectionChecker = (config: Config) => { const plain = new OpenAIObjectionChecker(process.env.OPENAI_API_KEY ?? '', config, openaiFetch);
+        const chain = claude ? new FallbackObjectionChecker(new ClaudeObjectionChecker(guarded(claude, 'anthropic'), models.review, config), plain) : plain;
+        return subscription ? new FallbackObjectionChecker(chain, new ClaudeObjectionChecker(guarded(subscription, 'subscription'), models.review, config), 'subscription') : chain; };
       // The merge pass as a check run on each pull request (issue #208), with its own token limited to checks:write so
       // that an installation without that permission only loses the check run, never the broker's other tokens.
       const checkRuns = item.githubInstallationId ? new GitHubCheckRuns(item.repository, scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
@@ -421,6 +431,7 @@ export async function main(args = process.argv.slice(2)) {
     // The job queue view for software-factory-monitor; FACTORY_MONITOR_TOKEN opens it read-only (unset: manager token only).
     const queue = new QueueBoard(undefined, interval || null);
     queue.providerHolds = repositoryId => providerHolds.view(repositoryId);
+    queue.accountLimits = () => providerHolds.limits();
     // Cost analytics (GET /v1/analytics, same token as the queue): issue titles and merges from each reconciliation.
     const analytics = new AnalyticsIssueSync(store);
     // Intervention log (software-factory#437): measures how often a person has to step in; GET /v1/incidents and /v1/intervention-rate.
@@ -442,7 +453,7 @@ export async function main(args = process.argv.slice(2)) {
       if (remote) dispenser?.attach(remote);
       return { fallback, dispenser, runnerPool: token && remote ? { token, pool: remote } : undefined };
     })() : undefined;
-    const serverOptions = { monitor, queue, analytics, events, incidents, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
+    const serverOptions = { limits: { reactivate: (account: Account, actor: string) => providerHolds.reactivate(account, actor) }, monitor, queue, analytics, events, incidents, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
       monitorToken: process.env.FACTORY_MONITOR_TOKEN ?? '', ...(notifications ? { notifications } : {}), ...(runnerFallback?.runnerPool ? { runnerPool: runnerFallback.runnerPool } : {}) };
     const port = z.coerce.number().int().min(1024).max(65535).parse(process.env.FACTORY_RUNTIME_PORT ?? '8095');
     const addresses = await listenAddresses(process.env.FACTORY_RUNTIME_LISTEN_ALIAS);

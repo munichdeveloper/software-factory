@@ -9,7 +9,7 @@ import type { Snapshot, Status } from '../types.js';
 import type { Execution } from '../state/reconstruct.js';
 import { reworkOf, retryOf } from './coding-context.js';
 import type { MergeProgress } from './merge.js';
-import { providerHoldCode, type ProviderHoldView } from './provider-hold.js';
+import { providerHoldCode, type AccountLimitView, type ProviderHoldView } from './provider-hold.js';
 
 /**
  * The Factory's job queue as the broker last saw it: every open managed task of every bound repository, with where it
@@ -108,7 +108,9 @@ export interface QueuePullRequest {
  * reconciliation. While a pass runs `passStartedAt` is set and `nextPassAt` is null; webhooks reconcile in between.
  */
 export interface QueueSchedule { passStartedAt: string | null; nextPassAt: string | null }
-export interface QueueView extends QueueSchedule { generatedAt: string; reconcileIntervalSeconds: number | null; repositories: QueueRepository[] }
+export interface QueueView extends QueueSchedule { generatedAt: string; reconcileIntervalSeconds: number | null; repositories: QueueRepository[];
+  /** The global account limits (SF #590): exhausted subscriptions and deactivated API accounts, with when the pause is expected to end. */
+  accountLimits: AccountLimitView[] }
 interface Target { repositoryId: number; repository: string }
 
 /** The order of the queue: what runs first, then what the Factory will most likely start next. */
@@ -225,6 +227,8 @@ export class QueueBoard {
   private plan: QueueSchedule = { passStartedAt: null, nextPassAt: null };
   /** The provider holds of a repository (SF #393); set by the broker, without it none are shown. */
   providerHolds?: (repositoryId: number) => ProviderHoldView[];
+  /** The global account limits; set by the broker, without it none are shown. */
+  accountLimits?: () => AccountLimitView[];
   private holdsOf(repositoryId: number) { try { return this.providerHolds?.(repositoryId) ?? []; } catch { return []; } }
   constructor(private now: () => Date = () => new Date(), private reconcileIntervalSeconds: number | null = null) {}
   private current(target: Target): QueueRepository {
@@ -276,7 +280,9 @@ export class QueueBoard {
   schedule(plan: QueueSchedule) { this.plan = { ...plan }; }
   /** Every bound repository, also those not reconciled since the broker started. */
   view(targets: Target[]): QueueView {
-    return { generatedAt: this.now().toISOString(), reconcileIntervalSeconds: this.reconcileIntervalSeconds, ...this.plan,
+    let accountLimits: AccountLimitView[] = [];
+    try { accountLimits = this.accountLimits?.() ?? []; } catch { /* the limits never fail the view */ }
+    return { generatedAt: this.now().toISOString(), reconcileIntervalSeconds: this.reconcileIntervalSeconds, ...this.plan, accountLimits,
       repositories: targets.map(t => { const holds = this.holdsOf(t.repositoryId);
         return { ...this.current(t), repository: t.repository, ...(holds.length ? { providerHolds: holds } : {}) }; }).sort((a, b) => a.repository.localeCompare(b.repository)) };
   }
