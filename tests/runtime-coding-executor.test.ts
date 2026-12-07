@@ -400,12 +400,12 @@ describe('the executor\'s agent choice', () => {
 });
 
 describe('routedAgents', () => {
-  it('puts the routed agent before three configured ones, four in all', () => {
+  it('puts the routed agent first and keeps three in all while older executors take two fallbacks', () => {
     const sub = { agent: 'claude' as const, model: 'claude-sonnet-5-5', reasoningEffort: 'medium' as const, credential: 'subscription' as const };
     const sonnet = { agent: 'claude' as const, model: 'claude-sonnet-5-5', reasoningEffort: 'medium' as const }, codex = { agent: 'codex' as const, model: 'gpt-6.1-sol', reasoningEffort: 'high' as const };
     const opus = { agent: 'claude' as const, model: 'claude-opus-5-5', reasoningEffort: 'high' as const };
-    expect(routedAgents(opus, [sub, sonnet, codex])).toEqual([opus, sub, sonnet, codex]);
-    expect(routedAgents(opus, [sub, sonnet, codex, { ...codex, model: 'gpt-6.1-terra' }])).toHaveLength(4);
+    expect(routedAgents(opus, [sub, sonnet, codex])).toEqual([opus, sub, sonnet]);
+    expect(routedAgents(opus, [sub, sonnet, codex, { ...codex, model: 'gpt-6.1-terra' }])).toHaveLength(3);
     expect(routedAgents(null, [sub, sonnet, codex])).toEqual([sub, sonnet, codex]);
   });
 });
