@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { decisionsUrl, describeOption, endpointModel, ModelRouter, routerEndpoint, typesafeUrl, RouterAlerts, routedCall, routeNoteDe, routeOutcome, Routing, scoreLine, type RouteRecord } from '../src/llm/router.js';
+import { decisionsUrl, describeOption, endpointModel, ModelRouter, routerEndpoint, typesafeUrl, RouterAlerts, routedCall, routeNoteDe, routeNoteEn, routeOutcome, Routing, scoreLine, type RouteRecord } from '../src/llm/router.js';
 import { loadConfig } from '../src/config/index.js';
 
 const settings = { model: 'typesafe/jev-1.14', minConfidence: 0.5, timeoutSeconds: 5 };
@@ -171,6 +171,27 @@ describe('routedCall', () => {
   });
 });
 
+describe('routeNoteEn', () => {
+  it('names the candidate that ran per account, with its account and probability', () => {
+    const record: RouteRecord = { used: true, purpose: 'coding', choice: 'sonnet-high', confidence: 0.5, model: 'typesafe/jev-1.14' };
+    const accounts = [{ agent: 'claude', candidate: 'sonnet-high', model: 'claude-sonnet-5-5', reasoningEffort: 'high', probability: 0.5 },
+      { agent: 'codex', candidate: 'codex-medium', model: 'gpt-6.1-sol', reasoningEffort: 'medium', probability: 0.25 },
+      { agent: 'claude', credential: 'subscription', candidate: 'sonnet-high', model: 'claude-sonnet-5-5', reasoningEffort: 'high', probability: 0.5 }];
+    const agent = { agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'high' };
+    expect(routeNoteEn(record, agent, accounts, { worker: 'codex', model: 'gpt-6.1-sol', effort: 'medium' }, 'api'))
+      .toBe('**Model:** chosen by the model router (Jev) per account: `codex-medium` (codex, gpt-6.1-sol, medium) on OpenAI API, 25 % probability.');
+    // Backofficer#131: API and subscription run the same candidate; the billing tells which account ran.
+    const sonnet = { worker: 'claude', model: 'claude-sonnet-5-5', effort: 'high' };
+    expect(routeNoteEn(record, agent, accounts, sonnet, 'subscription')).toContain('`sonnet-high` (claude, claude-sonnet-5-5, high) on Claude subscription, 50 % probability.');
+    expect(routeNoteEn(record, agent, accounts, sonnet, 'api')).toContain('`sonnet-high` (claude, claude-sonnet-5-5, high) on Anthropic API, 50 % probability.');
+    // Before a run is recorded: the first account's candidate.
+    expect(routeNoteEn(record, agent, accounts.slice(2))).toContain('`sonnet-high` (claude, claude-sonnet-5-5, high) on Claude subscription, 50 % probability.');
+    // An account without a picked candidate (its provider had none) ran its configured model: no candidate is claimed.
+    expect(routeNoteEn(record, agent, accounts.slice(0, 1), { worker: 'codex', model: 'gpt-6.1-sol', effort: 'high' }, 'api'))
+      .toBe('**Model:** the configured model ran (codex, gpt-6.1-sol, high) on OpenAI API; the model router (Jev) picked no candidate for this account.');
+    expect(routeNoteEn(record, agent)).toBe('**Model:** chosen by the model router (Jev): `sonnet-high` (claude, claude-sonnet-5-5, high), 50 % probability.');
+  });
+});
 describe('router configuration', () => {
   const yaml = (router: string) => `version: 1\nfactory:\n  scope: x\nexecution:\n  engine: temporal\nworkers:\n  coding:\n    enabled: true\n    agent: codex\n${router}`;
   it('accepts candidates per purpose and defaults model, minimum confidence and timeout', () => {

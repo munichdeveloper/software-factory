@@ -344,7 +344,7 @@ export class RuntimeController implements WorkerRuntimePort {
         ...(report ? { validation: { status: report.status, reason: report.reason, runId: report.workflowRunId,
           failed: report.checks.filter(c => c.status === 'failed').map(c => ({ name: c.name, exitCode: c.exitCode })),
           ...(report.checks.some(c => c.status === 'failed' && c.output) ? { outputs: report.checks.flatMap(c => c.status === 'failed' && c.output ? [{ name: c.name, output: c.output }] : []).slice(0, 10) } : {}) } } : {}),
-        ...(route ? { route } : {}), ...(usage ? { usage } : {}) });
+        ...(route ? { route } : {}), ...(usage ? { usage: usage.record, billing: usage.billing } : {}) });
     }
     return result;
   }
@@ -353,11 +353,11 @@ export class RuntimeController implements WorkerRuntimePort {
     try {
       const receipt = await this.store.effectReceipt(this.repo.repositoryId, executionId, 'coding-route');
       const stored = receipt === null ? null : codingRouteSchema.parse(receipt);
-      return stored?.route ? { record: stored.route, agent: stored.agent } : undefined;
+      return stored?.route ? { record: stored.route, agent: stored.agent, ...(stored.accounts ? { accounts: stored.accounts } : {}) } : undefined;
     } catch { return undefined; }
   }
-  /** The recorded token usage of an execution's agent run; informational, so an unreadable one is left out. */
-  private async usage(executionId: string): Promise<RuntimeObservation['usage']> {
+  /** The recorded token usage of an execution's agent run, with its billing; informational, so an unreadable one is left out. */
+  private async usage(executionId: string): Promise<{ record: NonNullable<RuntimeObservation['usage']>; billing: NonNullable<RuntimeObservation['billing']> } | undefined> {
     try { return (await this.store.usage(this.repo.repositoryId, executionId)) ?? undefined; } catch { return undefined; }
   }
   async authorize(snapshot: RunSnapshot, binding: string): Promise<StoredRun> { return (await this.authorized(snapshot, binding)).stored; }
