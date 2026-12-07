@@ -336,6 +336,20 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     if (run.status === 'completed') return 'collect';
     return executorStage((await this.api.actions.listJobsForWorkflowRun({ ...target, run_id: run.id, filter: 'latest', per_page: 100 })).data.jobs);
   }
+  /**
+   * The GitHub Actions run id of the execution's executor run, while it runs: the single run of the executor workflow
+   * dispatched on its executor ref under its run name by a trusted actor. Null when there is none, more than one, or it ended.
+   * The Codex subscription token route compares it with the `run_id` claim of the job asking.
+   */
+  async executorRunId(snapshot: RunSnapshot, binding: string): Promise<number | null> {
+    if (binding !== hash(snapshot)) return null;
+    const [owner, repo] = snapshot.repository.split('/') as [string, string], id = snapshot.admission.input.executionId;
+    const runs = await this.api.paginate(this.api.actions.listWorkflowRuns, { owner, repo, workflow_id: snapshot.executorWorkflow ?? codingWorkflow, branch: `sf-temporal-executor/${id}`, event: 'workflow_dispatch', per_page: 100 });
+    const matches = runs.filter(r => r.display_title === `SF Temporal ${id} ${binding}`);
+    const run = matches.length === 1 ? matches[0]! : null;
+    if (!run || run.status === 'completed' || !(await this.actors()).includes(run.actor?.login ?? '')) return null;
+    return run.id;
+  }
   async cancel(snapshot: RunSnapshot, binding: string) {
     if (binding !== hash(snapshot)) throw new Error('EXECUTOR_BINDING_MISMATCH');
     const [owner, repo] = snapshot.repository.split('/') as [string, string], target = { owner, repo }, id = snapshot.admission.input.executionId;

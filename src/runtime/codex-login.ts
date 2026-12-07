@@ -101,6 +101,8 @@ export interface CodexLoginStore {
   deleteCodexLogin(): Promise<void>;
   markCodexExhausted(exhausted: { at: Date; until: Date | null } | null): Promise<void>;
   tryCodexLease(holder: string, now: Date, expiresAt: Date): Promise<boolean>;
+  /** The execution holding an unexpired lease at `now`, or null. */
+  codexLeaseHolder(now: Date): Promise<string | null>;
   releaseCodexLease(holder: string): Promise<void>;
   claimUsageAlert(key: string, kind: string): Promise<boolean>;
 }
@@ -167,8 +169,8 @@ export class CodexLogin {
    * Gives the lease to one execution (waits while another holds it) and, when the token would expire before the run's
    * time limit ends, renews first. The lease expires `runLimitMs` + 15 minutes after the grant.
    */
-  async acquire(executionId: string, runLimitMs: number): Promise<void> {
-    const deadline = this.now() + (this.options.waitMs ?? 30 * 60000);
+  async acquire(executionId: string, runLimitMs: number, wait = true, releaseOnError = true): Promise<void> {
+    const deadline = this.now() + (wait ? this.options.waitMs ?? 30 * 60000 : 0);
     for (;;) {
       const now = this.now();
       if (await this.store.tryCodexLease(executionId, new Date(now), new Date(now + runLimitMs + leaseGraceMs))) break;
@@ -181,7 +183,26 @@ export class CodexLogin {
       if (!login) throw new CodexLoginError('CODEX_LOGIN_MISSING');
       if (await this.exhaustion()) throw new CodexLoginError('CODEX_EXHAUSTED');
       await this.renewIfDue(runLimitMs);
-    } catch (error) { await this.store.releaseCodexLease(executionId); throw error; }
+    } catch (error) { if (releaseOnError) await this.store.releaseCodexLease(executionId); throw error; }
+  }
+  /**
+   * The grant of the token route: the lease of this execution (the same one again on a repeated call; another holder
+   * answers CODEX_LEASE_BUSY at once instead of waiting), renewed so the token outlasts the run limit plus 15 minutes.
+   * Returns the access token, the account id of the login and the token's expiry; the refresh token never leaves.
+   */
+  async grant(executionId: string, runLimitMs: number): Promise<{ accessToken: string; accountId: string | null; expiresAt: string }> {
+    // A repeated call (the code job after the validate job) keeps the lease when it fails: the first job still uses the token.
+    const held = await this.store.codexLeaseHolder(new Date(this.now())) === executionId;
+    await this.acquire(executionId, runLimitMs, false, !held);
+    try {
+      const login = await this.store.codexLogin();
+      if (!login) throw new CodexLoginError('CODEX_LOGIN_MISSING');
+      const auth = parseAuth(decryptLogin(login.ciphertext, this.settings.key));
+      const accessToken = auth.tokens?.access_token, expiry = accessTokenExpiry(auth);
+      if (typeof accessToken !== 'string' || !accessToken || expiry === null) throw new CodexLoginError('CODEX_AUTH_INVALID');
+      const accountId = auth.tokens?.account_id;
+      return { accessToken, accountId: typeof accountId === 'string' ? accountId : null, expiresAt: new Date(expiry).toISOString() };
+    } catch (error) { if (!held) await this.store.releaseCodexLease(executionId); throw error; }
   }
   release(executionId: string): Promise<void> { return this.store.releaseCodexLease(executionId); }
 
