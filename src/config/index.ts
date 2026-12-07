@@ -46,8 +46,10 @@ function agentRules(entry: { agent: 'codex' | 'claude'; model: string; reasoning
  * One entry of workers.coding.agents. credential subscription (agent claude only): Claude Code runs with the OAuth token
  * of a Claude subscription (repository secret CLAUDE_CODE_OAUTH_TOKEN, from `claude setup-token`) instead of the API
  * key, within the subscription's usage limits and the broker's daily cap (FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY). Only
- * as a fallback, never first in a list. Optional without a default, so entries that leave it out keep their hash.
+ * anywhere in a list. Optional without a default, so entries that leave it out keep their hash.
  */
+/** The most entries of workers.coding.agents and retryAgents; the executor request (main agent plus fallbacks) carries as many. */
+const maxCodingAgents = 4;
 const codingAgentSchema = z.strictObject({ agent: codingAgentName, model: codingModel, reasoningEffort: codingEffort.default('high'),
   credential: z.literal('subscription').optional() })
   .superRefine((entry, context) => {
@@ -170,13 +172,13 @@ export const configSchema = z.strictObject({
        * whether its credit is used up, and runs the first one that still has credit. Optional without a default, so
        * configurations that leave it out keep their hash and in-flight runs stay current.
        */
-      agents: z.array(codingAgentSchema).min(1).max(3).optional(),
+      agents: z.array(codingAgentSchema).min(1).optional(),
       /**
        * Optional priority list for escalated attempts, Temporal engine only: a further attempt after an earlier attempt
        * failed for a reason the agent owns (failed validation, requested changes, failed or timed-out agent run). A retry
        * after the runner failed before the agent started keeps agents. Without it every attempt uses agents (or agent). Optional without a default, so configurations that leave it out keep their hash.
        */
-      retryAgents: z.array(codingAgentSchema).min(1).max(3).optional(),
+      retryAgents: z.array(codingAgentSchema).min(1).optional(),
       /** The default is a Codex model; with agent claude name a Claude model such as claude-opus-5-5 or claude-sonnet-5-5. */
       model: codingModel.default('gpt-6.1-sol'),
       /** max is available for Claude only. */
@@ -193,12 +195,12 @@ export const configSchema = z.strictObject({
       maxCostUsd: z.number().positive().max(1000).optional() }).superRefine((coding, context) => {
       for (const key of ['agents', 'retryAgents'] as const) {
         const seen = new Set<string>();
+        if ((coding[key]?.length ?? 0) > maxCodingAgents) context.addIssue({ code: 'custom', path: [key], message: `at most ${maxCodingAgents} agents per list (got ${coding[key]!.length})` });
         coding[key]?.forEach((entry, index) => {
           const id = `${entry.agent}:${entry.credential ?? 'api-key'}`;
           if (seen.has(id)) context.addIssue({ code: 'custom', path: [key, index, 'agent'], message: 'each agent may appear once (claude may appear once more with credential subscription)' });
           seen.add(id);
         });
-        if (coding[key]?.[0]?.credential) context.addIssue({ code: 'custom', path: [key, 0, 'credential'], message: 'the subscription is a fallback: list an agent with its API key first' });
       }
       if (coding.agents) {
         if (coding.agent) context.addIssue({ code: 'custom', path: ['agent'], message: 'name either agent or agents, not both' });

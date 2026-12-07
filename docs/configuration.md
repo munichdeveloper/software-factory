@@ -45,7 +45,7 @@ Generated JSON schemas share the executable Zod source.
 | `llm.maxCalls` | `1` | Total calls incl. retries, 0–3; zero disables semantic planning only |
 | `workers.test.enabled` | `true` | Bundled non-code-changing worker |
 | `workers.test.operation` | `sha256` | Digest, deterministic `fail`, or deterministic `blocked` |
-| `workers.coding` | `false` | Or `{enabled: true, agent: codex, model: gpt-6.1-sol, reasoningEffort: high}`; requires coding workflow wrapper. `agent: claude` runs Claude Code instead (Temporal engine only): name a Claude `model` such as `claude-opus-5-5` or `claude-sonnet-5-5`, `reasoningEffort` `low`…`max`, and set the repository secret `ANTHROPIC_API_KEY` instead of `OPENAI_API_KEY`. `agents` (instead of `agent`, Temporal engine only) is a priority list of up to three agents, each `{agent, model, reasoningEffort}`: see [Agent priority list](#agent-priority-list). `retryAgents` (optional, same shape) is the list for attempts after the agent failed: see [Escalation on retry](#escalation-on-retry). An entry may add `credential: subscription` to run on a Claude subscription: see [Claude subscription as fallback](#claude-subscription-as-fallback) |
+| `workers.coding` | `false` | Or `{enabled: true, agent: codex, model: gpt-6.1-sol, reasoningEffort: high}`; requires coding workflow wrapper. `agent: claude` runs Claude Code instead (Temporal engine only): name a Claude `model` such as `claude-opus-5-5` or `claude-sonnet-5-5`, `reasoningEffort` `low`…`max`, and set the repository secret `ANTHROPIC_API_KEY` instead of `OPENAI_API_KEY`. `agents` (instead of `agent`, Temporal engine only) is a priority list of up to four agents, each `{agent, model, reasoningEffort}`: see [Agent priority list](#agent-priority-list). `retryAgents` (optional, same shape) is the list for attempts after the agent failed: see [Escalation on retry](#escalation-on-retry). An entry may add `credential: subscription` to run on a Claude subscription: see [Claude subscription as fallback](#claude-subscription-as-fallback) |
 | `workers.review` | `false` | Must be false; not implemented |
 | `merge.checkRun` | on | Shows the merge pass as the check run `Software Factory / Merge` on each pull request, see [merging](merging.md#check-run-on-the-pull-request); needs the App permission Checks write; optional, leaving it out keeps the configuration hash |
 | `merge.risk.enabled` | `false` | Risk-based auto-merge, see [merging](merging.md#risk-based-auto-merge); requires `merge.enabled` |
@@ -161,7 +161,7 @@ list. A single `agent` keeps the earlier behaviour without any check.
         credential: subscription
 ```
 
-An entry with `credential: subscription` (agent `claude` only, never first in `agents` or `retryAgents`) runs Claude
+An entry with `credential: subscription` (agent `claude` only, at any position of `agents` or `retryAgents`) runs Claude
 Code with the OAuth token of a Claude Pro/Max subscription instead of the API key, for example when the API credit is
 used up. Create the token once with `claude setup-token` and store it as the repository secret
 `CLAUDE_CODE_OAUTH_TOKEN` (the SF Manager checks it like the API keys). Its credit check is one print-mode call of the
@@ -177,7 +177,7 @@ Unlimited leaves only the subscription's own 5-hour and weekly limits, which the
 `billing = subscription`: `cost_usd` is Claude Code's list-price estimate, left out of the daily spend threshold and
 listed separately in the daily report. Check the subscription's terms before using it for unattended runs.
 
-**Runs beyond the cap need a person's approval (SF #330).** When the cap is reached and the agents before the subscription
+**Runs beyond the cap need a person's approval (SF #330).** When the cap is reached and all other agents
 report used-up credit, the task is not retried on the refusal backoff: the run ends with the fixed code
 `SUBSCRIPTION_APPROVAL_REQUIRED`, costs no attempt, and the task is held. The hold has a 64-hex approval id bound to
 repository, issue, task version and the held run. A person with write access releases exactly one run with the comment

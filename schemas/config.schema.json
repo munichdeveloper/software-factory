@@ -305,7 +305,6 @@
                 },
                 "agents": {
                   "minItems": 1,
-                  "maxItems": 3,
                   "type": "array",
                   "items": {
                     "type": "object",
@@ -346,7 +345,6 @@
                 },
                 "retryAgents": {
                   "minItems": 1,
-                  "maxItems": 3,
                   "type": "array",
                   "items": {
                     "type": "object",

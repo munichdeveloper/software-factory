@@ -399,6 +399,45 @@ describe('the executor\'s agent choice', () => {
   });
 });
 
+describe('the subscription first in a list of four', () => {
+  const id = snapshot.admission.input.executionId, approvalId = subscriptionApprovalId('owner/target', 2, snapshot.admission.input.taskVersion, id);
+  const sub = { agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium', credential: 'subscription' };
+  const agents = [sub, { agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' }, { agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high' },
+    { agent: 'codex', model: 'gpt-6.1-terra', reasoningEffort: 'medium' }];
+  const dispatch = async (allowed: boolean) => {
+    const f = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, { allowed: async () => allowed, usage: async () => ({ runs: 12, max: 12 }) });
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
+    await f.poll(); return f;
+  };
+  it('sends the subscription as the main agent and three fallbacks below the cap', async () => {
+    const f = await dispatch(true);
+    expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-sonnet-5-5', credential: 'subscription' });
+    expect((f.requests[0] as { fallbacks: unknown[] }).fallbacks).toHaveLength(3);
+  });
+  it('drops the subscription at the cap and runs the next entry', async () => {
+    const f = await dispatch(false);
+    expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-opus-5-5' });
+    expect((f.requests[0] as { fallbacks: unknown[] }).fallbacks).toHaveLength(2);
+    expect(f.requests[0]).not.toHaveProperty('probe'); expect(f.requests[0]).not.toHaveProperty('credential');
+  });
+  it('holds for approval only when every other entry is exhausted', async () => {
+    const skipped = (list: typeof agents) => list.map(a => ({ worker: a.agent as 'claude' | 'codex', model: a.model, effort: a.reasoningEffort as 'high', reason: 'exhausted' as const }));
+    const poll = async (reasons: ('exhausted' | 'missing-key')[]) => {
+      const rest = skipped(agents.slice(1)).map((s, i) => ({ ...s, reason: reasons[i]! }));
+      const runs = { total_count: 1, workflow_runs: [{ id: 12, display_title: `SF Temporal ${id} ${hash(snapshot)}`, head_sha: snapshot.baseSha, actor: { login: 'factory[bot]' },
+        run_attempt: 1, event: 'workflow_dispatch', status: 'completed', conclusion: 'failure' }] };
+      const selection = { version: 1, executionId: id, selected: null, skipped: rest };
+      const f = fixture(snapshot, path => path.endsWith('/runs') ? runs
+        : path === '/actions/runs/12/artifacts' ? { total_count: 1, artifacts: [{ id: 17, name: `coding-agent-${id}`, size_in_bytes: 300, expired: false }] }
+        : path === '/actions/artifacts/17/zip' ? new Response(zipSync({ 'coding-agent.json': strToU8(JSON.stringify(selection)) }) as BodyInit) : undefined,
+        undefined, undefined, undefined, undefined, { allowed: async () => false, usage: async () => ({ runs: 12, max: 12 }) });
+      f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
+      return f.poll();
+    };
+    expect(await poll(['exhausted', 'exhausted', 'exhausted'])).toEqual({ failed: true, subscriptionApproval: { runs: 12, max: 12, approvalId } });
+    expect(await poll(['exhausted', 'missing-key', 'exhausted'])).not.toHaveProperty('subscriptionApproval');
+  });
+});
 describe('a capped run whose list is only the API agent and the subscription', () => {
   const id = snapshot.admission.input.executionId, approvalId = subscriptionApprovalId('owner/target', 2, snapshot.admission.input.taskVersion, id);
   const agents = [{ agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium' }, { agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high', credential: 'subscription' }];
