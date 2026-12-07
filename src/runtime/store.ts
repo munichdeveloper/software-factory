@@ -259,7 +259,9 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
         CASE WHEN jsonb_exists(r.snapshot->'admission'->'input'->'contextReferences', $3) THEN 'ops-agent' ELSE 'coding' END AS step, u.issue_number, NULL::integer AS pr_number, u.execution_id,
         CASE WHEN jsonb_exists(r.snapshot->'admission'->'input'->'contextReferences', $2) THEN 'escalation'
           WHEN jsonb_typeof(e.receipt->'agent') = 'object' THEN 'router' ELSE 'configured' END AS selection,
-        e.receipt->'route'->>'choice' AS router_choice, (e.receipt->'route'->>'confidence')::double precision AS router_probability,
+        -- The candidate that ran: the one picked for the run's account (receipt accounts); older receipts hold Jev's top choice only.
+        COALESCE(ra.pick->>'candidate', e.receipt->'route'->>'choice') AS router_choice,
+        COALESCE((ra.pick->>'probability')::double precision, (e.receipt->'route'->>'confidence')::double precision) AS router_probability,
         CASE WHEN u.billing='subscription' THEN 'claude-subscription' ELSE u.record->>'worker' END AS agent,
         u.record->>'model' AS model, u.record->>'effort' AS effort, u.record->'tokens' AS tokens,
         -- A run on the Claude subscription is not billed: its estimate stays in the usage report, not in the cost.
@@ -268,6 +270,8 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       FROM factory_runtime_usage u
         LEFT JOIN factory_runtime_effects e ON e.repository_id=u.repository_id AND e.execution_id=u.execution_id AND e.effect='coding-route' AND e.phase='confirmed'
         LEFT JOIN factory_runtime_runs r ON r.repository_id=u.repository_id AND r.execution_id=u.execution_id
+        LEFT JOIN LATERAL (SELECT a AS pick FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.receipt->'accounts')='array' THEN e.receipt->'accounts' ELSE '[]'::jsonb END) a
+          WHERE a->>'agent'=u.record->>'worker' AND COALESCE(a->>'credential','')=CASE WHEN u.billing='subscription' THEN 'subscription' ELSE '' END LIMIT 1) ra ON true
       WHERE u.recorded_at >= $1
       UNION ALL
       SELECT repository, step, issue_number, pr_number, NULL, selection, router_choice, router_probability, provider, model, effort, tokens,

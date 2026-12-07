@@ -37,7 +37,16 @@ export type RunSnapshot = z.infer<typeof snapshotSchema>;
 /** The agent a coding route chose, as stored with the execution. */
 export const routedAgentSchema = z.strictObject({ agent: z.enum(['codex', 'claude']), model: z.string().regex(/^[a-zA-Z0-9._-]{1,100}$/), reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']) });
 /** The stored routing decision of a coding execution (effect `coding-route`); null fields: not routed. */
-export const codingRouteSchema = z.strictObject({ route: routeRecordSchema.nullable(), agent: routedAgentSchema.nullable() });
+/** The candidate Jev's scores picked for one account (agent + credential) of workers.coding.agents. */
+export const routedAccountSchema = z.strictObject({ agent: z.enum(['codex', 'claude']), credential: z.literal('subscription').optional(), candidate: z.string().min(1).max(40),
+  model: z.string().regex(/^[a-zA-Z0-9._-]{1,100}$/), reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']), probability: z.number().min(0).max(1) });
+export type RoutedAccount = z.infer<typeof routedAccountSchema>;
+/**
+ * `probabilities` (all candidates) and `accounts` (the pick per account, in list order) are absent in decisions stored
+ * before the per-account choice: those keep the routed agent first, with the configured list behind it.
+ */
+export const codingRouteSchema = z.strictObject({ route: routeRecordSchema.nullable(), agent: routedAgentSchema.nullable(),
+  probabilities: z.record(z.string(), z.number()).optional(), accounts: routedAccountSchema.array().max(8).optional() });
 export type RunPhase = 'starting' | 'awaiting-approval' | 'authorizing' | 'running' | 'publishing' | 'completed' | 'cancelled';
 export interface RuntimeState { phase: RunPhase; binding: string; result: z.infer<typeof workerResultSchema> | null }
 export const observationSchema = z.strictObject({
@@ -56,7 +65,7 @@ export const observationSchema = z.strictObject({
    * The model router's decision for this coding execution (router.coding), for the status comment. Broker-internal: the
    * HTTP API leaves it out, so clients of earlier releases keep parsing their observations.
    */
-  route: z.strictObject({ record: routeRecordSchema, agent: routedAgentSchema.nullable() }).optional(),
+  route: z.strictObject({ record: routeRecordSchema, agent: routedAgentSchema.nullable(), accounts: routedAccountSchema.array().max(8).optional() }).optional(),
   /** Token usage and cost of this execution's agent run, once recorded; broker-internal like route. */
   usage: usageRecordSchema.optional(),
   /**

@@ -353,7 +353,7 @@ export class RuntimeController implements WorkerRuntimePort {
     try {
       const receipt = await this.store.effectReceipt(this.repo.repositoryId, executionId, 'coding-route');
       const stored = receipt === null ? null : codingRouteSchema.parse(receipt);
-      return stored?.route ? { record: stored.route, agent: stored.agent } : undefined;
+      return stored?.route ? { record: stored.route, agent: stored.agent, ...(stored.accounts ? { accounts: stored.accounts } : {}) } : undefined;
     } catch { return undefined; }
   }
   /** The recorded token usage of an execution's agent run; informational, so an unreadable one is left out. */
