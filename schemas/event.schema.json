@@ -45,6 +45,10 @@
                   "exclusiveMinimum": 0,
                   "maximum": 9007199254740991
                 },
+                "title": {
+                  "type": "string",
+                  "maxLength": 1000
+                },
                 "taskVersion": {
                   "type": "string",
                   "minLength": 64,
@@ -1599,6 +1603,10 @@
                 "threads",
                 "ops"
               ]
+            },
+            "opsContext": {
+              "type": "string",
+              "maxLength": 14000
             }
           },
           "required": [
@@ -1608,6 +1616,29 @@
             "executionId",
             "reviewKey",
             "review"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ops_run_requested"
+            },
+            "reviewKey": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "opsContext": {
+              "type": "string",
+              "maxLength": 14000
+            }
+          },
+          "required": [
+            "type",
+            "reviewKey"
           ],
           "additionalProperties": false
         },

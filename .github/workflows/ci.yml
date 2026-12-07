@@ -63,8 +63,8 @@ jobs:
         env:
           FACTORY_SHA: ${{ github.sha }}
         run: |
-          docker run --rm --network none --entrypoint node sf-temporal-package:ci -e 'const a=require("node:assert/strict"),p=require("./package.json"),m=require("./temporal-runtime.json");a.equal(p.version,m.factoryVersion);a.equal(m.harness.ref,"470932c25f42920e01f3efb4599ae47ce568e6b4");a.equal(m.experimental,true)'
-          docker run --rm --network none sf-temporal-package:ci pack --output /tmp/worker-package --factory-sha "$FACTORY_SHA" --harness-sha 470932c25f42920e01f3efb4599ae47ce568e6b4 --harness /app/.runtime/harness/dist/cli.js --deployment sf-rc-package --build "$FACTORY_SHA" --queue sf-rc-package
+          docker run --rm --network none --entrypoint node sf-temporal-package:ci -e 'const a=require("node:assert/strict"),p=require("./package.json"),m=require("./temporal-runtime.json");a.equal(p.version,m.factoryVersion);a.equal(m.harness.ref,"3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59");a.equal(m.experimental,true)'
+          docker run --rm --network none sf-temporal-package:ci pack --output /tmp/worker-package --factory-sha "$FACTORY_SHA" --harness-sha 3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59 --harness /app/.runtime/harness/dist/cli.js --deployment sf-rc-package --build "$FACTORY_SHA" --queue sf-rc-package
       # The production stack builds these two targets on the host: the pinned worker with its package baked in,
       # and the broker that takes its release from that package.
       - name: Build the pinned worker and the broker bound to it
@@ -100,7 +100,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: munichdeveloper/dev-agent-harness
-          ref: 470932c25f42920e01f3efb4599ae47ce568e6b4
+          ref: 3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59
           path: .runtime/harness
           persist-credentials: false
       - name: Fresh Temporal cluster, real Harness, worker crash and approval recovery
@@ -147,9 +147,18 @@ jobs:
       - run: npm run test:integration
         env:
           HARNESS_ENTRYPOINT: ${{ github.workspace }}/.runtime/harness/dist/cli.js
-      - run: |
-          npm run bundle
-          git diff --exit-code -- bundle
+      # Only a release (version bump in package.json) may change bundle/, and then it must equal a fresh build
+      # (software-factory#463). Ordinary pull requests leave bundle/ untouched.
+      - name: Check the committed bundle
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "No base commit (new branch): nothing to compare."
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          npm run check:bundle -- "$BASE"
       - name: Verify generated contracts are committed
         run: |
           npm run schemas
@@ -161,7 +170,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: munichdeveloper/dev-agent-harness
-          ref: 470932c25f42920e01f3efb4599ae47ce568e6b4
+          ref: 3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59
           path: .runtime/harness
           persist-credentials: false
       - name: Validate Actions syntax with pinned actionlint

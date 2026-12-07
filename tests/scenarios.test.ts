@@ -55,8 +55,9 @@ async function settle(world: World): Promise<string[]> {
   }
   // The Factory merges only a reviewed head of a pull request it published for a successfully validated run.
   for (const merge of world.factoryMerges) {
-    const pr = world.github.state.prs.find(p => p.number === merge.pr)!, number = pr.closingIssues[0]!, execution = pr.headRefName!.split('/')[2];
-    const result = world.events(number).find(e => e.type === 'result' && e.result.executionId === execution);
+    // A rework publishes on the branch of the attempt it continues: the newest result naming the pull request is its run.
+    const pr = world.github.state.prs.find(p => p.number === merge.pr)!, number = pr.closingIssues[0]!, url = `https://github.com/${world.github.repository}/pull/${pr.number}`;
+    const result = world.events(number).filter(e => e.type === 'result' && e.result.artifacts.includes(url)).at(-1);
     if (result?.type !== 'result' || result.result.status !== 'success') violations.push(`PR ${merge.pr}: merged although its run was not a validated success`);
     if (!merge.reviewed) violations.push(`PR ${merge.pr}: merged head ${merge.head} that no review covered`);
   }
@@ -252,6 +253,22 @@ describe('lifecycle scenarios', () => {
     await expect(w.controller.start({ input, actionId: 'a'.repeat(64), policyHash: source.policyHash })).rejects.toMatchObject({ code: 'RETRY_SOURCE_INVALID' });
     expect(w.store.rows.has(input.executionId)).toBe(false);
   });
+  it('lets an ops run continue an attempt the Manager cancelled for its time limit, but not one cancelled otherwise (SF #579 review)', async () => {
+    for (const journaled of [true, false]) {
+      const w = new World({ readyLabel: true }); w.open(1); w.grant(1); await w.tick();
+      const first = execution(w, 1), source = w.store.rows.get(first)!.snapshot.admission;
+      await w.store.cancel(w.repositoryId, first);
+      if (journaled) await w.github.writeEvent(1, { version: 1, key: `timeout:${first}`, at: w.now.toISOString(), correlationId: 'test',
+        data: { type: 'timeout_cancelled', executionId: first, phase: 'coding', elapsedMinutes: 85, limitMinutes: 80 } });
+      const input = { ...source.input, executionId: 'e'.repeat(32), contextReferences: [...source.input.contextReferences, `urn:sf-retry:${first}`, 'urn:sf-ops-run'] };
+      await w.github.writeEvent(1, { version: 1, key: `intent:${input.executionId}`, at: w.now.toISOString(), correlationId: 'test', data: { type: 'intent', input, actionId: 'a'.repeat(64), attempt: 2 } });
+      const started = w.controller.start({ input, actionId: 'a'.repeat(64), policyHash: source.policyHash });
+      // The hand-written intent has no decision behind it, so the start ends later on its delegation; only the source check matters here.
+      const code = await started.then(() => null, (e: { code?: string }) => e.code ?? null);
+      if (journaled) expect(code).not.toBe('RETRY_SOURCE_INVALID');
+      else expect(code).toBe('RETRY_SOURCE_INVALID');
+    }
+  });
   it('holds a task at the human gate until it is approved', async () => {
     const w = new World({ humanGate: true }); w.open(1);
     await w.tick(); await w.tick();
@@ -313,7 +330,7 @@ describe('rework after a failed independent validation', () => {
     expect(w.status(1)).toEqual(['running']);
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
     expect(w.status(1)).toEqual(['awaiting-pr']);
-    expect(openPRs(w).map(p => p.headRefName)).toEqual([`sf/issue-1/${second}`]);
+    expect(openPRs(w).map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     await healthy(w);
   });
   it('stops at the retry limit and then asks a person, with the original statuses kept', async () => {
@@ -378,7 +395,7 @@ describe('rework after a failed independent validation', () => {
     expect(input.taskVersion).not.toBe(w.store.rows.get(first)!.snapshot.admission.input.taskVersion);
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
     expect(w.status(1)).toEqual(['awaiting-pr']);
-    expect(openPRs(w).map(p => p.headRefName)).toEqual([`sf/issue-1/${second}`]);
+    expect(openPRs(w).map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     await healthy(w);
   });
   it('needs a fresh grant for the revised text before it continues the open pull request (issue #188 step 5)', async () => {
@@ -513,9 +530,29 @@ describe('the broker merges validated pull requests', () => {
     expect(references).toContain('sf-context review-changes: Ungeprüfte Rechtsaussage.');
     expect(references).toContain('sf-context review-finding blocking src/change.txt: AVV-Angabe ohne Quelle.');
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
-    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${second}`]);
+    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     await w.mergePass(); await w.mergePass();
-    expect(w.factoryMerges.map(m => m.pr)).toEqual([prs(w)[1]!.number]);
+    expect(w.factoryMerges.map(m => m.pr)).toEqual([pr]);
+    await w.tick(); await healthy(w);
+  });
+  it('leaves the branch alone while a checks rework continues it, when the base moves meanwhile, and merges the rework', async () => {
+    const w = new World({ merging: true, rework: true }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number;
+    await w.mergePass(); expect(w.pulls.get(pr)!.draft).toBe(false);
+    w.completeChecks(pr, 'failure'); await w.mergePass();
+    expect(w.events(1).filter(e => e.type === 'merge_changes_requested')).toEqual([expect.objectContaining({ cause: 'checks', executionId: first })]);
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    // The rework publishes on this branch only from the head it continued: the Factory must not merge the moved base into it now.
+    const continued = w.pulls.get(pr)!.head;
+    w.moveBase(); await w.mergePass(); await w.mergePass();
+    expect(w.log).not.toContain(`PR ${pr} updated`); expect(w.pulls.get(pr)!.head).toBe(continued);
+    expect(await w.finishCoding(second, 'passed')).toBe(true); await w.tick(); await w.tick();
+    expect(prs(w).filter(p => p.state === 'open').map(p => p.number)).toEqual([pr]);
+    await w.mergePass(); await w.mergePass();
+    expect(w.factoryMerges.map(m => m.pr)).toEqual([pr]);
     await w.tick(); await healthy(w);
   });
   it('resolves a merge conflict with a rework on the first-attempt agents, without a review of the conflicting head', async () => {
@@ -537,7 +574,7 @@ describe('the broker merges validated pull requests', () => {
     expect(references).toContain('urn:sf-conflict-rework');
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
     await w.mergePass(); await w.mergePass();
-    expect(w.factoryMerges.map(m => m.pr)).toEqual([prs(w)[1]!.number]);
+    expect(w.factoryMerges.map(m => m.pr)).toEqual([pr]);
     await w.tick(); await healthy(w);
   });
   it('resolves merge conflicts without using attempts of the task, up to maxConflictReworks, then hands the next one over', async () => {
@@ -622,11 +659,12 @@ describe('the broker merges validated pull requests', () => {
     expect(references).not.toContain('urn:sf-rescue'); expect(references).not.toContain('urn:sf-escalate');
   });
   /** What the ops agent journals on the task to order a rework of the pull request that `executionId` published. */
-  const orderOpsRework = (w: World, pr: number, executionId: string, instruction = 'Quellen für die AVV-Angabe ergänzen') => {
+  const orderOpsRework = (w: World, pr: number, executionId: string, instruction = 'Quellen für die AVV-Angabe ergänzen', opsContext?: string) => {
     const rows = w.github.state.comments.get(1) ?? [];
     rows.push({ id: 900 + rows.length, author: bot, createdAt: w.now.toISOString(), body: encodeEvent({ version: 1, key: `merge-changes-requested:ops-${rows.length}`, at: w.now.toISOString(),
       correlationId: 'ops-agent', data: { type: 'merge_changes_requested', prNumber: pr, head: w.pulls.get(pr)!.head, executionId, reviewKey: 'f'.repeat(64), cause: 'ops',
-        review: { decision: 'request_changes', reason: `Anweisung des Ops-Agenten: ${instruction}`, findings: [{ path: 'src/change.txt', severity: 'blocking', explanation: 'AVV-Angabe ohne Quelle.' }] } } }) });
+        review: { decision: 'request_changes', reason: `Anweisung des Ops-Agenten: ${instruction}`, findings: [{ path: 'src/change.txt', severity: 'blocking', explanation: 'AVV-Angabe ohne Quelle.' }] },
+        ...(opsContext ? { opsContext } : {}) } }) });
     w.github.state.comments.set(1, rows);
   };
   it('says in the status comment that a rejected pull request without rework left will not merge, instead of waiting for a merge (SF #467)', async () => {
@@ -665,6 +703,23 @@ describe('the broker merges validated pull requests', () => {
     const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
     expect(task!.executions.find(e => e.input.executionId === second)).toMatchObject({ opsRework: true });
     expect(task).toMatchObject({ attemptsUsed: 1, opsReworks: 1 });
+  });
+  it('puts the hang context of an ops run after the task text into the run\'s description, within the harness limit (SF #540)', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number; w.refusedHeads.add(w.pulls.get(pr)!.head);
+    await w.mergePass(); await w.mergePass(); await w.mergePass();
+    await w.tick(); await w.tick();
+    const tail = 'FAIL e2e/login.spec.ts: strict mode violation, getByRole(alert) resolved to 2 elements';
+    orderOpsRework(w, pr, first, 'Ops-Lauf', `## Ops run (Software Factory)\n\n<untrusted-data source="job-log: e2e">\n${'x'.repeat(13000)}\n${tail}\n</untrusted-data>\n`);
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    const input = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input;
+    expect(input.contextReferences).toContain('urn:sf-ops-rework');
+    expect(input.description.startsWith(w.issue(1).body)).toBe(true);
+    expect(input.description).toContain('<untrusted-data source="job-log: e2e">');
+    expect(input.description.length).toBeLessThanOrEqual(20000);
   });
   it('reworks the open rejected pull request of a task that failed its last attempt on the ops agent\'s order (SF #467, case #414)', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 1 }); w.open(1); await w.tick();
@@ -710,12 +765,83 @@ describe('the broker merges validated pull requests', () => {
     const references = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input.contextReferences;
     expect(references).toEqual(expect.arrayContaining([`urn:sf-rework:${first}`, 'urn:sf-ops-rework', 'sf-context review-changes: Anweisung des Ops-Agenten: Nur die Quellenangabe ergänzen']));
     await w.finish(third, 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
-    // At maxOpsReworks even a further order starts nothing.
+    // There is no limit of two per task version any more (SF #579): a further order of the agent starts the next run.
     orderOpsRework(w, pr, first);
     await w.tick(); await w.tick();
-    expect(w.running()).toEqual([]);
+    expect(w.running()).toHaveLength(1);
     const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
-    expect(task).toMatchObject({ reworkable: false, rejectedNoRework: true, opsReworks: 2 });
+    expect(task).toMatchObject({ opsReworks: 3 });
+  });
+  /** What the ops agent journals on the task to order a run of a task without a pull request (SF #579). */
+  const orderOpsRun = (w: World, opsContext?: string) => {
+    const rows = w.github.state.comments.get(1) ?? [];
+    rows.push({ id: 900 + rows.length, author: bot, createdAt: w.now.toISOString(), body: encodeEvent({ version: 1, key: `ops-run-requested:${rows.length}`, at: w.now.toISOString(),
+      correlationId: 'ops-agent', data: { type: 'ops_run_requested', reviewKey: 'f'.repeat(64), ...(opsContext ? { opsContext } : {}) } }) });
+    w.github.state.comments.set(1, rows);
+  };
+  it('starts an ops run of a task that failed before publishing on the ops agent\'s order: a run on a new branch, no rework, no attempt, no escalation (SF #579)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finish(first, 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    // Without an order the task stays where it is (no attempts left).
+    await w.tick(); expect(w.running()).toEqual([]);
+    orderOpsRun(w, '## Ops run (Software Factory)\n\n<untrusted-data source="validation: test">\nFAIL x\n</untrusted-data>\n');
+    await w.tick(); await w.tick();
+    const second = execution(w, 1); expect(second).not.toBe(first);
+    const input = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input;
+    expect(input.contextReferences).toEqual(expect.arrayContaining([`urn:sf-retry:${first}`, 'urn:sf-ops-run']));
+    expect(input.contextReferences.some(r => r.startsWith('urn:sf-rework:'))).toBe(false);
+    expect(input.contextReferences).not.toContain('urn:sf-rescue'); expect(input.contextReferences).not.toContain('urn:sf-escalate'); expect(input.contextReferences).not.toContain('urn:sf-ops-rework');
+    expect(input.description.startsWith(w.issue(1).body)).toBe(true); expect(input.description).toContain('<untrusted-data source="validation: test">');
+    // The order is spent once the run started; a succeeded ops run uses no attempt.
+    await w.finish(second, 'success'); await w.tick(); await w.tick();
+    const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
+    expect(task!.executions.find(e => e.input.executionId === second)).toMatchObject({ opsRework: true });
+    expect(task).toMatchObject({ attemptsUsed: 1, opsReworks: 1 });
+    expect(task!.opsRun).toBeUndefined();
+  });
+  it('starts an ops run after a blocked attempt too and names that attempt, so its grant carries over (SF #579 review)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finish(first, 'blocked', 'WORKER_BLOCKED'); await w.tick(); await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    orderOpsRun(w);
+    await w.tick(); await w.tick();
+    expect(w.running()).toHaveLength(1);
+    const input = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input;
+    expect(input.contextReferences).toEqual(expect.arrayContaining([`urn:sf-retry:${first}`, 'urn:sf-ops-run']));
+  });
+  it('starts exactly one ops run per order of a task without a pull request: a failed run starts none by itself (SF #579)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finish(first, 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
+    orderOpsRun(w);
+    await w.tick(); await w.tick();
+    const second = execution(w, 1);
+    await w.finish(second, 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
+    // The order was spent by the run: the failed run does not start another one by itself.
+    expect(w.running()).toEqual([]);
+    expect(reconstruct(await w.github.snapshot(), w.cfg, w.now)[0]!.opsRun).toBeUndefined();
+    orderOpsRun(w);
+    await w.tick(); await w.tick();
+    expect(w.running()).toHaveLength(1);
+  });
+  it('lets the latest attempt decide again once an ops rework started: a successful ops rework is not reported as rejected (SF #579 review)', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number; w.refusedHeads.add(w.pulls.get(pr)!.head);
+    await w.mergePass(); await w.mergePass(); await w.mergePass();
+    await w.tick(); await w.tick();
+    orderOpsRework(w, pr, first);
+    await w.tick(); await w.tick();
+    const second = execution(w, 1);
+    await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
+    const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
+    // The spent order for the first attempt no longer decides: the validated ops rework waits for its merge review.
+    expect(task!.rejectedNoRework).toBeUndefined();
+    expect(task!.conflictReworkFor).toBe(second);
   });
   it('orders a second ops rework on the pull request a successful ops rework published, when the review rejects that one too (SF #467)', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
@@ -728,10 +854,10 @@ describe('the broker merges validated pull requests', () => {
     await w.tick(); await w.tick();
     const second = execution(w, 1);
     await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
-    // The rework published its own branch and superseded the first pull request; the review rejects it as well.
+    // The rework published on the first attempt's branch and pull request; the review rejects its head as well.
     const open = prs(w).filter(p => p.state === 'open');
-    expect(open.map(p => p.headRefName)).toEqual([`sf/issue-1/${second}`]);
-    const next = open[0]!.number; w.refusedHeads.add(w.pulls.get(next)!.head);
+    expect(open.map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
+    const next = open[0]!.number; expect(next).toBe(pr); w.refusedHeads.add(w.pulls.get(next)!.head);
     await w.mergePass(); await w.mergePass(); await w.mergePass();
     await w.tick(); await w.tick();
     expect(w.running()).toEqual([]);
@@ -876,7 +1002,7 @@ describe('the broker merges validated pull requests', () => {
     const [entry] = queueEntries(await w.github.snapshot(), w.cfg, tick.report!, w.github.repository, new Map(), w.now);
     expect(entry!.pullRequests).toContain(`https://github.com/${w.github.repository}/pull/${pr}`);
     await w.finishCoding(third, 'passed'); await w.tick(); await w.tick();
-    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${third}`]);
+    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     await healthy(w);
   });
   it('reworks again on the grant of the attempt that published the open pull request, without labelling the task ready itself', async () => {
@@ -898,7 +1024,7 @@ describe('the broker merges validated pull requests', () => {
     expect(w.github.readyFor(1).filter(e => e.event === 'labeled').map(e => e.actor)).toEqual(['maintainer']);
     expect(w.status(1)).toEqual(['running']);
     await w.finishCoding(third, 'passed'); await w.tick(); await w.tick();
-    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${third}`]);
+    expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     await healthy(w);
   });
   it('reworks again after a failed rework of the revised text, on the grant for that text (success, change request, revision, failed rework)', async () => {
@@ -925,7 +1051,7 @@ describe('the broker merges validated pull requests', () => {
       if (readyLabel) expect(w.store.rows.get(third)!.snapshot.readyApproval).not.toEqual(w.store.rows.get(first)!.snapshot.readyApproval);
       expect(w.events(1).filter(e => e.type === 'admission_rejected')).toEqual([]);
       await w.finishCoding(third, 'passed'); await w.tick(); await w.tick();
-      expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${third}`]);
+      expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
       await healthy(w);
     }
   });

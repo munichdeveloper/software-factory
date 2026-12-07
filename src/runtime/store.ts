@@ -11,7 +11,7 @@ import type { LlmCallRecord, LlmVerdictRecord } from '../llm/analytics.js';
 import { tokensOf, type AnalyticsCall, type AnalyticsIssue, type AnalyticsVerdict, type StoredCostReport } from './analytics.js';
 import { costJudgementSchema, costReportSchema, type CostEvalInput, type CostEvalRow, type CostMetrics, type CostReport } from './cost-eval.js';
 import { outcomeClasses, type Outcome, type OutcomeResult, type PendingOutcome, type WaitKind, type WaitPhase } from './outcomes.js';
-import { escalationMarker } from './coding-context.js';
+import { escalationMarker, opsReworkMarker } from './coding-context.js';
 import type { Incident, IncidentApproval, IncidentStore } from './incidents.js';
 import type { OpsInboxEvent, RuntimeEvent, RuntimeEventStore, RuntimeEventType, StoredRuntimeEvent } from './events.js';
 
@@ -122,8 +122,43 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
         id bigserial PRIMARY KEY, repository_id bigint NOT NULL, repository text NOT NULL, key text NOT NULL, type text NOT NULL,
         issue_number integer NOT NULL, task_version text NOT NULL, data jsonb NOT NULL, occurred_at timestamptz NOT NULL,
         queued_at timestamptz NOT NULL DEFAULT now(), consumed_at timestamptz, UNIQUE(repository_id, key));
+      CREATE TABLE IF NOT EXISTS factory_runtime_codex_login (
+        id integer PRIMARY KEY CHECK (id = 1), ciphertext text NOT NULL, renewed_at timestamptz NOT NULL,
+        exhausted_at timestamptz, exhausted_until timestamptz, updated_at timestamptz NOT NULL DEFAULT now());
+      CREATE TABLE IF NOT EXISTS factory_runtime_codex_lease (
+        id integer PRIMARY KEY CHECK (id = 1), holder text NOT NULL, expires_at timestamptz NOT NULL);
       CREATE TABLE IF NOT EXISTS factory_ops_seen (key text PRIMARY KEY, fingerprint text NOT NULL, since timestamptz NOT NULL);`);
   }
+  /** The encrypted ChatGPT login (codex-login.ts); null while none is stored. */
+  async codexLogin(): Promise<{ ciphertext: string; renewedAt: Date; exhaustedAt: Date | null; exhaustedUntil: Date | null } | null> {
+    const { rows } = await this.pool.query<{ ciphertext: string; renewed_at: Date; exhausted_at: Date | null; exhausted_until: Date | null }>(
+      'SELECT ciphertext, renewed_at, exhausted_at, exhausted_until FROM factory_runtime_codex_login WHERE id=1');
+    const r = rows[0];
+    return r ? { ciphertext: r.ciphertext, renewedAt: r.renewed_at, exhaustedAt: r.exhausted_at, exhaustedUntil: r.exhausted_until } : null;
+  }
+  /** Stores the first login; false when one is stored already. */
+  async insertCodexLogin(ciphertext: string, at: Date): Promise<boolean> {
+    const { rowCount } = await this.pool.query('INSERT INTO factory_runtime_codex_login(id,ciphertext,renewed_at) VALUES(1,$1,$2) ON CONFLICT DO NOTHING', [ciphertext, at]);
+    return (rowCount ?? 0) > 0;
+  }
+  async saveCodexLogin(ciphertext: string, at: Date): Promise<void> {
+    await this.pool.query('UPDATE factory_runtime_codex_login SET ciphertext=$1, renewed_at=$2, updated_at=now() WHERE id=1', [ciphertext, at]);
+  }
+  async deleteCodexLogin(): Promise<void> { await this.pool.query('DELETE FROM factory_runtime_codex_login WHERE id=1'); }
+  async markCodexExhausted(exhausted: { at: Date; until: Date | null } | null): Promise<void> {
+    await this.pool.query('UPDATE factory_runtime_codex_login SET exhausted_at=$1, exhausted_until=$2 WHERE id=1', [exhausted?.at ?? null, exhausted?.until ?? null]);
+  }
+  /** The one lease of the ChatGPT login: taken when free, expired or already held by the same holder. */
+  async tryCodexLease(holder: string, now: Date, expiresAt: Date): Promise<boolean> {
+    const { rowCount } = await this.pool.query(`INSERT INTO factory_runtime_codex_lease(id,holder,expires_at) VALUES(1,$1,$3)
+      ON CONFLICT (id) DO UPDATE SET holder=$1, expires_at=$3 WHERE factory_runtime_codex_lease.holder=$1 OR factory_runtime_codex_lease.expires_at <= $2`, [holder, now, expiresAt]);
+    return (rowCount ?? 0) > 0;
+  }
+  async codexLeaseHolder(now: Date): Promise<string | null> {
+    const { rows } = await this.pool.query<{ holder: string }>('SELECT holder FROM factory_runtime_codex_lease WHERE id=1 AND expires_at > $1', [now]);
+    return rows[0]?.holder ?? null;
+  }
+  async releaseCodexLease(holder: string): Promise<void> { await this.pool.query('DELETE FROM factory_runtime_codex_lease WHERE id=1 AND holder=$1', [holder]); }
   /** The broker's own start (software-factory#194); the previous instance when it ended without a clean shutdown. */
   async brokerStarted(instance: string, at: Date): Promise<{ startedAt: Date; seenAt: Date } | null> {
     const { rows } = await this.pool.query<{ started_at: Date; seen_at: Date; ended: boolean }>(
@@ -165,6 +200,13 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
     await this.pool.query(`UPDATE factory_analytics_cost_evals SET repository=$3, issue_number=$4, model=$5, effort=$6, cost_usd=$7, outcome=$8, metrics=$9,
       judgement=$10, error=$11, state='done', recorded_at=now() WHERE execution_id=$1 AND eval_model=$2`, [row.executionId, row.evalModel, row.repository, row.issueNumber,
       row.model, row.effort, row.costUsd, row.outcome, JSON.stringify(row.metrics), row.judgement ? JSON.stringify(row.judgement) : null, row.error]);
+  }
+  /** The recorded cost (USD, subscription runs at their list-price estimate) of these executions of one task: what the ops agent's cost ceiling sums (software-factory#579). */
+  async usageCost(repositoryId: number, issueNumber: number, executionIds: string[]): Promise<number> {
+    if (!executionIds.length) return 0;
+    const { rows } = await this.pool.query<{ total: number | null }>(
+      'SELECT sum(cost_usd) AS total FROM factory_runtime_usage WHERE repository_id=$1 AND issue_number=$2 AND execution_id = ANY($3::text[])', [repositoryId, issueNumber, executionIds]);
+    return Number(rows[0]?.total ?? 0);
   }
   async previousAttempts(repositoryId: number, issueNumber: number, executionId: string): Promise<CostEvalInput['previous']> {
     const { rows } = await this.pool.query<{ model: string; effort: string; cost_usd: number | null; outcome: string | null }>(
@@ -254,11 +296,19 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
     const { rows } = await this.pool.query<{ repository: string; step: string; issue_number: number | null; pr_number: number | null; execution_id: string | null;
       selection: string; router_choice: string | null; router_probability: number | null; agent: string; model: string; effort: string | null;
       tokens: unknown; cost_usd: number | null; price_source: string | null; outcome: string | null; recorded_at: Date; duration_ms: string | null }>(`
-      SELECT u.repository, 'coding' AS step, u.issue_number, NULL::integer AS pr_number, u.execution_id,
+      SELECT u.repository,
+        -- An ops run (a rework the ops agent ordered, software-factory#540) counts under the step ops-agent, not coding.
+        CASE WHEN jsonb_exists(r.snapshot->'admission'->'input'->'contextReferences', $3) THEN 'ops-agent' ELSE 'coding' END AS step, u.issue_number, NULL::integer AS pr_number, u.execution_id,
+        -- With the per-account choice (receipt accounts), the run counts as routed only when its account ran the candidate
+        -- picked for it; a run with the configured model (no candidate for its provider) counts as configured.
         CASE WHEN jsonb_exists(r.snapshot->'admission'->'input'->'contextReferences', $2) THEN 'escalation'
+          WHEN jsonb_typeof(e.receipt->'accounts') = 'array' THEN CASE WHEN ra.pick IS NULL THEN 'configured' ELSE 'router' END
           WHEN jsonb_typeof(e.receipt->'agent') = 'object' THEN 'router' ELSE 'configured' END AS selection,
-        e.receipt->'route'->>'choice' AS router_choice, (e.receipt->'route'->>'confidence')::double precision AS router_probability,
-        CASE WHEN u.billing='subscription' THEN 'claude-subscription' ELSE u.record->>'worker' END AS agent,
+        -- The candidate that ran: the one picked for the run's account; only older receipts (no accounts) fall back to Jev's top choice.
+        CASE WHEN jsonb_typeof(e.receipt->'accounts') = 'array' THEN ra.pick->>'candidate' ELSE e.receipt->'route'->>'choice' END AS router_choice,
+        CASE WHEN jsonb_typeof(e.receipt->'accounts') = 'array' THEN (ra.pick->>'probability')::double precision
+          ELSE (e.receipt->'route'->>'confidence')::double precision END AS router_probability,
+        CASE WHEN u.billing='subscription' THEN (u.record->>'worker') || '-subscription' ELSE u.record->>'worker' END AS agent,
         u.record->>'model' AS model, u.record->>'effort' AS effort, u.record->'tokens' AS tokens,
         -- A run on the Claude subscription is not billed: its estimate stays in the usage report, not in the cost.
         CASE WHEN u.billing='subscription' THEN 0 ELSE u.cost_usd END AS cost_usd, u.price_source, u.record->>'outcome' AS outcome, u.recorded_at,
@@ -266,11 +316,14 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       FROM factory_runtime_usage u
         LEFT JOIN factory_runtime_effects e ON e.repository_id=u.repository_id AND e.execution_id=u.execution_id AND e.effect='coding-route' AND e.phase='confirmed'
         LEFT JOIN factory_runtime_runs r ON r.repository_id=u.repository_id AND r.execution_id=u.execution_id
+        LEFT JOIN LATERAL (SELECT a AS pick FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.receipt->'accounts')='array' THEN e.receipt->'accounts' ELSE '[]'::jsonb END) a
+          WHERE a->>'agent'=u.record->>'worker' AND COALESCE(a->>'credential','')=CASE WHEN u.billing='subscription' THEN 'subscription' ELSE '' END
+            AND a->>'model'=u.record->>'model' AND a->>'reasoningEffort'=u.record->>'effort' LIMIT 1) ra ON true
       WHERE u.recorded_at >= $1
       UNION ALL
       SELECT repository, step, issue_number, pr_number, NULL, selection, router_choice, router_probability, provider, model, effort, tokens,
         cost_usd, price_source, outcome, recorded_at, NULL FROM factory_analytics_calls WHERE recorded_at >= $1
-      ORDER BY recorded_at LIMIT 50000`, [since, escalationMarker]);
+      ORDER BY recorded_at LIMIT 50000`, [since, escalationMarker, opsReworkMarker]);
     return rows.map(r => ({ repository: r.repository, step: r.step as AnalyticsCall['step'], issueNumber: r.issue_number, prNumber: r.pr_number, executionId: r.execution_id,
       selection: r.selection as AnalyticsCall['selection'], routerChoice: r.router_choice, routerProbability: r.router_probability,
       agent: r.agent, model: r.model, effort: r.effort, tokens: tokensOf(r.tokens), costUsd: r.cost_usd === null ? null : Number(r.cost_usd),
@@ -295,25 +348,28 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
     return (rowCount ?? 0) > 0;
   }
   /** The stored usage of one execution, for the status comment. */
-  async usage(repositoryId: number, executionId: string): Promise<UsageRecord | null> {
-    const { rows } = await this.pool.query<{ record: unknown }>('SELECT record FROM factory_runtime_usage WHERE repository_id=$1 AND execution_id=$2', [repositoryId, executionId]);
+  async usage(repositoryId: number, executionId: string): Promise<{ record: UsageRecord; billing: UsageEntry['billing'] } | null> {
+    const { rows } = await this.pool.query<{ record: unknown; billing: string }>('SELECT record, billing FROM factory_runtime_usage WHERE repository_id=$1 AND execution_id=$2', [repositoryId, executionId]);
     const parsed = rows[0] ? usageRecordSchema.safeParse(rows[0].record) : null;
-    return parsed?.success ? parsed.data : null;
+    return parsed?.success ? { record: parsed.data, billing: rows[0]!.billing === 'subscription' ? 'subscription' : 'api' } : null;
   }
   /** Spend per repository between two instants, for the daily report. */
-  async usageReport(from: Date, to: Date): Promise<{ repository: string; runs: number; costUsd: number; unknownCost: number; maxCostUsd: number; budgetStops: number; subscriptionRuns: number; subscriptionCostUsd: number }[]> {
-    const { rows } = await this.pool.query<{ repository: string; runs: string; cost: number | null; unknown: string; max: number | null; stops: string; abo: string; abo_cost: number | null }>(
+  async usageReport(from: Date, to: Date): Promise<{ repository: string; runs: number; costUsd: number; unknownCost: number; maxCostUsd: number; budgetStops: number; subscriptionRuns: number; subscriptionCostUsd: number; chatgptRuns: number; chatgptCostUsd: number }[]> {
+    const { rows } = await this.pool.query<{ repository: string; runs: string; cost: number | null; unknown: string; max: number | null; stops: string; abo: string; abo_cost: number | null; chatgpt: string; chatgpt_cost: number | null }>(
       `SELECT repository, count(*) AS runs, sum(cost_usd) FILTER (WHERE billing='api') AS cost,
         count(*) FILTER (WHERE cost_usd IS NULL AND billing='api') AS unknown, max(cost_usd) FILTER (WHERE billing='api') AS max,
         count(*) FILTER (WHERE (record->>'budgetReached')::boolean) AS stops,
-        count(*) FILTER (WHERE billing='subscription') AS abo, sum(cost_usd) FILTER (WHERE billing='subscription') AS abo_cost
+        count(*) FILTER (WHERE billing='subscription') AS abo, sum(cost_usd) FILTER (WHERE billing='subscription') AS abo_cost,
+        count(*) FILTER (WHERE billing='subscription' AND record->>'worker'='codex') AS chatgpt,
+        sum(cost_usd) FILTER (WHERE billing='subscription' AND record->>'worker'='codex') AS chatgpt_cost
         FROM factory_runtime_usage WHERE recorded_at >= $1 AND recorded_at < $2 GROUP BY repository ORDER BY repository`, [from, to]);
     return rows.map(r => ({ repository: r.repository, runs: Number(r.runs), costUsd: Number(r.cost ?? 0), unknownCost: Number(r.unknown),
-      maxCostUsd: Number(r.max ?? 0), budgetStops: Number(r.stops), subscriptionRuns: Number(r.abo), subscriptionCostUsd: Number(r.abo_cost ?? 0) }));
+      maxCostUsd: Number(r.max ?? 0), budgetStops: Number(r.stops), subscriptionRuns: Number(r.abo), subscriptionCostUsd: Number(r.abo_cost ?? 0),
+      chatgptRuns: Number(r.chatgpt ?? 0), chatgptCostUsd: Number(r.chatgpt_cost ?? 0) }));
   }
   /** Runs on the Claude subscription across all repositories since an instant, for the daily cap (SubscriptionCap). */
   async subscriptionRunsSince(from: Date): Promise<number> {
-    const { rows } = await this.pool.query<{ runs: string }>(`SELECT count(*) AS runs FROM factory_runtime_usage WHERE billing='subscription' AND recorded_at >= $1`, [from]);
+    const { rows } = await this.pool.query<{ runs: string }>(`SELECT count(*) AS runs FROM factory_runtime_usage WHERE billing='subscription' AND record->>'worker'='claude' AND recorded_at >= $1`, [from]);
     return Number(rows[0]?.runs ?? 0);
   }
   /** Claims the next credit alert of an agent (CreditAlerts); null at the limit or when this execution already had one. */
@@ -408,12 +464,15 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
   }
   async cancel(repositoryId: number, executionId: string) {
     await this.db().query('UPDATE factory_runtime_runs SET cancelled=true,approved=false WHERE repository_id=$1 AND execution_id=$2 AND NOT terminal', [repositoryId, executionId]);
+    await this.releaseCodexLease(executionId);
   }
   async complete(repositoryId: number, executionId: string, result: WorkerResult) {
     await this.db().query('UPDATE factory_runtime_runs SET result=$3,terminal=true WHERE repository_id=$1 AND execution_id=$2', [repositoryId, executionId, JSON.stringify(result)]);
+    await this.releaseCodexLease(executionId);
   }
   async terminal(repositoryId: number, executionId: string) {
     await this.db().query('UPDATE factory_runtime_runs SET terminal=true WHERE repository_id=$1 AND execution_id=$2', [repositoryId, executionId]);
+    await this.releaseCodexLease(executionId);
   }
   /** The confirmed receipt of one runtime effect of an execution, or null when it has none (yet). */
   async effectReceipt(repositoryId: number, executionId: string, effect: string): Promise<unknown> {

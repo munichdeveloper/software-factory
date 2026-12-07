@@ -32,7 +32,6 @@ import { QueueBoard } from './queue.js';
 import { AnalyticsIssueSync } from './analytics.js';
 import { IncidentLog } from './incidents.js';
 import { OpsAgent } from './ops-agent.js';
-import { opsDecider } from './ops-agent-model.js';
 import { githubOpsRepository } from './ops-agent-github.js';
 import type { MergeIntervention } from '../merge/contract.js';
 import { GitHubOutcomeReader } from './outcomes.js';
@@ -42,6 +41,7 @@ import { RuntimeEvents } from './events.js';
 import { EventWebhooks } from './webhooks.js';
 import { SlackSanityAlerts } from '../notifications/sanity-alerts.js';
 import { CreditAlerts } from './credit-alerts.js';
+import { CodexLogin, CodexLoginError, codexLoginSettings, markRunExhausted, startCodexLogin } from './codex-login.js';
 import { dailyUsageReport, UsageAlerts, usageThresholds } from './usage.js';
 import { CostEvaluator, costEvalSettings, weeklyCostReport } from './cost-eval.js';
 import { SubscriptionCap, subscriptionMaxRunsPerDay } from './subscription.js';
@@ -54,7 +54,7 @@ import { RemoteRunnerPool, RunnerDispenser, RunnerFallback, startRunnerFallback,
 import { runnerRepository } from './runner-github.js';
 import { ActionsCodingExecutor, codingWorkflow, storedSelection } from './coding-executor.js';
 import { RuntimeEffects } from './effects.js';
-import { RuntimeCodingPublisher, containsCommit } from './publisher.js';
+import { RuntimeCodingPublisher, containsCommit, prReceipt } from './publisher.js';
 import { IssueScopedGitHub } from './issue-scope.js';
 import { defaultValidationPlan, validationPlanSchema } from './validation-contract.js';
 import { RuntimeMerge } from './merge.js';
@@ -166,6 +166,15 @@ export async function main(args = process.argv.slice(2)) {
   // last fallback of every broker model call, after the API key and OpenAI (Johannes, 2026-12-02). Not for cost reports.
   const claudeCode = claudeCodeSettings(process.env), subscription = claudeCode ? claudeCodeStructured(claudeCode) : undefined;
   const creditChannel = process.env.FACTORY_CREDIT_ALERT_CHANNEL;
+  // The ChatGPT login (deploy secrets BROKER_CODEX_AUTH_JSON and BROKER_CODEX_AUTH_KEY): kept valid by the Codex CLI; without both nothing runs.
+  // A malformed key switches only this off (logged), never the broker start.
+  const codexSettings = (() => {
+    try { return codexLoginSettings(process.env); } catch (error) {
+      console.warn(JSON.stringify({ event: 'factory-codex-login', outcome: 'off', code: error instanceof CodexLoginError ? error.code : 'unknown' }));
+      return undefined;
+    }
+  })();
+  const codexLogin = codexSettings ? new CodexLogin(store, codexSettings, process.env.SLACK_BOT_TOKEN && creditChannel ? { sink: new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN), channel: creditChannel } : {}) : undefined;
   const creditAlerts = process.env.SLACK_BOT_TOKEN && creditChannel ? new CreditAlerts(store, new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN), creditChannel) : undefined;
   // Runs on the Claude subscription (credential subscription) per 24 hours across all repositories; the cap goes to the credit channel.
   const subscriptionCap = new SubscriptionCap(store, subscriptionMaxRunsPerDay(process.env),
@@ -280,6 +289,8 @@ export async function main(args = process.argv.slice(2)) {
           throw error;
         }
       };
+      /** The draft PR receipt an earlier attempt's publication confirmed; null where it published none. */
+      const previousPublication = async (executionId: string) => { const receipt = prReceipt.safeParse(await store.effectReceipt(item.repositoryId, executionId, 'draft-pr')); return receipt.success ? receipt.data : null; };
       const effects = (snapshot: Parameters<ActionsCodingExecutor['poll']>[0], binding: string) => new RuntimeEffects(store, repository.repositoryId, snapshot.admission.input.executionId, binding);
       repository.coding = { executor: new ActionsCodingExecutor(api, effects, (snapshot, binding) => controller.authorize(snapshot, binding), async () => (await repository.config()).manager.trustedActors,
         id => store.validation(repository.repositoryId, id),
@@ -295,7 +306,10 @@ export async function main(args = process.argv.slice(2)) {
         { held: () => providerHolds.held(item, 'coding'),
           observe: async (_snapshot, answers, at) => {
             for (const a of answers) if (a.outcome === 'exhausted') providerHolds.exhaustedAnswer(item, 'coding', a, at); else await providerHolds.workingAnswer(item, 'coding', a.account, at);
-          } }),
+          },
+          // Only a run that met the ChatGPT subscription's usage limit marks it used up in the broker, never a probe's answer.
+          runExhausted: markRunExhausted(codexLogin) },
+        previousPublication, process.env.FACTORY_PUBLIC_URL || undefined),
         publish: async (snapshot, binding, artifact, createdAt, validation) => { const config = await repository.config();
           // The agent that ran: the executor's stored choice for a priority list, otherwise the configured agent.
           const chosen = await storedSelection(effects(snapshot, binding), snapshot.admission.input.executionId, () => controller.authorize(snapshot, binding));
@@ -307,7 +321,12 @@ export async function main(args = process.argv.slice(2)) {
             return undefined;
           }) : undefined;
           return new RuntimeCodingPublisher(api, effects(snapshot, binding), () => controller.authorize(snapshot, binding), config.manager.trustedActors,
-            agent, identity).publish(snapshot, artifact, createdAt, validation); } };
+            agent, identity, previousPublication, async (executionId, previousId) => {
+              // The rework context the executor stored for this execution names the head of the branch its worker continued.
+              const stored = z.object({ entries: z.string().array() }).safeParse(await store.effectReceipt(item.repositoryId, executionId, 'coding-context'));
+              return stored.success ? stored.data.entries.map(e => e.match(/^sf-context rework ([a-f0-9]{40}) ([a-f0-9]{32})$/)).find(m => m?.[2] === previousId)?.[1] ?? null : null;
+            })
+            .publish(snapshot, artifact, createdAt, validation); } };
       // Refuse a registry rollout which would orphan any running version, including long human gates.
       await assertRetainedReleases(item.repositoryId, [item.release, ...item.retainedReleases], store, temporal);
       await repository.config(); // An unreadable or invalid configuration fails the start, not the first reconciliation.
@@ -441,11 +460,11 @@ export async function main(args = process.argv.slice(2)) {
     // The ops agent (software-factory#438): looks for stuck work every 15 minutes; nothing else calls it. FACTORY_OPS_AGENT=off turns it off.
     // Issues for repository-wide stuck items go to the factory repository (FACTORY_OPS_HOME_REPOSITORY).
     const opsAgent = process.env.FACTORY_OPS_AGENT === 'off' ? undefined : new OpsAgent({ store, home: process.env.FACTORY_OPS_HOME_REPOSITORY ?? 'munichdeveloper/software-factory',
-      repositories: () => bindings.flatMap(b => b.ops ? [b.ops(queue)] : []),
-      // The decision step's model: the merge review's provider chain (a deploy without any model key escalates as before).
-      ...(claude || subscription || process.env.OPENAI_API_KEY ? { decider: opsDecider({ claude, subscription, claudeModel: models.review, openaiKey: process.env.OPENAI_API_KEY ?? '' }) } : {}) });
+      // Stuck tasks and pull requests get an ops run on the coding executor (software-factory#540): no model call of the agent itself.
+      repositories: () => bindings.flatMap(b => b.ops ? [b.ops(queue)] : []) });
     opsAgent?.start();
-    const stopSchedule = () => { opsAgent?.stop(); return schedule.stop(); };
+    const stopCodexLogin = codexLogin ? startCodexLogin(codexLogin) : () => {};
+    const stopSchedule = () => { opsAgent?.stop(); stopCodexLogin(); return schedule.stop(); };
     // Own interval (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.
     const runnerInterval = z.coerce.number().int().min(60).max(3600).parse(process.env.FACTORY_RUNNER_INTERVAL_SECONDS ?? '180');
     const stopRunners = runnerFallback ? startRunnerFallback(runnerFallback.fallback, runnerFallback.dispenser, runnerInterval * 1000) : () => {};

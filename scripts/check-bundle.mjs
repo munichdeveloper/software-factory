@@ -14,7 +14,7 @@ function git(...args) {
 }
 
 /** Rebuilds the bundle with `npm run bundle` and returns its content; the working file is restored afterwards. */
-function freshBundle() {
+export function freshBundle() {
   let original = null;
   try { original = readFileSync(BUNDLE); } catch { /* not present yet */ }
   try {

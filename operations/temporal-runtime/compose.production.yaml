@@ -22,8 +22,8 @@ name: sfm
 # runs and never unbinds a repository; the broker ends such a run after FACTORY_RETAINED_RUN_HOURS (default 2) and the
 # planner retries it on the current release (software-factory#102). It may equal WORKER_FACTORY_SHA.
 x-worker-release: &worker-release
-  WORKER_FACTORY_SHA: 0c4558e9641369ed4ea9ac89abd1ced2d4ecc021
-  PREVIOUS_WORKER_FACTORY_SHA: 4762da1e0a4598196ac764d002d91e745a93bece
+  WORKER_FACTORY_SHA: 689a4d00bb75fc4fecdef1eabf96c6242b82c2fc
+  PREVIOUS_WORKER_FACTORY_SHA: 0c4558e9641369ed4ea9ac89abd1ced2d4ecc021
   WORKER_DEPLOYMENT: sf-backofficer
   WORKER_QUEUE: sf-backofficer-v1
 x-service: &service
@@ -94,6 +94,9 @@ services:
       # GitHub webhooks nudge the broker through the SF Manager (software-factory#197), so the schedule is only a safety
       # net for lost deliveries and time-based work. 180 s used about 3,400 counted App requests per hour (2026-11-20).
       FACTORY_RECONCILE_INTERVAL_SECONDS: '900'
+      # The address coding jobs reach the broker at: the runner pool gateway's host, which also forwards the ChatGPT
+      # subscription's token route (#440). Only requests with a Codex subscription entry carry it.
+      FACTORY_PUBLIC_URL: https://${SF_RUNNER_POOL_HOST:-sf-runners.srv2127002.hstgr.cloud}
       CLAUDE_CODE_TMP: /run/claude-code
       # Acceptance repository of the deployment canary (deploy.verify, software-factory#27): test worker only, no
       # code changes. Its App installation is looked up by the broker and must be in GITHUB_ALLOWED_INSTALLATION_IDS.
@@ -197,7 +200,7 @@ services:
     labels:
       traefik.enable: 'true'
       traefik.docker.network: sfm_front
-      traefik.http.routers.sf-runner-pool.rule: Host(`${SF_RUNNER_POOL_HOST:-sf-runners.srv2127002.hstgr.cloud}`) && PathPrefix(`/v1/runner-pool/`)
+      traefik.http.routers.sf-runner-pool.rule: Host(`${SF_RUNNER_POOL_HOST:-sf-runners.srv2127002.hstgr.cloud}`) && (PathPrefix(`/v1/runner-pool/`) || Path(`/v1/codex-subscription/token`))
       traefik.http.routers.sf-runner-pool.entrypoints: websecure
       traefik.http.routers.sf-runner-pool.tls: 'true'
       traefik.http.routers.sf-runner-pool.tls.certresolver: letsencrypt

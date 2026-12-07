@@ -10,7 +10,7 @@ import { lastBlockLabelEventId } from '../state/blocks.js';
 import { managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
 import { evaluate, openFactoryPullRequests, openPullRequestsReason, policyVersion, type Budget } from '../policies/engine.js';
 import { workerInputSchema, type WorkerInput } from '../workers/contract.js';
-import { conflictReworkMarker, opsReworkMarker, escalationMarker, retryMarker, reviewEntries, reworkMarker } from '../runtime/coding-context.js';
+import { conflictReworkMarker, opsReworkMarker, opsRunMarker, opsRunDescription, escalationMarker, retryMarker, reviewEntries, reworkMarker } from '../runtime/coding-context.js';
 import { untrustedEdit, untrustedEditReason } from '../state/content-trust.js';
 import { reconciliationPlan } from './plan.js';
 import type { RunReport } from './report.js';
@@ -329,13 +329,18 @@ export class Manager {
         // An approved run beyond the Claude subscription's daily cap (SF #330) continues the held execution, which carries its
         // grant over, and names the approval: the executor then takes the subscription although the cap is reached.
         const release = !rework && task.subscriptionApproval?.approved && this.config.execution.engine === 'temporal' ? task.subscriptionApproval : undefined;
-        const previous = rework ? (task.reworkFrom ?? task.latest)!.input.executionId : release ? release.executionId : retry ? task.latest!.input.executionId : undefined;
+        // An ops run of a task without a pull request (software-factory#579) is a run on a new branch from the base: no rework, no rescue,
+        // no escalation. After a failed attempt it names that one like a retry, so its grant carries over.
+        const opsRun = !rework && !!task.opsRun && this.config.execution.engine === 'temporal';
+        // An ops run names the latest attempt at the current text whatever its status (blocked, cancelled, a timeout), so its grant carries over.
+        const opsPrevious = opsRun && task.latest?.result && task.latest.input.taskVersion === action.taskVersion ? task.latest.input.executionId : undefined;
+        const previous = rework ? (task.reworkFrom ?? task.latest)!.input.executionId : release ? release.executionId : retry ? task.latest!.input.executionId : opsPrevious;
         // Escalate to workers.coding.retryAgents only when an earlier attempt failed for a reason the agent owns: a
         // rework, or a failed, blocked or cancelled result other than a runner failure before the agent started.
         // A conflict with the base is mechanical work and stays on the first-attempt agents (Johannes, 2026-11-19).
         // The rescue attempt (issue #188 step 7) always runs on retryAgents and says so in its context.
-        const rescue = !!previous && !!task.rescueDue;
-        const escalate = !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== 'conflict' && task.reworkCause !== 'ops' ||
+        const rescue = !!previous && !!task.rescueDue && !opsRun;
+        const escalate = !opsRun && !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== 'conflict' && task.reworkCause !== 'ops' ||
           task.executions.some(e => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== 'success' &&
             !infrastructureFailure(e.result.error) && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         // A missing grant is known before anything durable exists: do not leave an intent that can never start.
@@ -350,8 +355,10 @@ export class Manager {
         }
         // Intent first. If dispatch or subsequent writes fail, a future run observes this intent AND actual runs.
         const input = workerInputSchema.parse({ contractVersion: '1.0', repository: this.github.repository,
-          issueNumber: live.number, taskVersion: action.taskVersion, description: live.body, acceptanceCriteria: task.criteria,
-          contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(previous && rework && task.reworkCause === 'conflict' ? [conflictReworkMarker] : []), ...(previous && rework && task.reworkCause === 'ops' ? [opsReworkMarker] : []), ...(rework && task.reworkBridge ? [retryMarker(task.reworkBridge.input.executionId)] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
+          issueNumber: live.number, ...(this.options.workerRuntime?.issueTitles === false ? {} : { title: live.title }), taskVersion: action.taskVersion, acceptanceCriteria: task.criteria,
+          // An ops run (software-factory#540) carries the hang context the ops agent collected after the task text, within the harness limit.
+          description: rework && task.reworkCause === 'ops' && task.reworkContext ? opsRunDescription(live.body, task.reworkContext) : opsRun && task.opsRun?.context ? opsRunDescription(live.body, task.opsRun.context) : live.body,
+          contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(previous && rework && task.reworkCause === 'conflict' ? [conflictReworkMarker] : []), ...(previous && rework && task.reworkCause === 'ops' ? [opsReworkMarker] : []), ...(opsRun ? [opsRunMarker] : []), ...(rework && task.reworkBridge ? [retryMarker(task.reworkBridge.input.executionId)] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
             ...(release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live.number, task.version, release.executionId))] : []),
             // A rework after a merge review hands the worker what the review asked to change.
             ...(rework && task.reworkReview ? reviewEntries(task.reworkReview) : [])], executionId: id,

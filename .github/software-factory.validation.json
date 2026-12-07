@@ -12,13 +12,6 @@
       "regenerate": true
     },
     {
-      "command": "npm run bundle",
-      "paths": [
-        "bundle"
-      ],
-      "regenerate": true
-    },
-    {
       "command": "npm run lint",
       "paths": [
         "src"

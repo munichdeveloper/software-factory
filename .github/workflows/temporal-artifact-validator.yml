@@ -64,11 +64,13 @@ jobs:
       - name: Prepare separate validation account on this fresh hosted runner
         env:
           VALIDATION_PROFILE: ${{ fromJSON(steps.request.outputs.validation).profile }}
+          VALIDATION_POSTGRES: ${{ fromJSON(steps.request.outputs.validation).services.postgres && 'true' || 'false' }}
         run: |
           sudo adduser --system --home /home/sf-validator --shell /bin/bash --group sf-validator
           sudo install -d -o sf-validator -g sf-validator /home/sf-validator
-          # Docker on this disposable VM: Compose smoke tests (npm-docker) and Testcontainers (maven).
-          if [[ "$VALIDATION_PROFILE" == npm-docker || "$VALIDATION_PROFILE" == maven ]]; then sudo usermod -aG docker sf-validator; fi
+          # Docker on this disposable VM: Compose smoke tests (npm-docker), Testcontainers (maven) and the plan's test
+          # database (services.postgres, started with docker run as the validation account in any profile).
+          if [[ "$VALIDATION_PROFILE" == npm-docker || "$VALIDATION_PROFILE" == maven || "$VALIDATION_POSTGRES" == true ]]; then sudo usermod -aG docker sf-validator; fi
           sudo chmod o+x /home/runner /home/runner/work "$GITHUB_WORKSPACE"
       - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         if: fromJSON(steps.request.outputs.validation).profile == 'maven' && fromJSON(steps.request.outputs.validation).javaVersion

@@ -33,6 +33,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      # The probe of a ChatGPT subscription entry fetches its token from the broker with this job's OIDC token (#545).
+      id-token: write
     # The request itself is no job output: GitHub drops a job output it takes for a secret (an issue that quotes
     # `Authorization: Bearer <key>`, say), and the next job then got an empty request (software-factory#182). It travels
     # as the artifact coding-request-<executionId> instead.
@@ -94,6 +96,8 @@ jobs:
     timeout-minutes: 85
     permissions:
       contents: read
+      # The ChatGPT subscription: the token step below authenticates to the broker with the job's OIDC token.
+      id-token: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -190,7 +194,17 @@ jobs:
         if: ${{ hashFiles('target/package-lock.json') != '' }}
         working-directory: target
         timeout-minutes: 5
-        run: npm ci --ignore-scripts --no-audit --no-fund
+        # The checkout's .npmrc is target content (npm expands environment variables in it, and some settings run
+        # programs), so npm runs as sf-validator with an empty environment: it never sees the job's runtime token.
+        run: |
+          getent passwd sf-validator >/dev/null || sudo adduser --system --home /home/sf-validator --shell /bin/bash --group sf-validator
+          sudo install -d -o sf-validator -g sf-validator /home/sf-validator
+          sudo chmod o+x /home/runner /home/runner/work "$GITHUB_WORKSPACE"
+          sudo chown -R sf-validator:sf-validator .
+          sudo -n -u sf-validator -- env -i HOME=/home/sf-validator PATH="$PATH" npm ci --ignore-scripts --no-audit --no-fund || status=$?
+          sudo pkill -KILL -u sf-validator || true
+          sudo chown -R "$(id -u):$(id -g)" .
+          [[ -z "${status:-}" ]] || exit "$status"
       # Opt-in per repository (workers.coding.loopback), passed on by the broker: local servers and browser tests for the worker.
       - id: sandbox
         env:
@@ -206,9 +220,46 @@ jobs:
         timeout-minutes: 5
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/sf-browsers
+        # Package code from the target's lockfile (a rework may have changed it): runs as sf-validator with an empty
+        # environment, so it never sees the job's runtime token and cannot request OIDC tokens (id-token: write).
         run: |
-          node node_modules/playwright/cli.js install chromium
+          getent passwd sf-validator >/dev/null || sudo adduser --system --home /home/sf-validator --shell /bin/bash --group sf-validator
+          sudo install -d -o sf-validator -g sf-validator /home/sf-validator "$PLAYWRIGHT_BROWSERS_PATH"
+          sudo chmod o+x /home/runner /home/runner/work "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          sudo -n -u sf-validator -- env -i HOME=/home/sf-validator PATH="$PATH" PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_PATH" \
+            node node_modules/playwright/cli.js install chromium || status=$?
+          # Nothing it started may outlive the step (the ChatGPT token step follows).
+          sudo pkill -KILL -u sf-validator || true
+          [[ -z "${status:-}" ]] || exit "$status"
           echo "path=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_OUTPUT"
+      # ChatGPT subscription (codex with credential subscription): the broker hands this execution the short-lived access
+      # token of its ChatGPT login; the refresh token stays with the broker. The token goes only to the harness's proxy.
+      # The job holds id-token: write for this step. Hiding the request variables from other steps would not help (the
+      # runner sets them, and ACTIONS_RUNTIME_TOKEN is the same bearer), so no code of the target repository or of the
+      # agent runs with the runner's environment in this job: npm ci, the Playwright install and the regeneration run as
+      # sf-validator with env -i (its processes are killed after each), the agent runs as its own account with env -i
+      # (harness). The lockfile resolution above reads only copies of package.json and package-lock.json, scripts off.
+      - id: chatgpt
+        name: Fetch the ChatGPT subscription token from the broker
+        if: ${{ needs.validate.outputs.credential == 'subscription' && fromJSON(steps.request.outputs.request).worker == 'codex' }}
+        env:
+          SF_BROKER_URL: ${{ fromJSON(inputs.request).brokerUrl }}
+          SF_EXECUTION_ID: ${{ needs.validate.outputs.execution-id }}
+        run: |
+          [[ "$SF_BROKER_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$ ]] || { echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: no broker address"; exit 1; }
+          [[ "$SF_EXECUTION_ID" =~ ^[a-f0-9]{32}$ ]]
+          umask 077; private="$(mktemp -d)"; answer="$private/token.json"
+          oidc="$(curl -fsS --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=software-factory-broker" | jq -r '.value // empty')" || oidc=""
+          [[ -n "$oidc" ]] || { echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: no OIDC token"; exit 1; }
+          echo "::add-mask::$oidc"
+          status="$(curl -sS --max-time 100 -o "$answer" -w '%{http_code}' -X POST -H "Authorization: Bearer $oidc" \
+            -H 'Content-Type: application/json' --data "{\"executionId\":\"$SF_EXECUTION_ID\"}" "${SF_BROKER_URL%/}/v1/codex-subscription/token")" || status="${status:-000}"
+          if [[ "$status" != 200 ]]; then rm -rf "$private"; echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: broker answered $status"; exit 1; fi
+          token="$(jq -r '.accessToken // empty' "$answer")"; account="$(jq -r '.accountId // empty' "$answer")"
+          rm -rf "$private"
+          [[ -n "$token" && "$account" =~ ^[A-Za-z0-9_-]{1,100}$ ]] || { echo "::error::CODEX_SUBSCRIPTION_UNAVAILABLE: incomplete answer"; exit 1; }
+          echo "::add-mask::$token"
+          { echo "access-token=$token"; echo "account-id=$account"; } >> "$GITHUB_OUTPUT"
       - id: agent
         uses: ./.runtime/harness
         with:
@@ -217,10 +268,13 @@ jobs:
           request: ${{ steps.request.outputs.request }}
           execution-id: ${{ needs.validate.outputs.execution-id }}
           workspace: ${{ github.workspace }}/target
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          # Exactly one OpenAI credential: the ChatGPT subscription's token when the step above fetched it, else the API key.
+          openai-api-key: ${{ steps.chatgpt.outputs.access-token == '' && secrets.OPENAI_API_KEY || '' }}
+          chatgpt-access-token: ${{ steps.chatgpt.outputs.access-token }}
+          chatgpt-account-id: ${{ steps.chatgpt.outputs.account-id }}
           # Exactly one Claude credential: the subscription's OAuth token when the validate job chose it, else the API key.
           anthropic-api-key: ${{ needs.validate.outputs.credential != 'subscription' && secrets.ANTHROPIC_API_KEY || '' }}
-          claude-oauth-token: ${{ needs.validate.outputs.credential == 'subscription' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          claude-oauth-token: ${{ needs.validate.outputs.credential == 'subscription' && fromJSON(steps.request.outputs.request).worker == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           trusted-bot-users: munichdeveloper-sf-manager-local[bot]
       # Generated outputs the validation plan declares with `regenerate: true` (a bundle built from src/, say): the
       # offline agent cannot build them, so they are rebuilt here with network and the locked dependencies, on a fresh

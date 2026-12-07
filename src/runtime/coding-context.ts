@@ -39,6 +39,35 @@ export const conflictRework = (input: { contextReferences: string[] }) => !!rewo
  */
 export const opsReworkMarker = 'urn:sf-ops-rework';
 export const opsRework = (input: { contextReferences: string[] }) => !!reworkOf(input) && input.contextReferences.includes(opsReworkMarker);
+/**
+ * Written by the Manager into the intent of an ops run of a task without an open pull request (software-factory#579): a run of
+ * the task on a new branch from the base, not a rework. Like an ops rework it uses no attempt unless it fails.
+ */
+export const opsRunMarker = 'urn:sf-ops-run';
+export const opsRunOfTask = (input: { contextReferences: string[] }) => input.contextReferences.includes(opsRunMarker);
+/** Any run the ops agent ordered: a rework on a pull request's branch or a run of the task on a new branch. */
+export const opsOrdered = (input: { contextReferences: string[] }) => opsRework(input) || opsRunOfTask(input);
+/** The most characters of hang context the ops agent journals for one ops run (software-factory#540). */
+export const opsContextMax = 14000;
+/** The harness limit of a request's description (harnessRequestLimits.descriptionChars, repeated here to keep this module free of imports). */
+const descriptionMax = 20000, descriptionMaxBytes = 40000;
+const opsCut = '\n[… gekürzt: die Beschreibung des Ops-Laufs hält das Limit des Harness von 20000 Zeichen ein]';
+/**
+ * The description of an ops run (software-factory#540): the task text, then the hang context the ops agent collected. The task text
+ * stays whole; the context is cut at its end (the job-log tails come last) so that the description stays within the harness limit.
+ */
+export function opsRunDescription(description: string, context: string): string {
+  const separator = '\n\n---\n\n';
+  const room = descriptionMax - description.length - separator.length;
+  if (!context.trim() || room <= opsCut.length + 200) return description;
+  // The intent that carries the description is journaled in one GitHub comment (at most 60000 bytes): log output full of
+  // multi-byte characters is cut further, to at most 40000 bytes for the whole description.
+  const bytes = (text: string) => new TextEncoder().encode(text).length;
+  let keep = Math.min(context.length, room);
+  const fit = () => keep >= context.length ? context : `${context.slice(0, Math.max(0, keep - opsCut.length)).replace(/[\uD800-\uDBFF]$/, '')}${opsCut}`;
+  while (keep > 0 && bytes(`${description}${separator}${fit()}`) > descriptionMaxBytes) keep = Math.floor(keep * 0.9);
+  return keep > opsCut.length ? `${description}${separator}${fit()}` : description;
+}
 
 // Ref and branch names are echoed into a prompt and a shell-free git call: keep them to an inert alphabet.
 const label = (value: string) => value.replace(/[^A-Za-z0-9._/#-]/g, '').slice(0, 200);

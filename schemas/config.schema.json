@@ -305,7 +305,6 @@
                 },
                 "agents": {
                   "minItems": 1,
-                  "maxItems": 3,
                   "type": "array",
                   "items": {
                     "type": "object",
@@ -335,6 +334,10 @@
                       "credential": {
                         "type": "string",
                         "const": "subscription"
+                      },
+                      "enabled": {
+                        "type": "boolean",
+                        "const": false
                       }
                     },
                     "required": [
@@ -342,11 +345,11 @@
                       "model"
                     ],
                     "additionalProperties": false
-                  }
+                  },
+                  "maxItems": 4
                 },
                 "retryAgents": {
                   "minItems": 1,
-                  "maxItems": 3,
                   "type": "array",
                   "items": {
                     "type": "object",
@@ -376,6 +379,10 @@
                       "credential": {
                         "type": "string",
                         "const": "subscription"
+                      },
+                      "enabled": {
+                        "type": "boolean",
+                        "const": false
                       }
                     },
                     "required": [
@@ -383,7 +390,8 @@
                       "model"
                     ],
                     "additionalProperties": false
-                  }
+                  },
+                  "maxItems": 4
                 },
                 "model": {
                   "default": "gpt-6.1-sol",
