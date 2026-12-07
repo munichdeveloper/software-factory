@@ -409,6 +409,23 @@ describe('routedAgents', () => {
     expect(routedAgents(null, [sub, sonnet, codex])).toEqual([sub, sonnet, codex]);
   });
 });
+describe('entries with enabled: false', () => {
+  const opus = { agent: 'claude' as const, model: 'claude-opus-5-5', reasoningEffort: 'high' as const }, codex = { agent: 'codex' as const, model: 'gpt-6.1-sol', reasoningEffort: 'high' as const };
+  const sub = { ...opus, credential: 'subscription' as const };
+  it('sends neither main agent nor fallback for a switched-off entry', async () => {
+    const f = fixture(); f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents: [{ ...opus, enabled: false }, codex] } as typeof f.cfg.workers.coding;
+    await f.poll();
+    expect(f.requests[0]).toMatchObject({ worker: 'codex', model: 'gpt-6.1-sol' });
+    expect(f.requests[0]).not.toHaveProperty('fallbacks');
+    expect(JSON.stringify(f.requests[0])).not.toContain('claude');
+  });
+  it('lets a router candidate lapse when its API-key entry is switched off or missing', () => {
+    expect(routedAgents(opus, [{ ...opus, enabled: false }, codex])).toEqual([codex]);
+    expect(routedAgents(opus, [sub, codex])).toEqual([sub, codex]);
+    expect(routedAgents(opus, [opus, { ...codex, enabled: false }])).toEqual([opus]);
+    expect(routedAgents({ ...opus, model: 'claude-sonnet-5-5' }, [opus, codex])).toEqual([{ ...opus, model: 'claude-sonnet-5-5' }, opus, codex]);
+  });
+});
 describe('the subscription first in a list of four', () => {
   const id = snapshot.admission.input.executionId, approvalId = subscriptionApprovalId('owner/target', 2, snapshot.admission.input.taskVersion, id);
   const sub = { agent: 'claude', model: 'claude-sonnet-5-5', reasoningEffort: 'medium', credential: 'subscription' };

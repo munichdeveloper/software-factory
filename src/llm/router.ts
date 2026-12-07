@@ -247,7 +247,7 @@ export function routeNoteDe(outcome: RouteOutcome | undefined): string {
 /** One English line for a task's status comment: which agent a coding execution runs and why. */
 export function routeNoteEn(record: RouteRecord, agent: { agent: string; model: string; reasoningEffort: string } | null): string {
   if (record.used && agent) return `**Model:** chosen by the model router (Jev): \`${record.choice}\` (${agent.agent}, ${agent.model}, ${agent.reasoningEffort}), ${pct(record.confidence)} probability.`;
-  if (record.used) return `**Model:** the model router chose \`${record.choice}\`; the configured agents run.`;
+  if (record.used) return `**Model:** the model router chose \`${record.choice}\`, but the choice lapsed (its agent is not switched on in the list); the configured agents run.`;
   return `**Model:** the configured agents; the model router was not used (${skipEn[record.reason]}${record.reason === 'low-confidence' && record.confidence !== null ? `, ${pct(record.confidence)}` : ''}).`;
 }
 
