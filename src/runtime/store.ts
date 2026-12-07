@@ -441,12 +441,15 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
   }
   async cancel(repositoryId: number, executionId: string) {
     await this.db().query('UPDATE factory_runtime_runs SET cancelled=true,approved=false WHERE repository_id=$1 AND execution_id=$2 AND NOT terminal', [repositoryId, executionId]);
+    await this.releaseCodexLease(executionId);
   }
   async complete(repositoryId: number, executionId: string, result: WorkerResult) {
     await this.db().query('UPDATE factory_runtime_runs SET result=$3,terminal=true WHERE repository_id=$1 AND execution_id=$2', [repositoryId, executionId, JSON.stringify(result)]);
+    await this.releaseCodexLease(executionId);
   }
   async terminal(repositoryId: number, executionId: string) {
     await this.db().query('UPDATE factory_runtime_runs SET terminal=true WHERE repository_id=$1 AND execution_id=$2', [repositoryId, executionId]);
+    await this.releaseCodexLease(executionId);
   }
   /** The confirmed receipt of one runtime effect of an execution, or null when it has none (yet). */
   async effectReceipt(repositoryId: number, executionId: string, effect: string): Promise<unknown> {
