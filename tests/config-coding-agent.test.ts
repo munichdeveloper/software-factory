@@ -73,3 +73,19 @@ it('accepts the Claude subscription of agent claude only, in any position', () =
     .toEqual(['workers.coding.agents.1.credential: credential subscription is available for agent claude only']);
   expect(issues(base({ agents: [api, sub, sub] }))).toEqual(['workers.coding.agents.2.agent: each agent may appear once (claude may appear once more with credential subscription)']);
 });
+it('accepts enabled: false per entry, leaves it out of the list, and keeps configurations without it unchanged', async () => {
+  const { attemptAgents, allAttemptAgents } = await import('../src/config/index.js');
+  const claude = { agent: 'claude', model: 'claude-opus-5-5' }, codex = { agent: 'codex', model: 'gpt-6.1-sol' };
+  const parsed = configSchema.parse(base({ agents: [{ ...claude, enabled: false }, codex], retryAgents: [claude, { ...codex, enabled: false }] }));
+  const coding = parsed.workers.coding as Exclude<typeof parsed.workers.coding, false>;
+  expect(codingAgents(coding)).toEqual([{ ...codex, reasoningEffort: 'high' }]);
+  expect(attemptAgents(coding, true)).toEqual([{ ...claude, reasoningEffort: 'high' }]);
+  expect(allAttemptAgents(coding, false)).toHaveLength(2);
+  expect(issues(base({ agents: [{ ...claude, enabled: false }, { ...codex, enabled: false }] }))).toEqual(['workers.coding.agents: agents needs at least one entry that is not switched off (enabled: false)']);
+  expect(issues(base({ agents: [claude], retryAgents: [{ ...claude, enabled: false }] }))).toEqual(['workers.coding.retryAgents: retryAgents needs at least one entry that is not switched off (enabled: false)']);
+  expect(issues(base({ agents: [claude, codex], retryAgents: [{ ...claude, enabled: false }, claude] }))).toEqual(['workers.coding.retryAgents.1.agent: each agent may appear once (claude may appear once more with credential subscription)']);
+  expect(issues(base({ agents: [claude, { ...codex, enabled: true }] }))).toHaveLength(1);
+  const plain = configSchema.parse(base({ agents: [claude, codex] })).workers.coding as Exclude<typeof parsed.workers.coding, false>;
+  expect(JSON.stringify(plain)).not.toContain('enabled":false');
+  expect(plain.agents![0]).not.toHaveProperty('enabled');
+});
