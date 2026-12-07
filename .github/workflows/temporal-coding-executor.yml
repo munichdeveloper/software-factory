@@ -107,6 +107,8 @@ jobs:
       - id: request
         name: Read the validated request
         env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_EXECUTION_ID: ${{ needs.validate.outputs.execution-id }}
         run: |
           file="$RUNNER_TEMP/sf-request/coding-request.json"
@@ -125,6 +127,8 @@ jobs:
         working-directory: target
         timeout-minutes: 5
         env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_CODING_REQUEST: ${{ steps.request.outputs.request }}
           SF_BASE_SHA: ${{ needs.validate.outputs.base-sha }}
           SF_FETCH_TOKEN: ${{ github.token }}
@@ -172,6 +176,8 @@ jobs:
         working-directory: target
         timeout-minutes: 5
         env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_BASE_SHA: ${{ needs.validate.outputs.base-sha }}
         run: |
           set -uo pipefail
@@ -194,10 +200,15 @@ jobs:
         if: ${{ hashFiles('target/package-lock.json') != '' }}
         working-directory: target
         timeout-minutes: 5
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
         run: npm ci --ignore-scripts --no-audit --no-fund
       # Opt-in per repository (workers.coding.loopback), passed on by the broker: local servers and browser tests for the worker.
       - id: sandbox
         env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_CODING_REQUEST: ${{ steps.request.outputs.request }}
         run: |
           loopback=false
@@ -217,6 +228,8 @@ jobs:
           echo "path=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_OUTPUT"
       # ChatGPT subscription (codex with credential subscription): the broker hands this execution the short-lived access
       # token of its ChatGPT login; the refresh token stays with the broker. The token goes only to the harness's proxy.
+      # The job may request OIDC tokens only for this step: every other step that runs a command, and the harness, gets
+      # empty ACTIONS_ID_TOKEN_REQUEST_* (tests/executor-oidc.test.ts), so target-repository or agent code cannot.
       - id: chatgpt
         name: Fetch the ChatGPT subscription token from the broker
         if: ${{ needs.validate.outputs.credential == 'subscription' && fromJSON(steps.request.outputs.request).worker == 'codex' }}
@@ -240,8 +253,6 @@ jobs:
       - id: agent
         uses: ./.runtime/harness
         env:
-          # This job may request OIDC tokens (ChatGPT subscription); steps that run target-repository code or the agent
-          # do not get the request credentials.
           ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           ACTIONS_ID_TOKEN_REQUEST_URL: ''
         with:
@@ -265,6 +276,8 @@ jobs:
       # step itself breaks, the agent's artifact is published unchanged and the validation's generated check reports it.
       - id: regenerating
         env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_VALIDATION_PLAN: ${{ needs.validate.outputs.validation }}
         run: |
           regenerate=false
@@ -289,6 +302,8 @@ jobs:
         continue-on-error: true
         timeout-minutes: 15
         env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
           SF_CODING_REQUEST: ${{ steps.request.outputs.request }}
           SF_VALIDATION_PLAN: ${{ needs.validate.outputs.validation }}
           SF_ARTIFACT: ${{ steps.agent.outputs.artifact }}
@@ -300,6 +315,9 @@ jobs:
           echo "artifact=$RUNNER_TEMP/sf-regenerated/artifact.json" >> "$GITHUB_OUTPUT"
       - if: ${{ always() && steps.regenerating.outputs.regenerate == 'true' }}
         name: Stop remaining regeneration processes
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
         run: sudo pkill -KILL -u sf-validator || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
