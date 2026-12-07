@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { execCommand, gitConflictRegenerator, type Exec } from '../src/merge/regenerate-conflict.js';
+import { gitConflictRegenerator, sudoSandbox, type Exec, type Sandbox } from '../src/merge/regenerate-conflict.js';
 import { MergeManager } from '../src/merge/manager.js';
 import { decodeEvent } from '../src/state/events.js';
 import type { MergeFacts, MergePort } from '../src/merge/contract.js';
@@ -34,27 +34,29 @@ function remote(handConflict: boolean) {
   const facts = { number: 52, head, base, headBranch: 'feature', baseBranch: 'main' } as MergeFacts;
   return { bare, facts, work, head, base };
 }
-/** Runs git for real; `npm ci` succeeds and the regeneration command rewrites gen.txt from whatever the checkout holds. */
-function exec(outcome: 'ok' | 'fail' | 'timeout' | 'stray' = 'ok') {
-  const calls: string[][] = [];
+/** A sandbox that runs in place; `npm ci` succeeds and the regeneration command rewrites gen.txt from whatever the export holds. */
+function exec(outcome: 'ok' | 'fail' | 'timeout' | 'stray' | 'link' = 'ok') {
+  const calls: string[][] = [], envs: Record<string, string>[] = [];
   const run: Exec = async (command, options) => {
-    if (command[0] === 'git') return execCommand(command, options);
-    calls.push(command);
+    calls.push(command); envs.push(options.env);
     if (command[0] === 'npm' && command[1] === 'ci') return { code: 0, stdout: '' };
     if (outcome === 'fail') return { code: 2, stdout: '' };
     if (outcome === 'timeout') return { code: 124, stdout: '' };
     writeFileSync(join(options.cwd, 'gen.txt'), 'generated regenerated\n');
     if (outcome === 'stray') writeFileSync(join(options.cwd, 'other.txt'), 'x');
+    if (outcome === 'link') { rmSync(join(options.cwd, 'gen.txt')); symlinkSync('/etc/passwd', join(options.cwd, 'gen.txt')); }
     return { code: 0, stdout: '' };
   };
-  return { run, calls };
+  const sandbox: Sandbox = { available: async () => true, prepare: async () => {}, finish: async () => {}, run };
+  return { sandbox, calls, envs };
 }
-const regenerator = (r: ReturnType<typeof remote>, e: Exec) => gitConflictRegenerator({ repository: 'owner/target', token: 'test-token', url: `file://${r.bare}`, exec: e });
+const regenerator = (r: ReturnType<typeof remote>, sandbox: Sandbox, extra: Partial<Parameters<typeof gitConflictRegenerator>[0]> = {}) =>
+  gitConflictRegenerator({ repository: 'owner/target', token: 'test-token', url: `file://${r.bare}`, sandbox, ...extra });
 
 describe('gitConflictRegenerator', () => {
   it('resolves a conflict only in a regenerable file and pushes the merge commit to the head branch', async () => {
     const r = remote(false), e = exec();
-    const result = await regenerator(r, e.run)(r.facts);
+    const result = await regenerator(r, e.sandbox)(r.facts);
     expect(result).toMatchObject({ outcome: 'resolved', files: ['gen.txt'], commands: ['npm run gen'] });
     expect(e.calls).toContainEqual(['npm', 'run', 'gen']);
     const pushed = sh(r.bare, 'rev-parse', 'refs/heads/feature');
@@ -64,23 +66,23 @@ describe('gitConflictRegenerator', () => {
   });
   it('leaves a mixed conflict alone and pushes nothing', async () => {
     const r = remote(true), e = exec();
-    expect(await regenerator(r, e.run)(r.facts)).toMatchObject({ outcome: 'unresolved', reason: expect.stringContaining('src.txt') });
+    expect(await regenerator(r, e.sandbox)(r.facts)).toMatchObject({ outcome: 'unresolved', reason: expect.stringContaining('src.txt') });
     expect(sh(r.bare, 'rev-parse', 'refs/heads/feature')).toBe(r.head); expect(e.calls).toEqual([]);
   });
-  it.each(['fail', 'timeout', 'stray'] as const)('pushes nothing when the regeneration ends with %s', async outcome => {
+  it.each(['fail', 'timeout', 'link'] as const)('pushes nothing when the regeneration ends with %s', async outcome => {
     const r = remote(false);
-    expect(await regenerator(r, exec(outcome).run)(r.facts)).toMatchObject({ outcome: 'unresolved' });
+    expect(await regenerator(r, exec(outcome).sandbox)(r.facts)).toMatchObject({ outcome: 'unresolved' });
     expect(sh(r.bare, 'rev-parse', 'refs/heads/feature')).toBe(r.head);
   });
   it('does not overwrite a head branch that moved', async () => {
     const r = remote(false);
     sh(r.work, 'checkout', '-q', 'feature'); writeFileSync(join(r.work, 'more.txt'), 'x'); sh(r.work, 'add', '-A'); sh(r.work, 'commit', '-q', '-m', 'more');
     sh(r.work, 'push', '-q', r.bare, 'feature'); const moved = sh(r.work, 'rev-parse', 'HEAD');
-    expect(await regenerator(r, exec().run)(r.facts)).toEqual({ outcome: 'moved' });
+    expect(await regenerator(r, exec().sandbox)(r.facts)).toEqual({ outcome: 'moved' });
     expect(sh(r.bare, 'rev-parse', 'refs/heads/feature')).toBe(moved);
   });
   it('does not overwrite a branch that moves between the check and the push', async () => {
-    const r = remote(false), e = exec(), inner = e.run; let moved = '';
+    const r = remote(false), e = exec(), inner = e.sandbox.run; let moved = '';
     const run: Exec = async (command, options) => {
       if (command[0] === 'npm' && command[1] === 'run') {
         sh(r.work, 'checkout', '-q', 'feature'); writeFileSync(join(r.work, 'late.txt'), 'x'); sh(r.work, 'add', '-A'); sh(r.work, 'commit', '-q', '-m', 'late');
@@ -88,8 +90,45 @@ describe('gitConflictRegenerator', () => {
       }
       return inner(command, options);
     };
-    expect(await regenerator(r, run)(r.facts)).toEqual({ outcome: 'moved' });
+    expect(await regenerator(r, { ...e.sandbox, run })(r.facts)).toEqual({ outcome: 'moved' });
     expect(sh(r.bare, 'rev-parse', 'refs/heads/feature')).toBe(moved);
+  });
+  it('never adopts what a command changed outside its declared paths', async () => {
+    const r = remote(false);
+    expect(await regenerator(r, exec('stray').sandbox)(r.facts)).toMatchObject({ outcome: 'resolved' });
+    expect(sh(r.bare, 'ls-tree', '--name-only', 'feature').split('\n')).not.toContain('other.txt');
+  });
+  it('runs nothing and fetches nothing without an isolated account', async () => {
+    const r = remote(false), e = exec(), git = vi.fn();
+    const result = await regenerator(r, { ...e.sandbox, available: async () => false }, { exec: async (...a) => { git(...a); return { code: 1, stdout: '' }; } })(r.facts);
+    expect(result).toEqual({ outcome: 'unavailable' }); expect(git).not.toHaveBeenCalled(); expect(e.calls).toEqual([]);
+    expect(sh(r.bare, 'rev-parse', 'refs/heads/feature')).toBe(r.head);
+  });
+  it('keeps the credential out of command lines and away from the repository code', async () => {
+    const r = remote(false), e = exec(), lines: string[] = [], authenticated: boolean[] = [];
+    const logging: Exec = async (command, options) => {
+      lines.push(command.join(' ')); authenticated.push(!!options.env.GIT_CONFIG_VALUE_0);
+      const { execFileSync: run } = await import('node:child_process');
+      try { return { code: 0, stdout: run(command[0]!, command.slice(1), { cwd: options.cwd, env: options.env, encoding: 'utf8' }) }; } catch (error) { return { code: (error as { status?: number }).status ?? 1, stdout: '' }; }
+    };
+    expect(await regenerator(r, e.sandbox, { exec: logging })(r.facts)).toMatchObject({ outcome: 'resolved' });
+    const encoded = Buffer.from('x-access-token:test-token').toString('base64');
+    expect(lines.some(l => l.includes('test-token') || l.includes(encoded))).toBe(false);
+    expect(authenticated.some(Boolean)).toBe(true);
+    expect(JSON.stringify(e.envs)).not.toContain(encoded); expect(JSON.stringify(e.envs)).not.toContain('GIT_CONFIG');
+  });
+  it('runs the repository code as the isolated account with an empty environment', async () => {
+    const calls: { command: string[]; env: Record<string, string> }[] = [];
+    const sandbox = sudoSandbox(async (command, options) => { calls.push({ command, env: options.env }); return { code: 0, stdout: '' }; });
+    expect(await sandbox.available()).toBe(true);
+    await sandbox.run(['npm', 'run', 'gen'], { cwd: '/tmp', env: { CI: 'true' }, seconds: 5 });
+    const run = calls.find(c => c.command.includes('gen'))!;
+    expect(run.command.slice(0, 7)).toEqual(['sudo', '-n', '-u', 'sf-validator', '--', 'env', '-i']);
+    expect(Object.keys(run.env)).toEqual(['PATH']);
+    expect(calls.at(-1)!.command).toEqual(['sudo', '-n', 'pkill', '-KILL', '-u', 'sf-validator']);
+  });
+  it('is unavailable without passwordless sudo', async () => {
+    expect(await sudoSandbox(async () => ({ code: 1, stdout: '' })).available()).toBe(false);
   });
 });
 
@@ -132,6 +171,13 @@ describe('conflict resolution by regenerating in the merge pass', () => {
     await x.run(); await x.run();
     expect(x.regenerateConflict).toHaveBeenCalledTimes(2);
     expect(events(x).filter(d => d?.type === 'merge_status' && d.reason.includes('Regenerieren'))).toEqual([]);
+  });
+  it('asks again in the next pass and journals nothing while no isolated account exists', async () => {
+    const x = fixture({ outcome: 'unavailable' });
+    await x.run(); await x.run();
+    expect(x.regenerateConflict).toHaveBeenCalledTimes(2);
+    expect(events(x).filter(d => d?.type === 'merge_status' && d.reason.includes('Regenerieren'))).toEqual([]);
+    expect(events(x).filter(d => d?.type === 'merge_handover')).toHaveLength(1);
   });
   it('goes on with the conflict handling when the regenerator throws', async () => {
     const x = fixture({ outcome: 'moved' }); x.regenerateConflict.mockRejectedValue(new Error('boom'));

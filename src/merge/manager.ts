@@ -401,7 +401,7 @@ export class MergeManager {
     if (this.events(f).some(e => e.key === key)) return false;
     let result: Awaited<ReturnType<ConflictRegenerator>>;
     try { result = await regenerate(f); } catch { return false; }
-    if (result.outcome === 'moved') return false;
+    if (result.outcome === 'moved' || result.outcome === 'unavailable') return false;
     if (result.outcome === 'unresolved') {
       await this.event(f, key, { type: 'merge_status', head: f.head, base: f.base, reason: `Konflikt nicht durch Regenerieren lösbar: ${result.reason}`.slice(0, 3000) });
       return false;
