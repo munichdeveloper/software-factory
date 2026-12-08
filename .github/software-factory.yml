@@ -108,6 +108,7 @@ merge:
     enabled: true
     mode: enforce
     autoMergeUpTo: high
+    objectionCheckFrom: high
     assessor:
       provider: openai
 
