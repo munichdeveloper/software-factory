@@ -29,5 +29,23 @@ it('keeps the names the broker is listened on and reached by in the runtime API 
   // The broker listens on the address of this alias; the SF Manager and the monitor ask http://runtime-broker:8095.
   expect(aliases).toContain(services['runtime-broker'].environment?.FACTORY_RUNTIME_LISTEN_ALIAS);
   expect(aliases).toContain('runtime-broker');
-  expect(Object.keys(services['runtime-net'].networks ?? {}).sort()).toEqual(['private', 'runtime-api', 'temporal']);
+  expect(Object.keys(services['runtime-net'].networks ?? {}).sort()).toEqual(['acceptance', 'private', 'runtime-api', 'temporal']);
+});
+
+// software-factory#602: the acceptance service has network access and a browser, but no GitHub credential and its own memory limit.
+it('runs the acceptance service apart from the broker, with its own memory limit and no GitHub token', () => {
+  const service = services['runtime-acceptance'] as unknown as { mem_limit?: string; network_mode?: string; networks?: string[]; environment?: Record<string, string>; env_file?: ({ path: string; required?: boolean } | string)[] };
+  expect(service.network_mode).toBeUndefined();
+  expect(service.mem_limit).toBeDefined();
+  expect(service.networks).toContain('acceptance');
+  expect(Object.keys(service.environment ?? {}).filter(k => /GITHUB|GH_TOKEN/.test(k))).toEqual([]);
+  // Only its own filtered, optional file: no broker secrets (broker.env, .sf-deploy.env), and a missing file never stops the stack.
+  const files = (service.env_file ?? []).map(f => typeof f === 'string' ? { path: f, required: true } : f);
+  expect(files.map(f => f.path)).toEqual([expect.stringMatching(/acceptance\.env$/)]);
+  expect(files.every(f => f.required === false)).toBe(true);
+  expect(services['runtime-broker'].environment?.FACTORY_ACCEPTANCE_SERVICE_URL).toBe('http://runtime-acceptance:8097');
+  // The broker's records live on a volume the service does not mount: it cannot forge a result the broker would publish.
+  const mounts = (name: string) => ((services[name] as unknown as { volumes?: string[] }).volumes ?? []).map(v => String(v).split(':')[0]);
+  expect(mounts('runtime-broker')).toContain('acceptance-records');
+  expect(mounts('runtime-acceptance')).toEqual(['acceptance-evidence']);
 });

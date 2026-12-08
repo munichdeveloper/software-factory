@@ -71,6 +71,8 @@ services:
       # there), so the SF Manager's and the monitor's own Compose projects reach http://runtime-broker:8095 and the
       # Temporal network does not.
       runtime-api: { aliases: [factory-runtime-api, runtime-broker] }
+      # Only the broker and the acceptance service share it.
+      acceptance: {}
     mem_limit: 32m
   runtime-broker:
     <<: *service
@@ -120,10 +122,19 @@ services:
       # Cost evaluation of every coding run (#231): Sonnet per run, Opus weekly; Haiku judges the same runs alongside for
       # calibration (stored only). Remove the shadow model once the calibration is decided.
       FACTORY_COST_EVAL_SHADOW_MODEL: claude-haiku-5-5
+      # Acceptance run (software-factory#602, docs/operations.md): daily at this time (Europe/Berlin) for repositories with an
+      # `acceptance` section. Without FACTORY_ACCEPTANCE_AT nothing runs. The evidence volume is shared with runtime-acceptance.
+      FACTORY_ACCEPTANCE_AT: '06:00'
+      FACTORY_ACCEPTANCE_SERVICE_URL: http://runtime-acceptance:8097
+      FACTORY_ACCEPTANCE_DIR: /data/acceptance
+      # The run records (run.json) the broker publishes from: a volume only the broker mounts, so the service cannot forge a result.
+      FACTORY_ACCEPTANCE_RECORDS_DIR: /data/acceptance-records
       # Private repositories outside the registry whose own CI follows SF_RUNNER (id:owner/name).
       FACTORY_RUNNER_REPOSITORIES: 1449777386:munichdeveloper/sf-manager,1448658563:munichdeveloper/business-os,1414619402:munichdeveloper/business-os-admin
     volumes:
       - '${SFM_CONFIG_DIR:-/home/deploy/sfm-runtime}/registry.json:/run/factory/registry.json:ro'
+      - acceptance-evidence:/data/acceptance
+      - acceptance-records:/data/acceptance-records
     # /tmp is noexec; Claude Code (subscription fallback, llm/claude-code.ts) gets its own executable tmpfs as HOME/TMPDIR.
     tmpfs: [/tmp, '/run/claude-code:rw,exec,nosuid,nodev,mode=1777,size=512m']
     network_mode: service:runtime-net
@@ -184,6 +195,40 @@ services:
     depends_on:
       runtime-net: { condition: service_started }
       runtime-broker: { condition: service_healthy }
+  # The acceptance service (software-factory#602): Claude Code with a browser against the deployed app, one run at a time. It has
+  # network access (the app, the model API) but no GitHub token: every write to GitHub is the broker's. Its own memory limit keeps a
+  # browser away from the broker. Model credentials and the test logins named in the repositories' `acceptance.login` (names with
+  # the prefix SF_ACCEPTANCE_) come from acceptance.env on the host; the service refuses to start with a GitHub credential.
+  runtime-acceptance:
+    <<: *service
+    build:
+      context: .
+      dockerfile: operations/temporal-runtime/Dockerfile
+      target: acceptance
+      args:
+        FACTORY_SHA: ${SF_RELEASE_SHA:?}
+    read_only: true
+    # Only this own, filtered file: the model credentials and the SF_ACCEPTANCE_* test logins, no broker secret (.sf-deploy.env and
+    # broker.env stay with the broker). Optional, so a rollout before the secrets exist cannot stop the stack; the service then
+    # stays healthy and defers every run.
+    env_file:
+      - path: ${SFM_CONFIG_DIR:-/home/deploy/sfm-runtime}/acceptance.env
+        required: false
+    environment:
+      CLAUDE_CODE_TMP: /run/claude-code
+    volumes:
+      - acceptance-evidence:/data/acceptance
+    tmpfs: [/tmp, '/run/claude-code:rw,exec,nosuid,nodev,mode=1777,size=1g']
+    shm_size: 512m
+    networks: [acceptance, egress]
+    mem_limit: 2g
+    pids_limit: 512
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8097/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
   # Public entrance of the remote runner pool (software-factory#361, docs/self-hosted-runners.md): Traefik routes the
   # pool's host name here, and the gateway forwards only the claim and release routes to the broker. It holds no token
   # (the pool's token passes through to the broker) and is the only service of the runtime in Traefik's network.
@@ -215,7 +260,15 @@ networks:
   # Traefik's network, which Traefik is attached to; here only the runner pool gateway uses it, the SF Manager's web
   # service joins it as sfm_front. Declared with its existing name so it stays stable.
   front: { name: sfm_front }
+  # Broker to acceptance service; internal, so the service is not reachable from outside.
+  acceptance: { internal: true }
+  # The acceptance service's way out to the app and the model API (a bridge with outbound access, nothing published).
+  egress: {}
   temporal: { external: true, name: sf-temporal_access }
 # The Manager database and its volume sfm_manager-data belong to the SF Manager's own stack (external volume there).
 volumes:
   runtime-data: {}
+  # Evidence of acceptance runs (screenshots, video, trace), deleted after 30 days by the broker.
+  acceptance-evidence: {}
+  # The broker's records of the runs; not mounted into runtime-acceptance.
+  acceptance-records: {}

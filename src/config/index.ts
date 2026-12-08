@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { parseDocument } from 'yaml';
 import { globPattern, riskClassSchema } from '../merge/risk.js';
+import { acceptanceEnvName } from '../acceptance/contract.js';
 
 export const actionKinds = ['transition', 'close_issue', 'create_followup', 'prioritize', 'approve_task',
   'start_worker', 'retry_worker', 'cancel_worker', 'expand_scope', 'merge_pr'] as const;
@@ -107,6 +108,18 @@ export type CodingCandidate = z.infer<typeof codingCandidateSchema>;
 export type LlmCandidate = z.infer<typeof llmCandidateSchema>;
 /** The longest agent limit a repository may set; the coding executor's job limit leaves room for it (software-factory#356). */
 export const maxWorkerTimeoutMinutes = 60;
+/**
+ * Acceptance run (software-factory#602): once a day the broker checks recently merged and deployed tasks of the repository
+ * against the running app. Optional without a default: without this section there is no acceptance run, and configurations
+ * that leave it out keep their hash. The login values never stand here, only the names of environment variables of the acceptance service; the names carry the prefix SF_ACCEPTANCE_ so a configuration can never point at a Factory secret.
+ */
+export const acceptanceSchema = z.strictObject({
+  url: z.url({ protocol: /^https?$/ }).max(500),
+  login: z.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
+  maxTasksPerDay: z.number().int().min(1).max(50),
+  notes: z.string().min(1).max(2000).optional()
+});
+export type AcceptanceConfig = z.infer<typeof acceptanceSchema>;
 export const configSchema = z.strictObject({
   version: z.literal(1),
   factory: z.strictObject({ enabled: z.boolean().default(true), scope: z.string().min(1).max(4000) }),
@@ -352,7 +365,8 @@ export const configSchema = z.strictObject({
     events: z.array(z.enum(['validation_failed', 'start_refused', 'start_resumed', 'run_failed', 'rescue_started', 'attention_required', 'start_held'])).min(1).max(7)
   })).max(5).optional() }).prefault({}),
   monitoring: monitoringSchema.partial().optional(),
-  router: routerSchema.optional()
+  router: routerSchema.optional(),
+  acceptance: acceptanceSchema.optional()
 }).superRefine((config, context) => {
   if (config.router?.coding && config.execution.engine !== 'temporal') context.addIssue({ code: 'custom', path: ['router', 'coding'], message: 'router.coding requires execution.engine temporal' });
   // The Claude worker and the agent priority list exist only in the Temporal executor; the legacy Actions coding workflow runs Codex.
