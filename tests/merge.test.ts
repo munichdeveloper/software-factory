@@ -1075,6 +1075,23 @@ describe('held-back GitHub folder files (software-factory#320)', () => {
       expect(x.f.comments.some(c => c.body.includes(`/harness approve ${x.data.id}`))).toBe(true);
       x.answer.mockResolvedValue({ objection: false, reasons: [] }); await x.run(); expect(x.pushHeldBack).toHaveBeenCalledTimes(1);
     });
+    it('never checks or pushes with aboveThreshold block', async () => {
+      const x = checked(); x.cfg.merge.risk.aboveThreshold = 'block'; await x.run();
+      expect(x.answer).not.toHaveBeenCalled(); expect(x.pushHeldBack).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+    });
+    it('asks for the approval of the held-back files when the review gives no merge decision for the check', async () => {
+      const x = checked(); x.review.decision = 'update_branch'; x.f.behindBy = 2; await x.run();
+      expect(x.answer).not.toHaveBeenCalled(); expect(x.pushHeldBack).not.toHaveBeenCalled();
+      expect(x.f.comments.some(c => c.body.includes(`/harness approve ${x.data.id}`))).toBe(true);
+      x.approve(); await x.run(); expect(x.pushHeldBack).toHaveBeenCalledWith(expect.anything(), x.data, 'maintainer');
+    });
+    it('keeps an objection against held-back files after a base update', async () => {
+      const x = checked(); x.answer.mockResolvedValue({ objection: true, reasons: [reason] }); await x.run();
+      expect(x.answer).toHaveBeenCalledTimes(1);
+      x.answer.mockResolvedValue({ objection: false, reasons: [] });
+      x.f.base = 'e'.repeat(40); await x.run();
+      expect(x.pushHeldBack).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+    });
     it('keeps today\'s flow without the key and lets a person replace the check', async () => {
       const off = checked(null); await off.run(); expect(off.answer).not.toHaveBeenCalled(); expect(off.pushHeldBack).not.toHaveBeenCalled();
       const on = checked(); on.approve(); await on.run(); expect(on.answer).not.toHaveBeenCalled(); expect(on.pushHeldBack).toHaveBeenCalledWith(expect.anything(), on.data, 'maintainer');

@@ -457,7 +457,7 @@ with the pull request:
    whose comment would exceed 60000 characters is not published (`HELD_BACK_TOO_LARGE`).
 3. Without `merge.risk.objectionCheckFrom` the merge pass neither reviews nor merges the pull request. It waits for `/harness approve <id>` from a person with
    write access (or the check-run / monitor "Freigeben" button) and marks it `sf:needs-human`, also on the task.
-   With `objectionCheckFrom` set (#538) the pull request is reviewed first (the held files are part of the context) and,
+   With `objectionCheckFrom` set (#538) the pull request is reviewed first (the held files are part of the context; only with `aboveThreshold: approval`) and,
    when the review says `merge`, the objection check judges the held files and the rest of the diff, with extra rules for
    workflow changes (permissions, secrets, triggers, unpinned actions, weakened required checks). No objection: the broker
    pushes the files as after an approval (`held_back_pushed` with `objection-check:<key>` as approver) and the merge

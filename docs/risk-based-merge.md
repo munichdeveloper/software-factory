@@ -201,8 +201,11 @@ nie; eine Freigabe einer Person gilt weiter und ersetzt die Prüfung.
 
 **Zurückgehaltene Änderungen im GitHub-Ordner (#320, #538).** Ändert ein Coding-Lauf Dateien unter `.github/`, pusht der
 Broker sie erst nach `/harness approve <id>` einer Person. Ist `objectionCheckFrom` gesetzt (und `merge_pr: allow`,
-`risk.mode: enforce`), läuft stattdessen zuerst der normale Weg bis zum Review: Der PR (ohne die zurückgehaltenen Dateien)
-wird geprüft und reviewt, dessen Kontext enthält aber die zurückgehaltenen Dateien. Entscheidet das Review `merge` und
+`risk.mode: enforce`, `aboveThreshold: approval`; `aboveThreshold: block` erreicht die Prüfung nie), läuft stattdessen
+zuerst der normale Weg bis zum Review; Review, Risikobewertung und Einwandprüfung sehen die zurückgehaltenen Dateien im
+Kontext. Ohne Prüfergebnis (Risikobewertung fehlgeschlagen, Klasse unter `objectionCheckFrom`, Review ohne `merge`) bleibt
+nur der Freigabe-Kommentar für die zurückgehaltenen Dateien. Ein bestehender Einwand bleibt wie bei jedem PR (#595)
+bestehen, bis eine Änderung ihn behebt. Entscheidet das Review `merge` und
 die Klasse (immer `critical`) erreicht `objectionCheckFrom`, bekommt der PR die Einwandprüfung über die zurückgehaltenen
 Dateien und den übrigen Diff, bevor etwas gepusht wird. Der Prompt nennt die zusätzlichen Workflow-Risiken: neue oder
 erweiterte `permissions`, neue Secrets, neue Trigger wie `pull_request_target` oder `workflow_run`, neue oder nicht

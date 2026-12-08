@@ -795,9 +795,10 @@ export class MergeManager {
         const held = ownership && !adopted ? this.heldBack(f) : null;
         const heldPushed = held ? this.events(f).flatMap(e => e.data.type === 'held_back_pushed' && e.data.heldBackId === held.id ? [e.data] : [])[0] : undefined;
         // With the objection check on (#538) the held-back files go through it like any other change above the threshold: the
-        // pull request is reviewed without them first. A person's approval still replaces the check.
+        // pull request is reviewed and checked with them. A person's approval still replaces the check. Like every objection check
+        // it applies only where the threshold asks for approval (aboveThreshold: block never reaches it).
         const checkHeld = !!held?.data && !!this.options.objection && !!this.config.merge.risk.objectionCheckFrom && this.config.merge.risk.enabled &&
-          this.config.merge.risk.mode === 'enforce' && stackOrigin === null && permission(this.config, 'merge_pr') === 'allow';
+          this.config.merge.risk.mode === 'enforce' && this.config.merge.risk.aboveThreshold === 'approval' && stackOrigin === null && permission(this.config, 'merge_pr') === 'allow';
         if (held && !heldPushed && f.state === 'open' && !f.draft && !(checkHeld && !await this.approverOf(f.comments, held.id, f.number))) {
           phase = 'Zurückgehaltene Änderungen im GitHub-Ordner';
           if (await this.holdBack(f, held, owner, snapshot)) report.updated++;
@@ -966,7 +967,7 @@ export class MergeManager {
         // The whole context may span maxParts review parts; each part stays under maxContextBytes (issue #189).
         const load = () => context ??= this.api.context(current, maxFiles, maxContextBytes * maxParts).then(async input => {
           if (sourceTask) input.sourceTask = sourceTask;
-          // The objection check sees the held-back files with the rest of the diff (#538); the review part sees the pull request as is.
+          // The review, the risk assessment and the objection check see the held-back files with the rest of the diff (#538).
           if (heldCheck && !heldPushed && held?.data) input.changes = [...input.changes, ...heldChanges(held.data)];
           if (earlierRequest) input.rework = { reviewedHead: earlierRequest.head, findings: earlierRequest.review.findings,
             changesSince: this.api.changesSince ? await this.api.changesSince(earlierRequest.head, current.head) : null };
@@ -1164,7 +1165,7 @@ export class MergeManager {
         // result of this pull request decides. Where the Factory merges without a person (merge_pr allow) it must not merge past it.
         const latestCheck = this.events(live).flatMap(e => e.data.type === 'merge_objection_check' && e.data.result !== 'error' ? [e.data] : []).at(-1);
         const standing = latestCheck?.result === 'objection' && review.decision === 'merge' && !!this.options.objection && !!risk.objectionCheckFrom && risk.mode === 'enforce'
-          && stackOrigin === null && !!riskKey && !!riskRecord && riskRecord.source !== 'error' && !heldGate && permission(this.config, 'merge_pr') === 'allow' ? latestCheck : undefined;
+          && stackOrigin === null && !!riskKey && !!riskRecord && riskRecord.source !== 'error' && (!heldGate || heldCheck) && permission(this.config, 'merge_pr') === 'allow' ? latestCheck : undefined;
         if (permission(this.config, 'merge_pr') === 'approval' || riskGate || heldGate || standing) {
           const approvalId = approvalFor();
           const held_ = (!!heldPushed && f.head === heldPushed.head);
@@ -1207,8 +1208,8 @@ export class MergeManager {
               }
             }
           }
-          // Objection check (#466): merge by default unless a model names a concrete reason against it. Never for held-back
-          // workflow files, a deferral or a failed risk assessment; the result is journaled once per head, base, review and risk key.
+          // Objection check (#466): merge by default unless a model names a concrete reason against it. Never for a deferral or a
+          // failed risk assessment, and for held-back files (#538) only where objectionCheckFrom is set; the result is journaled once per head, base, review and risk key.
           if (!approved && !held_ && (!heldGate || heldCheck) && review.decision === 'merge' && this.options.objection && (standing || (heldCheck && riskRecord?.source !== 'error' && !!riskRecord &&
             riskRank(riskRecord.class) >= riskRank(risk.objectionCheckFrom!)) || (!heldGate && riskGate && risk.aboveThreshold === 'approval' && risk.objectionCheckFrom &&
             riskRecord!.source !== 'error' && riskRank(riskRecord!.class) >= riskRank(risk.objectionCheckFrom)))) {
@@ -1280,6 +1281,9 @@ export class MergeManager {
               await this.explain(live, `${status}: ${rejection.findings.map(x => `${x.path}: ${x.explanation}`).join(' | ')}`.slice(0, 3000)); continue;
             }
           }
+          // Held-back files that got no objection check (failed risk assessment, class below the threshold, update_branch): only
+          // the approval of the held-back files pushes them, so ask for exactly that one (#538).
+          if (!approved && heldCheck && !heldPushed && held) { await this.holdBack(live, held, liveOwner, snapshot); continue; }
           if (!approved) {
             const lapseText = lapsed ? `Die Freigabe von @${lapsed.approver} gilt nicht mehr, weil ${lapsed.reason}. ` : '';
             this.note(number, 'approval-required', `${lapseText}${riskGate ? `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe nötig.` : 'Menschliche Freigabe nötig.'} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`, null,
