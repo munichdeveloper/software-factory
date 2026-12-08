@@ -1,0 +1,83 @@
+import type { Snapshot } from '../types.js';
+import { hash } from '../state/identity.js';
+import type { MergeFacts } from './contract.js';
+import type { MergeManager } from './manager.js';
+import type { Ownership } from './shared.js';
+
+/** Red check names of a base commit, read once per repository and base sha (shared by the passes of this process). */
+const baseRedCache = new Map<string, Promise<Set<string>>>();
+/** Names of the checks that are red (failure) on the base commit; one read per base sha. An unreadable base counts as green. */
+export function baseRed(this: MergeManager, base: string): Promise<Set<string>> {
+  const id = `${this.api.repository.toLowerCase()}@${base}`;
+  let known = baseRedCache.get(id);
+  if (!known) {
+    known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then(list => new Set(list.filter(c => c.state === 'failure').map(c => c.name)), () => { baseRedCache.delete(id); return new Set<string>(); });
+    baseRedCache.set(id, known);
+    if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value!);
+  }
+  return known;
+}
+/**
+ * Commits pushed onto a Factory pull request after it was published (a person fixed review findings, or updated the
+ * branch). They are adopted when every one of them comes from an account that may write to the repository, which could
+ * merge the pull request itself anyway: the new head then goes through the required checks, the validation workflow
+ * and a fresh review like any other head. Returns why the head is refused, or null when it is adopted.
+ */
+export async function laterCommits(this: MergeManager, f: MergeFacts, publishedHead: string): Promise<string | null> {
+  const refused = 'Der Head entspricht nicht dem veröffentlichten, validierten Commit; die Factory mergt keine fremden Änderungen.';
+  if (!this.api.pushedSince) return refused;
+  const authors = await this.api.pushedSince(publishedHead, f.head);
+  if (!authors?.length) return `${refused} Der Head setzt den veröffentlichten Commit nicht fort (umgeschriebene Historie).`;
+  const unique = [...new Set(authors)];
+  const foreign = unique.filter(a => !this.config.manager.trustedActors.includes(a));
+  if (foreign.length) this.intervene({ kind: 'foreign-commits', pullRequest: f.number, head: f.head, authors: foreign.map(a => a || 'unbekannt'), at: new Date().toISOString() });
+  const trusted = await Promise.all(unique.map(a => !!a && (this.config.manager.trustedActors.includes(a) || this.api.canApprove(a))));
+  const outsiders = unique.filter((_, i) => !trusted[i]).map(a => a || 'unbekannt');
+  let who = unique.join(', ');
+  if (outsiders.length) {
+    // The author identity of a commit is free text (a Claude session commits as an unrelated public account); the account
+    // that pushed the head is what GitHub authenticated. One extra request, only when the authors do not qualify.
+    const pusher = await this.api.pusherOf?.(f.headBranch, f.head).catch(() => null) ?? null;
+    if (!pusher || !(this.config.manager.trustedActors.includes(pusher) || await this.api.canApprove(pusher)))
+      return `${refused} Nachträgliche Commits ohne Schreibrecht im Repository: ${outsiders.join(', ')} (gepusht von ${pusher ?? 'unbekannt'}).`;
+    who = `${pusher} (Autoren: ${unique.map(a => a || 'unbekannt').join(', ')})`;
+  }
+  await this.dispatch(f, this.config.merge.validationWorkflow, f.headBranch, f.head);
+  await this.explain(f, `Nachträgliche Commits von ${who} (Schreibrecht im Repository) werden übernommen: der neue Head durchläuft Pflichtprüfungen, Validierung und ein neues KI-Review.`);
+  return null;
+}
+/** Merges the base into the branch (once per head and base), then dispatches the validation of the new head. */
+export async function updateBranch(this: MergeManager, f: MergeFacts, snapshot: Snapshot, ownership: Ownership | undefined, adopted: boolean, done: string): Promise<boolean> {
+  // A rework publishes on this branch and moves it only from the head it continued (compare and swap): updating the branch
+  // meanwhile would make its publication fail (EXECUTION_BRANCH_MOVED). The update follows on the rework's new head.
+  if (ownership && !adopted && this.reworkRunning(f, snapshot, ownership)) {
+    const why = 'Eine Nacharbeit dieses PR läuft und veröffentlicht auf diesem Branch; die Branch-Aktualisierung folgt nach ihrer Veröffentlichung.';
+    this.note(f.number, 'waiting', why); await this.explain(f, why); return false;
+  }
+  const key = `branch-update:${hash({ head: f.head, base: f.base })}`;
+  if (this.events(f).some(e => e.key === key)) { await this.explain(f, 'Branch-Aktualisierung wurde bereits angefordert; GitHub-Status prüfen.'); return false; }
+  await this.event(f, key, { type: 'branch_update', head: f.head, base: f.base });
+  let head: string;
+  try { head = await this.api.update(f.number, f.head); }
+  catch (error) {
+    if (!(error instanceof Error && error.message === 'MERGE_CONFLICT')) throw error;
+    await this.conflict(f, snapshot, ownership, adopted); return false;
+  }
+  const updated = await this.read(f.number);
+  if (updated.head !== head) { await this.explain(updated, 'Branch wurde erneut verändert; keine Freigabe für den ungeprüften Stand.'); return true; }
+  await this.dispatch(updated, this.config.merge.validationWorkflow, updated.headBranch, head);
+  await this.explain(updated, done);
+  return true;
+}
+/**
+ * Starts `workflow` on `ref` once per commit. A workflow without a workflow_dispatch trigger on `ref` is skipped: GitHub
+ * would refuse it with 422 in every pass, and the pull_request checks of the new head run without it (issue #195).
+ */
+export async function dispatch(this: MergeManager, f: MergeFacts, workflow: string | null, ref: string, sha: string) {
+  if (!workflow) return;
+  const key = `merge-ci:${hash({ workflow, ref, sha })}`;
+  if (this.events(f).some(e => e.key === key)) return;
+  if (!(await this.api.workflowAvailable(workflow, ref))) return;
+  await this.api.dispatch(workflow, ref);
+  await this.event(f, key, { type: 'workflow_dispatch', workflow, ref, sha });
+}
