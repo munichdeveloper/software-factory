@@ -228,7 +228,10 @@ not wait for them and does not review it:
     reaches only the broker's own git calls, through their environment (never a command line), in a repository the commands cannot
     reach. Only regular files inside the entries' `paths` are taken back from the export (a symbolic link there refuses the
     resolution, files are opened without following links, and nothing is read back until no process of the account is left);
-    whatever a command changes elsewhere is never adopted. Where no such account can be used (no passwordless `sudo`) the step is
+    whatever a command changes elsewhere is never adopted. Every regeneration gets its own fresh, empty home
+    directory (also `npm_config_cache` and `npm_config_userconfig` point into it), owned by that account and removed afterwards, so
+    nothing one pull request's code leaves behind (an `.npmrc`, the npm cache, tool configuration) is read by the next one in the same pass.
+    The check that no process of the account is left fails closed: only `pgrep` finding none counts, a missing `pgrep` or a refused `sudo` is an error. Where no such account can be used (no passwordless `sudo`) the step is
     skipped without journal entry and the conflict is handled as below, so nothing of the head runs unisolated.
   - *Where it is enabled.* Code of the head must not run next to the broker's secrets or on a runner that is reused afterwards, so
     neither the Actions merge job (`GITHUB_TOKEN`, `OPENAI_API_KEY` in the job; a push with `GITHUB_TOKEN` also starts no

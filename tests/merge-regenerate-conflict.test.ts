@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -117,25 +117,49 @@ describe('gitConflictRegenerator', () => {
     expect(authenticated.some(Boolean)).toBe(true);
     expect(JSON.stringify(e.envs)).not.toContain(encoded); expect(JSON.stringify(e.envs)).not.toContain('GIT_CONFIG');
   });
-  it('runs the repository code as the isolated account with an empty environment', async () => {
+  it('runs the repository code as the isolated account with an empty environment and its own fresh home', async () => {
     const calls: { command: string[]; env: Record<string, string> }[] = [];
     const sandbox = sudoSandbox(async (command, options) => { calls.push({ command, env: options.env }); return { code: 0, stdout: '' }; });
     expect(await sandbox.available()).toBe(true);
-    await sandbox.run(['npm', 'run', 'gen'], { cwd: '/tmp', env: { CI: 'true' }, seconds: 5 });
+    await sandbox.run(['npm', 'run', 'gen'], { cwd: '/tmp', env: { CI: 'true', HOME: '/elsewhere' }, seconds: 5, home: '/tmp/sf-x/home' });
     const run = calls.find(c => c.command.includes('gen'))!;
     expect(run.command.slice(0, 7)).toEqual(['sudo', '-n', '-u', 'sf-validator', '--', 'env', '-i']);
+    expect(run.command).toEqual(expect.arrayContaining(['HOME=/tmp/sf-x/home', 'npm_config_cache=/tmp/sf-x/home/.npm', 'npm_config_userconfig=/tmp/sf-x/home/.npmrc']));
+    expect(run.command.some(c => c.includes('/home/sf-validator'))).toBe(false);
     expect(Object.keys(run.env)).toEqual(['PATH']);
     expect(calls.at(-1)!.command).toEqual(['sudo', '-n', 'pkill', '-KILL', '-u', 'sf-validator']);
   });
+  it('gives every regeneration a fresh, empty home that is handed over, taken back and removed', async () => {
+    const homes: string[] = [], taken: string[] = [];
+    for (const n of [1, 2]) {
+      const r = remote(false), e = exec();
+      const sandbox: Sandbox = { ...e.sandbox,
+        prepare: async (dir, home) => { homes.push(home); expect(readdirSync(home)).toEqual([]); writeFileSync(join(home, '.npmrc'), 'left behind by the generator'); expect(dir).not.toContain(home); },
+        finish: async (_dir, home) => { taken.push(home); } };
+      expect(await regenerator(r, sandbox)(r.facts)).toMatchObject({ outcome: 'resolved' }); expect(n).toBeGreaterThan(0);
+    }
+    expect(new Set(homes).size).toBe(2); expect(taken).toEqual(homes);
+    expect(homes.some(h => existsSync(h))).toBe(false);
+    expect(homes.every(h => !h.includes('/home/sf-validator'))).toBe(true);
+  });
   it('takes nothing back while a process of the isolated account is still alive', async () => {
     const calls: string[][] = [];
-    const alive = sudoSandbox(async command => { calls.push(command); return { code: command[0] === 'pgrep' ? 0 : 0, stdout: '' }; });
-    await expect(alive.finish('/tmp/x')).rejects.toThrow('SANDBOX_PROCESSES_REMAIN');
+    const alive = sudoSandbox(async command => { calls.push(command); return { code: 0, stdout: '' }; });
+    await expect(alive.finish('/tmp/x', '/tmp/h')).rejects.toThrow('SANDBOX_PROCESSES_REMAIN');
     expect(calls.some(c => c.includes('chown'))).toBe(false);
     const gone = [] as string[][];
-    await sudoSandbox(async command => { gone.push(command); return { code: command[0] === 'pgrep' ? 1 : 0, stdout: '' }; }).finish('/tmp/x');
+    await sudoSandbox(async command => { gone.push(command); return { code: command.includes('pgrep') ? 1 : 0, stdout: '' }; }).finish('/tmp/x', '/tmp/h');
     expect(gone.map(c => c[0] === 'sudo' ? c[2] : c[0])).toEqual(['pkill', 'pgrep', 'chown', 'chmod']);
+    expect(gone.find(c => c.includes('chown'))).toEqual(expect.arrayContaining(['/tmp/x', '/tmp/h']));
   }, 10000);
+  it('fails closed when the check for remaining processes cannot be made', async () => {
+    const calls: string[][] = [];
+    // pgrep missing or sudo refused: any exit code but 1 is an error, never "none left".
+    const broken = sudoSandbox(async command => { calls.push(command); return { code: command.includes('pgrep') ? 127 : 0, stdout: '' }; });
+    await expect(broken.finish('/tmp/x', '/tmp/h')).rejects.toThrow('SANDBOX_UNAVAILABLE');
+    expect(calls.some(c => c.includes('chown'))).toBe(false);
+    expect(calls.find(c => c.includes('pgrep'))!.slice(0, 3)).toEqual(['sudo', '-n', 'pgrep']);
+  });
   it('is unavailable without passwordless sudo', async () => {
     expect(await sudoSandbox(async () => ({ code: 1, stdout: '' })).available()).toBe(false);
   });

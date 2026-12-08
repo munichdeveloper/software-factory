@@ -1272,6 +1272,31 @@ describe('conflict resolved by regenerating generated files (#515) for Factory p
     await run(x, regenerate);
     expect(regenerate).not.toHaveBeenCalled();
   });
+  it.each([
+    ['a conflict that is not only in generated files', { outcome: 'unresolved' as const, reason: 'handgeschriebene Dateien in Konflikt: src/a.ts' }],
+    ['a regeneration that fails or times out', { outcome: 'unresolved' as const, reason: '`npm run schemas` endete mit Exit-Code 2' }],
+  ])('starts the conflict rework as before after %s, once per head and base, and the attempt counter is untouched', async (_name, result) => {
+    const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY'; x.f.checks = []; x.cfg.execution.rework = true;
+    const task = x.snapshot.issues.find(i => i.number === 7)!, exec = 'e'.repeat(32);
+    x.snapshot.comments.get(7)!.unshift({ id: 0, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: encodeEvent({ version: 1, key: `intent:${exec}`,
+      at: clock.toISOString(), correlationId: 'c', data: { type: 'intent', actionId: 'a'.repeat(64), attempt: 0, input: { contractVersion: '1.0', repository: 'owner/target',
+        issueNumber: 7, taskVersion: taskVersion(task), description: task.body, acceptanceCriteria: ['Done'], contextReferences: [], executionId: exec,
+        allowedActions: ['publish_result'], limits: { timeoutMinutes: 30, maxOutputBytes: 16000 }, operation: 'sha256', worker: 'test' } } }) });
+    x.snapshot.prs.push({ number: 52, state: 'open', merged: false, closingIssues: [7], referencedIssues: [], headRefName: `sf/issue-7/${exec}`, headSha: x.f.head });
+    const tasks: string[] = [];
+    vi.mocked(x.api.comment).mockImplementation(async (number, body) => {
+      if (number === 7) tasks.push(body); else x.f.comments.push({ id: x.f.comments.length + 1, body, author: 'github-actions[bot]', createdAt: clock.toISOString() });
+    });
+    const regenerate = vi.fn(async () => result);
+    await run(x, regenerate);
+    const data = tasks.map(t => decodeEvent({ id: 1, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: t }, x.cfg.manager.trustedActors)?.data);
+    expect(data).toEqual([expect.objectContaining({ type: 'merge_changes_requested', cause: 'conflict', prNumber: 52, executionId: exec })]);
+    expect(regenerate).toHaveBeenCalledTimes(1);
+    // The next pass (with the rework event on the task) neither repeats the regeneration nor journals a second rework.
+    x.snapshot.comments.get(7)!.push({ id: 9, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: tasks[0]! });
+    await run(x, regenerate);
+    expect(regenerate).toHaveBeenCalledTimes(1); expect(tasks).toHaveLength(1);
+  });
   it('journals the new head like a branch update: validated again and taken as the Factory\'s own commit, although GitHub still reports the old head', async () => {
     const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY';
     const pushedSince = vi.fn(async () => ['stranger']); Object.assign(x.api, { pushedSince });
