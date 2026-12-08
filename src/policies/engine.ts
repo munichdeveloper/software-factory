@@ -11,7 +11,12 @@ const defaults: Record<Config['autonomy']['profile'], Record<Action['kind'], Per
   supervised: { transition: 'allow', close_issue: 'allow', create_followup: 'approval', prioritize: 'allow', approve_task: 'approval', start_worker: 'approval', retry_worker: 'approval', cancel_worker: 'allow', expand_scope: 'approval', merge_pr: 'deny' },
   autonomous: { transition: 'allow', close_issue: 'allow', create_followup: 'allow', prioritize: 'allow', approve_task: 'allow', start_worker: 'allow', retry_worker: 'allow', cancel_worker: 'allow', expand_scope: 'deny', merge_pr: 'deny' }
 };
-export const policyVersion = (config: Config): string => { const { notifications: _notifications, merge: _merge, ...policy } = config; void _notifications; void _merge; return hash(policy); };
+export const policyVersion = (config: Config): string => {
+  const { notifications: _notifications, merge: _merge, ...policy } = config; void _notifications; void _merge;
+  // execution.overlapCheck: false is the same as the key absent, so the hash of existing repositories stays the same.
+  if (policy.execution.overlapCheck !== true) { const { overlapCheck: _off, ...execution } = policy.execution; void _off; return hash({ ...policy, execution }); }
+  return hash(policy);
+};
 export function permission(config: Config, kind: Action['kind']): Permission {
   return config.autonomy.overrides[kind] ?? defaults[config.autonomy.profile][kind];
 }
@@ -68,7 +73,9 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
   if (action.kind === 'close_issue' && (ctx.source !== 'reconcile' || !task.hasClosingMerge && !replaced || task.executions.some(e => e.active))) return deny('Closing requires a verified native closing link to a merged PR, or a complete size split, and no active execution');
   if (['start_worker', 'retry_worker'].includes(action.kind)) {
     if (!config.workers.test.enabled && !(config.workers.coding && config.workers.coding.enabled)) return deny('All workers disabled');
-    if (task.blocked || task.issue.body.length > 20000) return deny('Task is blocked or exceeds worker input limit');
+    // An ops run (software-factory#579) passes only the block reconstruct names as passable for it (a harness rejection of the text).
+    const ops = (!!task.opsRun || task.reworkable && task.reworkCause === 'ops') && !!task.opsUnblocked;
+    if (task.blocked && !ops || task.issue.body.length > 20000) return deny('Task is blocked or exceeds worker input limit');
     // The parts of its size split replace the task; a part that builds on another waits until that one is done (SF #315).
     if (task.splitParts || task.splitPending) return deny('Task was split into smaller tasks that replace it');
     if (task.waitsForPart) return deny(`Size split part waits for the part it builds on: #${task.waitsForPart}`);
@@ -90,9 +97,11 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
     if (action.kind === 'retry_worker') {
       // A rework of a revised task continues the attempt at the earlier text whose pull request is still open (#188 step 5).
       const source = task.latest ?? (rework ? task.reworkFrom : undefined);
-      if (!source?.result || !rework && !['failed', 'cancelled'].includes(source.result.status)) return deny('No failed execution to retry');
+      // An ops run of a task without a pull request (software-factory#579) continues from whatever the latest attempt was.
+      const opsRun = !!task.opsRun;
+      if (!source?.result || !rework && !opsRun && !['failed', 'cancelled'].includes(source.result.status)) return deny('No failed execution to retry');
       // A conflict rework uses no attempt; reconstruct bounds it by maxConflictReworks.
-      if (task.attemptsUsed >= task.attemptLimit && !(rework && (task.reworkCause === 'conflict' || task.reworkCause === 'ops'))) return deny('Maximum retries reached');
+      if (task.attemptsUsed >= task.attemptLimit && !(rework && (task.reworkCause === 'conflict' || task.reworkCause === 'ops')) && !opsRun) return deny('Maximum retries reached');
       if (action.attempt !== task.nextAttempt) return deny('Retry proposal is not bound to the next concrete attempt');
     } else {
       if (task.latest) return deny('Current task version already executed; use retry for failures or revise the task');

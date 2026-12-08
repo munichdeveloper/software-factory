@@ -18,14 +18,14 @@ export type ProbeOutcome = 'available' | 'exhausted' | 'missing-key' | 'rejected
 export type ProbeAnswer = ProbeOutcome | { outcome: ProbeOutcome; resetAt?: string };
 export type Probe = (agent: CodingFallback) => Promise<ProbeAnswer>;
 const agentSchema = z.strictObject({ worker: z.enum(['codex', 'claude']), model: z.string().regex(/^[a-zA-Z0-9._-]{1,100}$/), effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']),
-  /** subscription: Claude Code with the Claude subscription's OAuth token instead of the API key. */
+  /** subscription: Claude Code with the Claude subscription's OAuth token, or Codex with the ChatGPT subscription's token, instead of the API key. */
   credential: z.literal('subscription').optional() });
 /** What the executor uploads as coding-agent-<executionId>; the broker names the agent and alerts from it. */
 export const agentSelectionSchema = z.strictObject({ version: z.literal(1), executionId: z.string().regex(/^[a-f0-9]{32}$/),
   selected: agentSchema.nullable(),
-  skipped: z.strictObject({ ...agentSchema.shape, reason: z.enum(['exhausted', 'missing-key', 'rejected']),
+  skipped: z.strictObject({ ...agentSchema.shape, reason: z.enum(['exhausted', 'missing-key', 'rejected', 'private-only']),
     /** When an exhausted account works again, where its answer named it (the subscription's usage window, SF #393). */
-    resetAt: z.iso.datetime().optional() }).array().max(3) });
+    resetAt: z.iso.datetime().optional() }).array().max(4) });
 export type AgentSelection = z.infer<typeof agentSelectionSchema>;
 
 /**
@@ -35,13 +35,15 @@ export type AgentSelection = z.infer<typeof agentSelectionSchema>;
 export async function selectAgent(input: CodingExecutionRequest, probe: Probe): Promise<{ request: CodingExecutionRequest | null; selection: AgentSelection }> {
   const { fallbacks, ...plain } = input;
   delete plain.probe; // a broker hint only; the Harness gets a plain request
-  const candidates: CodingFallback[] = [{ worker: plain.worker, model: plain.model, effort: plain.effort }, ...(fallbacks ?? [])];
+  delete plain.brokerUrl;
+  const { credential: mainCredential, ...rest } = plain;
+  const candidates: CodingFallback[] = [{ worker: plain.worker, model: plain.model, effort: plain.effort, ...(mainCredential ? { credential: mainCredential } : {}) }, ...(fallbacks ?? [])];
   const skipped: AgentSelection['skipped'] = [];
   for (const candidate of candidates) {
     const answer = await probe(candidate), outcome = typeof answer === 'string' ? answer : answer.outcome;
     const resetAt = typeof answer === 'string' || outcome !== 'exhausted' ? undefined : answer.resetAt;
     if (outcome === 'available') {
-      const request = codingExecutionSchema.parse({ ...plain, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
+      const request = codingExecutionSchema.parse({ ...rest, worker: candidate.worker, model: candidate.model, effort: candidate.effort });
       return { request, selection: { version: 1, executionId: plain.executionId, selected: candidate, skipped } };
     }
     skipped.push({ ...candidate, reason: outcome, ...(resetAt ? { resetAt } : {}) });
@@ -144,7 +146,48 @@ export async function probeClaudeSubscription(token: string | undefined, model: 
   } finally { await rm(home, { recursive: true, force: true }); }
 }
 
-export function providerProbe(env: Record<string, string | undefined>): Probe {
-  return agent => agent.credential === 'subscription' ? probeClaudeSubscription(env.CLAUDE_CODE_OAUTH_TOKEN, agent.model, env.CLAUDE_CODE_VERSION ?? '')
+/** The audience of the job's OIDC token for the broker (runtime/oidc.ts oidcAudience). */
+const brokerAudience = 'software-factory-broker';
+/**
+ * The ChatGPT subscription (Codex, concept #440): the probe fetches the access token from the broker's token route with
+ * the job's GitHub OIDC token, the way the Harness will. Without the OIDC permission (`id-token: write`) the job has no
+ * request URL and the entry counts as missing-key. 200 = available (the token itself is not read), 409 (busy with
+ * another execution) and 429 (usage limit, with `resetAt` where named) = exhausted, 401/403 = rejected. Anything else
+ * (unreachable broker, 5xx, route off) keeps the agent: the run itself then decides.
+ */
+export async function probeCodexSubscription(broker: { brokerUrl?: string; executionId: string }, env: Record<string, string | undefined>, fetcher: Fetcher = fetch): Promise<ProbeAnswer> {
+  const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL, requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!requestUrl || !requestToken || !broker.brokerUrl) return 'missing-key';
+  let oidc: string;
+  try {
+    const url = new URL(requestUrl); url.searchParams.set('audience', brokerAudience);
+    const answer = await fetcher(url.toString(), { signal: AbortSignal.timeout(probeTimeout), headers: { authorization: `Bearer ${requestToken}` } });
+    if (!answer.ok) return 'missing-key';
+    const value = ((await answer.json()) as { value?: unknown }).value;
+    if (typeof value !== 'string' || !value) return 'missing-key';
+    oidc = value;
+  } catch { return 'available'; }
+  let response: Response;
+  try {
+    response = await fetcher(`${broker.brokerUrl.replace(/\/+$/, '')}/v1/codex-subscription/token`, { method: 'POST', signal: AbortSignal.timeout(probeTimeout),
+      headers: { authorization: `Bearer ${oidc}`, 'content-type': 'application/json' }, body: JSON.stringify({ executionId: broker.executionId }) });
+  } catch { return 'available'; }
+  if (response.ok) return 'available';
+  if (response.status === 401 || response.status === 403) return 'rejected';
+  if (response.status === 409) return 'exhausted';
+  if (response.status === 429) {
+    try {
+      const resetAt = ((await response.json()) as { resetAt?: unknown }).resetAt;
+      if (typeof resetAt === 'string' && z.iso.datetime({ offset: true }).safeParse(resetAt).success) return { outcome: 'exhausted', resetAt: new Date(resetAt).toISOString() };
+    } catch { /* no readable body: no reset time */ }
+    return 'exhausted';
+  }
+  return 'available';
+}
+
+export function providerProbe(env: Record<string, string | undefined>, broker: { brokerUrl?: string; executionId?: string } = {}): Probe {
+  return agent => agent.credential === 'subscription'
+    ? agent.worker === 'codex' ? probeCodexSubscription({ brokerUrl: broker.brokerUrl, executionId: broker.executionId ?? '' }, env)
+      : probeClaudeSubscription(env.CLAUDE_CODE_OAUTH_TOKEN, agent.model, env.CLAUDE_CODE_VERSION ?? '')
     : agent.worker === 'claude' ? probeClaude(env.ANTHROPIC_API_KEY, agent.model) : probeCodex(env.OPENAI_API_KEY, agent.model);
 }

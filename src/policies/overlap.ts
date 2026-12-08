@@ -41,33 +41,57 @@ export function claimedPaths(body: string): string[] {
 
 /** Whether two claimed paths are the same file or one names a directory the other lies below. */
 export const pathsOverlap = (a: string, b: string): boolean => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-const under = (path: string, directory: string): boolean => path === directory || path.startsWith(`${directory}/`);
+
+/**
+ * Matcher for the validation plan's `generated` paths: a path, a directory (also written `dir/`, `dir/**`) or a glob
+ * (`*` within a segment, `**` across segments) excludes the paths it names and everything below.
+ */
+export function generatedMatcher(entries: readonly string[]): (path: string) => boolean {
+  const patterns = entries.flatMap(raw => {
+    const text = raw.trim().replace(/^\.\//, '').replace(/(?:\/\*\*?)?\/*$/, '');
+    if (!text) return [];
+    const source = text.split(/(\*\*|\*|\?)/).map(part => part === '**' ? '.*' : part === '*' ? '[^/]*' : part === '?' ? '[^/]' : part.replace(/[.+^${}()|[\]\\]/g, '\\$&')).join('');
+    return [new RegExp(`^${source}(?:/.*)?$`)];
+  });
+  return path => patterns.some(re => re.test(path));
+}
+
+/** A path safe to show in a comment or the queue: plain segments only, no mention, link, markup or whitespace characters. */
+const displayable = /^[\w.+-]+(?:\/[\w.+-]+)*$/;
+const maxDisplayLength = 100;
+export const safeToShow = (path: string): boolean => path.length <= maxDisplayLength && displayable.test(path);
 
 /** Paths of `claim` that `other` shares, the more specific side named, in the claim's order. */
 export function sharedPaths(claim: readonly string[], other: readonly string[], generated: readonly string[] = []): string[] {
+  const isGenerated = generatedMatcher(generated);
   const shared = new Set<string>();
   for (const c of claim) for (const o of other) {
     if (!pathsOverlap(c, o)) continue;
     const path = c.length >= o.length ? c : o;
-    if (!generated.some(g => under(path, g))) shared.add(path);
+    if (!isGenerated(path)) shared.add(path);
   }
   return [...shared];
 }
 
 /** Whether a pull request is an attempt of this task: its branch, its `sf:meta` block or a closing link names it. */
 export const ownsPullRequest = (pr: PullRequest, task: number): boolean =>
-  !pr.foreignHead && pr.headRefName?.startsWith(`sf/issue-${task}/`) || pr.metaTask === task || pr.closingIssues.includes(task);
+  // A pull request from a fork is never the task's own, however it links the task: anyone can write `Closes #N`.
+  !pr.foreignHead && (!!pr.headRefName?.startsWith(`sf/issue-${task}/`) || pr.metaTask === task || pr.closingIssues.includes(task));
 
 export interface Blocker { number: number; kind: 'pr' | 'task'; shared: string[] }
-export const overlapReason = (b: Blocker): string => `${overlapReasonPrefix}#${b.number} (gleiche Dateien: ${b.shared.slice(0, 3).join(', ')})`;
+/** The hold reason. File names come from other pull requests and issue text: only plain paths are shown, up to three. */
+export function overlapReason(b: Blocker): string {
+  const shown = b.shared.filter(safeToShow).slice(0, 3);
+  return `${overlapReasonPrefix}#${b.number} (gleiche Dateien: ${shown.length ? shown.join(', ') : 'Dateinamen nicht darstellbar'})`;
+}
 
-const caches = new WeakMap<object, Map<string, string[]>>();
+// Per repository, not per port instance: the runtime creates a new client for every pass, and an unchanged pull request must cost no request.
+const cache = new Map<string, string[]>();
+export const clearChangedFilesCache = (): void => cache.clear();
 /** Changed files of a pull request, read with the pull request files API once per head SHA. */
 export async function changedFiles(github: GitHubPort, pr: PullRequest): Promise<string[]> {
   if (!github.pullRequestFiles) return [];
-  const cache = caches.get(github) ?? new Map<string, string[]>();
-  caches.set(github, cache);
-  const key = pr.headSha ? `${pr.number}@${pr.headSha}` : undefined;
+  const key = pr.headSha ? `${github.repository.toLowerCase()}#${pr.number}@${pr.headSha}` : undefined;
   const known = key ? cache.get(key) : undefined;
   if (known) return known;
   const files = await github.pullRequestFiles(pr.number);
@@ -88,7 +112,8 @@ export async function taskClaim(github: GitHubPort, task: Task, snapshot: Snapsh
  */
 export async function findBlocker(github: GitHubPort, task: Task, tasks: readonly Task[], snapshot: Snapshot, claimed: ReadonlyMap<number, string[]>,
   generated: readonly string[]): Promise<Blocker | undefined> {
-  const claim = (await taskClaim(github, task, snapshot)).filter(p => !generated.some(g => under(p, g)));
+  const isGenerated = generatedMatcher(generated);
+  const claim = (await taskClaim(github, task, snapshot)).filter(p => !isGenerated(p));
   if (!claim.length) return undefined;
   const blockers: Blocker[] = [];
   for (const pr of snapshot.prs) {

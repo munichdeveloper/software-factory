@@ -3,6 +3,7 @@ import type { Comment } from '../types.js';
 import { workerInputSchema, workerResultSchema } from '../workers/contract.js';
 import { mergeReviewSchema } from '../merge/contract.js';
 import { riskClassSchema, riskRecordSchema } from '../merge/risk.js';
+import { opsContextMax } from '../runtime/coding-context.js';
 
 export const marker = '<!-- software-factory:v1 -->';
 const legacyMarker = '<!-- dev-agent-harness:v1 -->';
@@ -30,7 +31,9 @@ export const eventSchema = z.strictObject({
     z.strictObject({ type: z.literal('notification_rejected'), deliveryId: z.string().regex(/^[a-f0-9]{64}$/) }),
     // verdictKey: the review's inputs without the base; a rejection under it stands for every base (controla#123).
     z.strictObject({ type: z.literal('merge_review'), head: z.string().length(40), base: z.string().length(40), reviewKey: z.string().length(64), review: mergeReviewSchema,
-      verdictKey: z.string().length(64).optional() }),
+      verdictKey: z.string().length(64).optional(),
+      // The review's inputs with the pull request's own change instead of the head: a rejection under it stands for a head that only brings base updates (#595).
+      ownKey: z.string().length(64).optional() }),
     z.strictObject({ type: z.literal('merge_risk'), head: z.string().length(40), base: z.string().length(40), riskKey: z.string().length(64), risk: riskRecordSchema }),
     z.strictObject({ type: z.literal('merge_intent'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40), reviewKey: z.string().length(64) }),
     z.strictObject({ type: z.literal('merge_completed'), prNumber: z.number().int().positive(), head: z.string().length(40), mergeSha: z.string().length(40) }),
@@ -43,11 +46,17 @@ export const eventSchema = z.strictObject({
       lapsed: z.strictObject({ approver: z.string().max(100), reason: z.string().max(500) }).optional(),
       // The reasons of the objection check (#466) that sent this pull request to a person.
       objection: z.array(z.string().max(1500)).max(10).optional() }),
-    // Written once per head, base, review and risk key when the objection check ran (#466). `error`: the call failed or the answer was
-    // unusable, which counts as an objection.
+    // Written when the objection check ran (#466). `objection` is handled like a review rejection (rework). `error`: the call failed or the
+    // answer was unusable; it is no objection, the check runs again in a later pass.
     z.strictObject({ type: z.literal('merge_objection_check'), head: z.string().length(40), base: z.string().length(40), reviewKey: z.string().length(64),
       riskKey: z.string().length(64), riskClass: riskClassSchema, model: z.string().max(100), result: z.enum(['no_objection', 'objection', 'error']),
-      reasons: z.array(z.strictObject({ change: z.string().max(1000), mechanism: z.string().max(1000), impact: z.string().max(1000), evidence: z.string().max(1000) })).max(10) }),
+      reasons: z.array(z.strictObject({ change: z.string().max(1000), mechanism: z.string().max(1000), impact: z.string().max(1000), evidence: z.string().max(1000) })).max(10),
+      // Non-blocking "Folgeaufgabe:" remarks of a check that found no objection.
+      warnings: z.array(z.string().max(1000)).max(10).optional(),
+      // Fingerprint of the pull request's own change at this head; the same fingerprint at a later head means base updates only (#595).
+      fingerprint: z.string().length(64).optional(),
+      // `no_objection` only: a rework check stated that the earlier objection is fixed. `carried` (`objection`): the earlier objection stays, not found anew.
+      fixed: z.boolean().optional(), carried: z.boolean().optional() }),
     // Written once when an approval is granted (or carried over to a new base): what the approval covers, so a later branch update
     // of the base alone keeps it. `fingerprint` is the hash of the pull request's own diff against the merge base; `carriedFrom`
     // names the approval id the person granted when this approval was carried over to a new base.
@@ -73,7 +82,13 @@ export const eventSchema = z.strictObject({
     // conflicts with the base (cause conflict): the rework source.
     z.strictObject({ type: z.literal('merge_changes_requested'), prNumber: z.number().int().positive(), head: z.string().length(40),
       executionId: z.string().regex(/^[a-f0-9]{32}$/), reviewKey: z.string().length(64), review: mergeReviewSchema,
-      cause: z.enum(['review', 'conflict', 'checks', 'threads', 'ops']).optional() }),
+      cause: z.enum(['review', 'conflict', 'checks', 'threads', 'ops']).optional(),
+      // Cause ops only (software-factory#540): the context of the hang the ops agent collected for the ops run (job-log tails,
+      // check output, failed validation), already marked as untrusted data; the Manager appends it to the run's description.
+      opsContext: z.string().max(opsContextMax).optional() }),
+    // Written by the ops agent for a stuck task without an open pull request (software-factory#579): the order of an ops run on a new
+    // branch from the base, with the hang context (already marked as untrusted data). The Manager starts it once.
+    z.strictObject({ type: z.literal('ops_run_requested'), reviewKey: z.string().length(64), opsContext: z.string().max(opsContextMax).optional() }),
     // Written once per review that hands a Factory pull request over to a person; the Slack notice handover_required reads it.
     z.strictObject({ type: z.literal('merge_handover'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
       reviewKey: z.string().length(64), decision: z.enum(['request_changes', 'defer', 'conflict']) }),

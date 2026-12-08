@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { Manager } from '../src/manager/index.js';
 import { StaticPlanner } from '../src/llm/provider.js';
-import { claimedPaths } from '../src/policies/overlap.js';
+import { claimedPaths, clearChangedFilesCache, generatedMatcher, overlapReason, ownsPullRequest } from '../src/policies/overlap.js';
 import { queueEntries } from '../src/runtime/queue.js';
 import { configSchema } from '../src/config/index.js';
-import { policyVersion } from '../src/policies/engine.js';
+import { evaluate, policyVersion } from '../src/policies/engine.js';
+import { proposal } from '../src/llm/provider.js';
+import { reconstruct } from '../src/state/reconstruct.js';
 import { clock, config, finishedAttempt, issue, MemoryGitHub } from './helpers.js';
 import type { Issue, PullRequest } from '../src/types.js';
 
@@ -12,6 +14,7 @@ const pr = (n: number, branch: string, extra: Partial<PullRequest> = {}): PullRe
   ({ number: n, state: 'open', merged: false, closingIssues: [], referencedIssues: [], headRefName: branch, headSha: `sha${n}`, ...extra } as PullRequest);
 const task = (n: number, text: string, labels?: string[]): Issue => ({ ...issue(n, labels), readyAt: clock.toISOString(), body: `${text}\n\n## Acceptance criteria\n- Deterministic observable result\n` });
 const setup = (on: boolean | null = true) => {
+  clearChangedFilesCache();
   // Parsed afresh: config() shares its nested default objects between calls.
   const github = new MemoryGitHub(), cfg = configSchema.parse(JSON.parse(JSON.stringify(config()))); cfg.execution.maxParallelWorkers = 5;
   if (on !== null) cfg.execution.overlapCheck = on;
@@ -122,5 +125,62 @@ describe('execution.overlapCheck', () => {
     const off = setup(false); off.github.state.issues.push(task(1, 'Touches: src/a.ts'));
     off.github.state.prs.push(pr(5, 'feature/x')); off.github.prFiles.set(5, ['src/a.ts']);
     expect(startOf(await run(off.github, off.cfg), 1)?.decision.outcome).toBe('allow');
+  });
+});
+
+describe('overlap hold details', () => {
+  it('never holds a rework or conflict rework of a task\'s own pull request, but holds a plain start', () => {
+    const cfg = config(); const api = new MemoryGitHub(); api.state.issues.push(task(1, 'Touches: src/a.ts'));
+    const base = reconstruct(api.state, cfg, clock)[0]!;
+    const overlapHold = 'wartet auf #9 (gleiche Dateien: src/a.ts)';
+    const ctx = (t: typeof base) => ({ config: cfg, task: t, source: 'planner' as const, approved: true, overlapHold, budget: { actions: 0, newIssues: 0, activeWorkers: 0 } });
+    expect(evaluate(proposal(base, 'start_worker', 'go'), ctx(base))).toMatchObject({ outcome: 'deny', reason: overlapHold });
+    for (const reworkCause of ['review', 'conflict'] as const) {
+      const own = { ...base, hasOpenPR: true, reworkable: true, reworkCause };
+      expect(evaluate(proposal(own, 'retry_worker', 'go'), ctx(own)).reason).not.toBe(overlapHold);
+    }
+  });
+  it('does not treat a pull request from a fork as the task\'s own, however it links the task', () => {
+    const fork = pr(3, 'feature/z', { closingIssues: [1], foreignHead: true });
+    expect(ownsPullRequest(fork, 1)).toBe(false);
+    expect(ownsPullRequest({ ...fork, foreignHead: undefined }, 1)).toBe(true);
+    expect(ownsPullRequest(pr(4, 'sf/issue-1/exec-1', { foreignHead: true }), 1)).toBe(false);
+  });
+  it('names only plain paths in the reason, never file names that mention, link or mark up', () => {
+    const odd = ['src/@octocat/x.ts', 'a b.ts', 'src/<img>.ts', 'docs/`x`.md', '#12.md', `src/${'long'.repeat(40)}.ts`, 'src/ok.ts'];
+    expect(overlapReason({ number: 5, kind: 'pr', shared: odd })).toBe('wartet auf #5 (gleiche Dateien: src/ok.ts)');
+    expect(overlapReason({ number: 5, kind: 'pr', shared: odd.slice(0, 3) })).toBe('wartet auf #5 (gleiche Dateien: Dateinamen nicht darstellbar)');
+  });
+  it('keeps unsafe file names of a foreign pull request out of the status comment and the queue', async () => {
+    const { github, cfg } = setup();
+    github.state.issues.push(task(1, 'Touches: src/'));
+    github.state.prs.push(pr(5, 'feature/x')); github.prFiles.set(5, ['src/@octocat #1 <b>x</b>.ts', 'src/real.ts']);
+    const manager = new Manager(github, cfg, new StaticPlanner(), { correlationId: 'u', now: () => clock });
+    const report = await manager.run();
+    expect(startOf(report, 1)?.decision.reason).toBe('wartet auf #5 (gleiche Dateien: src/real.ts)');
+    const status = (github.state.comments.get(1) ?? []).find(c => c.body.startsWith('<!-- software-factory:status -->'))!.body;
+    expect(status).not.toMatch(/octocat|<b>/);
+  });
+  it('matches generated entries written as directory, directory with slash, or glob', () => {
+    const generated = generatedMatcher(['bundle/', 'schemas/**', 'src/*.gen.ts', 'package-lock.json']);
+    expect(['bundle/a.cjs', 'schemas/x/y.json', 'src/a.gen.ts', 'package-lock.json'].every(generated)).toBe(true);
+    expect(['bundles/a.cjs', 'src/a.ts', 'src/x/a.gen.ts', 'package.json'].some(generated)).toBe(false);
+  });
+  it('reads the files of an unchanged pull request once even when every pass uses a new client, and the plan once per pass', async () => {
+    const { github, cfg } = setup();
+    github.state.issues.push(task(1, 'Touches: src/a.ts'), task(2, 'Touches: src/b.ts'), task(3, 'Touches: src/c.ts'));
+    github.state.prs.push(pr(5, 'feature/x')); github.prFiles.set(5, ['src/a.ts']);
+    await run(github, cfg, 'n1');
+    const second = new MemoryGitHub(); second.state = structuredClone(github.state); second.prFiles = github.prFiles;
+    let plans = 0; second.generatedPaths = async () => { plans++; return []; };
+    await run(second, cfg, 'n2');
+    expect(github.fileRequests).toEqual([5]);
+    expect(second.fileRequests).toEqual([]);
+    expect(plans).toBe(1);
+  });
+  it('keeps the policy hash for overlapCheck false and absent alike', () => {
+    const plain = configSchema.parse(JSON.parse(JSON.stringify(config())));
+    const off = JSON.parse(JSON.stringify(config())); off.execution.overlapCheck = false;
+    expect(policyVersion(configSchema.parse(off))).toBe(policyVersion(plain));
   });
 });

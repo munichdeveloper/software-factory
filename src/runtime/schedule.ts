@@ -1,4 +1,9 @@
+import { quota } from './quota.js';
 import { reconcileBinding, type RuntimeBinding, type ServerOptions } from './server.js';
+import type { MergeStep } from './merge.js';
+
+/** Merge steps after which the merge pass has nothing left to do for a pull request. */
+const settledMergeSteps: ReadonlySet<MergeStep> = new Set<MergeStep>(['merged', 'stopped']);
 
 /** Expected outcomes that need no log line: another pass still runs, or the repository left Temporal. */
 const quiet = new Set(['BUSY', 'TEMPORAL_NOT_ENABLED']);
@@ -24,12 +29,15 @@ type Options = Pick<ServerOptions, 'store' | 'notifications' | 'monitor' | 'queu
  * pass. An interval of 0 turns the schedule off; nudges still work.
  */
 export function startReconcileSchedule(bindings: RuntimeBinding[], options: Options, intervalMs: number,
-  settings: { parallel?: number; busyRetryMs?: number; now?: () => Date } = {}): ReconcileSchedule {
+  settings: { parallel?: number; busyRetryMs?: number; now?: () => Date; deferred?: () => boolean } = {}): ReconcileSchedule {
   const parallel = settings.parallel ?? 2, busyRetryMs = settings.busyRetryMs ?? 10000, now = settings.now ?? (() => new Date());
   let timer: NodeJS.Timeout | undefined, stopped = false, pass: Promise<void> = Promise.resolve();
   const retries = new Set<NodeJS.Timeout>();
   // Per repository: the running reconciliation (including the reruns nudges asked for meanwhile), and whether one more is due.
   const repositories = new Map<number, { running: Promise<void>; again: boolean }>();
+  /** Repositories whose last reconciliation did nothing. */
+  const idle = new Set<number>();
+  const deferred = settings.deferred ?? (() => quota.deferred());
   let free = parallel; const waiting: (() => void)[] = [];
   const slot = async () => { if (free > 0) { free--; return; } await new Promise<void>(resolve => waiting.push(resolve)); };
   const release = () => { const next = waiting.shift(); if (next) next(); else free++; };
@@ -37,7 +45,15 @@ export function startReconcileSchedule(bindings: RuntimeBinding[], options: Opti
   /** One reconciliation; the fixed failure code, or null when it completed. Never throws. */
   const once = async (binding: RuntimeBinding): Promise<string | null> => {
     await slot();
-    try { await reconcileBinding(binding, options); return null; }
+    try {
+      const report = await reconcileBinding(binding, options);
+      // Idle: no managed task, nothing done or failed, and no pull request the merge pass still works on. Only such a
+      // repository re-reads unchanged state; running work, waiting merges and status comments must keep going.
+      const merging = [...(binding.merge?.progress().values() ?? [])].some(p => !settledMergeSteps.has(p.step));
+      if (report?.tasks || report?.decisions?.some(d => d.executed) || report?.errors?.length || merging) idle.delete(binding.repository.repositoryId);
+      else idle.add(binding.repository.repositoryId);
+      return null;
+    }
     catch (error) {
       const reason = error instanceof Error && /^[A-Z_]+$/.test(error.message) ? error.message : 'OPERATION_FAILED';
       // Fixed codes only: never external error text, repository content or connection strings.
@@ -66,7 +82,17 @@ export function startReconcileSchedule(bindings: RuntimeBinding[], options: Opti
   };
   const run = async () => {
     options.queue?.schedule({ passStartedAt: now().toISOString(), nextPassAt: null });
-    for (const binding of [...bindings]) { if (stopped) return; await reconcile(binding, false); }
+    for (const binding of [...bindings]) {
+      if (stopped) return;
+      // Under the limit reserve (software-factory#530) the scheduled pass leaves idle repositories alone until the window resets;
+      // nudges (changed state) and repositories with running work or merges still reconcile.
+      if (idle.has(binding.repository.repositoryId) && deferred()) continue;
+      // A repository that nudges already reconcile is covered by that reconciliation. The pass must not wait for it: a busy
+      // repository (webhooks every few minutes, merge reviews of several minutes) keeps its rerun loop going for hours,
+      // and every repository after it in the pass was never reconciled (2026-12-08: four repositories after software-factory).
+      if (repositories.has(binding.repository.repositoryId)) continue;
+      await reconcile(binding, false);
+    }
   };
   const plan = () => {
     if (stopped || !intervalMs) return;

@@ -85,7 +85,7 @@ describe('private runtime HTTP boundaries', () => {
   it('leaves the broker-internal routing decision, usage and dispatch refusal out of observations it answers over HTTP', async () => {
     const f = await fixture(), observation = { issueNumber: 1, executionId: 'a'.repeat(32), status: 'running',
       route: { record: { used: false, purpose: 'coding', reason: 'no-key', code: null, choice: null, confidence: null, model: 'typesafe/jev-1.14' }, agent: null },
-      usage: { executionId: 'a'.repeat(32), costUsd: 1 }, dispatchRefused: 'EXECUTOR_WRAPPER_RELEASE_MISMATCH' };
+      usage: { executionId: 'a'.repeat(32), costUsd: 1 }, billing: 'api', dispatchRefused: 'EXECUTOR_WRAPPER_RELEASE_MISMATCH' };
     f.controller.observations.mockResolvedValue([observation] as never);
     const answered = await (await f.call('/v1/repositories/42/observations', { executionIds: ['a'.repeat(32)] })).json();
     expect(answered).toEqual([{ issueNumber: 1, executionId: 'a'.repeat(32), status: 'running' }]);
@@ -160,6 +160,8 @@ describe('reason codes for refused worker calls (software-factory#93)', () => {
   it('names our own codes and failed GitHub calls, never error text', () => {
     expect(blockedReason(new Error('STALE_SNAPSHOT'))).toBe('STALE_SNAPSHOT');
     expect(blockedReason(Object.assign(new Error('API rate limit exceeded for installation'), { status: 403 }))).toBe('GITHUB_HTTP_403');
+    expect(blockedReason(Object.assign(new Error('forbidden'), { status: 403, response: { headers: { 'x-ratelimit-remaining': '12', 'x-ratelimit-reset': '1794499586' } } }))).toBe('GITHUB_HTTP_403');
+    expect(blockedReason(Object.assign(new Error('API rate limit exceeded'), { status: 403, response: { headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1794499586' } } }))).toBe('GITHUB_RATE_LIMITED');
     expect(blockedReason(new Error('private connection string'))).toBe('OPERATION_FAILED');
   });
   it('tells the worker the reason, but not the manager', async () => {

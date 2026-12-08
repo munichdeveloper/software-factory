@@ -101,7 +101,7 @@ export class UsageAlerts {
     if (!inserted || !this.sink || !this.channel) return;
     const r = entry.record, link = `https://github.com/${entry.repository}/actions/runs/${entry.runId}`;
     const subscription = entry.billing === 'subscription';
-    const where = `${entry.repository}#${entry.issueNumber} (${r.worker}${subscription ? ' über das Claude-Abo' : ''}, ${r.model}, ${r.effort})`;
+    const where = `${entry.repository}#${entry.issueNumber} (${r.worker}${subscription ? r.worker === 'codex' ? ' über das ChatGPT-Abo' : ' über das Claude-Abo' : ''}, ${r.model}, ${r.effort})`;
     const cost = r.costUsd === null ? 'Kosten unbekannt' : subscription ? `rechnerisch ${usd(r.costUsd)} (Abo, nicht abgerechnet)` : usd(r.costUsd);
     const facts = `${cost}, ${tokenSummary(r)}${r.turns === null ? '' : `, ${r.turns} Runden`}${r.durationMs === null ? '' : `, ${Math.round(r.durationMs / 60000)} min`}.`;
     const reasons: string[] = [];
@@ -148,16 +148,20 @@ const thousandsEn = (value: number) => value >= 1e6 ? `${(value / 1e6).toFixed(1
 export function usageReportText(day: string, rows: Awaited<ReturnType<UsageReportStore['usageReport']>>): string {
   if (!rows.length) return `SF Verbrauch ${day} (UTC): keine Coding-Läufe.`;
   const total = rows.reduce((sum, r) => sum + r.costUsd, 0), runs = rows.reduce((sum, r) => sum + r.runs - r.subscriptionRuns, 0);
-  const abo = rows.reduce((sum, r) => sum + r.subscriptionRuns, 0), aboCost = rows.reduce((sum, r) => sum + r.subscriptionCostUsd, 0);
+  const sum = (pick: (r: (typeof rows)[number]) => number) => rows.reduce((total, r) => total + pick(r), 0);
+  const chatgpt = sum(r => r.chatgptRuns), chatgptCost = sum(r => r.chatgptCostUsd);
+  const claude = sum(r => r.subscriptionRuns) - chatgpt, claudeCost = sum(r => r.subscriptionCostUsd) - chatgptCost;
   return [`SF Verbrauch ${day} (UTC): ${usd(total)} für ${runs} Coding-Läufe.` +
-    (abo ? ` Dazu ${abo} Läufe über das Claude-Abo (rechnerisch ${usd(aboCost)}, nicht abgerechnet).` : ''),
+    (claude ? ` Dazu ${claude} Läufe über das Claude-Abo (rechnerisch ${usd(claudeCost)}, nicht abgerechnet).` : '') +
+    (chatgpt ? ` Dazu ${chatgpt} Läufe über das ChatGPT-Abo (rechnerisch ${usd(chatgptCost)}, nicht abgerechnet).` : ''),
     ...rows.map(r => `• ${r.repository}: ${usd(r.costUsd)} in ${r.runs - r.subscriptionRuns} Läufen, teuerster ${usd(r.maxCostUsd)}` +
       `${r.unknownCost ? `, ${r.unknownCost} ohne Kostenangabe` : ''}${r.budgetStops ? `, ${r.budgetStops}× Kostendeckel` : ''}` +
       `${r.subscriptionRuns ? `, ${r.subscriptionRuns} über das Abo` : ''}`)].join('\n');
 }
 export interface UsageReportStore {
-  /** runs counts every run; costUsd, unknownCost and maxCostUsd only those billed to an API key. */
-  usageReport(from: Date, to: Date): Promise<{ repository: string; runs: number; costUsd: number; unknownCost: number; maxCostUsd: number; budgetStops: number; subscriptionRuns: number; subscriptionCostUsd: number }[]>;
+  /** runs counts every run; costUsd, unknownCost and maxCostUsd only those billed to an API key; subscription* counts both
+   * subscriptions, chatgpt* the ChatGPT subscription (codex) among them. */
+  usageReport(from: Date, to: Date): Promise<{ repository: string; runs: number; costUsd: number; unknownCost: number; maxCostUsd: number; budgetStops: number; subscriptionRuns: number; subscriptionCostUsd: number; chatgptRuns: number; chatgptCostUsd: number }[]>;
   claimUsageAlert(key: string, kind: string): Promise<boolean>;
 }
 /** Posts yesterday's report once, at the first check after `hourUtc` o'clock UTC. */

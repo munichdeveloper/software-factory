@@ -8,7 +8,7 @@ import type { Snapshot } from '../types.js';
 import { admissionSchema, executionKey, snapshotSchema } from './contract.js';
 import { workerResultSchema } from '../workers/contract.js';
 import { RuntimeController, type RuntimeRepository } from './controller.js';
-import type { Registration, RuntimeStore } from './store.js';
+import type { Registration, RuntimeStore, StoredRun } from './store.js';
 import type { RuntimeMerge } from './merge.js';
 import type { NotificationSink } from '../notifications/slack.js';
 import type { SanityMonitor } from './sanity.js';
@@ -18,8 +18,14 @@ import type { OpsRepository } from './ops-agent.js';
 import { loadAnalytics, type AnalyticsIssueSync } from './analytics.js';
 import type { OutcomeReader } from './outcomes.js';
 import { loadMetrics } from './metrics.js';
+import type { AcceptancePort, AcceptanceRunner } from './acceptance.js';
+import type { AcceptanceStore } from './acceptance-store.js';
 import { loadIncidents, loadInterventionRate, type IncidentLog } from './incidents.js';
 import type { RemoteRunnerPool } from './runners.js';
+import { rateLimitReset } from './quota.js';
+import { CodexLoginError, type CodexLogin } from './codex-login.js';
+import { OidcError, type GithubOidcVerifier } from './oidc.js';
+import { codingWorkflow } from './coding-executor.js';
 
 export interface RuntimeBinding { repository: RuntimeRepository; controller: RuntimeController;
   /** A planner, or a choice made from the repository configuration that is current at each reconciliation. */
@@ -29,7 +35,9 @@ export interface RuntimeBinding { repository: RuntimeRepository; controller: Run
   /** Reads the GitHub side of an issue's outcome class and wait phases (cost analytics); absent where nothing is derived. */
   outcomes?: OutcomeReader;
   /** The ops agent's view of the repository (runtime/ops-agent.ts); only the ops agent reads it. */
-  ops?: (queue: QueueBoard) => OpsRepository }
+  ops?: (queue: QueueBoard) => OpsRepository;
+  /** The acceptance run's GitHub access for the repository (runtime/acceptance.ts). */
+  acceptance?: () => AcceptancePort }
 export interface ServerOptions { managerToken: string; workerToken: string; bindings: RuntimeBinding[]; store: RuntimeStore;
   /** Binds and persists a repository the SF Manager rolls out to Temporal; absent where the runtime takes no registrations. */
   register?: (registration: Registration) => Promise<RuntimeBinding>;
@@ -37,10 +45,17 @@ export interface ServerOptions { managerToken: string; workerToken: string; bind
   notifications?: NotificationSink;
   /** The broker's sanity check, told about every completed reconciliation. */
   monitor?: SanityMonitor;
+  /**
+   * Reactivates a deactivated API account (SF #590), POST /v1/limits/reactivate {"account"}: open to the manager and the monitor token,
+   * since it only lets the Factory use an account again after a person topped it up.
+   */
+  limits?: { reactivate(account: 'anthropic' | 'openai' | 'subscription' | 'chatgpt', actor: string): boolean };
   /** The job queue view, told about every reconciliation; served at GET /v1/queue. */
   queue?: QueueBoard;
   /** Read-only credential for GET /v1/queue and GET /v1/analytics (software-factory-monitor); it grants nothing else. */
   monitorToken?: string;
+  /** The acceptance run's list and evidence files (software-factory#602): GET /v1/acceptance and GET /v1/acceptance/{id}/files/{name}. */
+  acceptance?: { runner: AcceptanceRunner; store: AcceptanceStore };
   /** Keeps issue titles and merges for the cost analytics, told about every reconciliation. */
   analytics?: AnalyticsIssueSync;
   /** Runtime events (validation_failed, start_refused …), derived from every reconciliation; served at GET …/events. */
@@ -50,7 +65,15 @@ export interface ServerOptions { managerToken: string; workerToken: string; bind
   /** Asks the schedule for a reconciliation soon (POST …/nudge, GitHub webhooks through the SF Manager); see ReconcileSchedule. */
   nudge?: (repositoryId: number) => boolean;
   /** Remote runner pool (POST /v1/runner-pool/claim|release, software-factory#359): its own token opens these routes and nothing else. */
-  runnerPool?: { token: string; pool: RemoteRunnerPool } }
+  runnerPool?: { token: string; pool: RemoteRunnerPool };
+  /**
+   * POST /v1/codex-subscription/token: a coding job fetches the ChatGPT login's access token with its GitHub OIDC token
+   * (no shared secret). `assigned` tells whether the broker commissioned the execution with a Codex subscription entry;
+   * `executorRun` gives the GitHub Actions run id of the execution's running executor run (null: none), which the job's
+   * `run_id` claim must name (see ActionsCodingExecutor.executorRunId).
+   */
+  codexSubscription?: { verifier: GithubOidcVerifier; login: CodexLogin; assigned: (run: StoredRun) => boolean | Promise<boolean>;
+    executorRun: (run: StoredRun) => Promise<number | null> } }
 /** `since` of an events request: an ISO time, default the last 24 hours, never more than 30 days back. */
 function eventsSince(url: string | undefined): Date {
   const value = new URL(url ?? '/', 'http://localhost').searchParams.get('since');
@@ -73,6 +96,7 @@ async function read(request: IncomingMessage): Promise<unknown> {
  * that failed (for example 403 when the App installation's rate limit is used up), or OPERATION_FAILED.
  */
 export function blockedReason(error: unknown): string {
+  if (rateLimitReset(error) !== null) return 'GITHUB_RATE_LIMITED';
   if (error instanceof Error && /^[A-Z][A-Z0-9_]{1,63}$/.test(error.message)) return error.message;
   const status = error && typeof error === 'object' && 'status' in error && typeof error.status === 'number' ? error.status : undefined;
   return status && Number.isInteger(status) && status >= 100 && status < 600 ? `GITHUB_HTTP_${status}` : 'OPERATION_FAILED';
@@ -83,8 +107,8 @@ const send = (response: ServerResponse, code: number, body: unknown) => { respon
  * broker's own schedule and, while it still sends them, the SF Manager. The actor of a Manager call never grants execution.
  */
 /** Observations as the HTTP API answers them: without the broker-internal routing decision (see observationSchema). */
-const wire = <T extends { route?: unknown; usage?: unknown; dispatchRefused?: unknown }>(observation: T): Omit<T, 'route' | 'usage' | 'dispatchRefused'> => {
-  const { route: _route, usage: _usage, dispatchRefused: _refused, ...rest } = observation; void _route; void _usage; void _refused; return rest;
+const wire = <T extends { route?: unknown; usage?: unknown; billing?: unknown; dispatchRefused?: unknown }>(observation: T): Omit<T, 'route' | 'usage' | 'billing' | 'dispatchRefused'> => {
+  const { route: _route, usage: _usage, billing: _billing, dispatchRefused: _refused, ...rest } = observation; void _route; void _usage; void _billing; void _refused; return rest;
 };
 export async function reconcileBinding(binding: RuntimeBinding, options: Pick<ServerOptions, 'store' | 'notifications' | 'monitor' | 'queue' | 'analytics' | 'events' | 'incidents'>) {
   const config = await binding.repository.config();
@@ -118,6 +142,52 @@ export async function reconcileBinding(binding: RuntimeBinding, options: Pick<Se
   return report;
 }
 
+/** The overall time limit of a run, as the worker computes it (the validation adds its own budget). */
+const runLimitMs = (run: StoredRun) => (run.snapshot.admission.input.limits.timeoutMinutes + (run.snapshot.validationPlan ? 40 : 0)) * 60000;
+async function codexToken(request: IncomingMessage, response: ServerResponse, bearer: string,
+  codex: NonNullable<ServerOptions['codexSubscription']>, options: Pick<ServerOptions, 'bindings' | 'store'>) {
+  let repository = '-', executionId = '-';
+  const done = (status: number, outcome: string, body: unknown) => {
+    console.log(JSON.stringify({ event: 'factory-codex-subscription-token', repository, executionId, outcome }));
+    send(response, status, body);
+  };
+  let claims;
+  try { claims = await codex.verifier.verify(bearer); } catch (error) {
+    if (error instanceof OidcError && error.code === 'OIDC_UNAVAILABLE') { done(503, 'oidc-unavailable', { code: 'OIDC_UNAVAILABLE' }); return; }
+    done(401, 'unauthorized', { code: 'UNAUTHORIZED' }); return;
+  }
+  repository = claims.repository;
+  const input = z.strictObject({ executionId: executionKey }).safeParse(await read(request));
+  if (!input.success) { done(400, 'invalid-request', { code: 'INVALID_REQUEST' }); return; }
+  executionId = input.data.executionId;
+  const binding = options.bindings.find(b => b.repository.repository.toLowerCase() === claims.repository.toLowerCase());
+  if (!binding) { done(403, 'repository-not-registered', { code: 'REPOSITORY_NOT_REGISTERED' }); return; }
+  if (claims.repositoryVisibility !== 'private') { done(403, 'repository-not-private', { code: 'REPOSITORY_NOT_PRIVATE' }); return; }
+  const run = await options.store.get(binding.repository.repositoryId, executionId);
+  if (!run) { done(403, 'execution-unknown', { code: 'EXECUTION_NOT_FOUND' }); return; }
+  if (run.terminal || run.cancelled) { done(403, 'execution-ended', { code: 'EXECUTION_NOT_RUNNING' }); return; }
+  if (!await codex.assigned(run)) { done(403, 'not-assigned', { code: 'CODEX_SUBSCRIPTION_NOT_ASSIGNED' }); return; }
+  // Bound to the execution's own executor run: the registered wrapper on its executor ref, in the run the broker dispatched.
+  // Any other workflow or run of the repository (a pull_request run on the Factory branch, too) is refused.
+  const workflowRef = `${binding.repository.repository}/.github/workflows/${run.snapshot.executorWorkflow ?? codingWorkflow}@refs/heads/sf-temporal-executor/${executionId}`;
+  if (claims.workflowRef.toLowerCase() !== workflowRef.toLowerCase()) { done(403, 'run-mismatch', { code: 'EXECUTION_RUN_MISMATCH' }); return; }
+  let executorRun: number | null;
+  try { executorRun = await codex.executorRun(run); } catch { done(503, 'executor-run-unavailable', { code: 'CODEX_SUBSCRIPTION_UNAVAILABLE' }); return; }
+  if (executorRun === null || String(executorRun) !== claims.runId) { done(403, 'run-mismatch', { code: 'EXECUTION_RUN_MISMATCH' }); return; }
+  try {
+    const grant = await codex.login.grant(executionId, runLimitMs(run));
+    done(200, 'granted', { accessToken: grant.accessToken, accountId: grant.accountId, expiresAt: grant.expiresAt });
+  } catch (error) {
+    const code = error instanceof CodexLoginError ? error.code : 'OPERATION_FAILED';
+    if (code === 'CODEX_LEASE_BUSY') { done(409, 'busy', { code: 'CODEX_SUBSCRIPTION_BUSY' }); return; }
+    if (code === 'CODEX_EXHAUSTED' || code === 'CODEX_USAGE_LIMIT') {
+      const exhaustion = await codex.login.exhaustion().catch(() => null);
+      done(429, 'exhausted', { code: 'CODEX_SUBSCRIPTION_EXHAUSTED', ...(exhaustion?.resetAt ? { resetAt: exhaustion.resetAt } : {}) }); return;
+    }
+    done(503, `unavailable:${code}`, { code: 'CODEX_SUBSCRIPTION_UNAVAILABLE' });
+  }
+}
+
 export function runtimeServer(options: ServerOptions) {
   if (options.managerToken.length < 32 || options.workerToken.length < 32 || secureEqual(options.managerToken, options.workerToken)) throw new Error('SEPARATE_RUNTIME_TOKENS_REQUIRED');
   if (new Set(options.bindings.map(b => b.repository.repositoryId)).size !== options.bindings.length) throw new Error('DUPLICATE_REPOSITORY_BINDING');
@@ -137,6 +207,15 @@ export function runtimeServer(options: ServerOptions) {
         if (!options.queue) { send(response, 404, { code: 'NOT_FOUND' }); return; }
         send(response, 200, options.queue.view(options.bindings.map(b => b.repository))); return;
       }
+      if (path === '/v1/limits/reactivate') {
+        if (!(monitorToken && secureEqual(token, monitorToken)) && !secureEqual(token, options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }
+        if (request.method !== 'POST') throw new Error('METHOD');
+        if (!options.limits) { send(response, 404, { code: 'NOT_FOUND' }); return; }
+        const input = z.strictObject({ account: z.enum(['anthropic', 'openai', 'subscription', 'chatgpt']) }).safeParse(await read(request));
+        if (!input.success) { send(response, 400, { code: 'INVALID_REQUEST' }); return; }
+        const actor = monitorToken && secureEqual(token, monitorToken) ? 'monitor' : 'manager';
+        send(response, 200, { account: input.data.account, reactivated: options.limits.reactivate(input.data.account, actor) }); return;
+      }
       if (path === '/v1/events') {
         // Read-only, like the queue: the runtime events of all repositories since a point in time (monitor, subscribers).
         if (!(monitorToken && secureEqual(token, monitorToken)) && !secureEqual(token, options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }
@@ -150,6 +229,27 @@ export function runtimeServer(options: ServerOptions) {
         const query = new URL(request.url ?? '/', 'http://localhost').searchParams;
         if (query.get('repository') && !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(query.get('repository')!)) { send(response, 400, { code: 'INVALID_REPOSITORY' }); return; }
         send(response, 200, await loadAnalytics(options.store, query)); return;
+      }
+      if (path === '/v1/acceptance' || path.startsWith('/v1/acceptance/')) {
+        // Read-only, monitor or manager token: the list of acceptance runs and their evidence files.
+        if (!(monitorToken && secureEqual(token, monitorToken)) && !secureEqual(token, options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }
+        if (request.method !== 'GET') throw new Error('METHOD');
+        if (!options.acceptance) { send(response, 404, { code: 'NOT_FOUND' }); return; }
+        if (path === '/v1/acceptance') {
+          const query = new URL(request.url ?? '/', 'http://localhost').searchParams;
+          if (query.get('repository') && !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(query.get('repository')!)) { send(response, 400, { code: 'INVALID_REPOSITORY' }); return; }
+          const days = Number(query.get('days') ?? '30');
+          if (!Number.isInteger(days) || days < 1 || days > 365) { send(response, 400, { code: 'INVALID_DAYS' }); return; }
+          send(response, 200, { runs: await options.acceptance.runner.list(days, query.get('repository') ?? undefined) }); return;
+        }
+        const match = /^\/v1\/acceptance\/([a-z0-9-]{8,80})\/files\/([^/]{1,300})$/.exec(path);
+        let name = '';
+        try { name = match ? decodeURIComponent(match[2]!) : ''; } catch { name = ''; }
+        const file = match && name ? await options.acceptance.store.file(match[1]!, name) : null;
+        if (!file) { send(response, 404, { code: 'NOT_FOUND' }); return; }
+        const type = /\.png$/i.test(name) ? 'image/png' : /\.jpe?g$/i.test(name) ? 'image/jpeg' : /\.webm$/i.test(name) ? 'video/webm' : /\.zip$/i.test(name) ? 'application/zip' : 'application/octet-stream';
+        response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'attachment' });
+        options.acceptance.store.stream(file).on('error', () => response.destroy()).pipe(response); return;
       }
       if (path === '/v1/metrics') {
         // Read-only, like the analytics: lead time from intake to merge and flow metrics (software-factory-monitor's metrics page).
@@ -188,6 +288,13 @@ export function runtimeServer(options: ServerOptions) {
         }
         if (path === '/v1/runner-pool/release') { options.runnerPool.pool.release(slot); send(response, 200, { ok: true }); return; }
         throw new Error('NOT_FOUND');
+      }
+      if (path === '/v1/codex-subscription/token') {
+        // Authenticated by the job's GitHub OIDC token alone; the token never appears in a log, an event or an error.
+        if (!options.codexSubscription) { send(response, 404, { code: 'NOT_FOUND' }); return; }
+        if (request.method !== 'POST') throw new Error('METHOD');
+        await codexToken(request, response, token, options.codexSubscription, options);
+        return;
       }
       const worker = path.startsWith('/v1/worker/');
       if (!secureEqual(token, worker ? options.workerToken : options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }
@@ -301,7 +408,8 @@ export function runtimeServer(options: ServerOptions) {
       // The worker carries the fixed reason code into its Temporal failure, so a failed run can say why it failed
       // (software-factory#93). Only the code leaves the broker, never the error text.
       const worker = (request.url ?? '').startsWith('/v1/worker/');
-      send(response, code === 'INVALID_REQUEST' ? 400 : 409, { code, ...(worker ? { reason } : {}) });
+      const resetAt = rateLimitReset(error);
+      send(response, code === 'INVALID_REQUEST' ? 400 : 409, { code, ...(worker ? { reason, ...(resetAt !== null ? { resetAt } : {}) } : {}) });
     }
   });
 }

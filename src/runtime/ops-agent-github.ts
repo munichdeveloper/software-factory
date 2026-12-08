@@ -9,7 +9,9 @@ import type { RuntimeStore } from './store.js';
 import { factoryPullRequest } from './incidents.js';
 import { admissionRejectedSummary, infrastructureFailure } from '../state/reconstruct.js';
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
-import { activeRunMaxAgeMs, checkExcerptMax, opsLabel, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation, type OpsRepository } from './ops-agent.js';
+import { opsOrdered } from './coding-context.js';
+import { activeRunMaxAgeMs, checkExcerptMax, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
+  type OpsRepository } from './ops-agent.js';
 
 /**
  * The ops agent's view of one repository, from data the broker already has: the queue view, the merge pass's last steps,
@@ -21,9 +23,19 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
   /** Output of a check is data: no control characters, one line, bounded. */
   const inert = (text: string, max: number) => [...text].map(c => c < ' ' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\s+/g, ' ').trim().slice(0, max);
   const issue = (i: { number: number; title: string; body?: string | null; html_url: string }): OpsIssue => ({ number: i.number, title: i.title, body: i.body ?? '', url: i.html_url });
+  const forbidden = (error: unknown) => !!error && typeof error === 'object' && 'status' in error && [403, 404].includes(error.status as number);
+  /** The tail of an Actions job's log (the check run's id is the job's id), secrets masked; null where it cannot be read. */
+  const jobLog = async (jobId: number) => {
+    try {
+      const response = await a.api.actions.downloadJobLogsForWorkflowRun({ owner, repo, job_id: jobId });
+      const text = typeof response.data === 'string' ? response.data : String(response.data);
+      // Only the end matters: a very long log is cut before it is cleaned.
+      return untrustedText(text.length > 2000000 ? text.slice(-2000000) : text, opsRunContextLimits.jobLogTail);
+    } catch { return null; }
+  };
   return {
-    repository: a.repository, repositoryId: a.repositoryId, ...(a.conflictRun ? { conflictRun: a.conflictRun } : {}),
-    /** What the decision step reads about one item: the task text, its attempts and the latest review, from the task's own comment log. */
+    repository: a.repository, repositoryId: a.repositoryId, opsWaits: waits => a.queue.setOpsWaits(a.repositoryId, waits), ...(a.conflictRun ? { conflictRun: a.conflictRun } : {}),
+    /** What the agent reads about one item: the task text, its attempts, the latest review and an active run, from the task's own comment log. */
     async context({ task, pullRequest }): Promise<OpsContext> {
       const config = await a.config();
       const head = pullRequest === null ? null : (await a.api.pulls.get({ owner, repo, pull_number: pullRequest })).data;
@@ -45,57 +57,96 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       // Only a rejection by the merge review of the current head counts: a conflict, red checks or open threads are no review that asked for changes.
       const requested = events.flatMap(e => e.data.type === 'merge_changes_requested' && !!executionId && e.data.executionId === executionId &&
         (e.data.cause ?? 'review') === 'review' && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
-      const handover = events.flatMap(e => e.data.type === 'merge_handover' && e.data.prNumber === pullRequest && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
       // Work in progress: the latest run has no result yet, or a rework (ops or conflict) was ordered after it and has not started. Both end after activeRunMaxAgeMs.
       const lastIntent = events.findLastIndex(e => e.data.type === 'intent'), recent = (i: number) => i >= 0 && Date.now() - Date.parse(events[i]!.at) < activeRunMaxAgeMs;
       const running = lastIntent >= 0 && recent(lastIntent) && !results.has((events[lastIntent]!.data as { input: { executionId: string } }).input.executionId);
-      const orderedAt = events.findLastIndex(e => e.data.type === 'merge_changes_requested' && ['ops', 'conflict'].includes(e.data.cause ?? 'review'));
+      const orderedAt = events.findLastIndex(e => e.data.type === 'ops_run_requested' || e.data.type === 'merge_changes_requested' && ['ops', 'conflict'].includes(e.data.cause ?? 'review'));
       const activeRun = running || orderedAt > lastIntent && recent(orderedAt);
+      // An order the Manager has not started within stuckAfterMs: still work in progress for the start decision, but a hang without a run for the metric.
+      const orderNotStarted = !running && orderedAt > lastIntent && Date.now() - Date.parse(events[orderedAt]!.at) >= stuckAfterMs;
       // The latest real attempt at the latest attempt's text, as the Manager sees it: a start the runtime refused or one held for the
       // subscription approval is none (reconstruct).
       const version = intents.at(-1)?.input.taskVersion;
-      const real = intents.filter(i => {
-        const r = results.get(i.input.executionId);
-        return i.input.taskVersion === version && !(r?.status === 'cancelled' && r.summary.startsWith(admissionRejectedSummary)) && !(r?.status === 'failed' && r.error === subscriptionApprovalCode);
-      }).sort((x, y) => x.attempt - y.attempt).at(-1);
+      const refused = (i: (typeof intents)[number]) => { const r = results.get(i.input.executionId); return r?.status === 'cancelled' && r.summary.startsWith(admissionRejectedSummary) || r?.status === 'failed' && r.error === subscriptionApprovalCode; };
+      const real = intents.filter(i => i.input.taskVersion === version && !refused(i)).sort((x, y) => x.attempt - y.attempt).at(-1);
       const latestResult = real ? results.get(real.input.executionId) : undefined;
       const latestAttempt = real ? { executionId: real.input.executionId, status: latestResult?.status ?? 'running',
         infrastructure: latestResult?.status === 'failed' && infrastructureFailure(latestResult.error) } : null;
       // The latest attempt ended blocked by a failed independent validation and its branch is this pull request's: the failed checks and their output.
       const latest = latestAttempt?.executionId;
       let failedValidation: OpsContext['failedValidation'] = null;
-      if (latest && latest === executionId && latestAttempt?.status === 'blocked') {
+      // Without a pull request of the task the latest attempt's own validation is the context.
+      if (latest && (latest === executionId || pullRequest === null) && latestAttempt?.status === 'blocked') {
         try {
           const report = await a.store.validation(a.repositoryId, latest);
           if (report?.status === 'failed' && report.reason === 'CHECK_FAILED') {
-            failedValidation = { checks: report.checks.filter(c => c.status === 'failed').slice(0, 5).map(c => ({ name: c.name, excerpt: inert(c.output ?? '', checkExcerptMax) })) };
+            failedValidation = { checks: report.checks.filter(c => c.status === 'failed').slice(0, 5).map(c => ({ name: c.name, excerpt: untrustedText(c.output ?? '', opsRunContextLimits.validationOutput) })) };
           }
         } catch { failedValidation = null; }
       }
-      return { failedValidation, latestAttempt, activeRun, branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
-        review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null, deferred: handover?.decision === 'defer', reviewModel: config.merge.review.model };
+      // The latest attempt is an ops run that reported blocked itself, not through a failed validation: its summary is the run's explanation.
+      let opsBlocked: OpsContext['opsBlocked'] = null;
+      if (real && latestResult?.status === 'blocked' && opsOrdered(real.input)) {
+        const report = await a.store.validation(a.repositoryId, real.input.executionId).catch(() => null);
+        if (report?.status !== 'failed') opsBlocked = { executionId: real.input.executionId, explanation: untrustedText(latestResult.summary, 1500, false) };
+      }
+      // Cost of all runs of the current task version (the ops agent's cost ceiling), and the starts the runtime refused or held.
+      const versionIds = intents.filter(i => i.input.taskVersion === version).map(i => i.input.executionId);
+      const refusedStarts = intents.filter(i => i.input.taskVersion === version && refused(i)).length;
+      let costUsd: number | undefined;
+      if (task !== null && versionIds.length) try { costUsd = await a.store.usageCost(a.repositoryId, task, versionIds); } catch { costUsd = undefined; }
+      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, refusedStarts, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+        review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null };
     },
     /**
-     * Journals the rework on the task, like the merge pass does for a review: a `merge_changes_requested` event with cause `ops` for the
-     * execution that published the branch. The Manager's next reconciliation starts the rework from it (no attempt, no rescue, no new grant).
+     * Journals the ops run on the task, like the merge pass does for a review: a `merge_changes_requested` event with cause `ops` for the
+     * execution that published the branch, with the hang context. The Manager's next reconciliation starts the run from it as a rework
+     * (no attempt, no rescue, no new grant) and puts the context into its description.
      */
-    async rework({ task, pullRequest, head, executionId, review, key }) {
+    async rework({ task, pullRequest, head, executionId, review, key, context }) {
       const reviewKey = createHash('sha256').update(`ops-rework:${a.repository.toLowerCase()}:${key}`).digest('hex');
       const journal = encodeEvent({ version: 1, key: `merge-changes-requested:${reviewKey}`, at: new Date().toISOString(), correlationId: 'ops-agent',
-        data: { type: 'merge_changes_requested', prNumber: pullRequest, head, executionId, reviewKey, review, cause: 'ops' } });
-      const summary = `\n\n### Software Factory – Nacharbeit durch den Ops-Agenten\n\nDer Ops-Agent hat für #${pullRequest} eine Nacharbeit angeordnet. Sie setzt die Änderungen des PR fort, erhält die Befunde des Reviews und die Anweisung des Agenten und verbraucht keinen Versuch der Aufgabe.`;
+        data: { type: 'merge_changes_requested', prNumber: pullRequest, head, executionId, reviewKey, review, cause: 'ops', ...(context ? { opsContext: context } : {}) } });
+      const summary = `\n\n### Software Factory – Ops-Lauf\n\nDer Ops-Agent hat für #${pullRequest} einen Ops-Lauf angeordnet: eine Nacharbeit auf dem Branch des PR, die die Ursache des Hängers sucht und im Code behebt (oder \`blocked\` mit einer Erklärung meldet). Sie bekommt die Job-Logs der roten Pflichtprüfungen, die fehlgeschlagene Validierung und die Befunde des Reviews und verbraucht keinen Versuch der Aufgabe.`;
       await a.api.issues.createComment({ owner, repo, issue_number: task, body: journal + summary });
     },
-    async closePull({ pullRequest, reason }) {
-      await a.api.issues.createComment({ owner, repo, issue_number: pullRequest, body: `Der Ops-Agent schließt diesen PR: ${reason}` });
-      await a.api.pulls.update({ owner, repo, pull_number: pullRequest, state: 'closed' });
+    /**
+     * Journals the ops run of a task without an open pull request (software-factory#579) on the task: an `ops_run_requested` event with the hang
+     * context. The Manager's next reconciliation starts a run of the task from it on a new branch from the base (no attempt, no new grant).
+     */
+    async run({ task, key, context }) {
+      const reviewKey = createHash('sha256').update(`ops-run:${a.repository.toLowerCase()}:${key}`).digest('hex');
+      const journal = encodeEvent({ version: 1, key: `ops-run-requested:${reviewKey}`, at: new Date().toISOString(), correlationId: 'ops-agent',
+        data: { type: 'ops_run_requested', reviewKey, ...(context ? { opsContext: context } : {}) } });
+      const summary = `\n\n### Software Factory – Ops-Lauf\n\nDer Ops-Agent hat für diese Aufgabe einen Ops-Lauf angeordnet: einen Lauf auf einem neuen Branch von der Basis, der klärt, wo und warum die Aufgabe hängt, und die Schritte einleitet, die es lösen (oder \`blocked\` mit einer Erklärung meldet). Er bekommt die Begründung der Factory, die fehlgeschlagene Validierung und die Ausgaben der Prüfungen und verbraucht keinen Versuch der Aufgabe.`;
+      await a.api.issues.createComment({ owner, repo, issue_number: task, body: journal + summary });
     },
-    async restartTask({ task, pullRequest, instruction }) {
-      if (pullRequest !== null) {
-        await a.api.issues.createComment({ owner, repo, issue_number: pullRequest, body: `Der Ops-Agent schließt diesen PR und lässt die Aufgabe #${task} neu beginnen: ${instruction}` });
-        await a.api.pulls.update({ owner, repo, pull_number: pullRequest, state: 'closed' });
+    /**
+     * What the red checks of the head report, for an ops run: an Actions job's log tail (the check run's id is the job's id), or a
+     * non-Actions check's output (title, summary, text). Without checks:read the head's Actions jobs are found by name.
+     */
+    async checkOutputs({ head, checks }) {
+      const out: CheckOutput[] = [];
+      let runs: { id: number; name: string; app?: { slug?: string } | null; output?: { title?: string | null; summary?: string | null; text?: string | null } }[] | null = null;
+      try { runs = await a.api.paginate(a.api.checks.listForRef, { owner, repo, ref: head, filter: 'latest', per_page: 100 }); } catch (error) { if (!forbidden(error)) throw error; }
+      let jobs: { id: number; name: string }[] | null = null;
+      const actionJobs = async () => {
+        if (jobs) return jobs;
+        const found: { id: number; name: string }[] = [];
+        const workflowRuns = await a.api.paginate(a.api.actions.listWorkflowRunsForRepo, { owner, repo, head_sha: head, per_page: 100 });
+        for (const run of workflowRuns.filter(r => r.head_sha === head)) found.push(...await a.api.paginate(a.api.actions.listJobsForWorkflowRun, { owner, repo, run_id: run.id, filter: 'latest', per_page: 100 }));
+        return jobs = found;
+      };
+      for (const name of checks.slice(0, opsRunContextLimits.checks)) {
+        const run = runs?.find(r => r.name === name);
+        const output = run ? [run.output?.title, run.output?.summary, run.output?.text].filter(Boolean).join('\n\n') : '';
+        if (run && run.app?.slug !== 'github-actions') { if (output) out.push({ name, source: 'check-output', text: untrustedText(output, opsRunContextLimits.checkOutput, false) }); continue; }
+        const jobId = run?.id ?? (runs ? undefined : (await actionJobs()).find(j => j.name === name)?.id);
+        const log = jobId === undefined ? null : await jobLog(jobId);
+        if (log) out.push({ name, source: 'actions-log', text: log });
+        else if (output) out.push({ name, source: 'check-output', text: untrustedText(output, opsRunContextLimits.checkOutput, false) });
       }
-      await a.api.issues.createComment({ owner, repo, issue_number: task, body: `Der Ops-Agent hat einen Neustart der Aufgabe von der Hauptlinie angeordnet. Anweisung (Zitat): > ${instruction.replace(/\s+/g, ' ')}` });
+      return out;
     },
     async observe(): Promise<OpsObservation> {
       const config = await a.config();

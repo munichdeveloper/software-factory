@@ -31,7 +31,7 @@ jobs:
       deployments: write
       actions: read
     steps:
-      - uses: munichdeveloper/software-factory@0c4558e9641369ed4ea9ac89abd1ced2d4ecc021
+      - uses: munichdeveloper/software-factory@689a4d00bb75fc4fecdef1eabf96c6242b82c2fc
         with:
           mode: deploy
           dry-run: ${{ inputs.dry_run || false }}
@@ -45,6 +45,8 @@ jobs:
             OPENAI_API_KEY=${{ secrets.BROKER_OPENAI_API_KEY }}
             ANTHROPIC_API_KEY=${{ secrets.BROKER_ANTHROPIC_API_KEY }}
             CLAUDE_CODE_OAUTH_TOKEN=${{ secrets.BROKER_CLAUDE_CODE_OAUTH_TOKEN }}
+            CODEX_AUTH_JSON=${{ secrets.BROKER_CODEX_AUTH_JSON }}
+            CODEX_AUTH_KEY=${{ secrets.BROKER_CODEX_AUTH_KEY }}
             OPENROUTER_API_KEY=${{ secrets.BROKER_OPENROUTER_API_KEY }}
             TYPESAFE_API_KEY=${{ secrets.BROKER_TYPESAFE_API_KEY }}
             SLACK_BOT_TOKEN=${{ secrets.SLACK_BOT_TOKEN }}

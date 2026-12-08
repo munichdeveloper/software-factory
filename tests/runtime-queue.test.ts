@@ -83,6 +83,17 @@ describe('queue view', () => {
     expect(blocked.reason).toMatch(/^Missing Acceptance/);
   });
 
+  it('names a stuck task without an ops run (Hänger ohne Lauf), and drops it when the agent reports none (software-factory#594, #579)', async () => {
+    const w = new World({ readyLabel: true, maxRetries: 0 }), board = new QueueBoard(() => w.now);
+    w.open(1); w.grant(1); await reconcile(w, board);
+    await w.finish(w.running()[0]!.snapshot.admission.input.executionId, 'failed', 'WORKER_TIMEOUT'); await reconcile(w, board);
+    expect(repository(board, w).entries[0]).toMatchObject({ issueNumber: 1, stage: 'failed', reason: 'WORKER_TIMEOUT' });
+    board.setOpsWaits(w.repo.repositoryId, new Map([[1, 'Hänger ohne Lauf: no-port']]));
+    expect(repository(board, w).entries[0]).toMatchObject({ issueNumber: 1, stage: 'failed', reason: 'Hänger ohne Lauf: no-port' });
+    board.setOpsWaits(w.repo.repositoryId, new Map());
+    expect(repository(board, w).entries[0]).toMatchObject({ reason: 'WORKER_TIMEOUT' });
+  });
+
   it('shows each attempt with its purpose and validation, the merge step of its pull request and the merged task for a day', async () => {
     const w = new World({ merging: true, rework: true }), board = new QueueBoard(() => w.now);
     const progress = new Map<number, MergeProgress>();
@@ -159,7 +170,7 @@ describe('GET /v1/queue', () => {
     const call = await serve({ monitorToken, queue: new QueueBoard(() => new Date('2026-11-18T12:00:00Z'), 180) });
     const ok = await call('/v1/queue', monitorToken);
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ generatedAt: '2026-11-18T12:00:00.000Z', reconcileIntervalSeconds: 180, passStartedAt: null, nextPassAt: null,
+    expect(await ok.json()).toEqual({ generatedAt: '2026-11-18T12:00:00.000Z', reconcileIntervalSeconds: 180, passStartedAt: null, nextPassAt: null, accountLimits: [],
       repositories: [{ repositoryId: 42, repository: 'owner/target', observedAt: null, outcome: null, failure: null, reconcilingSince: null, slots: null, entries: [], pullRequests: [] }] });
     expect((await call('/v1/queue', managerToken)).status).toBe(200);
     expect((await call('/v1/queue', workerToken)).status).toBe(401);

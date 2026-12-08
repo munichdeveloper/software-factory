@@ -734,6 +734,11 @@
               "type": "string",
               "minLength": 64,
               "maxLength": 64
+            },
+            "ownKey": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
             }
           },
           "required": [
@@ -1244,6 +1249,25 @@
                 ],
                 "additionalProperties": false
               }
+            },
+            "warnings": {
+              "maxItems": 10,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 1000
+              }
+            },
+            "fingerprint": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "fixed": {
+              "type": "boolean"
+            },
+            "carried": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -1603,6 +1627,10 @@
                 "threads",
                 "ops"
               ]
+            },
+            "opsContext": {
+              "type": "string",
+              "maxLength": 14000
             }
           },
           "required": [
@@ -1612,6 +1640,29 @@
             "executionId",
             "reviewKey",
             "review"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ops_run_requested"
+            },
+            "reviewKey": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "opsContext": {
+              "type": "string",
+              "maxLength": 14000
+            }
+          },
+          "required": [
+            "type",
+            "reviewKey"
           ],
           "additionalProperties": false
         },

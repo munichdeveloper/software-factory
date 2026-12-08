@@ -280,15 +280,47 @@ large blast radius is.
 - **No objection:** the Factory merges as if a person had approved. It journals
   `merge_objection_check` (head, base, class, model, result) and writes a
   Mergeprüfung comment saying so.
-- **Objection, model error, timeout, unparsable or empty answer, or a reason
-  with missing parts:** the usual `approval-required` flow with the
-  `/harness approve <id>` line; the comment, the Slack notice and the task list
-  the objection reasons.
+- **Objection:** an objection is one more review finding, not a reason to ask a
+  person. It is journaled on the task like a `request_changes` review (blocking
+  findings from the reasons) and the Factory reworks the PR branch, counted
+  against the usual rework budget. No `merge_approval_required` event and no
+  `/harness approve` line is written; the status says "Einwandprüfung: Einwand,
+  Nacharbeit läuft". Once no rework is left, the PR is a rejected review
+  (`review_rejected`), which the ops agent takes like any other. A person is asked
+  only when a run reports `blocked`. The review of the next head counts the
+  objection among the earlier findings.
+- **An objection stays (#595):** an objection journaled for a head holds for every
+  later head of the pull request, whatever risk class that head is rated (the
+  risk model is not deterministic and must not decide it away). A head with the same
+  own change (only base updates) gets no new check; the objection is journaled again
+  as `carried` and reworked. A head with another own change is checked with the
+  rework context: the objection among the earlier findings and the diff since the
+  objected head (taken from the pull request's own journal, so also where the task
+  journal holds no rework request, e.g. a pull request adopted by label). The
+  objection ends only when the check states `earlierFixed` (journaled as `fixed`); with
+  a check in parts, every part holding a file the objection names (all parts if it
+  names none) must state it. A check that merely finds nothing new keeps the
+  objection. Likewise a blocking review stands for a head with the same own change
+  (`ownKey` of `merge_review`). A person's approval (`/harness approve`) still
+  overrules a standing objection; where the objection check is off, risk is not
+  enforced or `merge_pr` needs approval anyway, no objection is enforced.
+- **Model error, timeout, unparsable or empty answer:** no objection. Nothing is
+  asked of a person and no rework starts; each failed try is journaled and the
+  check runs again in the next pass for the same head.
+- **Rework head:** the check gets the same rework context as the review (earlier
+  findings including earlier objections, and the diff since the earlier reviewed
+  head). It may object only if an earlier finding is not fixed, the change since
+  the earlier head introduces the problem, or the PR contains a fatal defect
+  anywhere (irreversible data loss or corruption, a security hole, a production
+  outage). Any other new concern is a warning starting with "Folgeaufgabe:" that
+  does not stop the merge and shows in the merge comment. Without a diff since the
+  earlier head the whole PR is judged as before. A new head gets a fresh review,
+  risk rating and check.
 
-The result is keyed by head, base, review and risk key, so the check runs once per
-head and base. It never runs for held-back workflow changes, `aboveThreshold:
+A result is keyed by head, base, review and risk key, so the check runs once per
+head and base (failed tries excepted). Held-back GitHub folder changes go through it too (see below); it never runs for `aboveThreshold:
 block`, `request_changes`, `defer`, failed risk assessments or stack part PRs. A
-person's `/harness approve` still works, and once a valid approval for the head
+person's `/harness approve` for the head still works, and once a valid approval
 exists the check is skipped.
 
 ### When an approval carries over a base update
@@ -423,8 +455,14 @@ with the pull request:
 2. It posts one comment "Ausstehende Änderungen im GitHub-Ordner" with a diff per file, the line
    `/harness approve <id>` and, hidden, the exact content. The id is a hash over paths, modes and contents. A change
    whose comment would exceed 60000 characters is not published (`HELD_BACK_TOO_LARGE`).
-3. The merge pass neither reviews nor merges the pull request. It waits for `/harness approve <id>` from a person with
+3. Without `merge.risk.objectionCheckFrom` the merge pass neither reviews nor merges the pull request. It waits for `/harness approve <id>` from a person with
    write access (or the check-run / monitor "Freigeben" button) and marks it `sf:needs-human`, also on the task.
+   With `objectionCheckFrom` set (#538) the pull request is reviewed first (the held files are part of the context; only with `aboveThreshold: approval`) and,
+   when the review says `merge`, the objection check judges the held files and the rest of the diff, with extra rules for
+   workflow changes (permissions, secrets, triggers, unpinned actions, weakened required checks). No objection: the broker
+   pushes the files as after an approval (`held_back_pushed` with `objection-check:<key>` as approver) and the merge
+   follows on that head. Objection or error: the approval flow above stays; a person's approval replaces the check, and a
+   later commit after the push needs a new check. See `docs/risk-based-merge.md`.
 4. After the approval it pushes exactly that content as one commit on the head, using a token that also requests
    `workflows: write` (only for this push). A branch on which a held file changed since publication is not
    overwritten (`HELD_BACK_STALE`, handed over). Without the App permission the pull request gets `sf:needs-human`.

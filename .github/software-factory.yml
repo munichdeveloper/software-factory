@@ -52,10 +52,10 @@ workers:
         credential: subscription
     retryAgents:
       - agent: claude
-        model: claude-opus-5-5
+        model: claude-sonnet-5-5
         reasoningEffort: high
       - agent: claude
-        model: claude-opus-5-5
+        model: claude-sonnet-5-5
         reasoningEffort: high
         credential: subscription
     validationWorkflow: null
@@ -108,6 +108,7 @@ merge:
     enabled: true
     mode: enforce
     autoMergeUpTo: high
+    objectionCheckFrom: high
     assessor:
       provider: openai
 

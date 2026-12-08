@@ -7,14 +7,14 @@ COPY tsconfig.json ./
 COPY src ./src
 COPY scripts/bundle.ts ./scripts/bundle.ts
 RUN npm run build && npm run bundle && npm prune --omit=dev --ignore-scripts
-RUN git init /harness && cd /harness && git remote add origin https://github.com/munichdeveloper/dev-agent-harness.git && git fetch --depth=1 origin 470932c25f42920e01f3efb4599ae47ce568e6b4 && git checkout --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = 470932c25f42920e01f3efb4599ae47ce568e6b4 && npm ci --ignore-scripts && npm run build && npm prune --omit=dev --ignore-scripts
+RUN git init /harness && cd /harness && git remote add origin https://github.com/munichdeveloper/dev-agent-harness.git && git fetch --depth=1 origin 3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59 && git checkout --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = 3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59 && npm ci --ignore-scripts && npm run build && npm prune --omit=dev --ignore-scripts
 
 FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS base-runtime
 WORKDIR /app
 ARG FACTORY_SHA
 RUN node -e "if(!/^[a-f0-9]{40}$/.test(process.env.FACTORY_SHA||''))process.exit(1)"
-LABEL org.opencontainers.image.title="Software Factory Temporal Runtime" org.opencontainers.image.version="0.34.0" org.opencontainers.image.revision=$FACTORY_SHA
-RUN mkdir -p /run/factory-package && chown node:node /run/factory-package
+LABEL org.opencontainers.image.title="Software Factory Temporal Runtime" org.opencontainers.image.version="0.36.0" org.opencontainers.image.revision=$FACTORY_SHA
+RUN mkdir -p /run/factory-package /data/acceptance && chown node:node /run/factory-package /data/acceptance
 COPY --from=build /app/package.json /app/package-lock.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
@@ -89,8 +89,35 @@ ARG CLAUDE_CODE_VERSION=2.1.318
 RUN npm install --prefix /opt/claude-code --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
   && HOME=/tmp /opt/claude-code/node_modules/@anthropic-ai/claude-code/bin/claude.exe --version
 
+# The official Codex CLI, in the version of the harness (codex-version 0.167.0), renews the broker's ChatGPT login (runtime/codex-login.ts).
+FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS codex-cli
+ARG CODEX_VERSION=0.167.0
+RUN npm install --prefix /opt/codex --no-audit --no-fund "@openai/codex@${CODEX_VERSION}" \
+  && HOME=/tmp /opt/codex/node_modules/.bin/codex --version
+
+# The acceptance service (software-factory#602): the Factory's compiled code plus Claude Code and the Playwright MCP server with
+# Chromium, all pinned. No GitHub credential belongs here; the entrypoint refuses to start with one.
+FROM base-runtime AS acceptance
+USER root
+ARG PLAYWRIGHT_MCP_VERSION=0.0.41
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN npm install --prefix /opt/playwright-mcp --no-audit --no-fund "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
+  && /opt/playwright-mcp/node_modules/.bin/playwright install --with-deps chromium \
+  && chmod -R a+rX /opt/ms-playwright /opt/playwright-mcp && rm -rf /var/lib/apt/lists/*
+COPY --from=claude-code /opt/claude-code /opt/claude-code
+ENV CLAUDE_CODE_BIN=/opt/claude-code/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+ENV PLAYWRIGHT_MCP_BIN=/opt/playwright-mcp/node_modules/@playwright/mcp/cli.js
+ENV ACCEPTANCE_DATA_DIR=/data/acceptance
+USER node
+ENTRYPOINT ["node", "--max-old-space-size=128", "dist/acceptance/main.js"]
+# A new ENTRYPOINT clears the inherited CMD.
+CMD []
+
 FROM base-runtime AS broker
 COPY --from=claude-code /opt/claude-code /opt/claude-code
+COPY --from=codex-cli /opt/codex /opt/codex
+# Used only with the deploy secrets BROKER_CODEX_AUTH_JSON and BROKER_CODEX_AUTH_KEY (CODEX_AUTH_JSON, CODEX_AUTH_KEY); without them nothing runs.
+ENV CODEX_BIN=/opt/codex/node_modules/.bin/codex
 # Used only with the deploy secret BROKER_CLAUDE_CODE_OAUTH_TOKEN (CLAUDE_CODE_OAUTH_TOKEN); without it nothing runs.
 ENV CLAUDE_CODE_BIN=/opt/claude-code/node_modules/@anthropic-ai/claude-code/bin/claude.exe
 COPY --from=worker-build /app/package/worker-package.json /app/worker-release.json
