@@ -6,12 +6,16 @@ import type { StoredRuntimeEvent } from './events.js';
  * resolved, what the conflict reworks cost and how often a start waited for the open pull request limit or the file overlap
  * check. Nothing here reads GitHub: it aggregates what the broker stores.
  *
- * - pull requests: issues with a pull request merged (mergedAt) or abandoned (closedAt) in the period;
+ * - pull requests: issues with a pull request merged (mergedAt) in the period, and abandoned issues (outcome `abandoned`, closedAt in
+ *   the period) that had a Factory pull request: the stored issue only names a merged pull request, so a closed one is known from a
+ *   recorded call or conflict with a pull request number, or a hand-over;
  * - conflicts: runtime events `pr_conflict` (from `merge_handover` with decision `conflict` = a person, and
  *   `merge_changes_requested` with cause `conflict` = conflict rework; resolution `regenerate` for a conflict in generated files
  *   the broker regenerated), `conflict_rework_run` (the rework's execution, for its cost from the usage records) and
  *   `start_wait_ended` (a start held by the open pull request limit or the overlap check, with its waiting time).
  */
+/** The only event types the conflict metrics read: asked for by type so the row limit is not spent on other events. */
+export const conflictEventTypes = ['pr_conflict', 'conflict_rework_run', 'start_wait_ended'] as const;
 export const conflictTargetShare = 0.1;
 export interface StartWaits { count: number; waitedMs: number }
 export interface ConflictRepository {
@@ -46,9 +50,12 @@ export function conflictMetrics(events: StoredRuntimeEvent[], calls: AnalyticsCa
   const mine = <T extends { repository: string }>(list: T[]) => list.filter(x => !repo || x.repository.toLowerCase() === repo);
   const conflicted = new Set(mine(events).filter(e => e.type === 'pr_conflict').map(e => `${e.repository.toLowerCase()}#${e.issueNumber}`));
 
+  // Issues known to have had a pull request that was not merged: calls and conflicts name the pull request number.
+  const hadPr = new Set([...mine(calls).filter(c => c.issueNumber !== null && c.prNumber !== null).map(c => `${c.repository.toLowerCase()}#${c.issueNumber}`),
+    ...mine(events).filter(e => e.type === 'pr_conflict').map(e => `${e.repository.toLowerCase()}#${e.issueNumber}`)]);
   for (const i of mine(issues)) {
-    if (i.prNumber === null) continue;
-    const merged = !!i.mergedAt && inRange(i.mergedAt), closed = !merged && i.outcome === 'abandoned' && inRange(i.closedAt);
+    const merged = !!i.mergedAt && inRange(i.mergedAt);
+    const closed = !merged && i.outcome === 'abandoned' && inRange(i.closedAt) && (i.prNumber !== null || !!i.handoverAt || hadPr.has(`${i.repository.toLowerCase()}#${i.issueNumber}`));
     if (!merged && !closed) continue;
     const r = row(i.repository);
     r.pullRequests[merged ? 'merged' : 'closed']++; r.pullRequests.total++;

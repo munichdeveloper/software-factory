@@ -160,19 +160,22 @@ export const waitCodes = ['WAITS_FOR_PR_LIMIT', 'WAITS_FOR_OVERLAP'] as const;
 /**
  * A start that waited for the open pull request limit or the file overlap check, once the wait is over: the key names the task
  * version, the code and when the wait began. The waits of the previous reconciliation are kept in memory (a broker restart
- * loses a wait in progress); a wait ends when the task is no longer held for that code (started, closed or free).
+ * loses a wait in progress). `waits` holds what the run evaluated: the code of a task still waiting, null for one decided
+ * otherwise. A task the run did not evaluate (aborted run, failed planning, not proposed again) keeps its wait; it ends when the
+ * task is evaluated and no longer waits, is closed, or has a worker or an open pull request.
  */
-export function waitEvents(tasks: Task[], waits: ReadonlyMap<number, string>, before: ReadonlyMap<number, Held>, now: Date): { events: RuntimeEvent[]; next: Map<number, Held> } {
+export function waitEvents(tasks: Task[], waits: ReadonlyMap<number, string | null>, before: ReadonlyMap<number, Held>, now: Date): { events: RuntimeEvent[]; next: Map<number, Held> } {
   const events: RuntimeEvent[] = [], next = new Map<number, Held>();
   for (const [n, earlier] of before) {
     const task = tasks.find(t => t.issue.number === n), current = waits.get(n);
-    if (task?.issue.state === 'open' && task.version === earlier.version && current === earlier.code) { next.set(n, earlier); continue; }
+    const over = !task || task.issue.state !== 'open' || task.hasOpenPR || task.executions.some(e => e.active) || (current !== undefined && current !== earlier.code);
+    if (!over) { next.set(n, earlier); continue; }
     events.push({ key: `start_wait_ended:${n}:${earlier.version.slice(0, 16)}:${earlier.code}:${earlier.at}`, type: 'start_wait_ended', issueNumber: n, taskVersion: earlier.version,
       executionId: null, at: now.toISOString(), data: { code: earlier.code, since: earlier.at, waitedMs: Math.max(0, now.getTime() - Date.parse(earlier.at)) } });
   }
   for (const [n, c] of waits) {
     const task = tasks.find(t => t.issue.number === n);
-    if (!task || task.issue.state !== 'open' || !(waitCodes as readonly string[]).includes(c) || next.has(n)) continue;
+    if (!task || task.issue.state !== 'open' || !c || !(waitCodes as readonly string[]).includes(c) || next.has(n)) continue;
     next.set(n, { code: c, version: task.version, at: now.toISOString() });
   }
   return { events, next };
@@ -260,7 +263,7 @@ export class RuntimeEvents {
   constructor(private store: RuntimeEventStore, private now: () => Date = () => new Date(), private alerts?: SanityAlertSink, private webhooks?: EventWebhooks) {}
   async observed(target: { repositoryId: number; repository: string }, config: Config, snapshot: Snapshot | undefined,
     refused: ReadonlyMap<number, string> = new Map(), holds: ReadonlyMap<number, string> = new Map(),
-    waits: ReadonlyMap<number, string> = new Map()): Promise<RuntimeEvent[]> {
+    waits: ReadonlyMap<number, string | null> = new Map()): Promise<RuntimeEvent[]> {
     if (!snapshot) return [];
     try {
       const tasks = reconstruct(snapshot, config, this.now());
