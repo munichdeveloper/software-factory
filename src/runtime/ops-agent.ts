@@ -510,7 +510,7 @@ interface ItemOutcome { outcome: OpsOutcome; reason: string }
 function factsOf(stuck: Stuck, obs: OpsObservation): { task: OpsTask | undefined; p: OpsPull | undefined } {
   const task = stuck.task === null ? undefined : obs.tasks.find(t => t.number === stuck.task);
   // The task's open pull request: linked in its result, or on its own branch (sf/issue-<n>/…; a draft the result does not name).
-  return { task, p: stuck.pull ?? obs.pulls.find(x => !!task?.pullRequests.includes(x.number)) ?? obs.pulls.find(x => task !== undefined && x.headBranch.startsWith(`sf/issue-${stuck.task}/`)) };
+  return { task, p: stuck.pull ?? obs.pulls.find(x => !!task?.pullRequests.includes(x.number)) ?? obs.pulls.find(x => task !== undefined && x.sameRepository && x.headBranch.startsWith(`sf/issue-${stuck.task}/`)) };
 }
 
 const opsRunFailed = 'Anordnung fehlgeschlagen';
@@ -671,8 +671,8 @@ export class OpsAgent {
           }
           // The ops run: once per item state. Only an item without a run goes on to the issue.
           const run = await this.opsRun(port, item, obs, actions, now, report, context);
-          // A hang without a run: no order, a failed order, or an order the Manager did not start.
-          if (item.task !== null && (run.outcome === 'issue' || run.reason === 'order-failed' || run.reason === 'already-ordered')) {
+          // A hang without a run: no order or a failed order (an order the Manager did not start counts above, order-not-started).
+          if (item.task !== null && (run.outcome === 'issue' || run.reason === 'order-failed')) {
             withoutRun.set(port, (withoutRun.get(port) ?? new Map()).set(item.task, `${withoutRunText}: ${run.reason}`));
           }
           if (run.handled) { settle(stuck, run.outcome, run.reason); continue; }
