@@ -44,11 +44,13 @@ export const eventSchema = z.strictObject({
       lapsed: z.strictObject({ approver: z.string().max(100), reason: z.string().max(500) }).optional(),
       // The reasons of the objection check (#466) that sent this pull request to a person.
       objection: z.array(z.string().max(1500)).max(10).optional() }),
-    // Written once per head, base, review and risk key when the objection check ran (#466). `error`: the call failed or the answer was
-    // unusable, which counts as an objection.
+    // Written when the objection check ran (#466). `objection` is handled like a review rejection (rework). `error`: the call failed or the
+    // answer was unusable; it is no objection, the check runs again in a later pass.
     z.strictObject({ type: z.literal('merge_objection_check'), head: z.string().length(40), base: z.string().length(40), reviewKey: z.string().length(64),
       riskKey: z.string().length(64), riskClass: riskClassSchema, model: z.string().max(100), result: z.enum(['no_objection', 'objection', 'error']),
-      reasons: z.array(z.strictObject({ change: z.string().max(1000), mechanism: z.string().max(1000), impact: z.string().max(1000), evidence: z.string().max(1000) })).max(10) }),
+      reasons: z.array(z.strictObject({ change: z.string().max(1000), mechanism: z.string().max(1000), impact: z.string().max(1000), evidence: z.string().max(1000) })).max(10),
+      // Non-blocking "Folgeaufgabe:" remarks of a check that found no objection.
+      warnings: z.array(z.string().max(1000)).max(10).optional() }),
     // Written once when an approval is granted (or carried over to a new base): what the approval covers, so a later branch update
     // of the base alone keeps it. `fingerprint` is the hash of the pull request's own diff against the merge base; `carriedFrom`
     // names the approval id the person granted when this approval was carried over to a new base.

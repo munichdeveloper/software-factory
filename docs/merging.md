@@ -280,15 +280,32 @@ large blast radius is.
 - **No objection:** the Factory merges as if a person had approved. It journals
   `merge_objection_check` (head, base, class, model, result) and writes a
   Mergeprüfung comment saying so.
-- **Objection, model error, timeout, unparsable or empty answer, or a reason
-  with missing parts:** the usual `approval-required` flow with the
-  `/harness approve <id>` line; the comment, the Slack notice and the task list
-  the objection reasons.
+- **Objection:** an objection is one more review finding, not a reason to ask a
+  person. It is journaled on the task like a `request_changes` review (blocking
+  findings from the reasons) and the Factory reworks the PR branch, counted
+  against the usual rework budget. No `merge_approval_required` event and no
+  `/harness approve` line is written; the status says "Einwandprüfung: Einwand,
+  Nacharbeit läuft". Once no rework is left, the PR is a rejected review
+  (`review_rejected`), which the ops agent takes like any other. A person is asked
+  only when a run reports `blocked`. The review of the next head counts the
+  objection among the earlier findings.
+- **Model error, timeout, unparsable or empty answer:** no objection. Nothing is
+  asked of a person and no rework starts; each failed try is journaled and the
+  check runs again in the next pass for the same head.
+- **Rework head:** the check gets the same rework context as the review (earlier
+  findings including earlier objections, and the diff since the earlier reviewed
+  head). It may object only if an earlier finding is not fixed, the change since
+  the earlier head introduces the problem, or the PR contains a fatal defect
+  anywhere (irreversible data loss or corruption, a security hole, a production
+  outage). Any other new concern is a warning starting with "Folgeaufgabe:" that
+  does not stop the merge and shows in the merge comment. Without a diff since the
+  earlier head the whole PR is judged as before. A new head gets a fresh review,
+  risk rating and check.
 
-The result is keyed by head, base, review and risk key, so the check runs once per
-head and base. It never runs for held-back workflow changes, `aboveThreshold:
+A result is keyed by head, base, review and risk key, so the check runs once per
+head and base (failed tries excepted). It never runs for held-back workflow changes, `aboveThreshold:
 block`, `request_changes`, `defer`, failed risk assessments or stack part PRs. A
-person's `/harness approve` still works, and once a valid approval for the head
+person's `/harness approve` for the head still works, and once a valid approval
 exists the check is skipped.
 
 ### When an approval carries over a base update
