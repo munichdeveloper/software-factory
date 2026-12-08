@@ -388,7 +388,7 @@ current head and no rework is left or running, once per task version and head; a
 an event, from `stalled` or from any other detection: the task is starting or running, its latest run (an ops run included) has no
 result yet, or a rework ordered by the ops agent or the merge pass (cause `ops` or `conflict`) has not started. An issue it already
 has stays open. The item is looked at again on the next event or pass (an event item stays in the inbox for that). A run or order
-older than 6 hours no longer counts, so a hung run is still reported, after 6 instead of 2 hours.
+older than 6 hours no longer counts, so a hung run is still reported, after 6 hours.
 
 **Ops run** (software-factory#540, general since #579). A task has exactly two outcomes: **done** (merged) or a **dead end**
 (reasons against the merge that cannot be solved without a person, stated in an `sf:ops` issue). The decision step with its tools
@@ -415,11 +415,11 @@ or `failed`, or when its state did not change for 30 minutes.
   sequences removed, secrets masked) or a non-Actions check's output; the failed validation output of the latest attempt (also
   without a pull request); the latest merge review's reason, with its findings as `sf-context review-finding` references; the
   earlier attempts. The task text comes first in the description. Several checks share the room; a log keeps its tail.
-- **Start decision.** It reads only the budget, an active run, a deliberate wait for a person, and an adopted pull request:
+- **Start decision.** It reads only an active run, the stage of the task, an adopted pull request and the cost ceiling:
   - no run while the task has an active run (starting, running, or an unfinished run or order; one older than 6 hours counts as hung
     and gets the next run);
-  - no run while the task waits for a person on purpose: `awaiting-grant`, `awaiting-approval`, `awaiting-subscription-approval`,
-    `closed`, a merge approval, or a deferred review. A task without a start grant is never started by the agent;
+  - no run for a task that is no hang: `awaiting-grant`, `awaiting-approval`, `awaiting-subscription-approval`, `closed`. A task
+    without a start grant is never started by the agent. A merge approval or a deferred review is a hang and gets its run;
   - no run for pull requests people opened (adopted) or that are not the task's own Factory pull request;
   - once per item state: the state is the kinds of hang without `stalled`, the pull request's head, base, merge state, labels,
     checks and merge step, the task's stage, status and labels, and the latest attempt (a new result, an infrastructure failure or
@@ -455,7 +455,7 @@ once it was handed over (`sf:needs-human`) or did not change for 30 minutes.
 merge review rejected the pull request and no rework is left") instead of "implemented and validated, waiting for a merge".
 
 **Issues.** For every stuck item that ends as a dead end (a run that reported `blocked`, a run that changed nothing, the cost
-ceiling), and for items out of the agent's scope (an adopted pull request, a deliberate wait for a person, a broker that cannot order a run) the agent opens an issue in the repository of the item. Repository-wide items (all starts
+ceiling), and for items out of the agent's scope (an adopted pull request, a broker that cannot order a run; each counts as a "Hänger ohne Lauf") the agent opens an issue in the repository of the item. Repository-wide items (all starts
 refused, reconciliation failing) start no run: they are grouped into one open issue per cause and repository, only in the factory
 repository (`FACTORY_OPS_HOME_REPOSITORY`; when that repository is not registered the agent logs `HOME_NOT_REGISTERED` and opens
 no issue for them), and do not count toward the daily limit. Task and pull-request items always get their own issue. The text is

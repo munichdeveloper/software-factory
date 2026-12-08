@@ -226,7 +226,7 @@ export class StateTracker {
 
 /** Stages that are no hang: done (closed), never granted by a person, a run at the approval gate, or the subscription quota (the limit pause). */
 const waitsForPerson: ReadonlySet<QueueStage> = new Set(['awaiting-grant', 'awaiting-approval', 'awaiting-subscription-approval', 'closed']);
-/** Stages in which a task is expected to change; a task that stays in one for 2 hours is stuck. awaiting-pr is judged through its pull request. */
+/** Stages in which a task is expected to change; a task that stays in one for 30 minutes (stuckAfterMs) is stuck. awaiting-pr is judged through its pull request. */
 const movingStages: ReadonlySet<QueueStage> = new Set(['starting', 'running', 'queued', 'retry', 'refused']);
 const lineOf = (text: string, max = 200) => [...text].map(c => c < ' ' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\s+/g, ' ').trim().slice(0, max);
 /** What a check of the observation reports is kept as an inert excerpt of at most this many characters. */
@@ -293,7 +293,7 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     const base = { scope: 'pull-request' as const, task: task?.number ?? null, pullRequest: p.number, title: lineOf(p.title), pull: p, reasons: p.mergeDetail ? [lineOf(p.mergeDetail, 300)] : [] };
     const seenAt = (kind: string, fingerprint: string) => tracker.since(`${obs.repository}#pr${p.number}:${kind}`, fingerprint, now);
     // Without the approved action the merge pass reworks a conflict of a Factory pull request itself, whatever attempts the task
-    // used, until maxConflictReworks (software-factory#495): a conflict is then stuck only once it was handed over (sf:needs-human) or did not change for 2 hours. With the action
+    // used, until maxConflictReworks (software-factory#495): a conflict is then stuck only once it was handed over (sf:needs-human) or did not change for 30 minutes. With the action
     // (conflictsOwned) every conflict is the agent's at once.
     if (p.mergeState === 'DIRTY') {
       const since = seenAt('conflict', `${p.head}:${p.base}`);
@@ -303,7 +303,7 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
       const kind: StuckKind | null = label === needsHumanLabel ? 'needs-human' : label === 'harness:failed' ? 'failed' : label === 'harness:blocked' ? 'blocked' : null;
       if (kind) add({ ...base, kinds: [kind], since: seenAt(label, p.head) });
     }
-    // The merge review rejected this head and no rework is left (an inbox event): the item exists at once, without waiting 2 hours.
+    // The merge review rejected this head and no rework is left (an inbox event): the item exists at once, without waiting for stuckAfterMs.
     for (const { event } of live.filter(l => l.kind === 'review-rejected' && l.event.issueNumber === task?.number && l.event.data.head === p.head)) {
       add({ ...base, kinds: ['review-rejected'], since: event.at, reasons: [eventReason(event), ...base.reasons] });
     }
@@ -516,7 +516,7 @@ function moduleOf(stuck: Stuck, p: OpsPull | undefined, context: OpsContext | nu
   const reviewed = !!context?.review || p?.mergeStep === 'review-rejected' || p?.mergeStep === 'handover';
   return stuck.kinds.includes('conflict') ? 'merge-conflict' : reviewed ? 'merge-review' : stuck.kinds.some(k => k === 'failed' || k === 'blocked') ? 'coding' : 'other';
 }
-/** `handled`: no issue (a run was ordered or the item waits); else the lines for its issue, with the outcome it ends in (issue, dead-end, or a deliberate wait for a person). */
+/** `handled`: no issue (a run was ordered or the item waits); else the lines for its issue, with the outcome it ends in (issue or dead-end). */
 type RunDecision = { handled: true; outcome: 'ordered' | 'waiting'; reason: string } | { handled: false; attempts: string[]; quiet: boolean; outcome: OpsOutcome; reason: string };
 export interface OpsAgentOptions {
   store: OpsStore; repositories: () => OpsRepository[];
@@ -665,7 +665,7 @@ export class OpsAgent {
           // The ops run: once per item state. Only an item without a run goes on to the issue.
           const run = await this.opsRun(port, item, obs, actions, now, report, context);
           if (item.task !== null && (run.outcome === 'issue' || run.reason === 'order-failed')) {
-            report.withoutRun++; withoutRun.set(port, (withoutRun.get(port) ?? new Map()).set(item.task, `${withoutRunText}: ${run.reason}`));
+            withoutRun.set(port, (withoutRun.get(port) ?? new Map()).set(item.task, `${withoutRunText}: ${run.reason}`));
           }
           if (run.handled) { settle(stuck, run.outcome, run.reason); continue; }
           attempts = [...attempts, ...run.attempts];
@@ -679,6 +679,8 @@ export class OpsAgent {
         report.outcomes[o.outcome]++;
         this.log({ event: 'factory-ops-item', repository: stuck.repository, task: stuck.task, pullRequest: stuck.pullRequest ?? factsOf(stuck, obs).p?.number ?? null, outcome: o.outcome, reason: o.reason });
       }
+      // Counted per task (a task can be part of two items), the same number the monitor shows.
+      report.withoutRun = [...withoutRun.values()].reduce((n, m) => n + m.size, 0);
       // The monitor names every stuck task without a run; a pass without one clears it.
       for (const { port } of observed) try { port.opsWaits?.(withoutRun.get(port) ?? new Map()); } catch { /* the monitor view must not fail a pass */ }
       // Only now are the events consumed: a pass that ends early (restart, crash) leaves them to the next inbox check.
@@ -740,7 +742,7 @@ export class OpsAgent {
     const pair = `${pull.number}:${pull.head}:${pull.base}`;
     const ran = await store.opsFind(port.repository, 'conflict-run', pair);
     // A run for this very head and base that pushed (or is still running) is not repeated and not a stuck item yet: GitHub may not have
-    // recomputed the pull request. A run that failed, or one that left no result for 2 hours, is.
+    // recomputed the pull request. A run that failed, or one that left no result for stuckAfterMs, is.
     if (ran && (ran.result?.startsWith(pushedText) || ran.result === null && now.getTime() - Date.parse(ran.at) < stuckAfterMs)) return { handled: true };
     const before = ran ?? await store.opsFind(port.repository, 'conflict-after', pair);
     if (before) return { handled: false, attempts: [ranText(pull, before.result)] };
