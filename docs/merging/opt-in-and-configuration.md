@@ -1,0 +1,77 @@
+## Opt-in and configuration
+
+```yaml
+autonomy:
+  profile: autonomous
+  overrides:
+    merge_pr: allow # approval also supported; deny is the default.
+merge:
+  enabled: true # false by default, preserving existing installations.
+  includeFactoryPRs: true
+  adoptLabel: sf:automerge
+  method: squash
+  updateBranch: true
+  requiredChecks: [test-backend, test-frontend, test-docker]
+  validationWorkflow: test.yml # Started after a branch update only when it declares workflow_dispatch.
+  maxReviewsPerRun: 2 # Fresh AI reviews per pass.
+  maxActionsPerRun: 1 # Merges per pass; branch updates are not limited.
+  review:
+    model: gpt-6.1-sol
+    reasoningEffort: high
+    timeoutSeconds: 120
+    maxOutputTokens: 12000
+    maxFiles: 60
+    maxContextBytes: 250000
+    maxParts: 4 # Larger change sets are reviewed in up to this many parts (1: never).
+  postMergeWorkflows: [] # Explicit workflow_dispatch hooks, e.g. docker-publish.yml.
+```
+
+Every pass reads every candidate pull request (#381). Branch updates, re-runs of failed
+checks, hand-overs and status notes are not limited, so one pull request can never hold the
+others back. Only fresh AI reviews (`maxReviewsPerRun`) and merges (`maxActionsPerRun`) are
+limited: a merge moves the base, so further merges wait for the next pass, which checks them
+against the new base. A pull request left for lack of review or merge budget is handled first
+in the next pass.
+
+When a step of one pull request fails (review provider timeout, invalid model answer, GitHub
+error), the pass notes it on that pull request and goes on with the next candidate (#391); the
+failed one is handled last in the next pass. Only a rate limit or exhausted quota (HTTP 403 or
+429) ends the pass early. For an error without a known reason the status names the error class
+(`TimeoutError`, `SyntaxError`, `ZodError` ...), never its message.
+
+Generated files are not loaded as full content. The merge reads the validation plan
+(`.github/software-factory.validation.json`) from the **base** commit, never the head,
+so a PR cannot declare its own files generated. A changed file under the `paths` of a
+`generated` entry with `regenerate: true` (e.g. `bundle` via `npm run bundle`) or `summarize: true` (a check-only
+entry whose paths hold generated output, e.g. `npx drizzle-kit generate` with paths `drizzle/meta`) enters the
+review with `contentScope: "generated"`: only path, status, changed line count and the
+generating command, no content and no patch. Such a file never fails with "File cannot be
+reviewed completely" and does not count towards `maxContextBytes`. The reviewer judges the
+source change; the regeneration check stays a required check, so check gating is unchanged.
+Without a valid plan, or for entries with neither `regenerate: true` nor `summarize: true` (a lint over `src`, say), files are loaded in full as before.
+
+A change set whose full review context exceeds `maxContextBytes` is reviewed in
+parts (issue #189). Each part stays under the limit and carries `AGENTS.md`, the
+PR facts, the list of all other changed files (with their patches while they fit)
+and the full content of its own files; a module and its test stay together. A
+file that alone does not fit is reviewed by its patch with 200 lines of context
+around every hunk, so every changed line is still reviewed. The PR merges only
+when every part approves the same head; a part that rejects or defers decides
+for the whole PR, and later parts are not reviewed. The review comment names the
+number of parts. More than `maxParts` parts are refused with a hint to split the
+PR. The risk assessment uses the same parts and keeps the highest class; the
+deterministic size and area rules still apply to the whole change set.
+
+Only proven Factory PRs or same-repository PRs explicitly labeled `sf:automerge`
+are eligible. The label is an authorization by a repository maintainer to enter
+the AI review process, not an instruction to merge. PR bodies cannot enroll work.
+Bootstrap creates default `sf:automerge` and `sf:blocked` labels. A custom label
+must already exist. Fork PRs, drafts, non-default targets and explicit blocks are
+excluded. Closed/blocked source tasks stop Factory PR merges. Candidate discovery
+uses the 100 most recently updated PRs; enrolling an older PR updates its position.
+
+`merge_pr: approval` additionally requires an authorized `/harness approve <id>`
+comment tied to the exact reviewed head/base, decision and policy. Revocations
+are honored. Advisory, dry-run, global disable and merge disable perform no review
+or merge mutations. Notifications and merge policy changes do not invalidate
+unrelated coding-worker approvals; merge approvals include their own full policy.
