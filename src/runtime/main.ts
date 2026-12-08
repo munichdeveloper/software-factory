@@ -474,7 +474,7 @@ export async function main(args = process.argv.slice(2)) {
     const acceptance = new AcceptanceRunner({ store: acceptanceStore, ports: () => bindings.flatMap(b => b.acceptance ? [b.acceptance()] : []),
       ...(process.env.FACTORY_ACCEPTANCE_MONITOR_URL ? { monitorUrl: process.env.FACTORY_ACCEPTANCE_MONITOR_URL } : {}),
       service: async request => {
-        const response = await postJson(`${acceptanceService}/v1/run`, request, acceptanceLimits.runMs + 60000);
+        const response = await postJson(new URL('/v1/run', acceptanceService).toString(), request, acceptanceLimits.runMs + 60000);
         if (response.status !== 200) throw new Error('ACCEPTANCE_SERVICE_UNAVAILABLE');
         return serviceResponseSchema.safeParse(response.json()).data ?? { status: 'invalid', costUsd: 0 };
       } });

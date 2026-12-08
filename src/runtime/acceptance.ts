@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { AcceptanceConfig } from '../config/index.js';
-import { acceptanceLabels, acceptanceLimits, followUpLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { acceptanceLabels, acceptanceLimits, acceptanceLoginBound, acceptanceLoginPrefix, followUpLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, RunRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
@@ -94,6 +94,11 @@ export class AcceptanceRunner {
   async runRepository(port: AcceptancePort): Promise<'done' | 'stop'> {
     const acceptance = (await port.config()).acceptance;
     if (!acceptance) return 'done';
+    // The login names must belong to this repository (acceptanceLoginPrefix); otherwise no run starts and nothing is spent.
+    if (!acceptanceLoginBound(port.repository, acceptance.login.usernameEnv, acceptance.login.passwordEnv)) {
+      this.log({ repository: port.repository, outcome: 'login-not-bound', expectedPrefix: acceptanceLoginPrefix(port.repository) });
+      return 'done';
+    }
     const now = this.now(), { day } = berlinTime(now);
     // Runs that a crash left half published are finished first, without a new browser run.
     const records = (await this.deps.store.list(acceptanceLimits.maxInvalidDays + 8, now, port.repository));
@@ -133,7 +138,7 @@ export class AcceptanceRunner {
     await this.deps.store.write(record);
     let response: ServiceResponse | null = null, unavailable = false;
     try {
-      const request: ServiceRequest = { runId: id, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv,
+      const request: ServiceRequest = { runId: id, repository: port.repository, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv,
         ...(acceptance.notes ? { notes: acceptance.notes } : {}), maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: this.deps.timeoutMs ?? acceptanceLimits.runMs,
         task: { issue: { number: task.issue.number, title: task.issue.title.slice(0, 300), body: task.issue.body.slice(0, 20000) },
           pullRequest: { number: task.pullRequest.number, title: task.pullRequest.title.slice(0, 300), body: task.pullRequest.body.slice(0, 10000),

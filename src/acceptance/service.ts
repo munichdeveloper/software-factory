@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { runProcess, type ProcessRunner } from '../llm/claude-code.js';
-import { acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceModel, agentAnswerSchema, serviceRequestSchema, type ServiceRequest, type ServiceResponse } from './contract.js';
+import { acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, serviceRequestSchema, type ServiceRequest, type ServiceResponse } from './contract.js';
 
 /**
  * The acceptance service (`runtime-acceptance`, software-factory#602): one Claude Code run at a time that checks a task's acceptance
@@ -104,6 +104,8 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     if (!settings.credentials.length) return { status: 'limit', reason: 'usage', costUsd: 0 };
     // Only variables of the test-login namespace can be typed into a page; never a model credential or another secret of the stack.
     if (!acceptanceEnvName.safeParse(request.usernameEnv).success || !acceptanceEnvName.safeParse(request.passwordEnv).success) return { status: 'invalid', costUsd: 0 };
+    // Only the login of the repository the run is for: never another repository's login sent to this repository's URL.
+    if (!acceptanceLoginBound(request.repository, request.usernameEnv, request.passwordEnv)) return { status: 'invalid', costUsd: 0 };
     const username = settings.env[request.usernameEnv], password = settings.env[request.passwordEnv];
     // A login that is not configured makes the run unusable (visible after three days as an ops issue), not a model limit.
     if (!username || !password) return { status: 'invalid', costUsd: 0 };
