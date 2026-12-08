@@ -48,7 +48,7 @@ Credentials and settings sit on two levels. Keep them apart: a value of one leve
 
 | What | Where | Read by |
 |---|---|---|
-| Settings | `.github/software-factory.yml` on the default branch ([configuration](configuration.md)); changed by pull request, normally from the SF Manager's Config tab | broker, wrappers |
+| Settings | `.github/software-factory.yml` on the default branch ([configuration](configuration/README.md)); changed by pull request, normally from the SF Manager's Config tab | broker, wrappers |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` | repository secrets, passed by the installed `factory-manager.yml` to the pinned executor | only the executor's `validate` step (credit probe) and the coding job's credential proxy; never the validator, the broker or the worker process (it sees a placeholder) |
 | `SLACK_BOT_TOKEN` | repository secret (legacy Actions manager) | notifications |
 | `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS`, `DEPLOY_HOST`, `DEPLOY_USER` (`DEPLOY_PORT` variable) | secrets of the GitHub environment `deploy.environment` (default `production`) | only the deploy job ([deploy](deploy.md#repository-setup)) |
@@ -62,7 +62,7 @@ needs and whether GitHub lists them; its Vault deploys values into GitHub. GitHu
 which travel from secrets of the deploy environment through the wrapper's `deploy-env` into `.sf-deploy.env`
 ([how the two combine](deploy.md#host-env-and-sf-deployenv-together)). The coding and validation jobs never receive
 these values; tests that need a database get a throwaway one from the validation plan
-([`services.postgres`](configuration.md#test-database-for-the-validation-servicespostgres)), never a runtime credential.
+([`services.postgres`](configuration/test-database-for-the-validation-servicespostgres.md#test-database-for-the-validation-servicespostgres)), never a runtime credential.
 
 The Factory's own runtime (broker, workers, Temporal) follows level B for its host: `broker.env`, `worker.env` and
 `runtime-db.env` stay hand-kept in `SFM_CONFIG_DIR` on the host, and the keys the broker needs from GitHub
