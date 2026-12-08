@@ -65,11 +65,6 @@ export const clearableRefusals = ['EXECUTOR_WRAPPER_RELEASE_MISMATCH', 'UNKNOWN_
  * on) and a successful, validated previous attempt; a failed conflict rework ends the series.
  */
 export const maxConflictReworks = 6;
-/**
- * Safety net for the ops runs of one task version (software-factory#467, #579): they use no attempt and are no rescue attempt. The ops agent's
- * own budget (a run per changed state, the cost ceiling of the task version) is what ends them; this only bounds a runaway journal.
- */
-export const maxOpsReworks = 12;
 export interface Execution { input: WorkerInput; attempt: number; actionId: string; at: string; run?: WorkflowRun; runtime?: import('../runtime/contract.js').RuntimeObservation; result?: WorkerResult; active: boolean; ambiguous: boolean; timedOut: boolean;
   /** A Temporal run whose task was closed or revised underneath it: its result can no longer be published. */
   orphaned: boolean;
@@ -83,7 +78,7 @@ export interface Execution { input: WorkerInput; attempt: number; actionId: stri
   exhausted?: boolean;
   /** A rework that resolves a merge conflict with the base: it uses no attempt (maxConflictReworks bounds it). */
   conflictRework?: boolean;
-  /** A run the ops agent ordered (a rework on a pull request's branch, or a run of the task on a new branch): it uses no attempt unless it fails (maxOpsReworks bounds it). */
+  /** A run the ops agent ordered (a rework on a pull request's branch, or a run of the task on a new branch): it uses no attempt unless it fails (the ops agent's cost ceiling bounds it). */
   opsRework?: boolean;
   /** The run ended held for a person's approval of a run beyond the Claude subscription's daily cap (SF #330): no attempt. */
   subscriptionHeld?: boolean }
@@ -112,7 +107,7 @@ export interface Task {
    * failed. A conflict of any other attempt's pull request goes to a person.
    */
   conflictReworkFor?: string;
-  /** Ops runs of the current task version; at maxOpsReworks the agent orders no further one. */
+  /** Ops runs of the current task version (informative; the ops agent's cost ceiling bounds them). */
   opsReworks: number;
   /** An ops run of a task without an open pull request is ordered and not started yet (software-factory#579): it runs on a new branch from the base. */
   opsRun?: { context?: string };
@@ -395,7 +390,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const reworkable = config.execution.rework && issue.state === 'open' && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
       // A conflict is mechanical (software-factory#495): its rework starts whatever attempts the task used; maxConflictReworks
       // bounds it. A failed conflict rework counts as an attempt but does not stop the next one.
-      repairable && (requestedBy?.cause === 'ops' ? !opsOrderSpent && opsReworks < maxOpsReworks : requestedBy?.cause === 'conflict' ? conflictReworkAllowed : attemptsUsed < attemptLimit);
+      repairable && (requestedBy?.cause === 'ops' ? !opsOrderSpent : requestedBy?.cause === 'conflict' ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     // The review rejected the open pull request and nothing starts a rework for it: the status says so instead of "waiting for a merge".
     // A conflict, failed checks or open threads are no rejection by the review: their states keep their own reasons.
     // An ops order for an attempt blocked by its failed validation is no rejection by the review either (software-factory#489).
@@ -412,7 +407,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const opsRunData = events[opsRunAt]?.data;
     const opsRunOrder = issue.state === 'open' && !hasOpenPR && !hasClosingMerge && !blockReason && !executions.some(e => e.active) && opsRunAt >= 0 &&
       opsRunAt > events.findLastIndex(e => e.data.type === 'intent') && !refusal?.waiting && !(subscriptionApproval && !subscriptionApproval.approved) &&
-      opsReworks < maxOpsReworks && config.execution.engine === 'temporal';
+      config.execution.engine === 'temporal';
     let desiredStatus: Status = issueStatus(issue) ?? 'backlog';
     if (issue.state === 'closed') desiredStatus = 'done';
     else if (explicitBlock) desiredStatus = 'blocked';

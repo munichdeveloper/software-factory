@@ -24,8 +24,10 @@ import { factoryPullRequest, type Incident, type IncidentModule, type IncidentRe
  * decision step. A task ends only as done (merged) or as a dead end: a run that reported `blocked`, a run that changed nothing, or the
  * cost ceiling of the task version; each opens or updates the item's `sf:ops` issue with the reason against the merge and what a
  * person must decide. A refused start, a timeout, an infrastructure failure or a red check is no dead end: the next state gets the
- * next run. The guardrails stay in code: an active run, a deliberate wait for a person, an adopted pull request, one run per item state
- * and the budget. Repository-wide items start no run: one issue per cause and repository, not counted toward the daily limit.
+ * next run. What stays in code: an active run, one run per item state, the cost ceiling (a dead end with its reason) and the global
+ * limit pause. A wait for a person (merge approval, deferred review) is no reason to skip the run (software-factory#579). A pull request
+ * a person opened (adopted) has no Factory attempt to continue: its task is listed as a hang without a run. Repository-wide items start no
+ * run: one issue per cause and repository, not counted toward the daily limit.
  *
  * The approved actions are a fixed list in this file (`approvedActions`). The action "resolve a merge conflict" (resolveConflict,
  * run through a ConflictRunner on the pull request's branch) is built but not approved until a runner on the coding executor
@@ -38,16 +40,16 @@ export const opsIntervalMs = 15 * 60000;
 export const inboxIntervalMs = 60000;
 /** An unfinished run or an ordered rework older than this is no active run any more (the agent looks at the item again). */
 export const activeRunMaxAgeMs = 6 * 3600000;
-/** An item whose state did not change for this long is stuck. */
-export const stuckAfterMs = 2 * 3600000;
+/** An item whose state did not change for this long is stuck: every task that is neither done nor in progress for 30 minutes gets an ops run. */
+export const stuckAfterMs = 30 * 60000;
+/** An ops run ordered this long ago for a state that is still unchanged, with nothing running, changed nothing: a dead end. */
+export const unchangedAfterMs = 2 * 3600000;
 /** Limits of the action "resolve a merge conflict", fixed here and not in the task text. */
 export const conflictRunLimits = { perHeadAndBase: 1, perPullRequestAndDay: 2, perRepositoryAndDay: 10 } as const;
 /** At most this many new issues of tasks and pull requests per day over all repositories; beyond it one collective issue lists the rest. */
 export const maxIssuesPerDay = 10;
 export const opsLabel = 'sf:ops';
 export type OpsActionName = 'resolve-conflict' | 'ops-run';
-/** Limits of the ops runs, fixed here: per repository and per day over all. They only delay runs (a run waits for the next day) and end no task. */
-export const opsRunLimits = { perRepositoryAndDay: 6, perDay: 15 } as const;
 /** The cost ceiling of a task version is this many times workers.coding.maxCostUsd, summed over all its runs. Reaching it is a dead end. */
 export const opsCostCeilingFactor = 3;
 /** What the agent puts into an ops run's request: the tail of a job log, the output of another check, of a failed validation; at most this many checks. */
@@ -79,7 +81,7 @@ export type StuckKind = 'conflict' | 'needs-human' | 'review-rejected' | 'failed
 const kindOrder: StuckKind[] = ['conflict', 'needs-human', 'review-rejected', 'failed', 'blocked', 'sanity', 'starts-refused', 'reconcile-failing', 'stalled'];
 const kindText: Record<StuckKind, string> = {
   conflict: 'Merge-Konflikt mit der Basis', 'needs-human': 'Übergabe an einen Menschen (sf:needs-human)', 'review-rejected': 'Merge-Review hat den PR abgelehnt, keine Nacharbeit übrig', failed: 'Aufgabe fehlgeschlagen (harness:failed)',
-  blocked: 'Aufgabe blockiert (harness:blocked)', stalled: 'Zustand seit mindestens 2 Stunden unverändert', sanity: 'Auffälligkeit der Sanity-Prüfung',
+  blocked: 'Aufgabe blockiert (harness:blocked)', stalled: 'Zustand seit mindestens 30 Minuten unverändert', sanity: 'Auffälligkeit der Sanity-Prüfung',
   'starts-refused': 'Starts des Repositories werden verweigert', 'reconcile-failing': 'Abgleich des Repositories schlägt fehl',
 };
 const nextStep: Record<StuckKind, string> = {
@@ -127,8 +129,6 @@ export interface OpsContext {
   review: (MergeReview & { cause: string }) | null;
   /** The execution that published the pull request's branch (from the branch name), null for another branch. */
   executionId: string | null;
-  /** The merge review deferred this head to a person: it waits for one on purpose. */
-  deferred: boolean;
   /** A run of the task is unfinished, or a rework the ops agent or the merge pass ordered (cause ops or conflict) has not finished: the Factory is already working on it. */
   activeRun?: boolean;
   /**
@@ -186,7 +186,7 @@ export interface OpsRepository {
   run?(request: { task: number; key: string; context?: string }): Promise<void>;
   /** What the named checks of the head report: Actions job-log tails (secrets masked) or the checks' own output. Read only right before an ops run. */
   checkOutputs?(request: { head: string; checks: string[] }): Promise<CheckOutput[]>;
-  /** Tasks (number -> text) whose ops run waits for the daily budget; shown in the monitor, replaced on every pass. */
+  /** Stuck tasks (number -> text) that got no ops run in this pass (hang without a run); shown in the monitor, replaced on every pass. */
   opsWaits?(waits: ReadonlyMap<number, string>): void;
   issues: OpsIssuePort;
   /** Absent where the broker cannot start coding runs: conflicts then become issues. */
@@ -224,6 +224,7 @@ export class StateTracker {
   }
 }
 
+/** Stages that are no hang: done (closed), never granted by a person, a run at the approval gate, or the subscription quota (the limit pause). */
 const waitsForPerson: ReadonlySet<QueueStage> = new Set(['awaiting-grant', 'awaiting-approval', 'awaiting-subscription-approval', 'closed']);
 /** Stages in which a task is expected to change; a task that stays in one for 2 hours is stuck. awaiting-pr is judged through its pull request. */
 const movingStages: ReadonlySet<QueueStage> = new Set(['starting', 'running', 'queued', 'retry', 'refused']);
@@ -281,17 +282,14 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
   };
   const tasks = new Map(obs.tasks.map(t => [t.number, t]));
   const taskOfPull = (n: number) => obs.tasks.find(t => t.pullRequests.includes(n));
-  // A pull request that waits for a merge approval above autoMergeUpTo waits for a person on purpose, with it its task.
-  const approvalPulls = new Set(obs.pulls.filter(p => p.mergeStep === 'approval-required').map(p => p.number));
   const live = events.flatMap(e => { const kind = eventKind(obs, e); return kind ? [{ event: e, kind }] : []; });
   const eventReason = (e: RuntimeEvent) => `attention_required: ${String(e.data.reason)}`;
 
   for (const p of obs.pulls) {
     const factory = factoryPullRequest({ headRefName: p.headBranch, foreignHead: !p.sameRepository });
     // Only the Factory's own pull requests and the ones taken over with the adopt label are the agent's business.
-    if (p.draft || !(factory || p.adopted)) continue;
+    if (!(factory || p.adopted)) continue;
     const task = taskOfPull(p.number);
-    const waitsForApproval = p.mergeStep === 'approval-required';
     const base = { scope: 'pull-request' as const, task: task?.number ?? null, pullRequest: p.number, title: lineOf(p.title), pull: p, reasons: p.mergeDetail ? [lineOf(p.mergeDetail, 300)] : [] };
     const seenAt = (kind: string, fingerprint: string) => tracker.since(`${obs.repository}#pr${p.number}:${kind}`, fingerprint, now);
     // Without the approved action the merge pass reworks a conflict of a Factory pull request itself, whatever attempts the task
@@ -302,25 +300,23 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
       if (conflictsOwned || p.labels.includes(needsHumanLabel) || age(since, now) >= stuckAfterMs) add({ ...base, kinds: ['conflict'], since, reasons: ['Konflikt mit der Basis', ...base.reasons] });
     }
     for (const label of p.labels) {
-      const kind: StuckKind | null = label === needsHumanLabel ? (waitsForApproval ? null : 'needs-human') : label === 'harness:failed' ? 'failed' : label === 'harness:blocked' ? 'blocked' : null;
+      const kind: StuckKind | null = label === needsHumanLabel ? 'needs-human' : label === 'harness:failed' ? 'failed' : label === 'harness:blocked' ? 'blocked' : null;
       if (kind) add({ ...base, kinds: [kind], since: seenAt(label, p.head) });
     }
     // The merge review rejected this head and no rework is left (an inbox event): the item exists at once, without waiting 2 hours.
     for (const { event } of live.filter(l => l.kind === 'review-rejected' && l.event.issueNumber === task?.number && l.event.data.head === p.head)) {
       add({ ...base, kinds: ['review-rejected'], since: event.at, reasons: [eventReason(event), ...base.reasons] });
     }
-    if (!waitsForApproval) {
-      // The base commit is no part of it: a moved base alone is no progress.
-      const fingerprint = JSON.stringify([p.head, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep]);
-      const since = tracker.since(`${obs.repository}#pr${p.number}:state`, fingerprint, now);
-      if (age(since, now) >= stuckAfterMs) add({ ...base, kinds: ['stalled'], since });
-    }
+    // The base commit is no part of it: a moved base alone is no progress.
+    const fingerprint = JSON.stringify([p.head, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep]);
+    const since = tracker.since(`${obs.repository}#pr${p.number}:state`, fingerprint, now);
+    if (age(since, now) >= stuckAfterMs) add({ ...base, kinds: ['stalled'], since });
   }
 
   for (const t of obs.tasks) {
     if (waitsForPerson.has(t.stage)) continue;
     const kinds: StuckKind[] = [];
-    if (t.labels.includes(needsHumanLabel) && !t.pullRequests.some(n => approvalPulls.has(n))) kinds.push('needs-human');
+    if (t.labels.includes(needsHumanLabel)) kinds.push('needs-human');
     if (t.labels.includes('harness:failed')) kinds.push('failed');
     if (t.labels.includes('harness:blocked')) kinds.push('blocked');
     if (movingStages.has(t.stage) && age(t.since, now) >= stuckAfterMs) kinds.push('stalled');
@@ -497,14 +493,16 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
 /** `modelCalls`: conflict runs; `opsRuns`: ops runs ordered (the analytics count their model calls under the step ops-agent). */
 export interface PassReport { repositories: number; stuck: number; modelCalls: number; opsRuns: number; actions: number; issuesCreated: number; issuesClosed: number; skipped: boolean;
   /** Stuck items per outcome (software-factory#594): every item the pass saw is in exactly one of them. */
-  outcomes: OpsOutcomeCounts; /** Items the daily ops-run budget delayed (outcome waiting, reason budget-repository or budget-day). */ delayed: number }
+  outcomes: OpsOutcomeCounts;
+  /** Stuck tasks that got no ops run and are no dead end and no active or ordered run: the "Hänger ohne Lauf" of the monitor, which must stay 0. */
+  withoutRun: number }
 /** What a pass did with a stuck item: an ops run was ordered, it waits for a stated reason, or it is a reported dead end (an issue for a person). */
 export type OpsOutcome = 'ordered' | 'waiting' | 'dead-end' | 'issue';
 export type OpsOutcomeCounts = Record<OpsOutcome, number>;
-export const waitReasons = ['active-run', 'budget-repository', 'budget-day', 'waits-for-person', 'already-ordered', 'order-failed'] as const;
-/** Shown as the reason of a task in the monitor while the daily ops-run budget delays its run. */
-export const budgetWaitText = 'Ops-Lauf wartet auf Tagesbudget';
-const newReport = (): PassReport => ({ repositories: 0, stuck: 0, modelCalls: 0, opsRuns: 0, actions: 0, issuesCreated: 0, issuesClosed: 0, skipped: false, outcomes: { ordered: 0, waiting: 0, 'dead-end': 0, issue: 0 }, delayed: 0 });
+export const waitReasons = ['active-run', 'waits-for-person', 'already-ordered', 'order-failed'] as const;
+/** The start of the reason of a task in the monitor that is stuck without an ops run (the monitor counts these as "Hänger ohne Lauf"). */
+export const withoutRunText = 'Hänger ohne Lauf';
+const newReport = (): PassReport => ({ repositories: 0, stuck: 0, modelCalls: 0, opsRuns: 0, actions: 0, issuesCreated: 0, issuesClosed: 0, skipped: false, outcomes: { ordered: 0, waiting: 0, 'dead-end': 0, issue: 0 }, withoutRun: 0 });
 interface ItemOutcome { outcome: OpsOutcome; reason: string }
 /** The task of an item and its pull request: a task item (harness:failed) whose pull request is open still has that pull request as its facts. */
 function factsOf(stuck: Stuck, obs: OpsObservation): { task: OpsTask | undefined; p: OpsPull | undefined } {
@@ -637,7 +635,7 @@ export class OpsAgent {
       // Every item ends in exactly one outcome (software-factory#594), logged below; the first one set stays.
       const outcomes = new Map<Stuck, ItemOutcome>();
       const settle = (s: Stuck, outcome: OpsOutcome, reason: string) => { if (!outcomes.has(s)) outcomes.set(s, { outcome, reason }); };
-      const budgetWaits = new Map<OpsRepository, Map<number, string>>();
+      const withoutRun = new Map<OpsRepository, Map<number, string>>();
       for (const { stuck, port, obs } of all) {
         try {
           let attempts: string[] = [];
@@ -664,9 +662,11 @@ export class OpsAgent {
           // Nothing while work runs: a task with an active run (an ops run included) gets neither a run nor an issue now (an open
           // issue stays); it is looked at again on the next event or pass.
           if (item.task !== null && await this.activeRun(task, context, now)) { settle(stuck, 'waiting', 'active-run'); continue; }
-          // The ops run: once per item state, within its budget. Only an item without a run goes on to the issue.
+          // The ops run: once per item state. Only an item without a run goes on to the issue.
           const run = await this.opsRun(port, item, obs, actions, now, report, context);
-          if (run.reason.startsWith('budget-') && item.task !== null) { report.delayed++; budgetWaits.set(port, (budgetWaits.get(port) ?? new Map()).set(item.task, budgetWaitText)); }
+          if (item.task !== null && (run.outcome === 'issue' || run.reason === 'order-failed')) {
+            report.withoutRun++; withoutRun.set(port, (withoutRun.get(port) ?? new Map()).set(item.task, `${withoutRunText}: ${run.reason}`));
+          }
           if (run.handled) { settle(stuck, run.outcome, run.reason); continue; }
           attempts = [...attempts, ...run.attempts];
           await this.ensureIssue(target, item, attempts, now, report, await issuesOf(target), overflow, run.quiet);
@@ -679,8 +679,8 @@ export class OpsAgent {
         report.outcomes[o.outcome]++;
         this.log({ event: 'factory-ops-item', repository: stuck.repository, task: stuck.task, pullRequest: stuck.pullRequest ?? factsOf(stuck, obs).p?.number ?? null, outcome: o.outcome, reason: o.reason });
       }
-      // The monitor names the wait of a task the daily budget delays; a pass without delays clears it.
-      for (const { port } of observed) try { port.opsWaits?.(budgetWaits.get(port) ?? new Map()); } catch { /* the monitor view must not fail a pass */ }
+      // The monitor names every stuck task without a run; a pass without one clears it.
+      for (const { port } of observed) try { port.opsWaits?.(withoutRun.get(port) ?? new Map()); } catch { /* the monitor view must not fail a pass */ }
       // Only now are the events consumed: a pass that ends early (restart, crash) leaves them to the next inbox check.
       if (consumed.length || dropped.length) try { await this.options.store.opsInboxDone(consumed, dropped); } catch { this.log({ event: 'factory-ops-agent-failed', code: 'INBOX_FAILED' }); }
       // The collective issue (daily limit reached) lists the stuck items without an issue of their own.
@@ -719,7 +719,7 @@ export class OpsAgent {
     } finally { this.running = false; }
     this.log({ event: 'factory-ops-agent', repositories: report.repositories, stuck: report.stuck, modelCalls: report.modelCalls, opsRuns: report.opsRuns, actions: report.actions,
       issuesCreated: report.issuesCreated, issuesClosed: report.issuesClosed, ordered: report.outcomes.ordered, waiting: report.outcomes.waiting, deadEnds: report.outcomes['dead-end'],
-      issues: report.outcomes.issue, delayed: report.delayed });
+      issues: report.outcomes.issue, withoutRun: report.withoutRun });
     return report;
   }
 
@@ -785,10 +785,10 @@ export class OpsAgent {
   }
 
   /**
-   * The ops run of a stuck task or pull request (software-factory#540, #579). The start decision reads only the budget, an active run
-   * (checked by the caller), a deliberate wait for a person and an adopted pull request; nothing about the kind of hang, the pull request or the
+   * The ops run of a stuck task or pull request (software-factory#540, #579). The start decision reads only an active run (checked by the
+   * caller), an adopted pull request and the cost ceiling; nothing about the kind of hang, a wait for a person, the pull request or the
    * latest attempt. Without an open Factory pull request the run starts on a new branch from the base. `handled`: a run was ordered now or
-   * recently for this state, or the day limits delay it (no issue); else the lines for the item's issue: a dead end (a run that reported
+   * recently for this state (no issue); else the lines for the item's issue: a dead end (a run that reported
    * `blocked`, a run that changed nothing, the cost ceiling) with the reason and what a person must decide. `quiet`: the incident is already written.
    */
   private async opsRun(port: OpsRepository, stuck: Stuck, obs: OpsObservation, actions: readonly OpsActionName[], now: Date, report: PassReport,
@@ -818,8 +818,8 @@ export class OpsAgent {
       return deadEnd(`ops-blocked:${port.repository}:${blocked.executionId}`, blocked.explanation, `Ops-Lauf ${blocked.executionId.slice(0, 7)} meldet blocked, Sackgasse, eskaliert`,
         `Sackgasse: Ops-Lauf ${blocked.executionId.slice(0, 7)} meldet blocked (Grund gegen den Merge laut Lauf, Zitat): ${explanation ? `\`${explanation}\`` : 'ohne Erklärung'}. Eine Person muss entscheiden, wie es weitergeht (die Erklärung nennt, was zu entscheiden oder einzurichten ist).`, 'ops-run-blocked');
     }
-    // Deliberately waiting for a person: no run (the grant, the approval or the person's review comes first).
-    if (p?.mergeStep === 'approval-required' || context?.deferred || task && waitsForPerson.has(task.stage)) return { ...none('waits-for-person', 'Kein Ops-Lauf: der Hänger wartet bewusst auf eine Person (Freigabe, Start-Grant oder aufgeschobenes Review).'), outcome: 'waiting' };
+    // A task that is done, never granted, at the approval gate or held by the subscription quota is no hang (the same stages detectStuck skips).
+    if (task && waitsForPerson.has(task.stage)) return waiting('waits-for-person');
     if (!(p ? port.rework : port.run)) return none('no-port', 'Kein Ops-Lauf: der Broker kann in diesem Repository keinen Lauf anordnen.');
     if (p && !context?.executionId) return none('attempt-unknown', 'Kein Ops-Lauf: der Broker findet den Versuch nicht, der den Branch des PR veröffentlicht hat.');
     // The cost ceiling of the task version, over all its runs: a dead end that names the cost, never a silent stop.
@@ -845,21 +845,16 @@ export class OpsAgent {
       if (!known) break;
       if (known.result === opsRunFailed) continue;
       // Ordered for this very state: the Manager may not have started it, GitHub may not show its push yet. An unchanged state
-      // after stuckAfterMs, with nothing running, is a run that changed nothing: a dead end.
-      if (now.getTime() - Date.parse(known.at) < stuckAfterMs) return waiting('already-ordered');
+      // after unchangedAfterMs, with nothing running, is a run that changed nothing: a dead end.
+      if (now.getTime() - Date.parse(known.at) < unchangedAfterMs) return waiting('already-ordered');
       const last = context?.attempts.at(-1);
       const said = last && last.status !== 'running' && last.summary ? ` Letzte Meldung des Laufs (Zitat): \`${lineOf(last.summary, 600).replace(/`/g, "'")}\`.` : '';
       return deadEnd(`ops-unchanged:${port.repository}:${key}`, 'Der Ops-Lauf hat den Stand nicht verändert', `Ops-Lauf ${known.at} ohne Änderung, Sackgasse, eskaliert`,
         `Sackgasse: Ops-Lauf für diesen Stand angeordnet (${known.at}); der Stand ist seither unverändert und nichts läuft, der Lauf hat nichts verändert.${said} Eine Person muss entscheiden, ob die Aufgabe anders beschrieben, geteilt oder geschlossen wird oder ob eine Einstellung fehlt.`, 'ops-run-unchanged');
     }
     if (tries >= 3) return none('order-failed', 'Der Ops-Lauf für diesen Stand konnte dreimal nicht angeordnet werden.');
-    // The budget (limits per repository and day only delay: the run waits, no task ends here).
-    const day = new Date(now.getTime() - dayMs);
-    if (await store.opsCount('agent-action', day, { repository: port.repository }) >= opsRunLimits.perRepositoryAndDay) return waiting('budget-repository');
-    if (await store.opsCount('agent-action', day) >= opsRunLimits.perDay) return waiting('budget-day');
     // The claims come before the order: a crash or a second pass never orders the same state twice.
     if (!await store.opsClaim({ repository: port.repository, kind: 'ops-run', key, pullRequest: p?.number ?? null, at: now.toISOString() })) return waiting('already-ordered');
-    await store.opsClaim({ repository: port.repository, kind: 'agent-action', key, pullRequest: p?.number ?? null, at: now.toISOString() });
     // The context of the hang: what the red required checks report (their job-log tails), read only now.
     const red = p ? redRequired(p).slice(0, opsRunContextLimits.checks) : [];
     let outputs: CheckOutput[] = [];
