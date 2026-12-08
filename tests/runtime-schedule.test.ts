@@ -86,7 +86,7 @@ it('reconciles a nudged repository at once and merges nudges during a reconcilia
   expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 1]);
 });
 
-it('lets a pass join a running nudge instead of reconciling the repository twice, and limits parallel reconciliations', async () => {
+it('lets a pass skip a repository a nudge still reconciles instead of reconciling it twice or waiting for it, and limits parallel reconciliations', async () => {
   vi.useFakeTimers();
   const s = store(), slow = pending();
   s.tryLocked.mockImplementationOnce(() => slow.done);
@@ -96,10 +96,24 @@ it('lets a pass join a running nudge instead of reconciling the repository twice
   // Repository 1 still runs; 2 finished; 3 waited for a free slot and ran then.
   expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 3]);
   await vi.advanceTimersByTimeAsync(1000);
-  // The pass reaches repository 1 while its nudge still runs: it waits for it instead of starting another.
-  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 3]);
+  // The pass reaches repository 1 while its nudge still runs: it skips it (no second reconciliation) and goes on to 2 and 3.
+  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 3, 2, 3]);
   slow.release(); await vi.advanceTimersByTimeAsync(0);
   expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 3, 2, 3]);
+});
+
+it('never lets a repository that nudges keep busy hold back the rest of the pass', async () => {
+  vi.useFakeTimers();
+  const s = store(), slow = pending();
+  s.tryLocked.mockImplementationOnce(() => slow.done);
+  const schedule = start([binding(1), binding(2), binding(3)], { store: s as unknown as RuntimeStore }, 1000);
+  schedule.nudge(1); await vi.advanceTimersByTimeAsync(0);
+  // Nudges keep arriving for repository 1 while it reconciles: its rerun loop never ends during the pass.
+  schedule.nudge(1);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 3]);
+  slow.release(); await vi.advanceTimersByTimeAsync(0);
+  expect(s.tryLocked.mock.calls.map(c => c[0])).toEqual([1, 2, 3, 1]);
 });
 
 it('retries a nudge that met the lock of another caller instead of dropping it', async () => {

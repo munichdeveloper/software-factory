@@ -87,6 +87,10 @@ export function startReconcileSchedule(bindings: RuntimeBinding[], options: Opti
       // Under the limit reserve (software-factory#530) the scheduled pass leaves idle repositories alone until the window resets;
       // nudges (changed state) and repositories with running work or merges still reconcile.
       if (idle.has(binding.repository.repositoryId) && deferred()) continue;
+      // A repository that nudges already reconcile is covered by that reconciliation. The pass must not wait for it: a busy
+      // repository (webhooks every few minutes, merge reviews of several minutes) keeps its rerun loop going for hours,
+      // and every repository after it in the pass was never reconciled (2026-12-08: four repositories after software-factory).
+      if (repositories.has(binding.repository.repositoryId)) continue;
       await reconcile(binding, false);
     }
   };
