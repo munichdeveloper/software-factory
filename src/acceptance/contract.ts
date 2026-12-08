@@ -10,14 +10,16 @@ export type AcceptanceResult = z.infer<typeof acceptanceResult>;
 /** Names of the environment variables that hold a test login: a fixed prefix, so a repository configuration can never name a Factory secret (model credentials, broker secrets). */
 export const acceptanceEnvName = z.string().regex(/^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$/);
 /**
- * The prefix a repository's test-login names must carry: `SF_ACCEPTANCE_<OWNER>_<NAME>_`, upper case, every other character `_`.
+ * The only test-login names a repository may use: `SF_ACCEPTANCE_<repository id>_USERNAME` and `…_PASSWORD`, matched exactly.
  * All logins live in one `acceptance.env`, so the prefix alone would let one repository's configuration name another
- * repository's login and send it to a URL it controls. The broker and the service both check that the names belong to the
- * repository the run is for.
+ * repository's login and send it to a URL it controls. The numeric GitHub repository id is unique and cannot collide the
+ * way encoded names do (owner/name-x vs owner/name, a-b/c vs a/b-c). Broker and service both check it.
  */
-export const acceptanceLoginPrefix = (repository: string) => `SF_ACCEPTANCE_${repository.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_`;
-export const acceptanceLoginBound = (repository: string, ...names: string[]) =>
-  names.every(name => name.startsWith(acceptanceLoginPrefix(repository)) && acceptanceEnvName.safeParse(name).success);
+export const acceptanceLoginNames = (repositoryId: number) => ({ usernameEnv: `SF_ACCEPTANCE_${repositoryId}_USERNAME`, passwordEnv: `SF_ACCEPTANCE_${repositoryId}_PASSWORD` });
+export const acceptanceLoginBound = (repositoryId: number, usernameEnv: string, passwordEnv: string) => {
+  const expected = acceptanceLoginNames(repositoryId);
+  return usernameEnv === expected.usernameEnv && passwordEnv === expected.passwordEnv;
+};
 const text = (max: number) => z.string().min(1).max(max);
 const fileName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/);
 
@@ -38,8 +40,8 @@ export type AgentAnswer = z.infer<typeof agentAnswerSchema>;
 
 export const serviceRequestSchema = z.strictObject({
   runId: z.string().regex(/^[a-z0-9-]{8,80}$/),
-  /** owner/name of the repository the run is for; the login names must carry its prefix (acceptanceLoginPrefix). */
-  repository: z.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/),
+  /** GitHub id of the repository the run is for; the login names must be exactly its names (acceptanceLoginNames). */
+  repositoryId: z.number().int().positive(),
   url: z.url({ protocol: /^https?$/ }).max(500),
   usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName,
   notes: z.string().max(2000).optional(),

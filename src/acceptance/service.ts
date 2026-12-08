@@ -105,7 +105,7 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     // Only variables of the test-login namespace can be typed into a page; never a model credential or another secret of the stack.
     if (!acceptanceEnvName.safeParse(request.usernameEnv).success || !acceptanceEnvName.safeParse(request.passwordEnv).success) return { status: 'invalid', costUsd: 0 };
     // Only the login of the repository the run is for: never another repository's login sent to this repository's URL.
-    if (!acceptanceLoginBound(request.repository, request.usernameEnv, request.passwordEnv)) return { status: 'invalid', costUsd: 0 };
+    if (!acceptanceLoginBound(request.repositoryId, request.usernameEnv, request.passwordEnv)) return { status: 'invalid', costUsd: 0 };
     const username = settings.env[request.usernameEnv], password = settings.env[request.passwordEnv];
     // A login that is not configured makes the run unusable (visible after three days as an ops issue), not a model limit.
     if (!username || !password) return { status: 'invalid', costUsd: 0 };

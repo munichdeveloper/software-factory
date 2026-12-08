@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { AcceptanceConfig } from '../config/index.js';
-import { acceptanceLabels, acceptanceLimits, acceptanceLoginBound, acceptanceLoginPrefix, followUpLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { acceptanceLabels, acceptanceLimits, acceptanceLoginBound, acceptanceLoginNames, followUpLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, RunRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
@@ -94,9 +94,9 @@ export class AcceptanceRunner {
   async runRepository(port: AcceptancePort): Promise<'done' | 'stop'> {
     const acceptance = (await port.config()).acceptance;
     if (!acceptance) return 'done';
-    // The login names must belong to this repository (acceptanceLoginPrefix); otherwise no run starts and nothing is spent.
-    if (!acceptanceLoginBound(port.repository, acceptance.login.usernameEnv, acceptance.login.passwordEnv)) {
-      this.log({ repository: port.repository, outcome: 'login-not-bound', expectedPrefix: acceptanceLoginPrefix(port.repository) });
+    // The login names must be this repository's own (acceptanceLoginNames); otherwise no run starts and nothing is spent.
+    if (!acceptanceLoginBound(port.repositoryId, acceptance.login.usernameEnv, acceptance.login.passwordEnv)) {
+      this.log({ repository: port.repository, outcome: 'login-not-bound', expected: acceptanceLoginNames(port.repositoryId) });
       return 'done';
     }
     const now = this.now(), { day } = berlinTime(now);
@@ -138,7 +138,7 @@ export class AcceptanceRunner {
     await this.deps.store.write(record);
     let response: ServiceResponse | null = null, unavailable = false;
     try {
-      const request: ServiceRequest = { runId: id, repository: port.repository, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv,
+      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv,
         ...(acceptance.notes ? { notes: acceptance.notes } : {}), maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: this.deps.timeoutMs ?? acceptanceLimits.runMs,
         task: { issue: { number: task.issue.number, title: task.issue.title.slice(0, 300), body: task.issue.body.slice(0, 20000) },
           pullRequest: { number: task.pullRequest.number, title: task.pullRequest.title.slice(0, 300), body: task.pullRequest.body.slice(0, 10000),
@@ -178,7 +178,8 @@ export class AcceptanceRunner {
     const completed: RunRecord = { ...finished, status: 'completed', outcome: answer.outcome, costUsd: cost, summary: answer.summary, files,
       criteria: answer.criteria.map(c => ({ ...c, screenshots: c.screenshots.flatMap(s => byBase(s) ?? []) })), followUp: answer.followUp ?? null };
     await this.deps.store.write(completed);
-    await this.publish(port, completed, task);
+    // A GitHub error while publishing never stops the other tasks of the day; the next pass publishes what is missing.
+    await this.publish(port, completed, task).catch(error => this.log({ repository: port.repository, issue: task.issue.number, outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
     this.log({ repository: port.repository, issue: task.issue.number, outcome: answer.outcome, costUsd: cost });
     return 'ok';
   }
