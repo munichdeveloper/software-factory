@@ -31,7 +31,9 @@ export const eventSchema = z.strictObject({
     z.strictObject({ type: z.literal('notification_rejected'), deliveryId: z.string().regex(/^[a-f0-9]{64}$/) }),
     // verdictKey: the review's inputs without the base; a rejection under it stands for every base (controla#123).
     z.strictObject({ type: z.literal('merge_review'), head: z.string().length(40), base: z.string().length(40), reviewKey: z.string().length(64), review: mergeReviewSchema,
-      verdictKey: z.string().length(64).optional() }),
+      verdictKey: z.string().length(64).optional(),
+      // The review's inputs with the pull request's own change instead of the head: a rejection under it stands for a head that only brings base updates (#595).
+      ownKey: z.string().length(64).optional() }),
     z.strictObject({ type: z.literal('merge_risk'), head: z.string().length(40), base: z.string().length(40), riskKey: z.string().length(64), risk: riskRecordSchema }),
     z.strictObject({ type: z.literal('merge_intent'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40), reviewKey: z.string().length(64) }),
     z.strictObject({ type: z.literal('merge_completed'), prNumber: z.number().int().positive(), head: z.string().length(40), mergeSha: z.string().length(40) }),
@@ -50,7 +52,11 @@ export const eventSchema = z.strictObject({
       riskKey: z.string().length(64), riskClass: riskClassSchema, model: z.string().max(100), result: z.enum(['no_objection', 'objection', 'error']),
       reasons: z.array(z.strictObject({ change: z.string().max(1000), mechanism: z.string().max(1000), impact: z.string().max(1000), evidence: z.string().max(1000) })).max(10),
       // Non-blocking "Folgeaufgabe:" remarks of a check that found no objection.
-      warnings: z.array(z.string().max(1000)).max(10).optional() }),
+      warnings: z.array(z.string().max(1000)).max(10).optional(),
+      // Fingerprint of the pull request's own change at this head; the same fingerprint at a later head means base updates only (#595).
+      fingerprint: z.string().length(64).optional(),
+      // `no_objection` only: a rework check stated that the earlier objection is fixed. `carried` (`objection`): the earlier objection stays, not found anew.
+      fixed: z.boolean().optional(), carried: z.boolean().optional() }),
     // Written once when an approval is granted (or carried over to a new base): what the approval covers, so a later branch update
     // of the base alone keeps it. `fingerprint` is the hash of the pull request's own diff against the merge base; `carriedFrom`
     // names the approval id the person granted when this approval was carried over to a new base.
