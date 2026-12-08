@@ -13,7 +13,9 @@ import { admissionBackoffMinutes, clearableRefusals, rescueMarker, infrastructur
  * Slack or a webhook. Every event has a key from its type, the execution and its code: deriving it again on the next
  * reconciliation stores nothing new.
  */
-export const runtimeEventTypes = ['validation_failed', 'start_refused', 'start_resumed', 'run_failed', 'rescue_started', 'attention_required', 'start_held'] as const;
+export const runtimeEventTypes = ['validation_failed', 'start_refused', 'start_resumed', 'run_failed', 'rescue_started', 'attention_required', 'start_held',
+  // Measurement only (conflict metrics, software-factory#516): never posted to Slack.
+  'pr_conflict', 'conflict_rework_run', 'start_wait_ended'] as const;
 export type RuntimeEventType = typeof runtimeEventTypes[number];
 export type EventValue = string | number | boolean | null | { name: string; exitCode: number | null }[];
 export interface RuntimeEvent {
@@ -72,6 +74,15 @@ export function deriveEvents(tasks: Task[]): RuntimeEvent[] {
           remainingAttempts: Math.max(0, task.attemptLimit - task.attemptsUsed) });
       }
     }
+    // Merge conflicts of the task's pull requests (#516): one per head and resolution; a rework's own run is counted for its cost.
+    for (const ev of task.events) {
+      const d = ev.data;
+      if (d.type === 'merge_handover' && d.decision === 'conflict') events.push({ key: `pr_conflict:${n}:${d.head}:person`, type: 'pr_conflict', issueNumber: n, taskVersion: version,
+        executionId: null, at: ev.at, data: { prNumber: d.prNumber, resolution: 'person' } });
+      if (d.type === 'merge_changes_requested' && d.cause === 'conflict') events.push({ key: `pr_conflict:${n}:${d.head}:rework`, type: 'pr_conflict', issueNumber: n, taskVersion: version,
+        executionId: d.executionId, at: ev.at, data: { prNumber: d.prNumber, resolution: 'rework' } });
+    }
+    for (const e of task.executions.filter(x => x.conflictRework && !x.rejected)) push('conflict_rework_run', e, '', e.at, { attempt: e.attempt });
     const reason = attention(task);
     if (reason === 'review_rejected' && task.rejectedHead) {
       // One event per task version and pull request head, whichever attempt published it.
@@ -141,6 +152,28 @@ export function heldEvents(tasks: Task[], holds: ReadonlyMap<number, string>, be
     next.set(n, { code: held, version: task.version, at });
     events.push({ key: `start_held:${n}:${task.version.slice(0, 16)}:${held}`, type: 'start_held', issueNumber: n, taskVersion: task.version,
       executionId: null, at, data: { code: held, since: at } });
+  }
+  return { events, next };
+}
+/** Holds by the open pull request limit or the file overlap check: waits, not holds (no alert), but measured (#516). */
+export const waitCodes = ['WAITS_FOR_PR_LIMIT', 'WAITS_FOR_OVERLAP'] as const;
+/**
+ * A start that waited for the open pull request limit or the file overlap check, once the wait is over: the key names the task
+ * version, the code and when the wait began. The waits of the previous reconciliation are kept in memory (a broker restart
+ * loses a wait in progress); a wait ends when the task is no longer held for that code (started, closed or free).
+ */
+export function waitEvents(tasks: Task[], waits: ReadonlyMap<number, string>, before: ReadonlyMap<number, Held>, now: Date): { events: RuntimeEvent[]; next: Map<number, Held> } {
+  const events: RuntimeEvent[] = [], next = new Map<number, Held>();
+  for (const [n, earlier] of before) {
+    const task = tasks.find(t => t.issue.number === n), current = waits.get(n);
+    if (task?.issue.state === 'open' && task.version === earlier.version && current === earlier.code) { next.set(n, earlier); continue; }
+    events.push({ key: `start_wait_ended:${n}:${earlier.version.slice(0, 16)}:${earlier.code}:${earlier.at}`, type: 'start_wait_ended', issueNumber: n, taskVersion: earlier.version,
+      executionId: null, at: now.toISOString(), data: { code: earlier.code, since: earlier.at, waitedMs: Math.max(0, now.getTime() - Date.parse(earlier.at)) } });
+  }
+  for (const [n, c] of waits) {
+    const task = tasks.find(t => t.issue.number === n);
+    if (!task || task.issue.state !== 'open' || !(waitCodes as readonly string[]).includes(c) || next.has(n)) continue;
+    next.set(n, { code: c, version: task.version, at: now.toISOString() });
   }
   return { events, next };
 }
@@ -222,9 +255,12 @@ export class RuntimeEvents {
   private preflight = new Map<number, Map<number, { code: string; version: string; at: string }>>();
   /** Holds of the previous reconciliation per repository, with when each was first seen (in memory, like the refusals). */
   private held = new Map<number, Map<number, Held>>();
+  /** Open start waits of the previous reconciliation per repository (in memory). */
+  private waiting = new Map<number, Map<number, Held>>();
   constructor(private store: RuntimeEventStore, private now: () => Date = () => new Date(), private alerts?: SanityAlertSink, private webhooks?: EventWebhooks) {}
   async observed(target: { repositoryId: number; repository: string }, config: Config, snapshot: Snapshot | undefined,
-    refused: ReadonlyMap<number, string> = new Map(), holds: ReadonlyMap<number, string> = new Map()): Promise<RuntimeEvent[]> {
+    refused: ReadonlyMap<number, string> = new Map(), holds: ReadonlyMap<number, string> = new Map(),
+    waits: ReadonlyMap<number, string> = new Map()): Promise<RuntimeEvent[]> {
     if (!snapshot) return [];
     try {
       const tasks = reconstruct(snapshot, config, this.now());
@@ -232,7 +268,9 @@ export class RuntimeEvents {
       this.preflight.set(target.repositoryId, pendingRefusals(tasks, pre, this.preflight.get(target.repositoryId) ?? new Map()));
       const held = heldEvents(tasks, holds, this.held.get(target.repositoryId) ?? new Map(), this.now());
       this.held.set(target.repositoryId, held.next);
-      const found = [...deriveEvents(tasks), ...pre, ...held.events];
+      const waited = waitEvents(tasks, waits, this.waiting.get(target.repositoryId) ?? new Map(), this.now());
+      this.waiting.set(target.repositoryId, waited.next);
+      const found = [...deriveEvents(tasks), ...pre, ...held.events, ...waited.events];
       const added = found.length ? await this.store.recordEvents(target.repositoryId, target.repository, found) : [];
       if (added.length) console.log(JSON.stringify({ event: 'factory-runtime-events', repositoryId: target.repositoryId,
         added: added.map(e => ({ type: e.type, issue: e.issueNumber, ...(e.data.code ? { code: e.data.code } : {}), ...(e.data.reason ? { reason: e.data.reason } : {}) })) }));

@@ -1,4 +1,5 @@
 import { analyticsLookbackDays, weekOf, type AnalyticsCall, type AnalyticsIssue, type AnalyticsStore } from './analytics.js';
+import { conflictMetrics, type ConflictMetrics } from './conflicts.js';
 import { outcomeClasses, waitMs, type Outcome } from './outcomes.js';
 import { routerEvaluation, type RouterEvaluation } from './router-eval.js';
 
@@ -83,6 +84,8 @@ export interface MetricsView {
   items: MetricsItem[];
   /** Jev's model choice against the outcome (router evaluation); set by loadMetrics. */
   router?: RouterEvaluation;
+  /** Merge conflicts of Factory pull requests and starts that waited (#516); set by loadMetrics. */
+  conflicts?: ConflictMetrics;
 }
 
 const key = (repository: string, issue: number) => `${repository.toLowerCase()}#${issue}`;
@@ -195,6 +198,8 @@ export async function loadMetrics(store: AnalyticsStore, query: URLSearchParams,
   const calls = await store.analyticsCalls(new Date(from.getTime() - analyticsLookbackDays * 86400000));
   const issues = await store.analyticsIssues(), to = new Date(now.getTime() + 1);
   const verdicts = store.analyticsVerdicts ? await store.analyticsVerdicts(from) : [];
+  const events = store.events ? await store.events(null, new Date(from.getTime() - analyticsLookbackDays * 86400000), 50000) : [];
   return { ...metricsView(calls, issues, { from, to, repository: repository || null, now }),
+    conflicts: conflictMetrics(events, calls, issues, { from, to, repository: repository || null }),
     router: routerEvaluation(calls, issues, verdicts, { from, to, repository: repository || null }) };
 }

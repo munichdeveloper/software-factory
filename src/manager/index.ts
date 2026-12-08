@@ -61,6 +61,9 @@ export class Manager {
    */
   private holds = new Map<number, string>();
   get lastHolds(): ReadonlyMap<number, string> { return new Map(this.holds); }
+  /** Starts the last run held back by the open pull request limit or the file overlap check (measured, not alerted). */
+  private waits = new Map<number, string>();
+  get lastWaits(): ReadonlyMap<number, string> { return new Map(this.waits); }
   /** Refusals of the runtime's preflight in the last run: before any intent, so the journal does not know them. */
   get lastPreflightRefusals(): ReadonlyMap<number, string> { return new Map(this.rejections.filter(r => !r.recorded).map(r => [r.issueNumber, r.code])); }
   private async snapshot(): Promise<Snapshot> {
@@ -462,7 +465,7 @@ export class Manager {
   }
   async run(): Promise<RunReport> {
     const began = this.now();
-    this.rejections = []; this.grantWaits = []; this.settled = undefined; this.holds = new Map();
+    this.rejections = []; this.grantWaits = []; this.settled = undefined; this.holds = new Map(); this.waits = new Map();
     const report: RunReport = { correlationId: this.options.correlationId, startedAt: began.toISOString(), durationMs: 0,
       outcome: 'success', tasks: 0, decisions: [], errors: [], blockers: [], nextSteps: [] };
     if (!this.config.factory.enabled) { report.outcome = 'disabled'; return report; }
@@ -578,6 +581,7 @@ export class Manager {
         break;
       }
     }
+    this.waits = new Map([...outcomes].filter(([, c]) => c === 'WAITS_FOR_PR_LIMIT' || c === 'WAITS_FOR_OVERLAP'));
     this.holds = this.heldStarts(tasks, snapshot, entries.map(e => e.action), { outcomes, started, planningFailure, aborted });
     for (const [n, code] of this.holds) report.blockers.push(`#${n}: startable but not started (${code})`);
     await this.publishStatus(report);
