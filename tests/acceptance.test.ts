@@ -5,10 +5,13 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config/index.js';
 import { AcceptanceRunner, berlinTime, selectAcceptanceTasks, type AcceptanceCandidate, type AcceptancePort } from '../src/runtime/acceptance.js';
+import { githubAcceptancePort } from '../src/runtime/acceptance-github.js';
+import type { Octokit } from '@octokit/rest';
+import type { Config } from '../src/config/index.js';
 import { AcceptanceStore } from '../src/runtime/acceptance-store.js';
 import { runtimeServer, type RuntimeBinding } from '../src/runtime/server.js';
 import type { RuntimeStore } from '../src/runtime/store.js';
-import { acceptanceServer, assertNoGithubToken, claudeArgs, mcpArgs } from '../src/acceptance/service.js';
+import { acceptanceServer, assertNoGithubToken, claudeArgs, dotenvValue, mcpArgs } from '../src/acceptance/service.js';
 import type { ProcessRunner } from '../src/llm/claude-code.js';
 import type { ServiceResponse } from '../src/acceptance/contract.js';
 
@@ -173,7 +176,46 @@ describe('results', () => {
     await r.runDaily();
     expect(n).toBe(1);
     expect(calls.labels).toEqual([]);
-    expect((await store.list(1, now))[0]!.status).toBe('deferred');
+    const [record] = await store.list(1, now);
+    expect(record!.status).toBe('deferred');
+    // The service may have spent its budget before the connection broke: the run's budget counts against the day.
+    expect(record!.costUsd).toBe(2);
+  });
+  it('does not open a second ops issue when the label failed after the escalation', async () => {
+    const { port, calls } = fakePort([candidate(1, 1)]);
+    let failLabel = true;
+    const flaky: AcceptancePort = { ...port, addLabel: async (n, l) => { if (failLabel) throw new Error('label failed'); calls.labels.push([n, l]); } };
+    const { runner: r1, store } = await runner(flaky, async () => ({ status: 'invalid', costUsd: 0.1 }));
+    await r1.runDaily();
+    for (const offset of [1, 2]) await new AcceptanceRunner({ ports: () => [flaky], store, service: async () => ({ status: 'invalid', costUsd: 0.1 }), now: () => new Date(now.getTime() + offset * day), log: () => {} }).runDaily();
+    expect(calls.issues).toHaveLength(1);
+    failLabel = false;
+    await new AcceptanceRunner({ ports: () => [flaky], store, service: async () => ({ status: 'invalid', costUsd: 0.1 }), now: () => new Date(now.getTime() + 3 * day), log: () => {} }).runDaily();
+    expect(calls.issues).toHaveLength(1);
+    expect(calls.labels).toEqual([[1, 'sf:abnahme-nicht-pruefbar']]);
+  });
+});
+
+describe('github port', () => {
+  const api = (deployments: { id: number; sha: string; state: string }[], compare: (basehead: string) => string, asked: unknown[] = []) => ({
+    repos: {
+      get: async () => ({ data: { default_branch: 'main' } }),
+      listDeployments: async (q: unknown) => { asked.push(q); return { data: deployments.map(d => ({ id: d.id, sha: d.sha })) }; },
+      listDeploymentStatuses: async (q: { deployment_id: number }) => ({ data: [{ state: deployments.find(d => d.id === q.deployment_id)!.state }] }),
+      compareCommitsWithBasehead: async (q: { basehead: string }) => ({ data: { status: compare(q.basehead) } })
+    }
+  }) as unknown as Octokit;
+  const port = (a: Octokit) => githubAcceptancePort({ repositoryId: 1, repository: 'o/letterflow', api: a, config: async () => ({}) as Config });
+  it('asks only for production deployments and requires the deployed commit to be on or after the merge, on the default branch', async () => {
+    const asked: unknown[] = [];
+    const ok = port(api([{ id: 1, sha: 'later', state: 'success' }], b => b === 'merge...later' ? 'ahead' : 'ahead', asked));
+    expect(await ok.deployed('merge')).toBe(true);
+    expect(asked[0]).toMatchObject({ environment: 'production' });
+    expect(await port(api([{ id: 1, sha: 'merge', state: 'success' }], () => 'identical')).deployed('merge')).toBe(true);
+    // A failed deployment, a deployment before the merge and a commit that is not on main do not count.
+    expect(await port(api([{ id: 1, sha: 'later', state: 'failure' }], () => 'ahead')).deployed('merge')).toBe(false);
+    expect(await port(api([{ id: 1, sha: 'older', state: 'success' }], () => 'behind')).deployed('merge')).toBe(false);
+    expect(await port(api([{ id: 1, sha: 'branch', state: 'success' }], b => b.endsWith('...main') ? 'diverged' : 'ahead')).deployed('merge')).toBe(false);
   });
 });
 
@@ -402,6 +444,24 @@ describe('acceptance service', () => {
       expect((await call(socket2, '/v1/run', { method: 'POST', body: JSON.stringify({ ...base, passwordEnv: 'ANTHROPIC_API_KEY' }) })).status).toBe(400);
       expect(ran).toBe(0);
     } finally { withKey.close(); }
+  });
+  it('writes the login to the secrets file so that it reads back unchanged, and rejects values it cannot quote', async () => {
+    expect(dotenvValue('plain')).toBe("'plain'");
+    expect(dotenvValue('pa\\ss"word')).toBe("'pa\\ss\"word'");
+    expect(dotenvValue("it's")).toBe("`it's`");
+    expect(dotenvValue("it's `x`")).toBeNull();
+    expect(dotenvValue('two\nlines')).toBeNull();
+    const dataDir = await mkdtemp(join(tmpdir(), 'acc-data-'));
+    const request = { runId: '20261209-1-1-abcd1239', url: 'https://app.example.test', usernameEnv: 'SF_ACCEPTANCE_U', passwordEnv: 'SF_ACCEPTANCE_P', maxCostUsd: 2, timeoutMs: 60000,
+      task: { issue: { number: 1, title: 't', body: 'b' }, pullRequest: { number: 2, title: 'pr', body: '', files: [] } } };
+    let ran = 0;
+    const service = acceptanceServer({ dataDir, claudeBin: '/claude', mcpCommand: ['node', '/mcp.js'], credentials: [{ ANTHROPIC_API_KEY: 'test-key' }],
+      env: { SF_ACCEPTANCE_U: 'u', SF_ACCEPTANCE_P: "a'b`c" }, run: async () => { ran++; return { code: 0, stdout: '{}' }; } });
+    const socket = await listen(service);
+    try {
+      expect((await call(socket, '/v1/run', { method: 'POST', body: JSON.stringify(request) })).json()).toEqual({ status: 'invalid', costUsd: 0 });
+      expect(ran).toBe(0);
+    } finally { service.close(); }
   });
   it('maps the CLI results to limit and invalid answers', async () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'acc-data-'));

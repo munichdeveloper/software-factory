@@ -9,7 +9,8 @@ import { mcpArgs } from '../src/acceptance/service.js';
 /**
  * The real Playwright MCP server with Chromium against a small local app (software-factory#602). It runs where the acceptance image's
  * tools exist (PLAYWRIGHT_MCP_BIN points at the server's cli.js, as in the `acceptance` Docker stage, which also has Chromium) and is
- * skipped everywhere else; the offline validation has neither. Run it with `PLAYWRIGHT_MCP_BIN=<path> npx vitest run
+ * skipped everywhere else; the offline validation has neither. CI (job `acceptance-browser`) installs both and sets
+ * ACCEPTANCE_BROWSER_REQUIRED=1, where a missing server fails instead of skipping. Run it with `PLAYWRIGHT_MCP_BIN=<path> npx vitest run
  * tests/acceptance-browser.test.ts`. The agent is replaced by direct tool calls; the server gets exactly the arguments the service
  * uses (mcpArgs). It also shows whether the video is complete when the CLI just ends the server (stdin closed) instead of calling
  * browser_close.
@@ -24,6 +25,10 @@ async function files(dir: string, prefix = ''): Promise<string[]> {
   }
   return out;
 }
+
+it.runIf(process.env.ACCEPTANCE_BROWSER_REQUIRED === '1')('has the Playwright MCP server where the browser check is required', () => {
+  expect(mcpBin, 'PLAYWRIGHT_MCP_BIN must point at the pinned @playwright/mcp cli.js').toBeTruthy();
+});
 
 describe.skipIf(!mcpBin)('playwright MCP server with the service arguments', () => {
   async function session(closeWith: 'browser_close' | 'stdin') {

@@ -97,7 +97,13 @@ export class AcceptanceRunner {
     const now = this.now(), { day } = berlinTime(now);
     // Runs that a crash left half published are finished first, without a new browser run.
     const records = (await this.deps.store.list(acceptanceLimits.maxInvalidDays + 8, now, port.repository));
-    for (const r of records) if (r.status === 'completed' && !(r.published.comment && r.published.label)) await this.publish(port, r).catch(() => undefined);
+    for (const r of records) {
+      if (r.status === 'completed' && !(r.published.comment && r.published.label)) await this.publish(port, r).catch(() => undefined);
+      // An escalation whose label failed after the ops issue was opened: only the label is retried, never a second issue.
+      if (r.status === 'escalated' && !r.published.label) {
+        await port.addLabel(r.issue, acceptanceLabels.not_testable).then(() => this.deps.store.write({ ...r, published: { ...r.published, label: true } })).catch(() => undefined);
+      }
+    }
     // maxTasksPerDay counts every attempt of the Berlin day, so a restart of the broker after the daily time never gives a second batch.
     const attemptsToday = records.filter(r => r.day === day).length, quota = acceptance.maxTasksPerDay - attemptsToday;
     if (quota <= 0) { this.log({ repository: port.repository, outcome: 'daily-task-limit', attemptsToday }); return 'done'; }
@@ -106,7 +112,7 @@ export class AcceptanceRunner {
     for (const task of selected) {
       if (taken >= quota) break;
       // One attempt per task and day; a task with a completed run that was not published yet is not run again.
-      if (records.some(r => r.issue === task.issue.number && (r.day === day || r.status === 'completed'))) continue;
+      if (records.some(r => r.issue === task.issue.number && (r.day === day || r.status === 'completed' || r.status === 'escalated'))) continue;
       const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;
       if (remaining <= 0.01) { this.log({ repository: port.repository, outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
       taken++;
@@ -136,7 +142,8 @@ export class AcceptanceRunner {
       response = parsed.success ? parsed.data : null;
     } catch { unavailable = true; }
     const finished = { ...record, finishedAt: this.now().toISOString() };
-    if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable' }); return 'stop'; }
+    // The service may have used its budget before the connection broke, so the run's budget counts against the day.
+    if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); return 'stop'; }
     // A cost that is not credible still counts against the day at the run's budget.
     const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
     if (!response || response.status === 'invalid') {
@@ -144,8 +151,11 @@ export class AcceptanceRunner {
       if (invalidDays >= acceptanceLimits.maxInvalidDays) {
         const number = await port.createIssue(`Abnahme nicht auswertbar: ${task.issue.title}`.slice(0, 250),
           `Die automatische Abnahme von #${task.issue.number} (PR #${task.pullRequest.number}) lieferte an ${invalidDays} Tagen keine gültige Antwort des Agenten. Die Aufgabe wird nicht mehr automatisch abgenommen und trägt \`${acceptanceLabels.not_testable}\`; bitte von Hand prüfen oder die Abnahme prüfen.`, [opsLabel]);
+        // The issue number is stored before the label is set, so a failing label never leads to a second ops issue.
+        const escalated: RunRecord = { ...finished, status: 'escalated', reason: 'invalid-answer', costUsd: cost, followUpIssue: number };
+        await this.deps.store.write(escalated);
         await port.addLabel(task.issue.number, acceptanceLabels.not_testable);
-        await this.deps.store.write({ ...finished, status: 'escalated', reason: 'invalid-answer', costUsd: cost, followUpIssue: number });
+        await this.deps.store.write({ ...escalated, published: { ...escalated.published, label: true } });
       } else await this.deps.store.write({ ...finished, status: 'invalid', reason: 'invalid-answer', costUsd: cost });
       this.log({ repository: port.repository, issue: task.issue.number, outcome: 'invalid', invalidDays });
       return 'ok';

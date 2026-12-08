@@ -29,18 +29,28 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
       return out;
     },
     async deployed(mergeSha) {
-      const deployments = await a.api.repos.listDeployments({ owner, repo, per_page: 30 });
+      // Only production deployments count (not the previews of pull request branches), and only commits on the default branch.
+      const { data: info } = await a.api.repos.get({ owner, repo });
+      const deployments = await a.api.repos.listDeployments({ owner, repo, environment: 'production', per_page: 30 });
+      const onMain = async (sha: string) => {
+        try {
+          const { data } = await a.api.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${sha}...${info.default_branch}` });
+          return data.status === 'ahead' || data.status === 'identical';
+        } catch { return false; }
+      };
       let checked = 0;
       for (const d of deployments.data) {
         if (checked >= 10) break;
         const { data: statuses } = await a.api.repos.listDeploymentStatuses({ owner, repo, deployment_id: d.id, per_page: 1 });
         if (statuses[0]?.state !== 'success') continue;
         checked++;
-        if (d.sha === mergeSha) return true;
-        try {
-          const { data } = await a.api.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${mergeSha}...${d.sha}` });
-          if (data.status === 'ahead' || data.status === 'identical') return true;
-        } catch { /* a deployed commit that cannot be compared is not after the merge */ }
+        if (d.sha !== mergeSha) {
+          try {
+            const { data } = await a.api.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${mergeSha}...${d.sha}` });
+            if (data.status !== 'ahead') continue;
+          } catch { continue; /* a deployed commit that cannot be compared is not after the merge */ }
+        }
+        if (await onMain(d.sha)) return true;
       }
       return false;
     },

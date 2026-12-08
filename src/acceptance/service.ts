@@ -61,6 +61,18 @@ const resultSchema = z.object({ is_error: z.boolean().optional(), subtype: z.str
   total_cost_usd: z.number().optional(), api_error_status: z.number().nullable().optional() }).passthrough();
 const usageText = /usage limit|hit your (?:usage )?limit|credit balance|rate limit|overloaded|quota/i;
 
+/**
+ * A value for the browser server's secrets file (dotenv format) that reads back unchanged. dotenv resolves no escapes in single-quoted or
+ * backtick-quoted values (double quotes only know \n and \r), so the value is quoted with a character it does not contain.
+ * null: it contains line breaks or both quote characters and cannot be represented.
+ */
+export function dotenvValue(value: string): string | null {
+  if (/[\r\n]/.test(value)) return null;
+  if (!value.includes("'")) return `'${value}'`;
+  if (!value.includes('`')) return `\`${value}\``;
+  return null;
+}
+
 /** The browser server's arguments: only the origin of the app, a video and a trace of the session in the run's directory, the login as masked secrets. */
 export function mcpArgs(origin: string, outputDir: string, secretsFile: string): string[] {
   return ['--headless', '--browser', 'chromium', '--isolated', '--no-sandbox', '--allowed-origins', origin, '--output-dir', outputDir, '--save-trace', '--save-video=1280x720',
@@ -97,7 +109,10 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     if (!username || !password) return { status: 'invalid', costUsd: 0 };
     const secretsFile = join(work, 'secrets.env');
     // The agent types the names; the browser server substitutes the values and masks them in its output.
-    await writeFile(secretsFile, `USERNAME=${JSON.stringify(username)}\nPASSWORD=${JSON.stringify(password)}\n`, { mode: 0o600 });
+    const quotedUser = dotenvValue(username), quotedPassword = dotenvValue(password);
+    // A login that cannot be written to the secrets file unchanged would fail in the form for a reason nobody sees: the run is unusable.
+    if (quotedUser === null || quotedPassword === null) return { status: 'invalid', costUsd: 0 };
+    await writeFile(secretsFile, `USERNAME=${quotedUser}\nPASSWORD=${quotedPassword}\n`, { mode: 0o600 });
     const origin = new URL(request.url).origin;
     const [command, ...fixed] = settings.mcpCommand;
     const mcpConfig = join(work, 'mcp.json');
