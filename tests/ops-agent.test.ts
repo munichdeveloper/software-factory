@@ -52,6 +52,12 @@ const observation = (over: Partial<OpsObservation> = {}): OpsObservation => ({ r
 const kindsOf = (obs: OpsObservation, when = new Date(clock), owned = true) => detectStuck(obs, new StateTracker(), when, owned).map(s => [s.key, s.kinds]);
 
 describe('detection of stuck work', () => {
+  it('does not treat a task waiting for its predecessors or for a person\'s own block as stuck', () => {
+    const blocked = (reason: string) => task({ stage: 'blocked', status: 'blocked', labels: ['harness:managed', 'harness:blocked'], reason });
+    expect(kindsOf(observation({ tasks: [blocked('Unresolved dependencies: #233, #210')] }))).toEqual([]);
+    expect(kindsOf(observation({ tasks: [blocked('Issue explicitly marked blocked; clear the blocked label to resume')] }))).toEqual([]);
+    expect(kindsOf(observation({ tasks: [blocked('WORKER_BLOCKED')] }))).toEqual([['o/r#1', ['blocked']]]);
+  });
   it('finds merge conflicts of Factory and adopted pull requests (drafts included), not of other pull requests', () => {
     expect(kindsOf(observation({ pulls: [pull({ mergeState: 'DIRTY' })] }))).toEqual([['o/r#pr5', ['conflict']]]);
     expect(kindsOf(observation({ pulls: [pull({ mergeState: 'DIRTY', headBranch: 'claude/x', adopted: true })] }))).toEqual([['o/r#pr5', ['conflict']]]);
