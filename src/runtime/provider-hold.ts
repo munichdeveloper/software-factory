@@ -66,6 +66,9 @@ export class ProviderHolds {
   /** The latest successful answer per account: an older exhaustion answer arriving later is ignored. */
   private successAt = new Map<Account, number>();
   private active = new Map<string, Active>();
+  /** The repository that got the start notice of a paused purpose; its end notice goes there too. */
+  private noticed = new Map<HoldPurpose, Target>();
+  private otherHolds(purpose: HoldPurpose, key: string) { return [...this.active.keys()].some(k => k !== key && k.endsWith(`:${purpose}`)); }
   constructor(private options: {
     /** One message per hold start and end (Slack #factory-todo where the repository configures it); must not throw. */
     notice?: (target: Target, text: string) => Promise<void>;
@@ -108,6 +111,11 @@ export class ProviderHolds {
   }
   /** The accounts to leave out of a request now (see skip). */
   skipped(): Account[] { return (['subscription', 'chatgpt', 'anthropic', 'openai'] as const).filter(a => this.skip(a)); }
+  /** The exhaustion remembered for an account, with the reported reset time while it lasts; null when the account is not used up. */
+  exhaustionOf(account: Account): Exhaustion | null {
+    const answer = this.exhausted({ repositoryId: 0, repository: '' }, 'coding', account);
+    return answer ? { account, resetAt: answer.resetAt === null ? null : new Date(answer.resetAt).toISOString() } : null;
+  }
   /** A person reactivates an account (after a top-up): it is used again. True when it was remembered as used up. */
   reactivate(account: Account, actor = 'unknown'): boolean {
     const known = this.answers.has(account);
@@ -123,6 +131,10 @@ export class ProviderHolds {
     if (this.successAt.get(key) !== undefined && this.successAt.get(key)! > at) return;
     const kind = accountKind(exhaustion.account), resetAt = kind === 'subscription' && exhaustion.resetAt ? Date.parse(exhaustion.resetAt) : null;
     const reset = resetAt !== null && Number.isFinite(resetAt) ? resetAt : null;
+    // What is remembered already stays: a deactivated API account, a subscription's reported reset time that has not passed and a
+    // subscription seen used up within the last probe interval. A repeated answer, e.g. the rejection of a skipped account, never
+    // replaces a reset time with none or moves the time the account was seen (that would postpone its next probe for good).
+    if (previous && (kind === 'api' || (reset === null || reset === previous.resetAt) && (previous.resetAt !== null ? previous.resetAt > at : at - previous.at < holdProbeIntervalMs))) return;
     this.answers.set(key, { at, resetAt: reset });
     void Promise.resolve(this.options.ledger?.save({ account: key, kind, at: new Date(at).toISOString(), resetAt: reset === null ? null : new Date(reset).toISOString() }))
       .catch(() => { /* the ledger never fails a run */ });
@@ -134,20 +146,32 @@ export class ProviderHolds {
   }
   /** A successful answer (a probe, a run or a call) of an account: it is no longer used up, and a hold of the purpose ends. A deactivated API account stays so. */
   async workingAnswer(target: Target, purpose: HoldPurpose, account: Account, at = this.now()) {
-    const previous = this.answers.get(account);
-    if (previous && accountKind(account) === 'api') { await this.end(target, purpose); return; }
-    this.successAt.set(account, Math.max(at, this.successAt.get(account) ?? at));
-    if (previous && previous.at > at) return;
-    if (previous) this.forget(account);
+    if (!this.accountWorked(account, at)) return;
     await this.end(target, purpose);
+  }
+  /**
+   * An account answered successfully: it is no longer used up (a deactivated API account stays so). False when the answer is
+   * older than the exhaustion remembered, which then stands.
+   */
+  accountWorked(account: Account, at = this.now()): boolean {
+    const previous = this.answers.get(account);
+    if (previous && accountKind(account) === 'api') return true;
+    this.successAt.set(account, Math.max(at, this.successAt.get(account) ?? at));
+    if (previous && previous.at > at) return false;
+    if (previous) this.forget(account);
+    return true;
   }
   private async begin(target: Target, purpose: HoldPurpose, marks: Active['marks']): Promise<Active> {
     const key = this.key(target, purpose), current = this.active.get(key);
     if (current) { current.marks = marks; return current; }
     const now = this.now(), hold: Active = { since: now, probedAt: now, marks, resumeAt: resumeAtOf(marks) };
     const until = hold.resumeAt ? ` Voraussichtlich weiter ab ${berlinTime(hold.resumeAt)}.` : '';
+    const first = !this.otherHolds(purpose, key);
     this.active.set(key, hold);
     console.log(JSON.stringify({ event: 'factory-provider-hold', repositoryId: target.repositoryId, purpose, outcome: 'started', accounts: marks.map(m => m.account) }));
+    // The limits are global: one notice when the purpose pauses (its first repository), never one per repository or task.
+    if (!first) return hold;
+    this.noticed.set(purpose, target);
     await this.notify(target, purpose === 'coding'
       ? [`SF Coding pausiert: ${target.repository}`, `${holdReason(marks)}.`,
         'Die Factory startet keine Coding-Läufe, verbraucht keine Versuche und setzt kein harness:failed. Sie fragt höchstens alle 15 Minuten mit einer kleinen Anfrage nach und setzt die Warteschlange in ihrer Reihenfolge von selbst fort, sobald ein Konto wieder antwortet.' + until]
@@ -160,8 +184,11 @@ export class ProviderHolds {
     if (!hold) return;
     this.active.delete(key);
     console.log(JSON.stringify({ event: 'factory-provider-hold', repositoryId: target.repositoryId, purpose, outcome: 'ended' }));
+    // One notice when the purpose runs again (its last repository), to the repository that got the start notice.
+    if (this.otherHolds(purpose, key)) return;
+    const noticed = this.noticed.get(purpose); this.noticed.delete(purpose);
     const since = berlinTime(hold.since), reset = hold.resumeAt ? ` Gemeldete Reset-Zeit: ${berlinTime(hold.resumeAt)}.` : '';
-    await this.notify(target, purpose === 'coding'
+    await this.notify(noticed ?? target, purpose === 'coding'
       ? [`SF Coding läuft wieder: ${target.repository}`, `Ein Konto ist wieder verfügbar (Pause seit ${since}).${reset} Die Warteschlange läuft in ihrer bisherigen Reihenfolge weiter.`]
       : [`SF KI-Review läuft wieder: ${target.repository}`, `Ein Review-Konto ist wieder verfügbar (Pause seit ${since}).${reset} Die wartenden Pull Requests werden in ihrer Reihenfolge geprüft.`]);
   }
@@ -179,8 +206,9 @@ export class ProviderHolds {
     const hold = await this.begin(target, 'coding', states.map(s => ({ account: s.account, ...(s.capped ? { capped: true } : {}),
       resetAt: s.answer?.resetAt ? new Date(s.answer.resetAt).toISOString() : null })));
     const reason = holdReason(hold.marks);
-    // Deactivated API accounts are never probed: only a person lifts them. Capped subscriptions and API accounts alone leave nothing to ask.
-    const probeable = states.some(s => !s.capped && accountKind(s.account) === 'subscription');
+    // Only a subscription without a reported reset time is probed: with one it works again at that time by itself, and a deactivated
+    // API account is lifted by a person alone. Capped subscriptions and API accounts alone leave nothing to ask.
+    const probeable = states.some(s => !s.capped && s.answer && s.answer.resetAt === null && accountKind(s.account) === 'subscription');
     if (!probeable || this.now() - hold.probedAt < holdProbeIntervalMs) return { held: true, reason, probe: false };
     hold.probedAt = this.now();
     return { held: true, reason, probe: true };
@@ -193,11 +221,8 @@ export class ProviderHolds {
     const hold = await this.begin(target, 'review', accounts.map(a => ({ account: a.account, resetAt: a.resetAt })));
     hold.probedAt = this.now();
   }
-  /** A review or risk call succeeded: the review accounts work again. */
-  async reviewSucceeded(target: Target) {
-    if (this.answers.has('subscription')) this.forget('subscription');
-    await this.end(target, 'review');
-  }
+  /** A review or risk call succeeded: the hold ends. The account that answered is released by accountWorked, no other. */
+  async reviewSucceeded(target: Target) { await this.end(target, 'review'); }
   /**
    * Review: true while the hold lasts and the pass must make no review call. Once per interval the accounts are probed;
    * the first that answers lifts the hold. Without a probe the call itself is the probe. A passed reset time ends it.
@@ -206,12 +231,14 @@ export class ProviderHolds {
     const hold = this.active.get(this.key(target, 'review'));
     if (!hold) return false;
     if (hold.marks.some(m => !this.exhausted(target, 'review', m.account))) { await this.end(target, 'review'); return false; }
-    if (this.now() - hold.probedAt < holdProbeIntervalMs) return true;
+    // Only a subscription without a reported reset time is asked again; the others come back at their time or by a person.
+    const probeable = hold.marks.filter(m => accountKind(m.account) === 'subscription' && this.answers.get(m.account)?.resetAt === null);
+    if (!probeable.length || this.now() - hold.probedAt < holdProbeIntervalMs) return true;
     hold.probedAt = this.now();
     if (!this.options.probe) return false;
-    for (const mark of hold.marks.filter(m => accountKind(m.account) === 'subscription')) {
+    for (const mark of probeable) {
       const outcome = await this.options.probe(target, 'review', mark.account).catch(() => 'unknown' as const);
-      if (outcome === 'available') { await this.reviewSucceeded(target); return false; }
+      if (outcome === 'available') { this.accountWorked(mark.account); await this.reviewSucceeded(target); return false; }
       if (outcome === 'exhausted') this.exhaustedAnswer(target, 'review', { account: mark.account, resetAt: mark.resetAt ?? null });
     }
     return true;

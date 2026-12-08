@@ -222,11 +222,18 @@ export async function main(args = process.argv.slice(2)) {
     } });
   // Review, risk and objection calls leave out an account the global limit state marks as used up (SF #590): its call answers at once
   // with the exhaustion the chain understands, so the next link runs, and where all are out the review hold starts without any request.
-  const guarded = (call: ClaudeCall, account: Account): ClaudeCall => (request => providerHolds.skip(account)
-    ? Promise.reject(new ProvidersExhausted([{ account, resetAt: null }])) : call(request));
-  const openaiFetch: typeof fetch = (input, init) => providerHolds.skip('openai')
-    ? Promise.resolve(new Response(JSON.stringify({ error: { code: 'insufficient_quota', type: 'insufficient_quota', message: 'account deactivated by the Factory' } }), { status: 429 }))
-    : fetch(input, init);
+  const guarded = (call: ClaudeCall, account: Account): ClaudeCall => (async request => {
+    if (providerHolds.skip(account)) throw new ProvidersExhausted([providerHolds.exhaustionOf(account) ?? { account, resetAt: null }]);
+    const answer = await call(request);
+    providerHolds.accountWorked(account);
+    return answer;
+  });
+  const openaiFetch: typeof fetch = async (input, init) => {
+    if (providerHolds.skip('openai')) return new Response(JSON.stringify({ error: { code: 'insufficient_quota', type: 'insufficient_quota', message: 'account deactivated by the Factory' } }), { status: 429 });
+    const response = await fetch(input, init);
+    if (response.ok) providerHolds.accountWorked('openai');
+    return response;
+  };
   const routerChannel = process.env.FACTORY_ROUTER_ALERT_CHANNEL;
   const endpoint = routerEndpoint(process.env);
   console.log(JSON.stringify({ event: 'factory-router-endpoint', api: endpoint.api, key: !!endpoint.key }));
