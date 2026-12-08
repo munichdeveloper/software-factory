@@ -7,7 +7,7 @@ COPY tsconfig.json ./
 COPY src ./src
 COPY scripts/bundle.ts ./scripts/bundle.ts
 RUN npm run build && npm run bundle && npm prune --omit=dev --ignore-scripts
-RUN git init /harness && cd /harness && git remote add origin https://github.com/munichdeveloper/dev-agent-harness.git && git fetch --depth=1 origin 3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59 && git checkout --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = 3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59 && npm ci --ignore-scripts && npm run build && npm prune --omit=dev --ignore-scripts
+RUN git init /harness && cd /harness && git remote add origin https://github.com/munichdeveloper/dev-agent-harness.git && git fetch --depth=1 origin f56897320e26c03ebf460d029b6ba19390db63f5 && git checkout --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = f56897320e26c03ebf460d029b6ba19390db63f5 && npm ci --ignore-scripts && npm run build && npm prune --omit=dev --ignore-scripts
 
 FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS base-runtime
 WORKDIR /app
