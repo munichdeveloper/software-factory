@@ -349,15 +349,16 @@ The ops agent (`src/runtime/ops-agent.ts`, software-factory#438) is the proactiv
 and the merge pass and the reconciliation do not know it. Every 15 minutes (never more often) it goes through all registered
 repositories and looks for stuck work. The search is deterministic (queue view, merge pass state, sanity findings and the
 GitHub API, no language model); a pass without a stuck item costs 0 tokens. Each pass writes one log line
-(`factory-ops-agent`: repositories checked, stuck items found, conflict runs as `modelCalls`, ops runs ordered as `opsRuns`, and the stuck items per outcome as `ordered`, `waiting`, `deadEnds`, `issues`; `delayed` counts the items the daily ops-run budget delays).
+(`factory-ops-agent`: repositories checked, stuck items found, conflict runs as `modelCalls`, ops runs ordered as `opsRuns`, and the stuck items per outcome as `ordered`, `waiting`, `deadEnds`, `issues`; `withoutRun` counts the stuck tasks that got no run, are no dead end and have no active or ordered run: the "Hänger ohne Lauf", which must be 0).
 Every stuck item ends in exactly one outcome, logged per item as `factory-ops-item` (repository, task, pull request, `outcome`, `reason`): `ordered`, `waiting`
-(reason `active-run`, `budget-repository`, `budget-day`, `waits-for-person`, `already-ordered`, `order-failed` where the order itself failed and is tried again), `dead-end` or `issue`. The daily budget only delays: the monitor shows
-"Ops-Lauf wartet auf Tagesbudget" for the task, and it is never a dead end. `FACTORY_OPS_AGENT=off` turns it off.
+(reason `active-run`, `waits-for-person` for a closed, never granted or quota-held task, `already-ordered`, `order-failed` where the order itself failed and is tried again), `dead-end` or `issue`. Every stuck task without a run
+shows "Hänger ohne Lauf: <reason>" in the monitor. There is no daily budget (software-factory#579). `FACTORY_OPS_AGENT=off` turns it off.
 
 **Stuck** is: an open Factory pull request or one taken over with `sf:automerge` that conflicts with its base; a task or pull
-request with `sf:needs-human`, `harness:failed` or `harness:blocked`; a task or pull request whose state did not change for
-2 hours; an open sanity finding. States that wait for a person on purpose are not stuck: a missing start grant, a merge approval
-above `autoMergeUpTo`, a run approval above the subscription limit.
+request with `sf:needs-human`, `harness:failed` or `harness:blocked` (draft pull requests included); a task or pull request whose
+state did not change for 30 minutes; an open sanity finding. A merge approval above `autoMergeUpTo` or a deferred review is a hang
+like any other and gets its run. Not stuck: a closed task, a task no person granted, a run at the approval gate, a run approval
+above the subscription limit (the quota pause).
 
 **Inbox and wake-up** (software-factory#482). The core modules still never call the agent. After every reconciliation the broker
 derives its task events (`src/runtime/events.ts`); the newly recorded `attention_required` events (reasons `retries_exhausted`,
@@ -378,8 +379,8 @@ current head and no rework is left or running, once per task version and head; a
   the item in every later pass (full or inbox) as long as the observation still shows it: the pull request is open at the event's
   head, the task is there and not closed or waiting for a person, and for `failed`/`blocked` the task is still failed or blocked.
   Then the event is removed and its issue closes like any other. So an issue opened from an event is not closed by the next pass,
-  and the same state found as `stalled` after 2 hours is the same item and state, with no second run.
-- **Stalled clock.** "Unchanged for 2 hours" stays only for hangs without an event. The first-seen time of a state is stored in
+  and the same state found as `stalled` after 30 minutes is the same item and state, with no second run.
+- **Stalled clock.** "Unchanged for 30 minutes" stays only for hangs without an event. The first-seen time of a state is stored in
   `factory_ops_seen`, so a broker restart does not start the clock again, and the base commit is no part of the pull request's
   state, so a moved base alone is no progress.
 
@@ -394,7 +395,7 @@ older than 6 hours no longer counts, so a hung run is still reported, after 6 in
 is gone (`decisionPrompt`, `decisionAnswerSchema`, the `OpsDecider`, the tools `close_pull_request`, `restart_task`, `wait`,
 `escalate`). Instead **every stuck task** gets an **ops run**: the existing coding executor with one general instruction and the full
 context of the hang. The run decides itself what to do. Detection (`detectStuck`) is unchanged: a task is stuck when it is `blocked`
-or `failed`, or when its state did not change for 2 hours.
+or `failed`, or when its state did not change for 30 minutes.
 
 - **Where it works.** With an open Factory pull request of the task (branch `sf/issue-<n>/…`): on that branch, as a rework with cause
   `ops` (the Manager marks the intent `urn:sf-ops-rework`). Without one (blocked or failed before publishing): on a new branch from
@@ -428,13 +429,12 @@ or `failed`, or when its state did not change for 2 hours.
   requirements). Configuration that must exist before the merge is no state of its own, it is such a reason. A refused start, a
   timeout, an infrastructure failure or a red check is **not** a dead end: it is a hang and gets the next ops run. A dead end comes
   from (a) a run that reports `blocked` (read back from the task's log, its explanation goes into the issue as a quote), (b) a run
-  that changed nothing (the same state 2 hours after the order, with nothing running: the next pass), or (c) the cost ceiling:
+  that changed nothing (the same state 2 hours after the order, `unchangedAfterMs`, with nothing running: the next pass), or (c) the cost ceiling:
   `workers.coding.maxCostUsd` (default 10 $) times 3 (`opsCostCeilingFactor`), summed over all runs of the task version. Each
   opens or updates the item's `sf:ops` issue (escalation) with the reason against the merge and what a person must decide, and
   writes an escalated incident. Reaching the ceiling names the cost; it is never a silent stop.
-- **Budget** (`opsRunLimits`, code): 6 ops runs per repository and 15 over all repositories per day. These limits only delay a run
-  to the next day; they open no issue and end nothing. There is no limit per task version in the agent (the Manager's
-  `maxOpsReworks`, 12, only bounds a runaway journal); the cost ceiling above ends a task. A run whose order could not be written is
+- **No budget** (software-factory#579): no daily limit and no limit per task version; the cost ceiling above ends a task visibly,
+  and the global limit pause (credit, subscription quota, GitHub quota) holds every run. A run whose order could not be written is
   ordered again on the next pass (three times per state).
 - **Result.** A successful run goes the normal way: validation, review, risk gate and merge. The task leaves `harness:blocked` or
   `harness:failed` through the normal lifecycle (pull request published, merged), not through label edits by the agent.
@@ -449,7 +449,7 @@ conflict run on the pull request's branch with a fixed short order, without usin
 one run per pair of head and base, 2 per pull request and day, 10 per repository and day, cost limit
 `workers.coding.maxCostUsd`, model calls recorded as step `ops-agent`), but it is approved only once a runner on the coding
 executor exists. Until then the merge pass reworks every conflict of a Factory pull request itself (`docs/merging.md`; also a draft, a `harness:blocked` or `harness:failed` task and a task without attempts left; it uses no attempt of the task, at most 6 per task over all versions of its text), and a conflict counts as stuck only
-once it was handed over (`sf:needs-human`) or did not change for 2 hours.
+once it was handed over (`sf:needs-human`) or did not change for 30 minutes.
 
 **Status comment.** A task whose own pull request the merge review rejected and which cannot rework any more says so ("the independent
 merge review rejected the pull request and no rework is left") instead of "implemented and validated, waiting for a merge".
@@ -497,8 +497,8 @@ reconciliation uses. Settings:
 | `tests/ops-agent.test.ts` | Tests |
 
 **What survives a restart.** When a state was first seen unchanged is kept in the broker process and stored after every pass in
-`factory_ops_seen`; a restarted broker reads it back, so a "state unchanged for 2 hours" item and a conflict without
-`sf:needs-human` (while the conflict action is not approved, a conflict counts only after 2 hours unchanged) keep their clock.
+`factory_ops_seen`; a restarted broker reads it back, so a "state unchanged for 30 minutes" item and a conflict without
+`sf:needs-human` (while the conflict action is not approved, a conflict counts only after 30 minutes unchanged) keep their clock.
 Labels (`sf:needs-human`, `harness:failed`, `harness:blocked`) and sanity findings are found in the first pass, inbox events in
 the first inbox check. Its actions, limits and issues survive a restart as well (`factory_ops_actions`, `factory_ops_inbox` and
 the marker in each issue). Only the once-per-minute pause of the wake-up is kept in memory.

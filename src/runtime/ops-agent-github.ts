@@ -57,7 +57,6 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       // Only a rejection by the merge review of the current head counts: a conflict, red checks or open threads are no review that asked for changes.
       const requested = events.flatMap(e => e.data.type === 'merge_changes_requested' && !!executionId && e.data.executionId === executionId &&
         (e.data.cause ?? 'review') === 'review' && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
-      const handover = events.flatMap(e => e.data.type === 'merge_handover' && e.data.prNumber === pullRequest && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
       // Work in progress: the latest run has no result yet, or a rework (ops or conflict) was ordered after it and has not started. Both end after activeRunMaxAgeMs.
       const lastIntent = events.findLastIndex(e => e.data.type === 'intent'), recent = (i: number) => i >= 0 && Date.now() - Date.parse(events[i]!.at) < activeRunMaxAgeMs;
       const running = lastIntent >= 0 && recent(lastIntent) && !results.has((events[lastIntent]!.data as { input: { executionId: string } }).input.executionId);
@@ -95,7 +94,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       let costUsd: number | undefined;
       if (task !== null && versionIds.length) try { costUsd = await a.store.usageCost(a.repositoryId, task, versionIds); } catch { costUsd = undefined; }
       return { failedValidation, latestAttempt, activeRun, opsBlocked, refusedStarts, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
-        review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null, deferred: handover?.decision === 'defer' };
+        review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null };
     },
     /**
      * Journals the ops run on the task, like the merge pass does for a review: a `merge_changes_requested` event with cause `ops` for the
