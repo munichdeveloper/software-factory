@@ -501,7 +501,7 @@ export interface PassReport { repositories: number; stuck: number; modelCalls: n
 /** What a pass did with a stuck item: an ops run was ordered, it waits for a stated reason, or it is a reported dead end (an issue for a person). */
 export type OpsOutcome = 'ordered' | 'waiting' | 'dead-end' | 'issue';
 export type OpsOutcomeCounts = Record<OpsOutcome, number>;
-export const waitReasons = ['active-run', 'budget-repository', 'budget-day', 'waits-for-person', 'already-ordered'] as const;
+export const waitReasons = ['active-run', 'budget-repository', 'budget-day', 'waits-for-person', 'already-ordered', 'order-failed'] as const;
 /** Shown as the reason of a task in the monitor while the daily ops-run budget delays its run. */
 export const budgetWaitText = 'Ops-Lauf wartet auf Tagesbudget';
 const newReport = (): PassReport => ({ repositories: 0, stuck: 0, modelCalls: 0, opsRuns: 0, actions: 0, issuesCreated: 0, issuesClosed: 0, skipped: false, outcomes: { ordered: 0, waiting: 0, 'dead-end': 0, issue: 0 }, delayed: 0 });

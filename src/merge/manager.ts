@@ -946,13 +946,15 @@ export class MergeManager {
         const cachedRisk = riskKey ? this.events(f).find(e => e.data.type === 'merge_risk' && e.data.riskKey === riskKey) : undefined;
         let context: Promise<ReviewInput> | undefined;
         const current = f;
+        // The names the runtime recorded for the failed checks, as plain words for the note to the second review.
+        const failedList = this.failedValidationOf(snapshot, ownership).slice(0, 5).map(n => `"${n.replace(/[^\w .:/-]/g, '').slice(0, 60)}"`).join(', ');
         const { maxFiles, maxContextBytes } = this.config.merge.review, maxParts = this.config.merge.review.maxParts ?? defaultMaxParts;
         // The whole context may span maxParts review parts; each part stays under maxContextBytes (issue #189).
         const load = () => context ??= this.api.context(current, maxFiles, maxContextBytes * maxParts).then(async input => {
           if (sourceTask) input.sourceTask = sourceTask;
           if (earlierRequest) input.rework = { reviewedHead: earlierRequest.head, findings: earlierRequest.review.findings,
             changesSince: this.api.changesSince ? await this.api.changesSince(earlierRequest.head, current.head) : null };
-          if (revalidated) input.validationNote = `The Factory run that published this pull request was blocked by its independent validation at commit ${revalidated}. The pull request text still describes that commit. People with write access pushed fixes since; the current head was validated again and is judged by its current checks.${revalidation.revalidation ? ' After an earlier review deferred for a check that failed in that validation, the Factory ran the validation workflow again on the current head; the current checks of the head are the result of that run.' : ''}`;
+          if (revalidated) input.validationNote = `The Factory run that published this pull request was blocked by its independent validation at commit ${revalidated}. The pull request text still describes that commit. People with write access pushed fixes since; the current head was validated again and is judged by its current checks.${revalidation.revalidation ? ` An earlier review deferred because of the check ${failedList}, which failed in that independent validation. The Factory cannot repeat the runtime's independent validation on a head people changed: it ran only the repository's validation workflow again, and its required checks of the current head are green. That check was not run again; judge it by the code and the current checks, and defer again if they do not cover it.` : ''}`;
           return input; });
         let planned: Promise<ReviewInput[]> | undefined;
         const plan = () => planned ??= load().then(input => reviewParts(input, maxContextBytes, maxParts));
@@ -1106,7 +1108,7 @@ export class MergeManager {
           const workflow = this.config.merge.validationWorkflow;
           await this.api.dispatch(workflow, f.headBranch);
           await this.event(f, revalidationKey, { type: 'workflow_dispatch', workflow, ref: f.headBranch, sha: f.head },
-            '**Validierung wird erneut ausgeführt.** Das KI-Review hat wegen der fehlgeschlagenen unabhängigen Validierung zurückgestellt (kein blockierender Befund, Pflichtprüfungen des Heads grün). Die Factory führt die Validierung für den aktuellen Head noch einmal aus; danach folgt ein neues Review. Eine Freigabe per Kommentar ist dafür nicht nötig.');
+            '**Validierung wird erneut ausgeführt.** Das KI-Review hat wegen der fehlgeschlagenen unabhängigen Validierung zurückgestellt (kein blockierender Befund, Pflichtprüfungen des Heads grün). Die Factory führt den Validierungs-Workflow für den aktuellen Head noch einmal aus; danach folgt ein neues Review, das ausdrücklich weiß, dass die fehlgeschlagene Prüfung der Runtime-Validierung nicht wiederholt wurde. Eine Freigabe per Kommentar ist dafür nicht nötig.');
           this.note(number, 'checks', 'Validierung für den aktuellen Head wird erneut ausgeführt; danach folgt ein neues Review.');
           await this.needsHuman(f, false);
           continue;

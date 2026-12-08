@@ -351,7 +351,7 @@ repositories and looks for stuck work. The search is deterministic (queue view, 
 GitHub API, no language model); a pass without a stuck item costs 0 tokens. Each pass writes one log line
 (`factory-ops-agent`: repositories checked, stuck items found, conflict runs as `modelCalls`, ops runs ordered as `opsRuns`, and the stuck items per outcome as `ordered`, `waiting`, `deadEnds`, `issues`; `delayed` counts the items the daily ops-run budget delays).
 Every stuck item ends in exactly one outcome, logged per item as `factory-ops-item` (repository, task, pull request, `outcome`, `reason`): `ordered`, `waiting`
-(reason `active-run`, `budget-repository`, `budget-day`, `waits-for-person`, `already-ordered`), `dead-end` or `issue`. The daily budget only delays: the monitor shows
+(reason `active-run`, `budget-repository`, `budget-day`, `waits-for-person`, `already-ordered`, `order-failed` where the order itself failed and is tried again), `dead-end` or `issue`. The daily budget only delays: the monitor shows
 "Ops-Lauf wartet auf Tagesbudget" for the task, and it is never a dead end. `FACTORY_OPS_AGENT=off` turns it off.
 
 **Stuck** is: an open Factory pull request or one taken over with `sf:automerge` that conflicts with its base; a task or pull

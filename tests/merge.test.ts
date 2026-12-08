@@ -1293,7 +1293,8 @@ describe('a review that defers only for a failed independent validation', () => 
     // The validation of the head is green: a new review, which no longer defers, merges.
     afterGrace(); x.review.decision = 'merge'; x.review.reason = 'Code und Tests geprüft.';
     expect((await x.owned()).merged).toBe(1); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
-    expect(x.reviewer.review.mock.calls[1]![0].validationNote).toContain('ran the validation workflow again');
+    expect(x.reviewer.review.mock.calls[1]![0].validationNote).toContain('was not run again');
+    expect(x.reviewer.review.mock.calls[1]![0].validationNote).toContain('"browser"');
     expect(x.api.dispatch).toHaveBeenCalledTimes(2);
   });
   it('hands a deferral for another reason to a person without a second validation, also where the validation failed', async () => {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { activeRunMaxAgeMs, approvedActions, conflictCause, eventKind, conflictInstruction, conflictRunLimits, detectStuck, maskSecrets, maxIssuesPerDay, OpsAgent, opsInstruction, opsRunContext,
+import { activeRunMaxAgeMs, approvedActions, conflictCause, eventKind, conflictInstruction, conflictRunLimits, detectStuck, maskSecrets, maxIssuesPerDay, OpsAgent, waitReasons, opsInstruction, opsRunContext,
   opsRunContextLimits, opsRunLimits, StateTracker, stuckAfterMs, untrustedText, type CheckOutput, type ConflictRunner, type ConflictRunResult, type OpsActionName, type OpsContext, type OpsIssue,
   type OpsObservation, type OpsPull, type OpsRepository, type OpsStore, type OpsTask } from '../src/runtime/ops-agent.js';
 import { opsContextMax, opsRunDescription } from '../src/runtime/coding-context.js';
@@ -898,6 +898,17 @@ describe('ops agent outcomes (software-factory#594)', () => {
     expect(items(again.logs)).toMatchObject([{ outcome: 'waiting', reason: 'already-ordered' }]);
     const person = setup({ context: { deferred: true } }); await person.pass();
     expect(items(person.logs)).toMatchObject([{ outcome: 'waiting', reason: 'waits-for-person' }]);
+  });
+  it('logs a failed order as a wait with a listed reason and keeps every wait reason in the documented list', async () => {
+    const w = setup(); const failing = vi.fn(async () => { throw new Error('boom'); });
+    const agent = new OpsAgent({ store: w.st, repositories: () => [{ repository: 'o/r', repositoryId: 1, observe: async () => observation(draftBlocked()), context: async () => ({ taskVersion: 'v1', taskText: 'Text', attempts: [], review: null, executionId,
+      deferred: false, latestAttempt: { executionId, status: 'blocked', infrastructure: false } }), rework: failing,
+      issues: { open: async () => [], create: async () => ({ number: 1, title: '', body: '', url: '' }), update: async () => undefined, comment: async () => undefined, close: async () => undefined } }],
+      home: 'o/r', now: () => new Date(clock), log: l => w.logs.push(l) });
+    await agent.pass();
+    const waiting = items(w.logs).filter(l => l.outcome === 'waiting');
+    expect(failing).toHaveBeenCalledTimes(1); expect(waiting).toMatchObject([{ reason: 'order-failed' }]);
+    expect(waiting.every(l => (waitReasons as readonly string[]).includes(l.reason as string))).toBe(true);
   });
   it('delays at the daily budget, logs the number of delayed items and names the wait for the monitor, never a dead end', async () => {
     const waits: Map<number, string>[] = [];
