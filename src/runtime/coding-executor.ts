@@ -3,7 +3,7 @@ import { unzipSync } from 'fflate';
 import { z } from 'zod';
 import { codingExecutionSchema, fitContextReferences } from './coding-contract.js';
 import { agentSelectionSchema, subscriptionResetAt, type AgentSelection } from './agent-selection.js';
-import { accountOf } from './provider-hold.js';
+import { accountKind, accountOf } from './provider-hold.js';
 import { codexResetAt } from './codex-login.js';
 import type { Account } from '../llm/exhaustion.js';
 import { codingArtifactSchema, scopeGuidance, testSecretGuidance, validateChanges, type CodingArtifact } from '../workers/coding.js';
@@ -142,6 +142,19 @@ const harnessStep = 'Run ./.runtime/harness';
  */
 const chatgptUsageLimit = /(?:^|\n)(?:\d{4}-\d\d-\d\dT[\d:.]+Z )?(?:\[[^\]\n]{1,40}\] ?)?(?:(?:stream error|error):\s*You've hit your usage limit|\{\s*"type"\s*:\s*"error"\s*,\s*"message"\s*:\s*"You've hit your usage limit|\{\s*"error"\s*:\s*\{[^\n]{0,300}?"(?:type|code)"\s*:\s*"usage_limit_reached")/i;
 /**
+ * The agents' own error lines (SF #590): at the start of a log line after the Actions timestamp and an optional [time] prefix, the
+ * text a failed Claude Code result event carries (`{"type":"result","is_error":true,…,"result":"<text>`), or an error event. A phrase the
+ * agent merely prints (a task, a diff, a file, test output) never starts a line this way.
+ */
+const ownLine = (body: string) => new RegExp(String.raw`(?:^|\n)(?:\d{4}-\d\d-\d\dT[\d:.]+Z )?(?:\[[^\]\n]{1,40}\] ?)?(?:\{\s*"type"\s*:\s*"result"(?=[^\n]*"is_error"\s*:\s*true)[^\n]{0,600}?"result"\s*:\s*"|\{\s*"type"\s*:\s*"error"[^\n]{0,300}?"message"\s*:\s*")?${body}`, 'i');
+/** The Claude subscription's usage limit without a reset suffix ("You've hit your 5-hour limit"). */
+const claudeUsageLimit = ownLine(String.raw`(?:(?:API )?Error:\s*)?You[’']ve hit your (?:usage |\d+-hour |weekly |session |Opus |Sonnet )?limit`);
+/** The Anthropic API's used-up balance or cap ("API Error: 400 {…credit balance is too low…}", or an error event of it). */
+const anthropicLimit = ownLine(String.raw`API Error: 4(?:00|02|29)\b[^\n]{0,300}?(?:credit balance is too low|reached your specified API usage limits|enforced_spend_limit_reached)`);
+const anthropicErrorEvent = /(?:^|\n)(?:\d{4}-\d\d-\d\dT[\d:.]+Z )?\{\s*"type"\s*:\s*"error"[^\n]{0,300}?"message"\s*:\s*"[^\n]{0,300}?(?:credit balance is too low|reached your specified API usage limits|enforced_spend_limit_reached)/i;
+/** OpenAI's used-up quota as Codex reports it: an error line, error event or error object with insufficient_quota, or its quota message. */
+const openaiLimit = ownLine(String.raw`(?:(?:stream error|error):\s*[^\n]{0,600}?(?:insufficient_quota|Quota exceeded\. Check your plan and billing details)|\{\s*"error"\s*:\s*\{[^\n]{0,300}?"(?:type|code)"\s*:\s*"insufficient_quota"|Quota exceeded\. Check your plan and billing details)`);
+/**
  * A coding run that failed because its provider answered that the account is used up (SF #393), from the code job's log
  * after the harness step started. Only the provider's own answers count, in the form the agents print them: Claude Code's
  * "API Error: 400 {…credit balance…}", Codex's insufficient_quota or "Quota exceeded. Check your plan and billing details",
@@ -149,15 +162,13 @@ const chatgptUsageLimit = /(?:^|\n)(?:\d{4}-\d\d-\d\dT[\d:.]+Z )?(?:\[[^\]\n]{1,
  */
 export function runExhaustion(log: string, account: Account): { resetAt: string | null } | null {
   const start = log.indexOf(`##[group]${harnessStep}`), text = start >= 0 ? log.slice(start) : log;
-  if (account === 'anthropic') return /(?:API Error: 4(?:00|02|29)|"message"\s*:\s*")[^\n]{0,300}?(?:credit balance is too low|reached your specified API usage limits|enforced_spend_limit_reached)/i.test(text) ? { resetAt: null } : null;
-  if (account === 'openai') return /"code"\s*:\s*"insufficient_quota"|Quota exceeded\. Check your plan and billing details/i.test(text) ? { resetAt: null } : null;
+  if (account === 'anthropic') return anthropicLimit.test(text) || anthropicErrorEvent.test(text) ? { resetAt: null } : null;
+  if (account === 'openai') return openaiLimit.test(text) ? { resetAt: null } : null;
   // The ChatGPT subscription's usage limit as Codex prints it ("You've hit your usage limit ... try again at ...", usage_limit_reached).
   // Only Codex's own error lines count, never the phrase quoted in a task, a diff or a file the agent printed.
   if (account === 'chatgpt') return chatgptUsageLimit.test(text) ? { resetAt: codexResetAt(text, Date.now()) } : null;
-  return /Claude AI usage limit reached\|[0-9]{9,11}|(?:You've hit your (?:usage )?limit|(?:5-hour|weekly) limit reached)\s*[·∙•-]\s*resets/i.test(text) ? { resetAt: subscriptionResetAt(text) } : null;
+  return claudeUsageLimit.test(text) || /Claude AI usage limit reached\|[0-9]{9,11}|(?:You've hit your (?:usage )?limit|(?:5-hour|weekly) limit reached)\s*[·∙•-]\s*resets/i.test(text) ? { resetAt: subscriptionResetAt(text) } : null;
 }
-/** A run counts as stopped by its provider only when it did hardly anything: at most two turns and a few cents (or no record). */
-const negligible = (record: UsageRecord | null) => !record || (record.turns ?? 0) <= 2 && (record.costUsd ?? 0) < 0.05;
 /** The broker's provider hold of coding runs (runtime/provider-hold.ts); never throws. */
 export interface CodingHoldPort {
   /** Whether the repository's coding hold is active: its probe start asks the executor to probe every agent first. */
@@ -166,6 +177,8 @@ export interface CodingHoldPort {
   observe(snapshot: RunSnapshot, answers: { account: Account; outcome: 'exhausted' | 'working'; resetAt: string | null }[], at: number): Promise<void>;
   /** The agent that ran met its account's usage limit during the run (never a probe's answer): the ChatGPT subscription is marked used up in the broker. */
   runExhausted?(account: Account, resetAt: string | null): Promise<void>;
+  /** The accounts the global limit state says to leave out of a request now (SF #590); without it none are. */
+  skipped?(): Account[];
 }
 /** The step of the code job that installs the locked npm dependencies before the network is closed. */
 export const dependenciesStep = 'Prepare locked npm dependencies before network-isolated coding';
@@ -623,6 +636,22 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       // still applies (an approved run takes the Claude subscription).
       if (!agents.length && !capped) return { failed: true as const, rejected: chatgptPrivateOnlyReason };
     }
+    // Accounts the global limit state marks as used up are left out of the request (SF #590), decided once and stored. Where every
+    // account is, the start is a probe (the hold lets one through per interval): the subscriptions stay to be asked, a deactivated
+    // API account never comes back before a person reactivates it.
+    if (agents.length > 1 || agents.length === 1 && !capped) {
+      const skip = (await effects.perform({ key: 'coding-skip', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
+        validate: z.strictObject({ accounts: z.enum(['anthropic', 'openai', 'subscription', 'chatgpt']).array() }).parse, reconcile: async () => null,
+        apply: async () => {
+          try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { accounts: [] }; }
+          catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
+          const skipped = this.providerHold?.skipped?.() ?? [];
+          return { accounts: agents.some(a => !skipped.includes(accountOf(a))) ? skipped : skipped.filter(a => accountKind(a) === 'api') };
+        } })).accounts;
+      if (skip.length) agents = agents.filter(a => !skip.includes(accountOf(a)));
+      // Only deactivated API accounts were left: nothing to run, no attempt spent.
+      if (!agents.length && !capped) return { failed: true as const, exhausted: true };
+    }
     // The list named only the subscription and the cap removed it: no other entry is left that could run, so the task is
     // held for approval right away, without dispatching a run.
     if (!agents.length && capped) {
@@ -705,7 +734,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     const artifacts = run.conclusion === 'success' || request.fallbacks || request.probe || request.credential || this.onUsage ? await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: run.id, per_page: 100 }) : [];
     const chosen = !!(request.fallbacks || request.probe || request.credential);
     const selection = chosen || dropped.length ? await this.selection(snapshot, binding, target, artifacts, dropped, chosen ? undefined : first!) : null;
-    const usage = await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api');
+    await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api');
     // The accounts this run found used up or working, for the provider hold (SF #393): the credit probe's answers, and the
     // agent that ran. A probed run whose choice is unreadable names no agent.
     const ran = selection ? selection.selected : request.fallbacks || request.probe || request.credential ? null : { worker: first!.agent, credential: first!.credential };
@@ -727,8 +756,10 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       if (noAgent && selection!.skipped.length > 0 && selection!.skipped.every(s => s.reason === 'exhausted')) { await observe(); return { failed: true as const, exhausted: true }; }
       const cause = noAgent || await this.beforeAgent(target, run.id);
       // The agent ran and its provider answered that the account is used up (one turn at $0): no attempt either.
-      // The ChatGPT subscription's usage limit may stop a Codex run midway: its answer counts however much the run did.
-      const exhausted = !cause && ran && this.providerHold && (negligible(usage) || accountOf(ran) === 'chatgpt') ? await this.exhaustedRun(target, run.id, accountOf(ran)) : null;
+      // A run may stop midway at its account's limit, whatever the account and however much the run did (SF #590): the provider's own
+      // answer in the log decides, also where the harness reported the failure as a rejection of the request ("please shorten"),
+      // never the harness's wording. No attempt is spent, the task is not blocked.
+      const exhausted = (!cause || typeof cause === 'object') && ran && this.providerHold ? await this.exhaustedRun(target, run.id, accountOf(ran)) : null;
       if (exhausted && ran) {
         await observe([{ account: accountOf(ran), outcome: 'exhausted', resetAt: exhausted.resetAt }]);
         try { await this.providerHold?.runExhausted?.(accountOf(ran), exhausted.resetAt); } catch { /* the hold never fails a run */ }

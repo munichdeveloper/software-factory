@@ -1,3 +1,4 @@
+import type { Account } from '../llm/exhaustion.js';
 import { Pool, type PoolClient } from 'pg';
 import { usageRecordSchema, type UsageEntry, type UsageRecord } from './usage.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -127,8 +128,21 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
         exhausted_at timestamptz, exhausted_until timestamptz, updated_at timestamptz NOT NULL DEFAULT now());
       CREATE TABLE IF NOT EXISTS factory_runtime_codex_lease (
         id integer PRIMARY KEY CHECK (id = 1), holder text NOT NULL, expires_at timestamptz NOT NULL);
+      CREATE TABLE IF NOT EXISTS factory_runtime_account_limits (
+        account text PRIMARY KEY, kind text NOT NULL, exhausted_at timestamptz NOT NULL, reset_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now());
       CREATE TABLE IF NOT EXISTS factory_ops_seen (key text PRIMARY KEY, fingerprint text NOT NULL, since timestamptz NOT NULL);`);
   }
+  /** The global account limits (provider-hold.ts, SF #590): one row per exhausted or deactivated account, across all repositories. */
+  async accountLimits(): Promise<{ account: Account; kind: 'subscription' | 'api'; at: string; resetAt: string | null }[]> {
+    const { rows } = await this.pool.query<{ account: string; kind: string; exhausted_at: Date; reset_at: Date | null }>('SELECT account, kind, exhausted_at, reset_at FROM factory_runtime_account_limits');
+    return rows.flatMap(r => (['anthropic', 'openai', 'subscription', 'chatgpt'].includes(r.account) && (r.kind === 'api' || r.kind === 'subscription'))
+      ? [{ account: r.account as Account, kind: r.kind, at: r.exhausted_at.toISOString(), resetAt: r.reset_at?.toISOString() ?? null }] : []);
+  }
+  async saveAccountLimit(record: { account: Account; kind: 'subscription' | 'api'; at: string; resetAt: string | null }): Promise<void> {
+    await this.pool.query(`INSERT INTO factory_runtime_account_limits(account, kind, exhausted_at, reset_at) VALUES($1,$2,$3,$4)
+      ON CONFLICT (account) DO UPDATE SET kind=$2, exhausted_at=$3, reset_at=$4, updated_at=now()`, [record.account, record.kind, record.at, record.resetAt]);
+  }
+  async removeAccountLimit(account: Account): Promise<void> { await this.pool.query('DELETE FROM factory_runtime_account_limits WHERE account=$1', [account]); }
   /** The encrypted ChatGPT login (codex-login.ts); null while none is stored. */
   async codexLogin(): Promise<{ ciphertext: string; renewedAt: Date; exhaustedAt: Date | null; exhaustedUntil: Date | null } | null> {
     const { rows } = await this.pool.query<{ ciphertext: string; renewed_at: Date; exhausted_at: Date | null; exhausted_until: Date | null }>(
