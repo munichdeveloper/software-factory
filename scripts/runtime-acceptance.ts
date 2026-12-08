@@ -34,7 +34,7 @@ const bundle = await bundleWorkflowCode({ workflowsPath: resolve('dist/runtime/w
 const bundlePath = resolve(directory, 'workflow-bundle.js'); await writeFile(bundlePath, bundle.code);
 const { createHash } = await import('node:crypto');
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
-const release: RuntimeRelease = { factorySha, harnessSha: '3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59', workflowHash: digest(bundle.code),
+const release: RuntimeRelease = { factorySha, harnessSha: 'f56897320e26c03ebf460d029b6ba19390db63f5', workflowHash: digest(bundle.code),
   deploymentName: 'sf-factory-acceptance', buildId: factorySha, taskQueue: 'sf-factory-acceptance', schemaVersion: 1 };
 const harnessEntrypoint = resolve('.runtime/harness/dist/cli.js');
 const packageFile = resolve(directory, 'worker-package.json');

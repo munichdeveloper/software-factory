@@ -32,7 +32,7 @@ assert.match(factoryA,/^[a-f0-9]{40}$/);assert.match(factoryB,/^[a-f0-9]{40}$/);
 async function pack(root:string,factorySha:string,name:string){
  const bundle=await bundleWorkflowCode({workflowsPath:resolve(root,'runtime/workflow.js')});
  const bundlePath=resolve(directory,`workflow-${name}.js`);await writeFile(bundlePath,bundle.code);
- const release:RuntimeRelease={factorySha,harnessSha:'3b667aa38c5f106bc96d8dcd8c899d9a5f8a1f59',workflowHash:digest(bundle.code),deploymentName:'sf-version-matrix',buildId:factorySha,taskQueue:'sf-version-matrix',schemaVersion:1};
+ const release:RuntimeRelease={factorySha,harnessSha:'f56897320e26c03ebf460d029b6ba19390db63f5',workflowHash:digest(bundle.code),deploymentName:'sf-version-matrix',buildId:factorySha,taskQueue:'sf-version-matrix',schemaVersion:1};
  const harnessEntrypoint=resolve('.runtime/harness/dist/cli.js'),packageFile=resolve(directory,`worker-${name}.json`);
  const value={release,bundlePath,harnessEntrypoint,harnessEntrypointHash:digest(await readFile(harnessEntrypoint))};await writeFile(packageFile,JSON.stringify(value));
  return {...value,packageFile,main:resolve(root,'runtime/main.js')};
