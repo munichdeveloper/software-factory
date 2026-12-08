@@ -1582,6 +1582,50 @@
         }
       },
       "additionalProperties": false
+    },
+    "acceptance": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "maxLength": 500,
+          "format": "uri"
+        },
+        "login": {
+          "type": "object",
+          "properties": {
+            "usernameEnv": {
+              "type": "string",
+              "pattern": "^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$"
+            },
+            "passwordEnv": {
+              "type": "string",
+              "pattern": "^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$"
+            }
+          },
+          "required": [
+            "usernameEnv",
+            "passwordEnv"
+          ],
+          "additionalProperties": false
+        },
+        "maxTasksPerDay": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        }
+      },
+      "required": [
+        "url",
+        "login",
+        "maxTasksPerDay"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [

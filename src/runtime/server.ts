@@ -18,6 +18,8 @@ import type { OpsRepository } from './ops-agent.js';
 import { loadAnalytics, type AnalyticsIssueSync } from './analytics.js';
 import type { OutcomeReader } from './outcomes.js';
 import { loadMetrics } from './metrics.js';
+import type { AcceptancePort, AcceptanceRunner } from './acceptance.js';
+import type { AcceptanceStore } from './acceptance-store.js';
 import { loadIncidents, loadInterventionRate, type IncidentLog } from './incidents.js';
 import type { RemoteRunnerPool } from './runners.js';
 import { rateLimitReset } from './quota.js';
@@ -33,7 +35,9 @@ export interface RuntimeBinding { repository: RuntimeRepository; controller: Run
   /** Reads the GitHub side of an issue's outcome class and wait phases (cost analytics); absent where nothing is derived. */
   outcomes?: OutcomeReader;
   /** The ops agent's view of the repository (runtime/ops-agent.ts); only the ops agent reads it. */
-  ops?: (queue: QueueBoard) => OpsRepository }
+  ops?: (queue: QueueBoard) => OpsRepository;
+  /** The acceptance run's GitHub access for the repository (runtime/acceptance.ts). */
+  acceptance?: () => AcceptancePort }
 export interface ServerOptions { managerToken: string; workerToken: string; bindings: RuntimeBinding[]; store: RuntimeStore;
   /** Binds and persists a repository the SF Manager rolls out to Temporal; absent where the runtime takes no registrations. */
   register?: (registration: Registration) => Promise<RuntimeBinding>;
@@ -50,6 +54,8 @@ export interface ServerOptions { managerToken: string; workerToken: string; bind
   queue?: QueueBoard;
   /** Read-only credential for GET /v1/queue and GET /v1/analytics (software-factory-monitor); it grants nothing else. */
   monitorToken?: string;
+  /** The acceptance run's list and evidence files (software-factory#602): GET /v1/acceptance and GET /v1/acceptance/{id}/files/{name}. */
+  acceptance?: { runner: AcceptanceRunner; store: AcceptanceStore };
   /** Keeps issue titles and merges for the cost analytics, told about every reconciliation. */
   analytics?: AnalyticsIssueSync;
   /** Runtime events (validation_failed, start_refused …), derived from every reconciliation; served at GET …/events. */
@@ -223,6 +229,27 @@ export function runtimeServer(options: ServerOptions) {
         const query = new URL(request.url ?? '/', 'http://localhost').searchParams;
         if (query.get('repository') && !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(query.get('repository')!)) { send(response, 400, { code: 'INVALID_REPOSITORY' }); return; }
         send(response, 200, await loadAnalytics(options.store, query)); return;
+      }
+      if (path === '/v1/acceptance' || path.startsWith('/v1/acceptance/')) {
+        // Read-only, monitor or manager token: the list of acceptance runs and their evidence files.
+        if (!(monitorToken && secureEqual(token, monitorToken)) && !secureEqual(token, options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }
+        if (request.method !== 'GET') throw new Error('METHOD');
+        if (!options.acceptance) { send(response, 404, { code: 'NOT_FOUND' }); return; }
+        if (path === '/v1/acceptance') {
+          const query = new URL(request.url ?? '/', 'http://localhost').searchParams;
+          if (query.get('repository') && !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(query.get('repository')!)) { send(response, 400, { code: 'INVALID_REPOSITORY' }); return; }
+          const days = Number(query.get('days') ?? '30');
+          if (!Number.isInteger(days) || days < 1 || days > 365) { send(response, 400, { code: 'INVALID_DAYS' }); return; }
+          send(response, 200, { runs: await options.acceptance.runner.list(days, query.get('repository') ?? undefined) }); return;
+        }
+        const match = /^\/v1\/acceptance\/([a-z0-9-]{8,80})\/files\/([^/]{1,300})$/.exec(path);
+        let name = '';
+        try { name = match ? decodeURIComponent(match[2]!) : ''; } catch { name = ''; }
+        const file = match && name ? await options.acceptance.store.file(match[1]!, name) : null;
+        if (!file) { send(response, 404, { code: 'NOT_FOUND' }); return; }
+        const type = /\.png$/i.test(name) ? 'image/png' : /\.jpe?g$/i.test(name) ? 'image/jpeg' : /\.webm$/i.test(name) ? 'video/webm' : /\.zip$/i.test(name) ? 'application/zip' : 'application/octet-stream';
+        response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'attachment' });
+        options.acceptance.store.stream(file).on('error', () => response.destroy()).pipe(response); return;
       }
       if (path === '/v1/metrics') {
         // Read-only, like the analytics: lead time from intake to merge and flow metrics (software-factory-monitor's metrics page).

@@ -566,3 +566,22 @@ This repository summarises the committed bundle this way: `{ "command": "npm run
 ### Browser tests (`test:e2e`)
 
 When the project has Playwright, the hosted validation installs Chromium (`browser-install`), asks the project's own `playwright` package for its executable path and runs the `browser` check with `CHROMIUM_PATH` set to it, unless the validation plan's `environment` sets `CHROMIUM_PATH` itself. A failed `browser-install` skips `browser`, and a `browser` check whose output shows that the browser could not be launched (`Failed to launch`, `executable doesn't exist`) is not a defect of the change either: both end as `TEST_INFRASTRUCTURE_FAILED` (when no other check failed), start no rework and name the browser setup in the issue status comment. For every failed check the report keeps the last 40 lines of its output (secrets masked); they appear in the status comment and are passed to the next attempt, so the cause is readable without the validation artifacts.
+
+## Acceptance run (`acceptance`)
+
+Optional section, **without a default**: a repository without `acceptance` gets no acceptance run (software-factory#602, [operations](operations.md#acceptance-run-abnahmelauf)). Unknown fields are rejected.
+
+```yaml
+acceptance:
+  url: https://letterflow.example.com        # base URL of the deployed app (production or a test environment)
+  login:
+    usernameEnv: SF_ACCEPTANCE_1465464184_USERNAME      # names of environment variables of the acceptance service, never the values
+    passwordEnv: SF_ACCEPTANCE_1465464184_PASSWORD   # 1465464184 = GitHub id of the repository
+  maxTasksPerDay: 5                          # required, 1 to 50
+  notes: "Test environment, invented data. Never click approval buttons."   # optional hints for the agent
+```
+
+- `url`: the browser may reach only this origin; all others are blocked.
+- `login.usernameEnv`, `login.passwordEnv`: the test login. Only names with the prefix `SF_ACCEPTANCE_` are accepted (configuration check and service), so a repository can never point the login at a model credential or another secret of the stack. In addition the names must be exactly the repository's own: `SF_ACCEPTANCE_<repository id>_USERNAME` and `SF_ACCEPTANCE_<repository id>_PASSWORD`, with the numeric GitHub id of the repository (`gh api repos/<owner>/<name> --jq .id`). All logins share one `acceptance.env`, so without this binding one repository's configuration could name another repository's login and send it to a URL it controls; the id cannot collide the way encoded names do. Broker and service both check it; with other names no run starts (`factory-acceptance` log `login-not-bound` with the expected names). The values live in the service's `acceptance.env` on the host and never stand in the repository.
+- `maxTasksPerDay`: the most tasks one daily run checks in this repository (required).
+- `notes`: hints for the agent (at most 2000 characters), handed over as untrusted data.
