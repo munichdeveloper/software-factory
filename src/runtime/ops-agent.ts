@@ -618,7 +618,7 @@ export class OpsAgent {
           observed.push({ port, obs, stuck: detectStuck(obs, this.tracker, now, actions.includes('resolve-conflict'), events) });
           for (const e of events) if (!eventKind(obs, e)) dropped.push(e.id); else if (!e.consumedAt) consumed.push(e.id);
         }
-        catch { failed.add(port.repository); this.log({ event: 'factory-ops-agent-failed', repository: port.repository, code: 'OBSERVE_FAILED' }); }
+        catch { failed.add(port.repository); try { port.opsWaits?.(new Map()); } catch { /* the monitor view only */ } this.log({ event: 'factory-ops-agent-failed', repository: port.repository, code: 'OBSERVE_FAILED' }); }
       }
       this.tracker.endPass(scope ? repositories.map(r => r.repository) : undefined);
       try { await this.options.store.opsSeenSave(this.tracker.entries()); } catch { this.log({ event: 'factory-ops-agent-failed', code: 'SEEN_NOT_SAVED' }); }

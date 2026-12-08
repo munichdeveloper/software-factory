@@ -1,7 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { heldBackBodyMarker, heldBackComment, heldBackId } from '../src/merge/held-back.js';
 import { config, clock, MemoryGitHub, issue } from './helpers.js';
-import { MergeManager, mergeGate } from '../src/merge/manager.js';
+import { MergeManager, mergeGate, revalidationGraceMs } from '../src/merge/manager.js';
 import type { MergeFacts, MergeIntervention, MergePort, MergeReview, ReviewInput } from '../src/merge/contract.js';
 import { decodeEvent, encodeEvent } from '../src/state/events.js';
 import { taskVersion } from '../src/state/identity.js';
@@ -1274,9 +1274,13 @@ describe('a review that defers only for a failed independent validation', () => 
   const setup = () => {
     const x = temporal('blocked'); x.f.head = 'f'.repeat(40); x.f.draft = false;
     Object.assign(x.api, { pushedSince: vi.fn(async () => ['maintainer']) });
+    x.f.body = 'Closes #7\n\nOriginal model status: **success**\nIndependent automated validation: **failed**\n- test-backend: passed\n- browser: failed\n';
     x.review.decision = 'defer'; x.review.reason = 'Die Prüfung "browser" ist in der Validierung fehlgeschlagen.';
     return x;
   };
+  afterEach(() => { vi.useRealTimers(); });
+  // The run the Factory ordered needs time to show on the head's checks: the new review follows once the grace period has passed.
+  const afterGrace = () => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(Date.now() + revalidationGraceMs + 1000); };
   it('runs the validation again on the current head instead of asking for /harness approve, then reviews again without that reason', async () => {
     const x = setup();
     await x.owned(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
@@ -1284,15 +1288,23 @@ describe('a review that defers only for a failed independent validation', () => 
     const bodies = x.f.comments.map(c => c.body).join('\n');
     expect(bodies).not.toContain('/harness approve'); expect(bodies).toContain('Validierung wird erneut ausgeführt');
     expect(x.api.dispatch).toHaveBeenCalledTimes(2); expect(x.f.comments.some(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type === 'merge_handover')).toBe(false);
+    // The ordered run is not yet visible on the checks: no new review before the grace period.
+    expect((await x.owned()).merged).toBe(0); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
     // The validation of the head is green: a new review, which no longer defers, merges.
-    x.review.decision = 'merge'; x.review.reason = 'Code und Tests geprüft.';
+    afterGrace(); x.review.decision = 'merge'; x.review.reason = 'Code und Tests geprüft.';
     expect((await x.owned()).merged).toBe(1); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
-    expect(x.reviewer.review.mock.calls[1]![0].validationNote).toContain('ran the validation again');
+    expect(x.reviewer.review.mock.calls[1]![0].validationNote).toContain('ran the validation workflow again');
     expect(x.api.dispatch).toHaveBeenCalledTimes(2);
+  });
+  it('hands a deferral for another reason to a person without a second validation, also where the validation failed', async () => {
+    const x = setup(); x.review.reason = 'Die Änderung weicht von der Spezifikation ab.';
+    await x.owned();
+    expect(x.api.dispatch).toHaveBeenCalledTimes(1);
+    expect(x.f.comments.map(c => c.body).join('\n')).toContain('/harness approve');
   });
   it('sends a red validation of the current head back to rework like any red check', async () => {
     const x = setup(); x.cfg.execution.rework = true; x.snapshot.runtimeExecutions = blockedRuntime('e'.repeat(32)); addIntent(x, 'e'.repeat(32), [], clock.toISOString(), 'Task title');
-    await x.owned();
+    await x.owned(); afterGrace();
     x.f.checks = x.cfg.merge.requiredChecks.map(name => ({ name, state: name === 'test-frontend' ? 'failure' : 'success' }));
     const comments: string[] = [];
     vi.mocked(x.api.comment).mockImplementation(async (n, body) => { if (n === 7) comments.push(body); });

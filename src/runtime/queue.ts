@@ -282,7 +282,7 @@ export class QueueBoard {
     return { generatedAt: this.now().toISOString(), reconcileIntervalSeconds: this.reconcileIntervalSeconds, ...this.plan,
       repositories: targets.map(t => { const holds = this.holdsOf(t.repositoryId);
         const current = this.current(t), waits = this.opsWaits.get(t.repositoryId);
-        const entries = waits ? current.entries.map(e => waits.has(e.issueNumber) ? { ...e, reason: waits.get(e.issueNumber)! } : e) : current.entries;
+        const entries = waits ? current.entries.map(e => waits.has(e.issueNumber) && !e.run ? { ...e, reason: waits.get(e.issueNumber)! } : e) : current.entries;
         return { ...current, entries, repository: t.repository, ...(holds.length ? { providerHolds: holds } : {}) }; }).sort((a, b) => a.repository.localeCompare(b.repository)) };
   }
 }
