@@ -112,6 +112,10 @@ services:
       FACTORY_SUBSCRIPTION_APPROVAL_CHANNEL: C0CJZDHJMSB # factory-todo: a run beyond the Claude subscription's daily cap waits for approval (SF #330)
       FACTORY_RUNTIME_ALERT_CHANNEL: C0CGJKK3EKS # ki-notification: broker crashed, no worker polls Temporal (software-factory#194)
       FACTORY_ROUTER_ALERT_CHANNEL: C0CGJKK3EKS # ki-notification: model router not used, configured models ran (router:)
+      # Model of the merge review and the objection check when they ask Claude first (default claude-opus-5-5). Opus high
+      # was about 80 % of all spend (454 calls, 225 $, 0.50 $ per call, 2026-12-08); Sonnet high ran 25 router-chosen
+      # reviews at 0.12 $ without a failure. Effort still comes from merge.review.reasoningEffort; the router may choose otherwise.
+      FACTORY_CLAUDE_REVIEW_MODEL: claude-sonnet-5-5
       FACTORY_ROUTER_API: typesafe # Jev directly at TypeSafe (TYPESAFE_API_KEY); openrouter asks through OpenRouter
       # ki-notification: token usage of coding runs (expensive runs, spend cap reached, tokens without result, daily
       # spend per repository, loops of broker model calls) and the daily report at 06:00 UTC.
