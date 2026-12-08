@@ -32,6 +32,10 @@ import { AnalyticsIssueSync } from './analytics.js';
 import { IncidentLog } from './incidents.js';
 import { OpsAgent } from './ops-agent.js';
 import { githubOpsRepository } from './ops-agent-github.js';
+import { AcceptanceRunner, startAcceptanceSchedule } from './acceptance.js';
+import { AcceptanceStore } from './acceptance-store.js';
+import { githubAcceptancePort } from './acceptance-github.js';
+import { acceptanceLimits, serviceResponseSchema } from '../acceptance/contract.js';
 import type { MergeIntervention } from '../merge/contract.js';
 import { GitHubOutcomeReader } from './outcomes.js';
 import { configurePrices, setLlmCallSink } from '../llm/analytics.js';
@@ -395,7 +399,8 @@ export async function main(args = process.argv.slice(2)) {
       if (checkRuns) merge.checkApproval = (config, click) => mergeManager(config).checkApproval(click);
       // The ops agent reads the repository from the queue view, which exists once the schedule runs: built on demand.
       const ops = (queue: QueueBoard) => githubOpsRepository({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config, queue, merge, store, mergePort });
-      return { repository, controller, ops, planner: config => config.llm.provider === 'static' ? deterministic : config.llm.provider === 'jev' ? jev : planner, merge,
+      const acceptance = () => githubAcceptancePort({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config });
+      return { repository, controller, ops, acceptance, planner: config => config.llm.provider === 'static' ? deterministic : config.llm.provider === 'jev' ? jev : planner, merge,
         outcomes: new GitHubOutcomeReader(api, owner, repo) };
     };
     const bindings: RuntimeBinding[] = [];
@@ -460,7 +465,19 @@ export async function main(args = process.argv.slice(2)) {
       if (remote) dispenser?.attach(remote);
       return { fallback, dispenser, runnerPool: token && remote ? { token, pool: remote } : undefined };
     })() : undefined;
-    const serverOptions = { limits: { reactivate: (account: Account, actor: string) => providerHolds.reactivate(account, actor) }, monitor, queue, analytics, events, incidents, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
+    // The acceptance run (software-factory#602): needs FACTORY_ACCEPTANCE_AT (HH:MM, Europe/Berlin) and the service's address; without them nothing runs
+    // (the list endpoints still serve what the volume holds). Only repositories with an `acceptance` section are touched.
+    const acceptanceAt = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional().parse(process.env.FACTORY_ACCEPTANCE_AT || undefined);
+    const acceptanceService = z.url({ protocol: /^https?$/ }).optional().parse(process.env.FACTORY_ACCEPTANCE_SERVICE_URL || undefined);
+    const acceptanceStore = new AcceptanceStore(process.env.FACTORY_ACCEPTANCE_DIR ?? '/data/acceptance');
+    const acceptance = new AcceptanceRunner({ store: acceptanceStore, ports: () => bindings.flatMap(b => b.acceptance ? [b.acceptance()] : []),
+      ...(process.env.FACTORY_ACCEPTANCE_MONITOR_URL ? { monitorUrl: process.env.FACTORY_ACCEPTANCE_MONITOR_URL } : {}),
+      service: async request => {
+        const response = await fetch(`${acceptanceService}/v1/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request), signal: AbortSignal.timeout(acceptanceLimits.runMs + 60000) });
+        if (!response.ok) throw new Error('ACCEPTANCE_SERVICE_UNAVAILABLE');
+        return serviceResponseSchema.safeParse(await response.json()).data ?? { status: 'invalid', costUsd: 0 };
+      } });
+    const serverOptions = { acceptance: { runner: acceptance, store: acceptanceStore }, limits: { reactivate: (account: Account, actor: string) => providerHolds.reactivate(account, actor) }, monitor, queue, analytics, events, incidents, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
       monitorToken: process.env.FACTORY_MONITOR_TOKEN ?? '', ...(notifications ? { notifications } : {}), ...(runnerFallback?.runnerPool ? { runnerPool: runnerFallback.runnerPool } : {}) };
     const port = z.coerce.number().int().min(1024).max(65535).parse(process.env.FACTORY_RUNTIME_PORT ?? '8095');
     const addresses = await listenAddresses(process.env.FACTORY_RUNTIME_LISTEN_ALIAS);
@@ -474,8 +491,9 @@ export async function main(args = process.argv.slice(2)) {
       // Stuck tasks and pull requests get an ops run on the coding executor (software-factory#540): no model call of the agent itself.
       repositories: () => bindings.flatMap(b => b.ops ? [b.ops(queue)] : []) });
     opsAgent?.start();
+    const stopAcceptance = acceptanceAt && acceptanceService ? startAcceptanceSchedule(acceptance, acceptanceAt) : () => {};
     const stopCodexLogin = codexLogin ? startCodexLogin(codexLogin) : () => {};
-    const stopSchedule = () => { opsAgent?.stop(); stopCodexLogin(); return schedule.stop(); };
+    const stopSchedule = () => { opsAgent?.stop(); stopAcceptance(); stopCodexLogin(); return schedule.stop(); };
     // Own interval (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.
     const runnerInterval = z.coerce.number().int().min(60).max(3600).parse(process.env.FACTORY_RUNNER_INTERVAL_SECONDS ?? '180');
     const stopRunners = runnerFallback ? startRunnerFallback(runnerFallback.fallback, runnerFallback.dispenser, runnerInterval * 1000) : () => {};

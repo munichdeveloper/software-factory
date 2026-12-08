@@ -29,5 +29,16 @@ it('keeps the names the broker is listened on and reached by in the runtime API 
   // The broker listens on the address of this alias; the SF Manager and the monitor ask http://runtime-broker:8095.
   expect(aliases).toContain(services['runtime-broker'].environment?.FACTORY_RUNTIME_LISTEN_ALIAS);
   expect(aliases).toContain('runtime-broker');
-  expect(Object.keys(services['runtime-net'].networks ?? {}).sort()).toEqual(['private', 'runtime-api', 'temporal']);
+  expect(Object.keys(services['runtime-net'].networks ?? {}).sort()).toEqual(['acceptance', 'private', 'runtime-api', 'temporal']);
+});
+
+// software-factory#602: the acceptance service has network access and a browser, but no GitHub credential and its own memory limit.
+it('runs the acceptance service apart from the broker, with its own memory limit and no GitHub token', () => {
+  const service = services['runtime-acceptance'] as unknown as { mem_limit?: string; network_mode?: string; networks?: string[]; environment?: Record<string, string>; env_file?: string[] };
+  expect(service.network_mode).toBeUndefined();
+  expect(service.mem_limit).toBeDefined();
+  expect(service.networks).toContain('acceptance');
+  expect(Object.keys(service.environment ?? {}).filter(k => /GITHUB|GH_TOKEN/.test(k))).toEqual([]);
+  expect(service.env_file?.some(f => /broker\.env/.test(f))).toBe(false);
+  expect(services['runtime-broker'].environment?.FACTORY_ACCEPTANCE_SERVICE_URL).toBe('http://runtime-acceptance:8097');
 });

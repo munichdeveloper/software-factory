@@ -14,7 +14,7 @@ WORKDIR /app
 ARG FACTORY_SHA
 RUN node -e "if(!/^[a-f0-9]{40}$/.test(process.env.FACTORY_SHA||''))process.exit(1)"
 LABEL org.opencontainers.image.title="Software Factory Temporal Runtime" org.opencontainers.image.version="0.36.0" org.opencontainers.image.revision=$FACTORY_SHA
-RUN mkdir -p /run/factory-package && chown node:node /run/factory-package
+RUN mkdir -p /run/factory-package /data/acceptance && chown node:node /run/factory-package /data/acceptance
 COPY --from=build /app/package.json /app/package-lock.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
@@ -94,6 +94,24 @@ FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96
 ARG CODEX_VERSION=0.167.0
 RUN npm install --prefix /opt/codex --no-audit --no-fund "@openai/codex@${CODEX_VERSION}" \
   && HOME=/tmp /opt/codex/node_modules/.bin/codex --version
+
+# The acceptance service (software-factory#602): the Factory's compiled code plus Claude Code and the Playwright MCP server with
+# Chromium, all pinned. No GitHub credential belongs here; the entrypoint refuses to start with one.
+FROM base-runtime AS acceptance
+USER root
+ARG PLAYWRIGHT_MCP_VERSION=0.0.41
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN npm install --prefix /opt/playwright-mcp --no-audit --no-fund "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
+  && /opt/playwright-mcp/node_modules/.bin/playwright install --with-deps chromium \
+  && chmod -R a+rX /opt/ms-playwright /opt/playwright-mcp && rm -rf /var/lib/apt/lists/*
+COPY --from=claude-code /opt/claude-code /opt/claude-code
+ENV CLAUDE_CODE_BIN=/opt/claude-code/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+ENV PLAYWRIGHT_MCP_BIN=/opt/playwright-mcp/node_modules/@playwright/mcp/cli.js
+ENV ACCEPTANCE_DATA_DIR=/data/acceptance
+USER node
+ENTRYPOINT ["node", "--max-old-space-size=128", "dist/acceptance/main.js"]
+# A new ENTRYPOINT clears the inherited CMD.
+CMD []
 
 FROM base-runtime AS broker
 COPY --from=claude-code /opt/claude-code /opt/claude-code
