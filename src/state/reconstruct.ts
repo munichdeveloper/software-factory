@@ -391,7 +391,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const attemptLimit = baseLimit + progressExtra;
     // An ops order (software-factory#579) passes the block of a text the harness rejected, once: a rejected ops run blocks it again.
     // Every other block (a person's harness:blocked, protected paths, missing criteria, request limits, the planner) still stops it.
-    const opsUnblocked = !blockReason || blockReason === rejectedRequest && !latest?.opsRework;
+    const opsUnblocked = !blockReason || blockReason === rejectedRequest && !explicitBlock && !semanticBlock && !latest?.opsRework;
     const reworkable = config.execution.rework && issue.state === 'open' && (requestedBy?.cause === 'ops' ? opsUnblocked : !blockReason) && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
       // A conflict is mechanical (software-factory#495): its rework starts whatever attempts the task used; maxConflictReworks
       // bounds it. A failed conflict rework counts as an attempt but does not stop the next one.
