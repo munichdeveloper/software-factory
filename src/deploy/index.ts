@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { PassThrough, Readable } from 'node:stream';
 import type { Config } from '../config/index.js';
 import type { DeployPort, DeploymentState } from './github.js';
-import { activateScript, environmentScript, remoteValue, uploadScript } from './remote.js';
+import { acceptanceEnvironmentScript, activateScript, environmentScript, remoteValue, uploadScript } from './remote.js';
 import { runProcess, type Transport } from './transport.js';
 
 export type DeployEvent = { name: string; ref: string; payload: Record<string, unknown> };
@@ -73,18 +73,18 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
  * Values are written single-quoted (literal for Docker Compose), so they cannot
  * contain a single quote. Errors never include a value.
  */
-export function parseDeployEnvironment(text: string): DeployEnvironment {
+export function parseDeployEnvironment(text: string, label = 'deploy-env'): DeployEnvironment {
   const values: [string, string][] = [], empty: string[] = [], seen = new Set<string>();
   text.replace(/\r\n?/g, '\n').split('\n').forEach((raw, index) => {
     const line = raw.trim();
     if (!line || line.startsWith('#')) return;
     const at = line.indexOf('=');
     const name = at > 0 ? line.slice(0, at).trim() : '';
-    if (!ENV_NAME.test(name)) throw new Error(`deploy-env line ${index + 1} is not NAME=value`);
-    if (seen.has(name)) throw new Error(`deploy-env names ${name} twice`);
+    if (!ENV_NAME.test(name)) throw new Error(`${label} line ${index + 1} is not NAME=value`);
+    if (seen.has(name)) throw new Error(`${label} names ${name} twice`);
     seen.add(name);
     const value = line.slice(at + 1).trim();
-    if (value.includes("'")) throw new Error(`deploy-env value of ${name} contains a single quote`);
+    if (value.includes("'")) throw new Error(`${label} value of ${name} contains a single quote`);
     if (value) values.push([name, value]); else empty.push(name);
   });
   return { values, empty };
@@ -114,7 +114,9 @@ export function archive(sourceDir: string) {
 
 export type DeployContext = { config: Config; sha: string; sourceDir: string; transport: Transport; port: DeployPort; logUrl?: string; log?: (line: string) => void;
   /** Values from the wrapper's `deploy-env` input, written to the release's `.sf-deploy.env`. */
-  environment?: DeployEnvironment };
+  environment?: DeployEnvironment;
+  /** Values from the wrapper's `acceptance-env` input, written to the release's own `.sf-acceptance.env` (never to `.sf-deploy.env`). */
+  acceptanceEnvironment?: DeployEnvironment };
 
 /** Uploads the exact commit and activates it on the target, recording a GitHub deployment. */
 export async function executeDeploy(context: DeployContext): Promise<DeployReport> {
@@ -148,6 +150,14 @@ export async function executeDeploy(context: DeployContext): Promise<DeployRepor
     }
     if (environment.values.length) log(`Deployment environment: ${environment.values.map(([name]) => name).join(', ')}`);
     if (environment.empty.length) log(`Deployment environment left out (empty): ${environment.empty.join(', ')}`);
+    const acceptance = context.acceptanceEnvironment ?? { values: [], empty: [] };
+    const acceptanceWritten = await transport.run(acceptanceEnvironmentScript, [deploy.path, sha], Readable.from([renderDeployEnvironment(acceptance)]), timeoutMs);
+    if (acceptanceWritten.code !== 0 || remoteValue(acceptanceWritten.stdout, 'SF_DEPLOY_ACCEPTANCE_ENVIRONMENT') !== sha) {
+      log(acceptanceWritten.stderr.trim());
+      throw new Error(`Acceptance environment could not be written (exit ${acceptanceWritten.code})`);
+    }
+    if (acceptance.values.length) log(`Acceptance environment: ${acceptance.values.map(([name]) => name).join(', ')}`);
+    if (acceptance.empty.length) log(`Acceptance environment left out (empty): ${acceptance.empty.join(', ')}`);
     const project = deploy.project ?? deploy.path.split('/').at(-1)!.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
     const result = await transport.run(activateScript, [deploy.path, sha, project, deploy.composeFile, deploy.envFile ?? '',
       String(deploy.keepReleases), deploy.healthcheck.url ?? '', String(deploy.healthcheck.timeoutSeconds), deploy.rollback ? '1' : '0',

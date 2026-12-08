@@ -140,12 +140,13 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       }
       const environment = parseDeployEnvironment(process.env.DEPLOY_ENV ?? '');
       if (environment.empty.length) console.log(`::warning title=Software Factory deploy::deploy-env without value (secret not set?): ${environment.empty.join(', ')}`);
+      const acceptanceEnvironment = parseDeployEnvironment(process.env.ACCEPTANCE_ENV ?? '', 'acceptance-env');
       const missing = missingDeploySecrets(config.deploy.secrets, environment);
       if (missing.length) console.log(`::warning title=Software Factory deploy::deploy.secrets not passed by the wrapper (roll the configuration out through the SF Manager): ${missing.join(', ')}`);
       const runUrl = process.env.GITHUB_SERVER_URL && process.env.GITHUB_RUN_ID
         ? `${process.env.GITHUB_SERVER_URL}/${repository}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
       const report = await executeDeploy({ config, sha: decision.sha, sourceDir: values.source ?? '.', transport: new SshTransport(target),
-        port, logUrl: runUrl, environment, log: line => console.log(line) });
+        port, logUrl: runUrl, environment, acceptanceEnvironment, log: line => console.log(line) });
       await writeSummary(deploySummary(report, decision, config.deploy.environment));
       console.log(JSON.stringify({ correlationId, ...report }));
       if (report.outcome !== 'deployed') process.exitCode = 1;

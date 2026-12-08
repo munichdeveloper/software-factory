@@ -132,6 +132,30 @@ deployments like every other mutation.
   through GitHub, unless the wrapper passes them explicitly with `deploy-env`
   (see below).
 
+## Acceptance secrets (`acceptance-env`)
+
+The acceptance service (`runtime-acceptance`) gets its model credentials (`ANTHROPIC_API_KEY`, then
+`CLAUDE_CODE_OAUTH_TOKEN`) and the test logins (`SF_ACCEPTANCE_<repository id>_USERNAME` / `_PASSWORD`) from the
+secrets of the GitHub environment `production` of software-factory. The deploy wrapper passes them in the action's
+`acceptance-env` input, same format as `deploy-env`; nothing is maintained on the host. Example with the letterflow
+names:
+
+```yaml
+      - uses: munichdeveloper/software-factory@FACTORY_COMMIT_SHA
+        with:
+          mode: deploy
+          acceptance-env: |
+            ANTHROPIC_API_KEY=${{ secrets.ACCEPTANCE_ANTHROPIC_API_KEY }}
+            SF_ACCEPTANCE_1465464184_USERNAME=${{ secrets.SF_ACCEPTANCE_1465464184_USERNAME }}
+            SF_ACCEPTANCE_1465464184_PASSWORD=${{ secrets.SF_ACCEPTANCE_1465464184_PASSWORD }}
+```
+
+Every deployment writes them to `.sf-acceptance.env` (mode 600, atomically through a tmp file, over stdin, never
+logged) in the release directory, always, empty when the input is empty. It is a file of its own: its content never
+lands in `.sf-deploy.env` and vice versa, so the broker never sees the test logins and the service never sees the
+broker secrets. Only `runtime-acceptance` lists it (`required: false`, so a deploy with an older action version does
+not stop the stack).
+
 ## Secrets from GitHub (`deploy-env`)
 
 Secrets that should not be maintained by hand on the host can come from GitHub.

@@ -42,6 +42,22 @@ echo "SF_DEPLOY_ENVIRONMENT=$sha"
 `;
 
 /**
+ * Writes the acceptance service's environment received on stdin to
+ * `<root>/releases/<sha>/.sf-acceptance.env` (mode 600). Always written, empty when the wrapper passes none.
+ * A file of its own: it never holds the deployment environment (.sf-deploy.env) and vice versa. The values
+ * travel only through stdin. Arguments: root, sha.
+ */
+export const acceptanceEnvironmentScript = `set -euo pipefail
+root=$1 sha=$2
+release="$root/releases/$sha"
+[ -d "$release" ] || { echo "SF_DEPLOY_ERROR=release-missing"; exit 4; }
+umask 077
+cat > "$release/.sf-acceptance.env.tmp"
+mv -f -- "$release/.sf-acceptance.env.tmp" "$release/.sf-acceptance.env"
+echo "SF_DEPLOY_ACCEPTANCE_ENVIRONMENT=$sha"
+`;
+
+/**
  * Starts a release with Docker Compose under a stable project name (so named
  * volumes persist), verifies it, switches the "current" link and prunes old
  * releases (best effort: a release that cannot be removed is reported as SF_DEPLOY_PRUNE_FAILED and kept).

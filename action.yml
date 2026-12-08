@@ -48,6 +48,12 @@ inputs:
       Deploy mode only. NAME=value lines (usually from secrets) written to .sf-deploy.env (mode 600) in the
       release directory on the host, for the compose file's env_file; empty values are left out
     default: ''
+  acceptance-env:
+    description: >-
+      Deploy mode only. NAME=value lines (usually from secrets) written to .sf-acceptance.env (mode 600) in the
+      release directory on the host, read only by the acceptance service (model credentials, test logins); same
+      format as deploy-env, empty values are left out. Never merged into .sf-deploy.env
+    default: ''
 runs:
   using: composite
   steps:
@@ -140,4 +146,5 @@ runs:
         DEPLOY_USER: ${{ inputs.deploy-user }}
         DEPLOY_PORT: ${{ inputs.deploy-port }}
         DEPLOY_ENV: ${{ inputs.deploy-env }}
+        ACCEPTANCE_ENV: ${{ inputs.acceptance-env }}
       run: node "$GITHUB_ACTION_PATH/bundle/factory.cjs" deploy --config-path "$CONFIG" --sha "$SHA" --source "$GITHUB_WORKSPACE/.runtime/deploy-source"
