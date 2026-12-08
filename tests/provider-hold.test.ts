@@ -34,29 +34,31 @@ describe('the coding hold', () => {
     const reason = 'Alle konfigurierten Konten erschöpft: Anthropic API, Abo (Tageslimit), OpenAI';
     expect(await h.store.coding(target, all)).toEqual({ held: true, reason, probe: false });
     expect(await h.store.coding(target, all)).toEqual({ held: true, reason, probe: false });
-    expect(h.notices).toHaveLength(1);
-    expect(h.notices[0]).toContain(`SF Coding pausiert: owner/target\n${reason}.`);
+    // One notice per deactivated API account, and one for the pause.
+    expect(h.notices.filter(n => n.startsWith('SF API-Konto deaktiviert'))).toHaveLength(2);
+    expect(h.notices.filter(n => n.startsWith('SF Coding pausiert'))).toHaveLength(1);
+    expect(h.notices.find(n => n.startsWith('SF Coding pausiert'))).toContain(`SF Coding pausiert: owner/target\n${reason}.`);
     expect(h.store.view(42)).toEqual([expect.objectContaining({ purpose: 'coding', reason, accounts: ['Anthropic API', 'Abo (Tageslimit)', 'OpenAI'] })]);
   });
   it('runs when one agent still has credit', async () => {
     const h = holds();
     h.store.exhaustedAnswer(target, 'coding', { account: 'anthropic', resetAt: null });
     expect(await h.store.coding(target, [{ account: 'anthropic' }, { account: 'openai' }])).toEqual({ held: false });
-    expect(h.notices).toEqual([]); expect(h.store.view(42)).toEqual([]);
+    expect(h.notices.filter(n => !n.startsWith('SF API-Konto deaktiviert'))).toEqual([]); expect(h.store.view(42)).toEqual([]);
   });
   it('lets one probe start through per 15 minutes, and a working answer lifts the hold with one notice', async () => {
-    const h = holds();
-    for (const account of ['anthropic', 'openai'] as const) h.store.exhaustedAnswer(target, 'coding', { account, resetAt: null });
-    expect(await h.store.coding(target, all)).toMatchObject({ held: true, probe: false });
+    const h = holds(), marks = [{ account: 'subscription' as const }, { account: 'openai' as const }];
+    for (const account of ['subscription', 'openai'] as const) h.store.exhaustedAnswer(target, 'coding', { account, resetAt: null });
+    expect(await h.store.coding(target, marks)).toMatchObject({ held: true, probe: false });
     h.advance(holdProbeIntervalMs - 1000);
-    expect(await h.store.coding(target, all)).toMatchObject({ held: true, probe: false });
+    expect(await h.store.coding(target, marks)).toMatchObject({ held: true, probe: false });
     h.advance(1000);
-    expect(await h.store.coding(target, all)).toMatchObject({ held: true, probe: true });
-    expect(await h.store.coding(target, all)).toMatchObject({ held: true, probe: false });
-    await h.store.workingAnswer(target, 'coding', 'openai');
-    expect(await h.store.coding(target, all)).toEqual({ held: false });
-    expect(h.notices).toHaveLength(2);
-    expect(h.notices[1]).toContain('SF Coding läuft wieder: owner/target');
+    expect(await h.store.coding(target, marks)).toMatchObject({ held: true, probe: true });
+    expect(await h.store.coding(target, marks)).toMatchObject({ held: true, probe: false });
+    await h.store.workingAnswer(target, 'coding', 'subscription');
+    expect(await h.store.coding(target, marks)).toEqual({ held: false });
+    expect(h.notices.filter(n => n.startsWith('SF Coding'))).toHaveLength(2);
+    expect(h.notices.at(-1)).toContain('SF Coding läuft wieder: owner/target');
   });
   it('holds the subscription until the reset time of its usage window, then uses it again on its own', async () => {
     const h = holds();
@@ -155,7 +157,7 @@ describe('the review hold', () => {
   it('probes at most every 15 minutes and lifts the hold on the first successful probe', async () => {
     const probe = vi.fn<AccountProbe>(async () => 'exhausted');
     const h = holds(probe);
-    await h.store.reviewExhausted(target, [{ account: 'anthropic', resetAt: null }, { account: 'openai', resetAt: null }]);
+    await h.store.reviewExhausted(target, [{ account: 'subscription', resetAt: null }, { account: 'chatgpt', resetAt: null }]);
     expect(await h.store.reviewHeld(target)).toBe(true);
     expect(probe).not.toHaveBeenCalled();
     h.advance(holdProbeIntervalMs);
@@ -173,7 +175,7 @@ describe('the review hold', () => {
   });
   it('treats a probe timeout as no answer: the hold stays', async () => {
     const h = holds(async () => { throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }); });
-    await h.store.reviewExhausted(target, [{ account: 'openai', resetAt: null }]);
+    await h.store.reviewExhausted(target, [{ account: 'subscription', resetAt: null }]);
     h.advance(holdProbeIntervalMs);
     expect(await h.store.reviewHeld(target)).toBe(true);
     expect(h.notices).toHaveLength(1);
@@ -189,5 +191,146 @@ describe('the ChatGPT subscription as its own account', () => {
     expect(accountOf({ agent: 'codex' })).toBe('openai');
     const { holdReason } = await import('../src/runtime/provider-hold.js');
     expect(holdReason([{ account: 'subscription', capped: true }, { account: 'chatgpt' }, { account: 'openai' }])).toBe('Alle konfigurierten Konten erschöpft: Abo (Tageslimit), ChatGPT-Abo, OpenAI');
+  });
+});
+
+// SF #590: one global, durable limit state per account.
+describe('the global account limits', () => {
+  const other = { repositoryId: 7, repository: 'owner/other' };
+  function ledgerHolds() {
+    let now = Date.parse('2026-12-07T18:24:00Z');
+    const rows = new Map<string, { account: 'anthropic' | 'openai' | 'subscription' | 'chatgpt'; kind: 'api' | 'subscription'; at: string; resetAt: string | null }>();
+    const notices: string[] = [];
+    const make = () => new ProviderHolds({ now: () => now, notice: async (_t, text) => { notices.push(text); },
+      ledger: { load: async () => [...rows.values()], save: async r => { rows.set(r.account, r); }, remove: async a => { rows.delete(a); } } });
+    return { make, rows, notices, advance: (ms: number) => { now += ms; }, now: () => now };
+  }
+  it('remembers an exhausted account for every repository, with kind, time and reset time, across a restart', async () => {
+    const h = ledgerHolds(), first = h.make(), resetAt = new Date(h.now() + 3600000).toISOString();
+    first.exhaustedAnswer(target, 'coding', { account: 'subscription', resetAt });
+    await new Promise(r => setTimeout(r));
+    expect(h.rows.get('subscription')).toEqual({ account: 'subscription', kind: 'subscription', at: new Date(h.now()).toISOString(), resetAt });
+    const restarted = h.make(); await restarted.restore();
+    expect(await restarted.coding(other, [{ account: 'subscription' }])).toMatchObject({ held: true });
+    expect(restarted.limits()).toEqual([expect.objectContaining({ account: 'subscription', state: 'exhausted', resetAt, resumesAt: resetAt })]);
+    h.advance(3600000);
+    expect(await restarted.coding(other, [{ account: 'subscription' }])).toEqual({ held: false });
+    await new Promise(r => setTimeout(r));
+    expect(h.rows.size).toBe(0);
+  });
+  it('skips an exhausted account in the chain and runs on the free one', async () => {
+    const h = ledgerHolds(), limits = h.make();
+    limits.exhaustedAnswer(target, 'coding', { account: 'subscription', resetAt: new Date(h.now() + 3600000).toISOString() });
+    expect(limits.skipped()).toEqual(['subscription']);
+    expect(await limits.coding(other, [{ account: 'subscription' }, { account: 'openai' }])).toEqual({ held: false });
+  });
+  it('without a reset time the subscription is asked again after 15 minutes', async () => {
+    const h = ledgerHolds(), limits = h.make();
+    limits.exhaustedAnswer(target, 'coding', { account: 'subscription', resetAt: null });
+    expect(limits.skip('subscription')).toBe(true);
+    h.advance(holdProbeIntervalMs);
+    expect(limits.skip('subscription')).toBe(false);
+    expect(limits.limits()).toHaveLength(1);
+  });
+  it('pauses when every account is out, notifies once with the Berlin reset time, and resumes at the reset time', async () => {
+    const h = ledgerHolds(), limits = h.make(), resetAt = '2026-12-07T20:30:00.000Z';
+    limits.exhaustedAnswer(target, 'coding', { account: 'subscription', resetAt });
+    for (let i = 0; i < 3; i++) expect(await limits.coding(target, [{ account: 'subscription' }])).toMatchObject({ held: true, probe: false });
+    expect(h.notices).toHaveLength(1);
+    expect(h.notices[0]).toContain('SF Coding pausiert');
+    expect(h.notices[0]).toContain('07.12. 21:30 Uhr (Europe/Berlin)');
+    h.advance(3 * 3600000);
+    expect(await limits.coding(target, [{ account: 'subscription' }])).toEqual({ held: false });
+    expect(h.notices).toHaveLength(2);
+    expect(h.notices[1]).toContain('SF Coding läuft wieder');
+    expect(h.notices[1]).toContain('21:30 Uhr (Europe/Berlin)');
+  });
+  it('deactivates an API account until a person reactivates it, with one notice that names the top-up', async () => {
+    const h = ledgerHolds(), limits = h.make();
+    limits.exhaustedAnswer(target, 'coding', { account: 'anthropic', resetAt: null });
+    limits.exhaustedAnswer(other, 'review', { account: 'anthropic', resetAt: null });
+    expect(h.notices).toHaveLength(1);
+    expect(h.notices[0]).toContain('SF API-Konto deaktiviert: Anthropic API');
+    expect(h.notices[0]).toContain('Nach dem Aufladen');
+    h.advance(24 * 3600000);
+    await limits.workingAnswer(target, 'coding', 'anthropic');
+    expect(limits.skip('anthropic')).toBe(true);
+    expect(limits.limits()).toEqual([expect.objectContaining({ account: 'anthropic', kind: 'api', state: 'disabled', resumesAt: null })]);
+    // Never probed: the hold stays without a probe start.
+    for (let i = 0; i < 2; i++) expect(await limits.coding(target, [{ account: 'anthropic' }])).toMatchObject({ held: true, probe: false });
+    h.advance(holdProbeIntervalMs);
+    expect(await limits.coding(target, [{ account: 'anthropic' }])).toMatchObject({ held: true, probe: false });
+    expect(limits.reactivate('anthropic', 'monitor')).toBe(true);
+    expect(limits.skip('anthropic')).toBe(false);
+    expect(await limits.coding(target, [{ account: 'anthropic' }])).toEqual({ held: false });
+    await new Promise(r => setTimeout(r));
+    expect(h.rows.size).toBe(0);
+  });
+  it('keeps the reported reset time when a later answer names none, and never probes before it', async () => {
+    const h = ledgerHolds(), limits = h.make(), resetAt = new Date(h.now() + 3 * 3600000).toISOString();
+    limits.exhaustedAnswer(target, 'coding', { account: 'subscription', resetAt });
+    limits.exhaustedAnswer(other, 'review', { account: 'anthropic', resetAt: null });
+    h.advance(holdProbeIntervalMs);
+    // The rejection of the skipped subscription (the review path writes it back as an answer) changes nothing.
+    limits.exhaustedAnswer(other, 'review', limits.exhaustionOf('subscription')!);
+    limits.exhaustedAnswer(other, 'review', { account: 'subscription', resetAt: null });
+    expect(limits.exhaustionOf('subscription')).toEqual({ account: 'subscription', resetAt });
+    expect(limits.limits().find(l => l.account === 'subscription')).toMatchObject({ since: new Date(h.now() - holdProbeIntervalMs).toISOString(), resetAt, resumesAt: resetAt });
+    await new Promise(r => setTimeout(r));
+    expect(h.rows.get('subscription')?.resetAt).toBe(resetAt);
+    // No probe start in the pause while the subscription has a reset time and the API account is deactivated, however long it lasts.
+    for (let i = 0; i < 4; i++) {
+      h.advance(holdProbeIntervalMs);
+      expect(await limits.coding(target, [{ account: 'subscription' }, { account: 'anthropic' }])).toMatchObject({ held: true, probe: false });
+    }
+    expect(limits.skipped().sort()).toEqual(['anthropic', 'subscription']);
+  });
+  it('asks again every 15 minutes for a subscription without a reset time, and a repeated answer does not postpone it', async () => {
+    const h = ledgerHolds(), limits = h.make();
+    limits.exhaustedAnswer(target, 'coding', { account: 'subscription', resetAt: null });
+    expect(await limits.coding(target, [{ account: 'subscription' }])).toMatchObject({ held: true, probe: false });
+    h.advance(holdProbeIntervalMs - 60000);
+    limits.exhaustedAnswer(other, 'review', { account: 'subscription', resetAt: null });
+    h.advance(60000);
+    expect(limits.skip('subscription')).toBe(false);
+    expect(await limits.coding(target, [{ account: 'subscription' }])).toMatchObject({ held: true, probe: true });
+  });
+  it('lets a successful call release its own account only', async () => {
+    const h = ledgerHolds(), limits = h.make(), resetAt = new Date(h.now() + 3600000).toISOString();
+    limits.exhaustedAnswer(target, 'coding', { account: 'subscription', resetAt });
+    limits.exhaustedAnswer(target, 'review', { account: 'openai', resetAt: null });
+    await limits.reviewExhausted(target, [{ account: 'subscription', resetAt }, { account: 'openai', resetAt: null }]);
+    limits.accountWorked('anthropic');
+    await limits.reviewSucceeded(target);
+    expect(limits.view(target.repositoryId)).toEqual([]);
+    expect(limits.skipped().sort()).toEqual(['openai', 'subscription']);
+  });
+  it('notifies once per purpose for all repositories, and again only when the last one resumes', async () => {
+    const h = ledgerHolds(), limits = h.make(), resetAt = new Date(h.now() + 3600000).toISOString();
+    limits.exhaustedAnswer(target, 'coding', { account: 'subscription', resetAt });
+    await limits.coding(target, [{ account: 'subscription' }]);
+    await limits.coding(other, [{ account: 'subscription' }]);
+    await limits.coding(target, [{ account: 'subscription' }]);
+    expect(h.notices.filter(n => n.startsWith('SF Coding pausiert'))).toHaveLength(1);
+    h.advance(3600000);
+    await limits.coding(target, [{ account: 'subscription' }]);
+    await limits.coding(other, [{ account: 'subscription' }]);
+    expect(h.notices.filter(n => n.startsWith('SF Coding läuft wieder'))).toHaveLength(1);
+  });
+  it('ends a review pause of API accounts after reactivation', async () => {
+    const h = ledgerHolds(), limits = h.make();
+    await limits.reviewExhausted(target, [{ account: 'anthropic', resetAt: null }, { account: 'openai', resetAt: null }]);
+    h.advance(holdProbeIntervalMs * 4);
+    expect(await limits.reviewHeld(target)).toBe(true);
+    limits.reactivate('openai', 'manager');
+    expect(await limits.reviewHeld(target)).toBe(false);
+    expect(limits.view(target.repositoryId)).toEqual([]);
+  });
+  it('keeps a deactivated API account off after a restart', async () => {
+    const h = ledgerHolds(), first = h.make();
+    first.exhaustedAnswer(target, 'coding', { account: 'openai', resetAt: null });
+    await new Promise(r => setTimeout(r));
+    const restarted = h.make(); await restarted.restore();
+    expect(restarted.skipped()).toEqual(['openai']);
   });
 });

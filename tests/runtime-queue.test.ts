@@ -159,7 +159,7 @@ describe('GET /v1/queue', () => {
     const call = await serve({ monitorToken, queue: new QueueBoard(() => new Date('2026-11-18T12:00:00Z'), 180) });
     const ok = await call('/v1/queue', monitorToken);
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ generatedAt: '2026-11-18T12:00:00.000Z', reconcileIntervalSeconds: 180, passStartedAt: null, nextPassAt: null,
+    expect(await ok.json()).toEqual({ generatedAt: '2026-11-18T12:00:00.000Z', reconcileIntervalSeconds: 180, passStartedAt: null, nextPassAt: null, accountLimits: [],
       repositories: [{ repositoryId: 42, repository: 'owner/target', observedAt: null, outcome: null, failure: null, reconcilingSince: null, slots: null, entries: [], pullRequests: [] }] });
     expect((await call('/v1/queue', managerToken)).status).toBe(200);
     expect((await call('/v1/queue', workerToken)).status).toBe(401);
