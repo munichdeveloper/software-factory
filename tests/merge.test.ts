@@ -20,19 +20,19 @@ function fixture(decision: MergeReview['decision'] = 'merge') {
     state: 'open', draft: false, sameRepository: true, labels: ['sf:automerge'], mergeState: 'CLEAN', reviewDecision: null,
     unresolvedThreads: [], checks: ['test-backend', 'test-frontend', 'test-docker'].map(name => ({ name, state: 'success' })),
     strictChecks: true, nativeRequiredChecks: ['test-backend'], comments: [], mergeSha: null, mergeActorType: null };
-  const snapshot = new MemoryGitHub().state;
+  const snapshot = new MemoryGitHub().state; const own = { patch: '-old\n+new' };
   const review: MergeReview = { decision, reason: 'Code und Tests geprüft.', findings: [] };
   const reviewer = { review: vi.fn(async (_input: ReviewInput) => { void _input; return structuredClone(review); }) };
   const api: MergePort = { repository: 'owner/target',
     candidates: vi.fn(async () => [52]), facts: vi.fn(async () => structuredClone(f)),
     context: vi.fn(async facts => ({ facts, trustedScope: 'Community', trustedInstructions: 'Keep API compatible', changes: [
-      { path: 'file.txt', status: 'modified', patch: '-old\n+new', content: 'new' }] })),
+      { path: 'file.txt', status: 'modified', patch: own.patch, content: 'new' }] })),
     comment: vi.fn(async (_number, body) => { f.comments.push({ id: f.comments.length + 1, body, author: 'github-actions[bot]', createdAt: clock.toISOString() }); }),
     update: vi.fn(async () => { f.head = 'c'.repeat(40); f.mergeState = 'CLEAN'; f.checks = []; return f.head; }),
     merge: vi.fn(async () => { f.state = 'closed'; f.mergeSha = 'd'.repeat(40); f.mergeActorType = 'Bot'; return f.mergeSha; }),
     dispatch: vi.fn(async () => {}), workflowAvailable: vi.fn(async () => true), canApprove: vi.fn(async login => login === 'maintainer') };
   const run = (options: ConstructorParameters<typeof MergeManager>[5] = {}) => new MergeManager(api, cfg, reviewer, 'test', undefined, options).run(structuredClone(snapshot));
-  return { cfg, f, api, reviewer, review, snapshot, run };
+  return { cfg, f, api, reviewer, review, snapshot, own, run };
 }
 it.each(['merge', 'defer'] as const)('explains native workflow approval and never auto-approves or merges despite green dispatch CI and verdict %s', async decision => {
   const x = fixture(decision); x.f.mergeState = 'BLOCKED';
@@ -437,7 +437,7 @@ it.each([
   // The label is display only: it does not invalidate the cached review, and a later approving review removes it.
   await x.owned(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
   if (handOver) {
-    x.f.head = 'f'.repeat(40); Object.assign(x.api, { pushedSince: vi.fn(async () => ['maintainer']) }); x.review.decision = 'merge';
+    x.f.head = 'f'.repeat(40); x.own.patch = '-old\n+fixed'; Object.assign(x.api, { pushedSince: vi.fn(async () => ['maintainer']) }); x.review.decision = 'merge';
     expect((await x.owned()).merged).toBe(1); expect(needsHuman).toHaveBeenLastCalledWith(52, false);
   }
 });
@@ -695,7 +695,15 @@ it.each(['request_changes', 'defer'] as const)('does not review an unchanged hea
   expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(x.api.merge).not.toHaveBeenCalled();
   // One explanation per head, not one per base.
   expect(x.f.comments.filter(c => c.body.includes('bereits abgelehnt'))).toHaveLength(1);
-  x.f.head = '2'.repeat(40); await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
+  x.f.head = '2'.repeat(40); x.own.patch = '-old\n+changed'; await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
+});
+it('does not review a head again that only brings base updates after request_changes, but reviews a head with another own change', async () => {
+  const x = fixture('request_changes');
+  await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+  x.f.head = '3'.repeat(40); x.f.base = 'e'.repeat(40); await x.run();
+  expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(x.api.merge).not.toHaveBeenCalled();
+  expect(x.f.comments.some(c => c.body.includes('bereits abgelehnt'))).toBe(true);
+  x.f.head = '4'.repeat(40); x.own.patch = '-old\n+reworked'; await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
 });
 it.each([
   ['defer', true, 'handover'], ['request_changes', false, 'handover'], ['request_changes', true, 'review-rejected']
@@ -1220,7 +1228,8 @@ describe('objection check (issue #466)', () => {
   it('checks once per head and base across passes', async () => {
     const x = setup(); x.answer.mockResolvedValue({ objection: true, reasons: [reason] });
     await x.run(); await x.run(); await x.run(); expect(x.answer).toHaveBeenCalledTimes(1);
-    x.f.base = 'e'.repeat(40); await x.run(); expect(x.answer).toHaveBeenCalledTimes(2);
+    // A base update alone does not check again: the objection stays (#595).
+    x.f.base = 'e'.repeat(40); await x.run(); expect(x.answer).toHaveBeenCalledTimes(1); expect(x.api.merge).not.toHaveBeenCalled();
   });
   it('never checks held-back workflow files before a person approves them', async () => {
     const file = { path: '.github/workflows/test.yml', mode: '100644' as const, content: Buffer.from('on: push\n').toString('base64') };
@@ -1327,6 +1336,85 @@ describe('objection as a review finding (issue #593)', () => {
     expect(x.journaled()).toEqual([expect.objectContaining({ type: 'merge_changes_requested', review: expect.objectContaining({ findings: [expect.objectContaining({ path: 'src/auth.ts Zeile 4' })] }) })]);
     // No cause: the next head's review takes it among the earlier findings, like a review's own request.
     expect(x.journaled()[0]).not.toHaveProperty('cause');
+  });
+});
+
+// Issue #595: an objection stays until a change of the pull request's own content fixes it and a check states that.
+describe('objection stays until fixed (issue #595)', () => {
+  const reason = { change: 'src/migrate.ts Zeile 9', mechanism: 'Nach falschem Schlüssel wird Müll gespeichert.', impact: 'Dauerhafter Datenverlust.', evidence: 'Der Diff schreibt das Ergebnis ohne Prüfung.' };
+  const A = 'a'.repeat(40);
+  function held() {
+    const x = reworking(); x.cfg.merge.risk.enabled = true; x.cfg.merge.risk.autoMergeUpTo = 'medium'; x.cfg.merge.risk.objectionCheckFrom = 'high';
+    const riskClass = { value: 'high' as 'high' | 'low' };
+    const assessor = { assess: vi.fn(async () => ({ class: riskClass.value, reason: 'Migration.', factors: [] })) };
+    const answer = vi.fn(async (_input: unknown): Promise<unknown> => { void _input; return { objection: true, reasons: [reason] }; });
+    const changesSince = vi.fn(async (...range: string[]) => { void range; return { files: [{ path: 'file.txt', status: 'modified', patch: '-old\n+fixed' }], incomplete: [] as string[] }; });
+    Object.assign(x.api, { pushedSince: vi.fn(async () => ['maintainer']), changesSince });
+    const run = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor, objection: { model: 'test-model', check: answer as never } }).run(structuredClone(x.snapshot));
+    const checks = () => x.f.comments.flatMap(c => { const d = decodeEvent(c, x.cfg.manager.trustedActors)?.data; return d?.type === 'merge_objection_check' ? [d] : []; });
+    // What the task journal holds after a pass is what the next pass reads (the rework context of #593 comes from it).
+    let replayed = 0;
+    const replay = () => { for (const t of x.tasks.slice(replayed)) x.snapshot.comments.get(7)!.push({ id: 100 + replayed++, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: t.body }); };
+    const input = (n: number) => JSON.parse(JSON.stringify((answer.mock.calls[n]![0] as { review: ReviewInput }).review)) as ReviewInput;
+    return { ...x, assessor, riskClass, answer, changesSince, run, checks, replay, input };
+  }
+  it('a base-only update gets no new check, also when its risk is rated low: the objection stays and is reworked', async () => {
+    const x = held(); await x.run(); expect(x.answer).toHaveBeenCalledTimes(1);
+    x.f.head = '3'.repeat(40); x.f.base = 'e'.repeat(40); x.riskClass.value = 'low'; x.answer.mockResolvedValue({ objection: false, reasons: [], earlierFixed: true });
+    expect((await x.run()).merged).toBe(0); expect(x.answer).toHaveBeenCalledTimes(1); expect(x.api.merge).not.toHaveBeenCalled();
+    expect(x.checks().at(-1)).toMatchObject({ result: 'objection', carried: true, head: '3'.repeat(40), reasons: [reason] });
+    expect(x.journaled().filter(d => d?.type === 'merge_changes_requested')).toHaveLength(2);
+  });
+  it('a rework head the check confirms as fixed merges; the check got the objection and the diff since the objected head', async () => {
+    const x = held(); await x.run(); x.replay();
+    x.f.head = '3'.repeat(40); x.own.patch = '-old\n+fixed'; x.answer.mockResolvedValue({ objection: false, reasons: [], earlierFixed: true });
+    expect((await x.run()).merged).toBe(1); expect(x.answer).toHaveBeenCalledTimes(2);
+    expect(x.changesSince).toHaveBeenCalledWith(A, '3'.repeat(40));
+    expect(x.input(1).rework).toMatchObject({ reviewedHead: A, findings: [expect.objectContaining({ severity: 'blocking', path: reason.change })],
+      changesSince: { files: [{ path: 'file.txt' }] } });
+    expect(x.checks().at(-1)).toMatchObject({ result: 'no_objection', fixed: true });
+  });
+  it('a rework head the check is silent about keeps the objection, also on the next base update and at a low risk', async () => {
+    const x = held(); await x.run(); x.replay();
+    x.f.head = '3'.repeat(40); x.own.patch = '-old\n+other'; x.answer.mockResolvedValue({ objection: false, reasons: [], earlierFixed: false });
+    expect((await x.run()).merged).toBe(0); expect(x.answer).toHaveBeenCalledTimes(2);
+    expect(x.input(1).rework).toMatchObject({ reviewedHead: A, findings: [expect.objectContaining({ path: reason.change })] });
+    expect(x.checks().at(-1)).toMatchObject({ result: 'objection', carried: true, reasons: [reason] });
+    x.f.head = '4'.repeat(40); x.riskClass.value = 'low'; await x.run(); expect(x.answer).toHaveBeenCalledTimes(2); expect(x.api.merge).not.toHaveBeenCalled();
+  });
+  it('a check that is silent without the rework context never clears the objection', async () => {
+    const x = held(); await x.run(); x.answer.mockResolvedValue({ objection: false, reasons: [] });
+    x.f.head = '3'.repeat(40); x.own.patch = '-old\n+other'; expect((await x.run()).merged).toBe(0);
+    expect(x.checks().at(-1)).toMatchObject({ result: 'objection', carried: true });
+  });
+  it('the objection stays in view when a later review asked for other changes: rework A, review B (other reason), rework C', async () => {
+    const x = held(); await x.run(); x.replay();
+    x.f.head = '3'.repeat(40); x.own.patch = '-old\n+b'; x.review.decision = 'request_changes'; x.review.findings = [{ path: 'file.txt', severity: 'blocking', explanation: 'Anderer Grund' }];
+    await x.run(); x.replay(); expect(x.answer).toHaveBeenCalledTimes(1);
+    x.f.head = '4'.repeat(40); x.own.patch = '-old\n+c'; x.review.decision = 'merge'; x.review.findings = [];
+    x.answer.mockResolvedValue({ objection: false, reasons: [], earlierFixed: true });
+    expect((await x.run()).merged).toBe(1);
+    expect(x.changesSince).toHaveBeenLastCalledWith(A, '4'.repeat(40));
+    expect(x.input(1).rework).toMatchObject({ reviewedHead: A, findings: expect.arrayContaining([expect.objectContaining({ explanation: 'Anderer Grund' }), expect.objectContaining({ path: reason.change })]) });
+  });
+  it('is not cleared by a person-less pull request without a task journal: the check still gets the objection as the earlier finding', async () => {
+    const x = held(); await x.run(); // the journal of the task is never replayed
+    x.f.head = '3'.repeat(40); x.own.patch = '-old\n+fixed'; x.answer.mockResolvedValue({ objection: false, reasons: [], earlierFixed: true });
+    expect((await x.run()).merged).toBe(1); expect(x.input(1).rework?.findings).toEqual([expect.objectContaining({ path: reason.change })]);
+  });
+  it('with several parts only the part that holds the objected file can confirm the fix', async () => {
+    const x = held(); x.cfg.merge.review.maxContextBytes = 9000; x.cfg.merge.review.maxParts = 4;
+    const body = (n: string) => `${n}\n`.repeat(2000);
+    const changes = [{ path: 'src/migrate.ts', status: 'modified' as const, patch: '-a\n+b', content: body('m') }, { path: 'src/other.ts', status: 'modified' as const, patch: '-c\n+d', content: body('o') }];
+    vi.mocked(x.api.context).mockImplementation(async facts => ({ facts, trustedScope: 'Community', trustedInstructions: 'Keep API compatible', changes: structuredClone(changes) }));
+    await x.run(); x.replay(); const first = x.answer.mock.calls.length; expect(first).toBeGreaterThan(0);
+    x.f.head = '3'.repeat(40); changes[0]!.patch = '-a\n+fixed';
+    x.answer.mockImplementation(async input => ({ objection: false, reasons: [], earlierFixed: !(input as { review: ReviewInput }).review.changes.some(c => c.path === 'src/migrate.ts') }));
+    expect((await x.run()).merged).toBe(0); expect(x.answer.mock.calls.length).toBe(first + 2);
+    expect(x.checks().at(-1)).toMatchObject({ result: 'objection', carried: true });
+    x.f.head = '4'.repeat(40); changes[0]!.patch = '-a\n+fixed2';
+    x.answer.mockImplementation(async input => ({ objection: false, reasons: [], earlierFixed: (input as { review: ReviewInput }).review.changes.some(c => c.path === 'src/migrate.ts') }));
+    expect((await x.run()).merged).toBe(1);
   });
 });
 

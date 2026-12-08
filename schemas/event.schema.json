@@ -734,6 +734,11 @@
               "type": "string",
               "minLength": 64,
               "maxLength": 64
+            },
+            "ownKey": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
             }
           },
           "required": [
@@ -1252,6 +1257,17 @@
                 "type": "string",
                 "maxLength": 1000
               }
+            },
+            "fingerprint": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "fixed": {
+              "type": "boolean"
+            },
+            "carried": {
+              "type": "boolean"
             }
           },
           "required": [
