@@ -572,11 +572,11 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       ON CONFLICT(key) DO UPDATE SET fingerprint=EXCLUDED.fingerprint, since=EXCLUDED.since`, [rows.map(r => r.key), rows.map(r => r.fingerprint), rows.map(r => r.since)]);
   }
   /** Events recorded since `since` (all repositories without `repositoryId`), oldest first, at most `limit`. */
-  async events(repositoryId: number | null, since: Date, limit = 500): Promise<StoredRuntimeEvent[]> {
+  async events(repositoryId: number | null, since: Date, limit = 500, types?: readonly string[]): Promise<StoredRuntimeEvent[]> {
     const { rows } = await this.db().query<{ id: string; repository: string; key: string; type: RuntimeEventType; issue_number: number; task_version: string;
       execution_id: string | null; data: RuntimeEvent['data']; occurred_at: Date; recorded_at: Date }>(
-      `SELECT * FROM factory_runtime_events WHERE recorded_at > $1 AND ($2::bigint IS NULL OR repository_id=$2) ORDER BY recorded_at, id LIMIT $3`,
-      [since, repositoryId, limit]);
+      `SELECT * FROM factory_runtime_events WHERE recorded_at > $1 AND ($2::bigint IS NULL OR repository_id=$2) AND ($4::text[] IS NULL OR type = ANY($4)) ORDER BY recorded_at, id LIMIT $3`,
+      [since, repositoryId, limit, types ?? null]);
     return rows.map(r => ({ id: Number(r.id), repository: r.repository, key: r.key, type: r.type, issueNumber: r.issue_number, taskVersion: r.task_version,
       executionId: r.execution_id, data: r.data, at: r.occurred_at.toISOString(), recordedAt: r.recorded_at.toISOString() }));
   }

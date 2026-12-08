@@ -1,3 +1,4 @@
+import type { StoredRuntimeEvent } from './events.js';
 import type { Snapshot } from '../types.js';
 import { hash } from '../state/identity.js';
 import type { Outcome, OutcomeReader, OutcomeResult, PendingOutcome, WaitPhase } from './outcomes.js';
@@ -243,6 +244,8 @@ export interface AnalyticsStore {
   /** Cost evaluations of coding runs since `since` and the latest weekly report (#231); optional for older stores. */
   costEvals?(since: Date): Promise<CostEvalRow[]>;
   latestCostReport?(): Promise<StoredCostReport | null>;
+  /** Runtime events recorded since `since` (all repositories, optionally only of `types`), for the conflict metrics; optional for older stores. */
+  events?(repositoryId: number | null, since: Date, limit?: number, types?: readonly string[]): Promise<StoredRuntimeEvent[]>;
 }
 export interface StoredCostReport { week: string; model: string; report: CostReport | null; error: string | null; at: string }
 /** How far back calls are read for the per-issue totals of a period: a feature's earlier attempts belong to it. */

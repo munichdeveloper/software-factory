@@ -61,6 +61,13 @@ export class Manager {
    */
   private holds = new Map<number, string>();
   get lastHolds(): ReadonlyMap<number, string> { return new Map(this.holds); }
+  /**
+   * Starts the last run evaluated, for the start wait metric: the code where the open pull request limit or the file overlap check
+   * held the start back, null where it was decided otherwise (started, refused for another reason). Tasks the run did not evaluate
+   * (aborted run, failed planning, not proposed) are absent: nothing is known about them.
+   */
+  private waits = new Map<number, string | null>();
+  get lastWaits(): ReadonlyMap<number, string | null> { return new Map(this.waits); }
   /** Refusals of the runtime's preflight in the last run: before any intent, so the journal does not know them. */
   get lastPreflightRefusals(): ReadonlyMap<number, string> { return new Map(this.rejections.filter(r => !r.recorded).map(r => [r.issueNumber, r.code])); }
   private async snapshot(): Promise<Snapshot> {
@@ -462,7 +469,7 @@ export class Manager {
   }
   async run(): Promise<RunReport> {
     const began = this.now();
-    this.rejections = []; this.grantWaits = []; this.settled = undefined; this.holds = new Map();
+    this.rejections = []; this.grantWaits = []; this.settled = undefined; this.holds = new Map(); this.waits = new Map();
     const report: RunReport = { correlationId: this.options.correlationId, startedAt: began.toISOString(), durationMs: 0,
       outcome: 'success', tasks: 0, decisions: [], errors: [], blockers: [], nextSteps: [] };
     if (!this.config.factory.enabled) { report.outcome = 'disabled'; return report; }
@@ -578,6 +585,8 @@ export class Manager {
         break;
       }
     }
+    this.waits = new Map<number, string | null>([...started].map(n => [n, null] as [number, string | null]));
+    for (const [n, c] of outcomes) this.waits.set(n, c === 'WAITS_FOR_PR_LIMIT' || c === 'WAITS_FOR_OVERLAP' ? c : null);
     this.holds = this.heldStarts(tasks, snapshot, entries.map(e => e.action), { outcomes, started, planningFailure, aborted });
     for (const [n, code] of this.holds) report.blockers.push(`#${n}: startable but not started (${code})`);
     await this.publishStatus(report);
