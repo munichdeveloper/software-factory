@@ -908,6 +908,19 @@ describe('ops agent outcomes (software-factory#594)', () => {
     const ok = setup({ waits }); await ok.pass();
     expect(waits.at(-1)).toEqual(new Map());
   });
+  it('runs on the task\'s own draft pull request that its result does not name (controla #213 / PR #228)', async () => {
+    const w = setup({ obs: { tasks: [task({ number: 1, stage: 'blocked', status: 'blocked', labels: ['harness:managed', 'harness:blocked'], pullRequests: [], reason: 'CHECK_FAILED' })],
+      pulls: [pull({ draft: true, labels: [], mergeStep: null })] } });
+    expect(await w.pass()).toMatchObject({ opsRuns: 1, withoutRun: 0 });
+    expect(w.rework).toHaveBeenCalledWith(expect.objectContaining({ task: 1, pullRequest: 5 }));
+  });
+  it('counts an order the Manager has not started as a hang without a run (SF #579: started runs, not orders)', async () => {
+    const waits: Map<number, string>[] = [];
+    const w = setup({ waits });
+    expect(await w.pass()).toMatchObject({ opsRuns: 1, withoutRun: 0 });
+    expect(await w.pass()).toMatchObject({ opsRuns: 0, withoutRun: 1 });
+    expect(waits.at(-1)).toEqual(new Map([[1, `${withoutRunText}: already-ordered`]]));
+  });
   it('gives every stuck item exactly one outcome, dead ends and issues included', async () => {
     const w = setup({ obs: { tasks: [task({ number: 1, stage: 'blocked', labels: ['harness:blocked'], pullRequests: [5] }), task({ number: 2, stage: 'failed', labels: ['harness:failed'] })],
       pulls: [pull({ draft: true }), pull({ number: 6, headBranch: 'sf/issue-3/' + 'c'.repeat(32), labels: ['sf:needs-human'] })], findings: [] },

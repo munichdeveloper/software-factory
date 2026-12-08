@@ -387,7 +387,9 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
-    const reworkable = config.execution.rework && issue.state === 'open' && !blockReason && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
+    // An ops order (software-factory#579) is not stopped by a block of the task text, only by open dependencies.
+    const opsUnblocked = !unresolvedNames.length;
+    const reworkable = config.execution.rework && issue.state === 'open' && (requestedBy?.cause === 'ops' ? opsUnblocked : !blockReason) && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
       // A conflict is mechanical (software-factory#495): its rework starts whatever attempts the task used; maxConflictReworks
       // bounds it. A failed conflict rework counts as an attempt but does not stop the next one.
       repairable && (requestedBy?.cause === 'ops' ? !opsOrderSpent : requestedBy?.cause === 'conflict' ? conflictReworkAllowed : attemptsUsed < attemptLimit);
@@ -405,7 +407,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // new branch from the base. Not while something runs, the task text is not startable, or a refused start or a held run waits.
     const opsRunAt = events.findLastIndex(e => e.data.type === 'ops_run_requested');
     const opsRunData = events[opsRunAt]?.data;
-    const opsRunOrder = issue.state === 'open' && !hasOpenPR && !hasClosingMerge && !blockReason && !executions.some(e => e.active) && opsRunAt >= 0 &&
+    const opsRunOrder = issue.state === 'open' && !hasOpenPR && !hasClosingMerge && opsUnblocked && !executions.some(e => e.active) && opsRunAt >= 0 &&
       opsRunAt > events.findLastIndex(e => e.data.type === 'intent') && !refusal?.waiting && !(subscriptionApproval && !subscriptionApproval.approved) &&
       config.execution.engine === 'temporal';
     let desiredStatus: Status = issueStatus(issue) ?? 'backlog';

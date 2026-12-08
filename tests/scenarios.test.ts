@@ -812,6 +812,29 @@ describe('the broker merges validated pull requests', () => {
     const input = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input;
     expect(input.contextReferences).toEqual(expect.arrayContaining([`urn:sf-retry:${first}`, 'urn:sf-ops-run']));
   });
+  it('starts an ops run of a task the harness rejected (blocked text) on the ops agent\'s order, but not while a dependency is open (SF #579)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finish(first, 'failed', 'HARNESS_REQUEST_REJECTED'); await w.tick(); await w.tick(); await w.tick();
+    expect(reconstruct(await w.github.snapshot(), w.cfg, w.now)[0]).toMatchObject({ blocked: true });
+    expect(w.running()).toEqual([]);
+    orderOpsRun(w);
+    await w.tick(); await w.tick();
+    expect(w.running()).toHaveLength(1);
+    const input = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input;
+    expect(input.contextReferences).toContain('urn:sf-ops-run');
+  });
+  it('holds an ops order back while the task waits for an open dependency (SF #579)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finish(first, 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
+    w.open(2, ['harness:managed', 'harness:blocked']); w.issue(1).body += '\nDepends on: #2\n';
+    orderOpsRun(w);
+    await w.tick(); await w.tick();
+    const task = reconstruct(await w.github.snapshot(), w.cfg, w.now).find(t => t.issue.number === 1)!;
+    expect(task.opsRun).toBeUndefined();
+    expect(task.executions).toHaveLength(1);
+  });
   it('starts exactly one ops run per order of a task without a pull request: a failed run starts none by itself (SF #579)', async () => {
     const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);

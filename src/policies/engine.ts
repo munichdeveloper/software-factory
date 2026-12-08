@@ -66,7 +66,9 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
   if (action.kind === 'close_issue' && (ctx.source !== 'reconcile' || !task.hasClosingMerge && !replaced || task.executions.some(e => e.active))) return deny('Closing requires a verified native closing link to a merged PR, or a complete size split, and no active execution');
   if (['start_worker', 'retry_worker'].includes(action.kind)) {
     if (!config.workers.test.enabled && !(config.workers.coding && config.workers.coding.enabled)) return deny('All workers disabled');
-    if (task.blocked || task.issue.body.length > 20000) return deny('Task is blocked or exceeds worker input limit');
+    // An ops run (software-factory#579) is not stopped by a block of the task text; reconstruct already holds it back for open dependencies.
+    const ops = !!task.opsRun || task.reworkable && task.reworkCause === 'ops';
+    if (task.blocked && !ops || task.issue.body.length > 20000) return deny('Task is blocked or exceeds worker input limit');
     // The parts of its size split replace the task; a part that builds on another waits until that one is done (SF #315).
     if (task.splitParts || task.splitPending) return deny('Task was split into smaller tasks that replace it');
     if (task.waitsForPart) return deny(`Size split part waits for the part it builds on: #${task.waitsForPart}`);

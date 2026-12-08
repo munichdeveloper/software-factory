@@ -10,7 +10,7 @@ import { factoryPullRequest } from './incidents.js';
 import { admissionRejectedSummary, infrastructureFailure } from '../state/reconstruct.js';
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
 import { opsOrdered } from './coding-context.js';
-import { activeRunMaxAgeMs, checkExcerptMax, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
+import { activeRunMaxAgeMs, checkExcerptMax, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
   type OpsRepository } from './ops-agent.js';
 
 /**
@@ -61,7 +61,8 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const lastIntent = events.findLastIndex(e => e.data.type === 'intent'), recent = (i: number) => i >= 0 && Date.now() - Date.parse(events[i]!.at) < activeRunMaxAgeMs;
       const running = lastIntent >= 0 && recent(lastIntent) && !results.has((events[lastIntent]!.data as { input: { executionId: string } }).input.executionId);
       const orderedAt = events.findLastIndex(e => e.data.type === 'ops_run_requested' || e.data.type === 'merge_changes_requested' && ['ops', 'conflict'].includes(e.data.cause ?? 'review'));
-      const activeRun = running || orderedAt > lastIntent && recent(orderedAt);
+      // An order the Manager has not started within stuckAfterMs is no work in progress: the agent counts it as a hang without a run.
+      const activeRun = running || orderedAt > lastIntent && Date.now() - Date.parse(events[orderedAt]!.at) < stuckAfterMs;
       // The latest real attempt at the latest attempt's text, as the Manager sees it: a start the runtime refused or one held for the
       // subscription approval is none (reconstruct).
       const version = intents.at(-1)?.input.taskVersion;

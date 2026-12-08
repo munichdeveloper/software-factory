@@ -507,7 +507,8 @@ interface ItemOutcome { outcome: OpsOutcome; reason: string }
 /** The task of an item and its pull request: a task item (harness:failed) whose pull request is open still has that pull request as its facts. */
 function factsOf(stuck: Stuck, obs: OpsObservation): { task: OpsTask | undefined; p: OpsPull | undefined } {
   const task = stuck.task === null ? undefined : obs.tasks.find(t => t.number === stuck.task);
-  return { task, p: stuck.pull ?? obs.pulls.find(x => !!task?.pullRequests.includes(x.number)) };
+  // The task's open pull request: linked in its result, or on its own branch (sf/issue-<n>/…; a draft the result does not name).
+  return { task, p: stuck.pull ?? obs.pulls.find(x => !!task?.pullRequests.includes(x.number) || x.headBranch.startsWith(`sf/issue-${stuck.task}/`)) };
 }
 
 const opsRunFailed = 'Anordnung fehlgeschlagen';
@@ -664,7 +665,8 @@ export class OpsAgent {
           if (item.task !== null && await this.activeRun(task, context, now)) { settle(stuck, 'waiting', 'active-run'); continue; }
           // The ops run: once per item state. Only an item without a run goes on to the issue.
           const run = await this.opsRun(port, item, obs, actions, now, report, context);
-          if (item.task !== null && (run.outcome === 'issue' || run.reason === 'order-failed')) {
+          // A hang without a run: no order, a failed order, or an order the Manager did not start (no active run, see activeRun).
+          if (item.task !== null && (run.outcome === 'issue' || run.reason === 'order-failed' || run.reason === 'already-ordered')) {
             withoutRun.set(port, (withoutRun.get(port) ?? new Map()).set(item.task, `${withoutRunText}: ${run.reason}`));
           }
           if (run.handled) { settle(stuck, run.outcome, run.reason); continue; }
