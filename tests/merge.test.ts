@@ -1281,7 +1281,7 @@ describe('a review that defers only for a failed independent validation', () => 
   afterEach(() => { vi.useRealTimers(); });
   // The run the Factory ordered needs time to show on the head's checks: the new review follows once the grace period has passed.
   const afterGrace = () => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(Date.now() + revalidationGraceMs + 1000); };
-  it('runs the validation again on the current head instead of asking for /harness approve, then reviews again without that reason', async () => {
+  it('runs the repository validation workflow again on the current head (not the runtime check that failed) instead of asking for /harness approve, then reviews again with a note', async () => {
     const x = setup();
     await x.owned(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
     // The deferral does not ask a person: no approval line, no hand-over label, one more dispatch for this head.
