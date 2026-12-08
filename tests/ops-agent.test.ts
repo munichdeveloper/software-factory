@@ -916,10 +916,12 @@ describe('ops agent outcomes (software-factory#594)', () => {
   });
   it('counts an order the Manager has not started as a hang without a run (SF #579: started runs, not orders)', async () => {
     const waits: Map<number, string>[] = [];
-    const w = setup({ waits });
-    expect(await w.pass()).toMatchObject({ opsRuns: 1, withoutRun: 0 });
-    expect(await w.pass()).toMatchObject({ opsRuns: 0, withoutRun: 1 });
-    expect(waits.at(-1)).toEqual(new Map([[1, `${withoutRunText}: already-ordered`]]));
+    const fresh = setup({ waits, context: { activeRun: true } });
+    expect(await fresh.pass()).toMatchObject({ opsRuns: 0, withoutRun: 0 });
+    const old = setup({ waits, context: { activeRun: true, orderNotStarted: true } });
+    expect(await old.pass()).toMatchObject({ opsRuns: 0, withoutRun: 1 });
+    expect(items(old.logs)).toMatchObject([{ outcome: 'waiting', reason: 'active-run' }]);
+    expect(waits.at(-1)).toEqual(new Map([[1, `${withoutRunText}: order-not-started`]]));
   });
   it('gives every stuck item exactly one outcome, dead ends and issues included', async () => {
     const w = setup({ obs: { tasks: [task({ number: 1, stage: 'blocked', labels: ['harness:blocked'], pullRequests: [5] }), task({ number: 2, stage: 'failed', labels: ['harness:failed'] })],

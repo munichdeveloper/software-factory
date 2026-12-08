@@ -61,8 +61,9 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const lastIntent = events.findLastIndex(e => e.data.type === 'intent'), recent = (i: number) => i >= 0 && Date.now() - Date.parse(events[i]!.at) < activeRunMaxAgeMs;
       const running = lastIntent >= 0 && recent(lastIntent) && !results.has((events[lastIntent]!.data as { input: { executionId: string } }).input.executionId);
       const orderedAt = events.findLastIndex(e => e.data.type === 'ops_run_requested' || e.data.type === 'merge_changes_requested' && ['ops', 'conflict'].includes(e.data.cause ?? 'review'));
-      // An order the Manager has not started within stuckAfterMs is no work in progress: the agent counts it as a hang without a run.
-      const activeRun = running || orderedAt > lastIntent && Date.now() - Date.parse(events[orderedAt]!.at) < stuckAfterMs;
+      const activeRun = running || orderedAt > lastIntent && recent(orderedAt);
+      // An order the Manager has not started within stuckAfterMs: still work in progress for the start decision, but a hang without a run for the metric.
+      const orderNotStarted = !running && orderedAt > lastIntent && Date.now() - Date.parse(events[orderedAt]!.at) >= stuckAfterMs;
       // The latest real attempt at the latest attempt's text, as the Manager sees it: a start the runtime refused or one held for the
       // subscription approval is none (reconstruct).
       const version = intents.at(-1)?.input.taskVersion;
@@ -94,7 +95,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const refusedStarts = intents.filter(i => i.input.taskVersion === version && refused(i)).length;
       let costUsd: number | undefined;
       if (task !== null && versionIds.length) try { costUsd = await a.store.usageCost(a.repositoryId, task, versionIds); } catch { costUsd = undefined; }
-      return { failedValidation, latestAttempt, activeRun, opsBlocked, refusedStarts, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, refusedStarts, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
         review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null };
     },
     /**

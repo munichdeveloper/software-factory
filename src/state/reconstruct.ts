@@ -121,6 +121,8 @@ export interface Task {
   /** Set while the last execution of the current task version waits for, or has just received, the approval of a run beyond the subscription cap. */
   subscriptionApproval?: SubscriptionHold;
   blocked: boolean; blockReason?: string;
+  /** An ops order may start despite the block: none, or only the harness's rejection of the text (once). */
+  opsUnblocked?: boolean;
   hasOpenPR: boolean; hasClosingMerge: boolean; criteria: string[];
   /** Every dependency: the `Depends on:` line, the `sf:meta` block and GitHub's native "blocked by", merged. */
   dependsOn: number[];
@@ -387,8 +389,9 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
-    // An ops order (software-factory#579) is not stopped by a block of the task text, only by open dependencies.
-    const opsUnblocked = !unresolvedNames.length;
+    // An ops order (software-factory#579) passes the block of a text the harness rejected, once: a rejected ops run blocks it again.
+    // Every other block (a person's harness:blocked, protected paths, missing criteria, request limits, the planner) still stops it.
+    const opsUnblocked = !blockReason || blockReason === rejectedRequest && !latest?.opsRework;
     const reworkable = config.execution.rework && issue.state === 'open' && (requestedBy?.cause === 'ops' ? opsUnblocked : !blockReason) && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
       // A conflict is mechanical (software-factory#495): its rework starts whatever attempts the task used; maxConflictReworks
       // bounds it. A failed conflict rework counts as an attempt but does not stop the next one.
@@ -404,7 +407,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // the runtime keeps its grant for the current text instead of the earlier attempt's grant (software-factory#355).
     const reworkBridge = reworkFrom && reworkFrom === publisher && latest && reworkFrom.input.taskVersion !== version ? latest : undefined;
     // An ops run of a task without an open pull request (software-factory#579): ordered after the task's latest start, started once, on a
-    // new branch from the base. Not while something runs, the task text is not startable, or a refused start or a held run waits.
+    // new branch from the base. Not while something runs, the task is blocked (except a harness rejection it may pass once, opsUnblocked), or a refused start or a held run waits.
     const opsRunAt = events.findLastIndex(e => e.data.type === 'ops_run_requested');
     const opsRunData = events[opsRunAt]?.data;
     const opsRunOrder = issue.state === 'open' && !hasOpenPR && !hasClosingMerge && opsUnblocked && !executions.some(e => e.active) && opsRunAt >= 0 &&
@@ -448,7 +451,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
       ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
-      blocked: !!blockReason, blockReason, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
+      blocked: !!blockReason, blockReason, opsUnblocked, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
       ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review', ...(requestedBy?.cause === 'ops' && requestedBy.opsContext ? { reworkContext: requestedBy.opsContext } : {}) } : {}), ...(reworkFrom ? { reworkFrom } : {}), ...(reworkBridge ? { reworkBridge } : {}),
       ...(member ? { stack: member.origin } : {}) };
   });

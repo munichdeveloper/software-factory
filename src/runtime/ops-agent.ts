@@ -131,6 +131,8 @@ export interface OpsContext {
   executionId: string | null;
   /** A run of the task is unfinished, or a rework the ops agent or the merge pass ordered (cause ops or conflict) has not finished: the Factory is already working on it. */
   activeRun?: boolean;
+  /** An ops or conflict rework was ordered more than stuckAfterMs ago and has not started: a hang without a run for the metric (software-factory#579). */
+  orderNotStarted?: boolean;
   /**
    * The latest attempt of the task ended blocked by a failed independent validation (CHECK_FAILED) and published the pull
    * request's branch (the branch's execution): its failed checks with the tail of their output (untrustedText). Null otherwise.
@@ -494,7 +496,7 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
 export interface PassReport { repositories: number; stuck: number; modelCalls: number; opsRuns: number; actions: number; issuesCreated: number; issuesClosed: number; skipped: boolean;
   /** Stuck items per outcome (software-factory#594): every item the pass saw is in exactly one of them. */
   outcomes: OpsOutcomeCounts;
-  /** Stuck tasks that got no ops run and are no dead end and no active or ordered run: the "Hänger ohne Lauf" of the monitor, which must stay 0. */
+  /** Stuck tasks that got no ops run and are no dead end and no started run: the "Hänger ohne Lauf" of the monitor, which must stay 0. */
   withoutRun: number }
 /** What a pass did with a stuck item: an ops run was ordered, it waits for a stated reason, or it is a reported dead end (an issue for a person). */
 export type OpsOutcome = 'ordered' | 'waiting' | 'dead-end' | 'issue';
@@ -508,7 +510,7 @@ interface ItemOutcome { outcome: OpsOutcome; reason: string }
 function factsOf(stuck: Stuck, obs: OpsObservation): { task: OpsTask | undefined; p: OpsPull | undefined } {
   const task = stuck.task === null ? undefined : obs.tasks.find(t => t.number === stuck.task);
   // The task's open pull request: linked in its result, or on its own branch (sf/issue-<n>/…; a draft the result does not name).
-  return { task, p: stuck.pull ?? obs.pulls.find(x => !!task?.pullRequests.includes(x.number) || x.headBranch.startsWith(`sf/issue-${stuck.task}/`)) };
+  return { task, p: stuck.pull ?? obs.pulls.find(x => !!task?.pullRequests.includes(x.number)) ?? obs.pulls.find(x => task !== undefined && x.headBranch.startsWith(`sf/issue-${stuck.task}/`)) };
 }
 
 const opsRunFailed = 'Anordnung fehlgeschlagen';
@@ -662,10 +664,14 @@ export class OpsAgent {
           const context = () => fetched ??= (async () => { try { return await port.context?.({ task: item.task, pullRequest: p?.number ?? null }) ?? null; } catch { return null; } })();
           // Nothing while work runs: a task with an active run (an ops run included) gets neither a run nor an issue now (an open
           // issue stays); it is looked at again on the next event or pass.
-          if (item.task !== null && await this.activeRun(task, context, now)) { settle(stuck, 'waiting', 'active-run'); continue; }
+          if (item.task !== null && await this.activeRun(task, context, now)) {
+            // The metric counts started runs, not orders: an order the Manager has not started within stuckAfterMs is a hang without a run.
+            if ((await context())?.orderNotStarted) withoutRun.set(port, (withoutRun.get(port) ?? new Map()).set(item.task, `${withoutRunText}: order-not-started`));
+            settle(stuck, 'waiting', 'active-run'); continue;
+          }
           // The ops run: once per item state. Only an item without a run goes on to the issue.
           const run = await this.opsRun(port, item, obs, actions, now, report, context);
-          // A hang without a run: no order, a failed order, or an order the Manager did not start (no active run, see activeRun).
+          // A hang without a run: no order, a failed order, or an order the Manager did not start.
           if (item.task !== null && (run.outcome === 'issue' || run.reason === 'order-failed' || run.reason === 'already-ordered')) {
             withoutRun.set(port, (withoutRun.get(port) ?? new Map()).set(item.task, `${withoutRunText}: ${run.reason}`));
           }
