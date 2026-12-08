@@ -15,7 +15,8 @@ export const acceptanceEnvName = z.string().regex(/^SF_ACCEPTANCE_[A-Z0-9_]{1,12
  * repository's login and send it to a URL it controls. The numeric GitHub repository id is unique and cannot collide the
  * way encoded names do (owner/name-x vs owner/name, a-b/c vs a/b-c). Broker and service both check it.
  */
-export const acceptanceLoginNames = (repositoryId: number) => ({ usernameEnv: `SF_ACCEPTANCE_${repositoryId}_USERNAME`, passwordEnv: `SF_ACCEPTANCE_${repositoryId}_PASSWORD` });
+const loginName = (repositoryId: number, kind: 'USERNAME' | 'PASSWORD') => ['SF_ACCEPTANCE', String(repositoryId), kind].join('_');
+export const acceptanceLoginNames = (repositoryId: number) => ({ usernameEnv: loginName(repositoryId, 'USERNAME'), passwordEnv: loginName(repositoryId, 'PASSWORD') });
 export const acceptanceLoginBound = (repositoryId: number, usernameEnv: string, passwordEnv: string) => {
   const expected = acceptanceLoginNames(repositoryId);
   return usernameEnv === expected.usernameEnv && passwordEnv === expected.passwordEnv;
