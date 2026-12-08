@@ -1244,6 +1244,14 @@
                 ],
                 "additionalProperties": false
               }
+            },
+            "warnings": {
+              "maxItems": 10,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 1000
+              }
             }
           },
           "required": [
