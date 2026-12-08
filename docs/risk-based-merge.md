@@ -196,8 +196,24 @@ schon. Antwort: `{ objection, reasons: [{ change, mechanism, impact, evidence }]
 unlesbare Antwort sowie ein Einwand ohne vollständigen Grund zählen als Einwand (fail closed). Ohne Einwand merged die
 Factory wie nach einer Freigabe und schreibt das Ereignis `merge_objection_check` samt Kommentar; mit Einwand gilt der
 Freigabe-Ablauf, die Gründe stehen im Kommentar und in der Benachrichtigung. Das Ergebnis gilt je Head, Basis, Review und
-Risiko-Schlüssel einmal. Zurückgehaltene Workflow-Änderungen, `aboveThreshold: block`, `request_changes`, `defer` und
-Stack-Teil-PRs erreichen die Prüfung nie; eine Freigabe einer Person gilt weiter und ersetzt die Prüfung.
+Risiko-Schlüssel einmal. `aboveThreshold: block`, `request_changes`, `defer` und Stack-Teil-PRs erreichen die Prüfung
+nie; eine Freigabe einer Person gilt weiter und ersetzt die Prüfung.
+
+**Zurückgehaltene Änderungen im GitHub-Ordner (#320, #538).** Ändert ein Coding-Lauf Dateien unter `.github/`, pusht der
+Broker sie erst nach `/harness approve <id>` einer Person. Ist `objectionCheckFrom` gesetzt (und `merge_pr: allow`,
+`risk.mode: enforce`), läuft stattdessen zuerst der normale Weg bis zum Review: Der PR (ohne die zurückgehaltenen Dateien)
+wird geprüft und reviewt, dessen Kontext enthält aber die zurückgehaltenen Dateien. Entscheidet das Review `merge` und
+die Klasse (immer `critical`) erreicht `objectionCheckFrom`, bekommt der PR die Einwandprüfung über die zurückgehaltenen
+Dateien und den übrigen Diff, bevor etwas gepusht wird. Der Prompt nennt die zusätzlichen Workflow-Risiken: neue oder
+erweiterte `permissions`, neue Secrets, neue Trigger wie `pull_request_target` oder `workflow_run`, neue oder nicht
+gepinnte Actions, entfernte oder abgeschwächte Pflichtprüfungen; jedes ohne Grund im Aufgabentext ist ein Einwand.
+- Kein Einwand: Der Broker pusht genau die zurückgehaltenen Dateien (Ereignis `held_back_pushed`, `approver` ist
+  `objection-check:<Schlüssel>` statt einer Person); der nächste Durchlauf prüft, reviewt und merged diesen Head ohne
+  weitere Freigabe.
+- Einwand: wie bei jedem PR (Nacharbeit, Gründe im Kommentar); gepusht wird nichts. Fehler, Timeout oder unvollständige
+  Antwort: der Freigabe-Kommentar für die zurückgehaltenen Dateien bleibt, die Prüfung läuft im nächsten Durchlauf erneut.
+- Eine Freigabe einer Person für die Kennung gilt weiter, ersetzt die Prüfung und pusht sofort. Ohne den Schlüssel ändert
+  sich nichts. Ein späterer Commit nach dem Push braucht eine neue Einwandprüfung (oder Freigabe).
 
 Die Freigabe nutzt den bestehenden Mechanismus. Die `approvalId` enthält zusätzlich `riskKey`, damit eine Freigabe nur
 für genau die bewertete Fassung gilt.
