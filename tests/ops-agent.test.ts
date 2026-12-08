@@ -914,6 +914,16 @@ describe('ops agent outcomes (software-factory#594)', () => {
     expect(await w.pass()).toMatchObject({ opsRuns: 1, withoutRun: 0 });
     expect(w.rework).toHaveBeenCalledWith(expect.objectContaining({ task: 1, pullRequest: 5 }));
   });
+  it('does not take a fork\'s pull request on the task\'s branch name for the task (SF #579 review)', async () => {
+    const w = setup({ obs: { tasks: [task({ number: 1, stage: 'blocked', status: 'blocked', labels: ['harness:managed', 'harness:blocked'], pullRequests: [], reason: 'CHECK_FAILED' })],
+      pulls: [pull({ draft: true, labels: [], mergeStep: null, sameRepository: false })] } });
+    await w.pass();
+    expect(w.rework).not.toHaveBeenCalled();
+  });
+  it('does not count an ordered run that already ran as a hang without a run (already-ordered)', async () => {
+    const w = setup(); await w.pass();
+    expect(await w.pass()).toMatchObject({ opsRuns: 0, withoutRun: 0 });
+  });
   it('counts an order the Manager has not started as a hang without a run (SF #579: started runs, not orders)', async () => {
     const waits: Map<number, string>[] = [];
     const fresh = setup({ waits, context: { activeRun: true } });

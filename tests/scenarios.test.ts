@@ -831,6 +831,16 @@ describe('the broker merges validated pull requests', () => {
     expect(w.running()).toEqual([]);
     expect(reconstruct(await w.github.snapshot(), w.cfg, w.now)[0]).toMatchObject({ blocked: true, opsUnblocked: false });
   });
+  it('does not start an ops run of a harness-rejected task a person also blocked (SF #579 review)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    await w.finish(execution(w, 1), 'failed', 'HARNESS_REQUEST_REJECTED'); await w.tick(); await w.tick(); await w.tick();
+    // A person sets the block themselves (removing the Factory's own label first).
+    w.github.labelBlock(1, false); w.github.labelBlock(1, true); await w.tick();
+    orderOpsRun(w);
+    await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    expect(reconstruct(await w.github.snapshot(), w.cfg, w.now)[0]).toMatchObject({ blocked: true, opsUnblocked: false });
+  });
   it('does not start an ops run past a block a person set (harness:blocked) (SF #579 review)', async () => {
     const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);
