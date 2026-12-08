@@ -289,6 +289,13 @@ large blast radius is.
   (`review_rejected`), which the ops agent takes like any other. A person is asked
   only when a run reports `blocked`. The review of the next head counts the
   objection among the earlier findings.
+- **An objection stays (#595):** an objection journaled for a head holds for every
+  later head of the pull request. A head with the same own change (only base
+  updates) gets no new check; the objection is journaled again as `carried` and
+  reworked. A head with another own change is checked with the rework context; the
+  objection ends only when the check states `earlierFixed` (journaled as `fixed`).
+  A check that merely finds nothing new keeps the objection. Likewise a blocking
+  review stands for a head with the same own change (`ownKey` of `merge_review`).
 - **Model error, timeout, unparsable or empty answer:** no objection. Nothing is
   asked of a person and no rework starts; each failed try is journaled and the
   check runs again in the next pass for the same head.
