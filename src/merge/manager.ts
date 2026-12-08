@@ -60,17 +60,16 @@ export function mergeGate(f: MergeFacts, config: Config): string | null {
 const rejects = (review: MergeReview | LocatedReview) => review.findings.some(x => x.severity === 'blocking') || ['request_changes', 'defer'].includes(review.decision);
 /** After the validation again run: the review is made only once the run has had time to appear on the head's checks (GitHub registers it late). */
 export const revalidationGraceMs = 2 * 60000;
-/** The checks a Factory pull request's text reports as failed in its independent validation; null where the text reports no failed validation. */
-export function failedValidationChecks(body: string): string[] | null {
-  if (!/Independent automated validation: \*\*(failed|invalid)\*\*/.test(body)) return null;
-  return [...body.matchAll(/^- ([^\n:]{1,80}): failed[ \t]*$/gm)].map(m => m[1]!);
-}
-/** The review deferred (no blocking finding) and names the failed independent validation or one of its failed checks as its reason. */
-export function defersForFailedValidation(body: string, review: MergeReview | LocatedReview): boolean {
-  const failed = failedValidationChecks(body);
-  if (!failed || review.decision !== 'defer' || review.findings.some(x => x.severity === 'blocking')) return false;
+/**
+ * The review deferred (no blocking finding) and names one of the checks that failed in the run's independent validation as its reason. The
+ * checks come from the runtime's own validation record of the published attempt, not from the pull request text people can edit; a name
+ * counts only where the reason quotes it or calls it a check, so a deferral for another reason that mentions "validation" in passing does not.
+ */
+export function defersForFailedValidation(failed: readonly string[], review: MergeReview | LocatedReview): boolean {
+  if (!failed.length || review.decision !== 'defer' || review.findings.some(x => x.severity === 'blocking')) return false;
   const text = [review.reason, ...review.findings.map(x => x.explanation)].join('\n').toLowerCase();
-  return /validation|validierung/.test(text) || failed.some(name => text.includes(name.toLowerCase()));
+  return failed.some(name => { const n = name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`["'\`„“»«]${n}["'\`“”«»]|\\b${n}[- ](?:check|job|step|prüfung)|(?:check|job|step|prüfung|prüfschritt)[ :]+${n}\\b`).test(text); });
 }
 const failedCheck = (state: string) => ['failure', 'timed_out', 'cancelled', 'startup_failure', 'error'].includes(state);
 const blockedLabel = (f: MergeFacts) => f.labels.some(l => ['sf:blocked', 'harness:blocked'].includes(l));
@@ -515,6 +514,11 @@ export class MergeManager {
   private attemptOf(f: MergeFacts, snapshot: Snapshot) {
     return this.ownership(f, snapshot)?.executionId ?? f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
   }
+  /** The checks that failed in the independent validation of the attempt that published the pull request, from the runtime's own record. */
+  private failedValidationOf = (snapshot: Snapshot, ownership: Ownership | undefined): string[] => {
+    const validation = snapshot.runtimeExecutions?.find(r => r.executionId === ownership?.executionId)?.validation;
+    return validation?.status === 'failed' ? validation.failed.map(c => c.name) : [];
+  };
   private ownership(f: MergeFacts, snapshot: Snapshot): Ownership | undefined {
     const url = `https://github.com/${this.api.repository}/pull/${f.number}`;
     for (const task of snapshot.issues) {
@@ -948,7 +952,7 @@ export class MergeManager {
           if (sourceTask) input.sourceTask = sourceTask;
           if (earlierRequest) input.rework = { reviewedHead: earlierRequest.head, findings: earlierRequest.review.findings,
             changesSince: this.api.changesSince ? await this.api.changesSince(earlierRequest.head, current.head) : null };
-          if (revalidated) input.validationNote = `The Factory run that published this pull request was blocked by its independent validation at commit ${revalidated}. The pull request text still describes that commit. People with write access pushed fixes since; the current head was validated again and is judged by its current checks.${revalidation.revalidation ? ' The Factory then ran the validation workflow again on the current head after an earlier review deferred for that failed validation of the earlier commit; the checks of the current head decide, the failure of the earlier commit alone is no reason to defer.' : ''}`;
+          if (revalidated) input.validationNote = `The Factory run that published this pull request was blocked by its independent validation at commit ${revalidated}. The pull request text still describes that commit. People with write access pushed fixes since; the current head was validated again and is judged by its current checks.${revalidation.revalidation ? ' After an earlier review deferred for a check that failed in that validation, the Factory ran the validation workflow again on the current head; the current checks of the head are the result of that run.' : ''}`;
           return input; });
         let planned: Promise<ReviewInput[]> | undefined;
         const plan = () => planned ??= load().then(input => reviewParts(input, maxContextBytes, maxParts));
@@ -1093,10 +1097,10 @@ export class MergeManager {
           phase = 'Nacharbeit an der Aufgabe vermerken';
           await this.changesRequested(f, owner, snapshot, reviewKey, review);
         }
-        // A deferral that names the failed independent validation of the published commit as its reason (no blocking finding, the required checks of
-        // the current head are green, the pull request text reports the failed validation): no person is asked. The Factory runs the validation again on this head, once; green checks earn a new review without that
-        // reason, red ones go back to rework like any red check.
-        if (deferred && !overruledBy && !revalidation.revalidation && revalidated && owner && !adopted && defersForFailedValidation(f.body, review) && this.config.merge.validationWorkflow
+        // A deferral that names a check that failed in the independent validation of the published commit (the runtime's record; no blocking
+        // finding, the required checks of the current head are green): no person is asked. The Factory runs the validation workflow again on
+        // this head, once; green checks earn a new review, red ones go back to rework like any red check.
+        if (deferred && !overruledBy && !revalidation.revalidation && revalidated && owner && !adopted && defersForFailedValidation(this.failedValidationOf(snapshot, ownership), review) && this.config.merge.validationWorkflow
           && await this.api.workflowAvailable(this.config.merge.validationWorkflow, f.headBranch)) {
           phase = 'Validierung erneut ausführen';
           const workflow = this.config.merge.validationWorkflow;

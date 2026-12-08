@@ -83,6 +83,17 @@ describe('queue view', () => {
     expect(blocked.reason).toMatch(/^Missing Acceptance/);
   });
 
+  it('names the wait of a task whose ops run waits for the daily budget, and drops it when the agent reports none (software-factory#594)', async () => {
+    const w = new World({ readyLabel: true, maxRetries: 0 }), board = new QueueBoard(() => w.now);
+    w.open(1); w.grant(1); await reconcile(w, board);
+    await w.finish(w.running()[0]!.snapshot.admission.input.executionId, 'failed', 'WORKER_TIMEOUT'); await reconcile(w, board);
+    expect(repository(board, w).entries[0]).toMatchObject({ issueNumber: 1, stage: 'failed', reason: 'WORKER_TIMEOUT' });
+    board.setOpsWaits(w.repo.repositoryId, new Map([[1, 'Ops-Lauf wartet auf Tagesbudget']]));
+    expect(repository(board, w).entries[0]).toMatchObject({ issueNumber: 1, stage: 'failed', reason: 'Ops-Lauf wartet auf Tagesbudget' });
+    board.setOpsWaits(w.repo.repositoryId, new Map());
+    expect(repository(board, w).entries[0]).toMatchObject({ reason: 'WORKER_TIMEOUT' });
+  });
+
   it('shows each attempt with its purpose and validation, the merge step of its pull request and the merged task for a day', async () => {
     const w = new World({ merging: true, rework: true }), board = new QueueBoard(() => w.now);
     const progress = new Map<number, MergeProgress>();

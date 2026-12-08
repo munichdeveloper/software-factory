@@ -449,11 +449,11 @@ it('with Factory protection requires the head to contain the current base and up
   expect(mergeGate({ ...x.f, state: 'open', behindBy: null }, x.cfg)).toContain('unbekannt');
   expect(mergeGate({ ...x.f, state: 'open', behindBy: 0 }, config())).toContain('Serverseitige PR-Regeln');
 });
-function blockedRuntime(exec: string, validation: { status: 'failed' | 'passed' } = { status: 'failed' }) {
+function blockedRuntime(exec: string, validation: { status: 'failed' | 'passed'; failed?: string[] } = { status: 'failed' }) {
   return [{ issueNumber: 7, executionId: exec, workflowId: `sf-1-${exec}`, runId: '00000000-0000-4000-8000-000000000000', status: 'completed' as const,
     phase: 'completed' as const, binding: 'a'.repeat(64), createdAt: clock.toISOString(), result: { contractVersion: '1.0' as const, executionId: exec, issueNumber: 7, status: 'blocked' as const,
       summary: 'Done', error: null, artifacts: ['https://github.com/owner/target/pull/52'], proposedActions: [] },
-    validation: validation.status === 'failed' ? { status: 'failed' as const, reason: 'CHECK_FAILED', failed: [{ name: 'test', exitCode: 1 }], runId: 1 } : { status: 'passed' as const, reason: 'PASSED', failed: [], runId: 1 } }];
+    validation: validation.status === 'failed' ? { status: 'failed' as const, reason: 'CHECK_FAILED', failed: (validation.failed ?? ['test']).map(name => ({ name, exitCode: 1 })), runId: 1 } : { status: 'passed' as const, reason: 'PASSED', failed: [], runId: 1 } }];
 }
 function addIntent(x: ReturnType<typeof temporal>, exec: string, contextReferences: string[], at = clock.toISOString(), title?: string) {
   const task = x.snapshot.issues.find(i => i.number === 7)!;
@@ -1274,7 +1274,7 @@ describe('a review that defers only for a failed independent validation', () => 
   const setup = () => {
     const x = temporal('blocked'); x.f.head = 'f'.repeat(40); x.f.draft = false;
     Object.assign(x.api, { pushedSince: vi.fn(async () => ['maintainer']) });
-    x.f.body = 'Closes #7\n\nOriginal model status: **success**\nIndependent automated validation: **failed**\n- test-backend: passed\n- browser: failed\n';
+    x.snapshot.runtimeExecutions = blockedRuntime('e'.repeat(32), { status: 'failed', failed: ['browser'] });
     x.review.decision = 'defer'; x.review.reason = 'Die Prüfung "browser" ist in der Validierung fehlgeschlagen.';
     return x;
   };
@@ -1297,14 +1297,14 @@ describe('a review that defers only for a failed independent validation', () => 
     expect(x.api.dispatch).toHaveBeenCalledTimes(2);
   });
   it('hands a deferral for another reason to a person without a second validation, also where the validation failed', async () => {
-    const x = setup(); x.review.reason = 'Die Änderung weicht von der Spezifikation ab.';
+    const x = setup(); x.review.reason = 'Die Änderung weicht von der Spezifikation ab; die Validierung ist rot, das ändert daran nichts.';
     await x.owned();
     expect(x.api.dispatch).toHaveBeenCalledTimes(1);
     expect(x.f.comments.map(c => c.body).join('\n')).toContain('/harness approve');
   });
   it('sends a red validation of the current head back to rework like any red check', async () => {
-    const x = setup(); x.cfg.execution.rework = true; x.snapshot.runtimeExecutions = blockedRuntime('e'.repeat(32)); addIntent(x, 'e'.repeat(32), [], clock.toISOString(), 'Task title');
-    await x.owned(); afterGrace();
+    const x = setup(); x.cfg.execution.rework = true; addIntent(x, 'e'.repeat(32), [], clock.toISOString(), 'Task title');
+    await x.owned(); expect(x.api.dispatch).toHaveBeenCalledTimes(2); afterGrace();
     x.f.checks = x.cfg.merge.requiredChecks.map(name => ({ name, state: name === 'test-frontend' ? 'failure' : 'success' }));
     const comments: string[] = [];
     vi.mocked(x.api.comment).mockImplementation(async (n, body) => { if (n === 7) comments.push(body); });
