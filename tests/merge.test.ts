@@ -449,11 +449,11 @@ it('with Factory protection requires the head to contain the current base and up
   expect(mergeGate({ ...x.f, state: 'open', behindBy: null }, x.cfg)).toContain('unbekannt');
   expect(mergeGate({ ...x.f, state: 'open', behindBy: 0 }, config())).toContain('Serverseitige PR-Regeln');
 });
-function blockedRuntime(exec: string, validation: { status: 'failed' | 'passed' } = { status: 'failed' }) {
+function blockedRuntime(exec: string, validation: { status: 'failed' | 'passed'; failed?: string[] } = { status: 'failed' }) {
   return [{ issueNumber: 7, executionId: exec, workflowId: `sf-1-${exec}`, runId: '00000000-0000-4000-8000-000000000000', status: 'completed' as const,
     phase: 'completed' as const, binding: 'a'.repeat(64), createdAt: clock.toISOString(), result: { contractVersion: '1.0' as const, executionId: exec, issueNumber: 7, status: 'blocked' as const,
       summary: 'Done', error: null, artifacts: ['https://github.com/owner/target/pull/52'], proposedActions: [] },
-    validation: validation.status === 'failed' ? { status: 'failed' as const, reason: 'CHECK_FAILED', failed: [{ name: 'test', exitCode: 1 }], runId: 1 } : { status: 'passed' as const, reason: 'PASSED', failed: [], runId: 1 } }];
+    validation: validation.status === 'failed' ? { status: 'failed' as const, reason: 'CHECK_FAILED', failed: (validation.failed ?? ['test']).map(name => ({ name, exitCode: 1 })), runId: 1 } : { status: 'passed' as const, reason: 'PASSED', failed: [], runId: 1 } }];
 }
 function addIntent(x: ReturnType<typeof temporal>, exec: string, contextReferences: string[], at = clock.toISOString(), title?: string) {
   const task = x.snapshot.issues.find(i => i.number === 7)!;
@@ -1462,4 +1462,16 @@ describe('objection stays until fixed (issue #595)', () => {
     x.answer.mockImplementation(async input => ({ objection: false, reasons: [], earlierFixed: (input as { review: ReviewInput }).review.changes.some(c => c.path === 'src/migrate.ts') }));
     expect((await x.run()).merged).toBe(1);
   });
+});
+
+it('reworks a red independent validation of an ops run on its draft pull request without harness:blocked, and blocks only when the attempts are used up (controla #210 / PR #243)', () => {
+  const ops = (maxRetries?: number) => {
+    const x = temporal('blocked'); x.snapshot.runtimeExecutions = blockedRuntime('e'.repeat(32));
+    addIntent(x, 'e'.repeat(32), ['urn:sf-ops-run'], clock.toISOString(), 'Task title');
+    if (maxRetries !== undefined) x.cfg.execution.maxRetries = maxRetries;
+    x.cfg.execution.rework = true;
+    return reconstruct(x.snapshot, x.cfg).find(t => t.issue.number === 7)!;
+  };
+  expect(ops()).toMatchObject({ reworkable: true, desiredStatus: 'failed' });
+  expect(ops(0)).toMatchObject({ reworkable: false, desiredStatus: 'blocked' });
 });

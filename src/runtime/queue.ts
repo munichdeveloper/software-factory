@@ -229,6 +229,9 @@ export class QueueBoard {
   providerHolds?: (repositoryId: number) => ProviderHoldView[];
   /** The global account limits; set by the broker, without it none are shown. */
   accountLimits?: () => AccountLimitView[];
+  /** Tasks whose ops run waits for the daily budget (software-factory#594), by repository; their reason in the view names the wait. */
+  private opsWaits = new Map<number, ReadonlyMap<number, string>>();
+  setOpsWaits(repositoryId: number, waits: ReadonlyMap<number, string>) { if (waits.size) this.opsWaits.set(repositoryId, new Map(waits)); else this.opsWaits.delete(repositoryId); }
   private holdsOf(repositoryId: number) { try { return this.providerHolds?.(repositoryId) ?? []; } catch { return []; } }
   constructor(private now: () => Date = () => new Date(), private reconcileIntervalSeconds: number | null = null) {}
   private current(target: Target): QueueRepository {
@@ -284,6 +287,8 @@ export class QueueBoard {
     try { accountLimits = this.accountLimits?.() ?? []; } catch { /* the limits never fail the view */ }
     return { generatedAt: this.now().toISOString(), reconcileIntervalSeconds: this.reconcileIntervalSeconds, ...this.plan, accountLimits,
       repositories: targets.map(t => { const holds = this.holdsOf(t.repositoryId);
-        return { ...this.current(t), repository: t.repository, ...(holds.length ? { providerHolds: holds } : {}) }; }).sort((a, b) => a.repository.localeCompare(b.repository)) };
+        const current = this.current(t), waits = this.opsWaits.get(t.repositoryId);
+        const entries = waits ? current.entries.map(e => waits.has(e.issueNumber) && !e.run ? { ...e, reason: waits.get(e.issueNumber)! } : e) : current.entries;
+        return { ...current, entries, repository: t.repository, ...(holds.length ? { providerHolds: holds } : {}) }; }).sort((a, b) => a.repository.localeCompare(b.repository)) };
   }
 }
