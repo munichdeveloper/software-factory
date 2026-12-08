@@ -1,6 +1,6 @@
 # Konzept: Risikobasiertes Auto-Merge
 
-Status: **umgesetzt in der Factory** (Issue #80); Konfiguration und Verhalten siehe [merging.md](merging.md#risk-based-auto-merge). Offen: SF-Manager-Oberfläche (sf-manager#33), Slack-Hinweis bei wartender Freigabe, Commit-Status `sf/risk`. Ursprünglicher Konzepttext: Dieses Dokument beschreibt, wie die Factory für jeden Merge-Kandidaten eine
+Status: **umgesetzt in der Factory** (Issue #80); Konfiguration und Verhalten siehe [merging.md](merging/risk-based-auto-merge.md#risk-based-auto-merge). Offen: SF-Manager-Oberfläche (sf-manager#33), Slack-Hinweis bei wartender Freigabe, Commit-Status `sf/risk`. Ursprünglicher Konzepttext: Dieses Dokument beschreibt, wie die Factory für jeden Merge-Kandidaten eine
 Risikoklasse bestimmt und davon abhängig macht, ob der Broker selbst merged oder eine menschliche Freigabe verlangt.
 Die Risikobewertung erfolgt standardmäßig durch KI. Pro Repository lassen sich Bereiche (Pfade) mit festen
 Risikoklassen hinterlegen, die die KI-Bewertung ergänzen oder ersetzen.
@@ -8,7 +8,7 @@ Risikoklassen hinterlegen, die die KI-Bewertung ergänzen oder ersetzen.
 ## 1. Ausgangslage
 
 Heute gibt es pro Repository genau eine Einstellung für alle PRs (`autonomy.overrides.merge_pr`, siehe
-[merging.md](merging.md)):
+[merging.md](merging/README.md)):
 
 - `deny`: Die Factory merged nie.
 - `approval`: Jeder Merge braucht `/harness approve <id>` von einer berechtigten Person.
