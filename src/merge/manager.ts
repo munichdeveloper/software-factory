@@ -6,7 +6,7 @@ import { hash, taskVersion } from '../state/identity.js';
 import type { GitHubPort } from '../github/port.js';
 import { permission, policyVersion } from '../policies/engine.js';
 import { stackBranch, stackBranchOrigin, stackComplete, stackOf } from '../state/stack.js';
-import { conflictReasonPrefix, emptyChangeError, locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergeIntervention, type MergePort, type MergeReview, type MergeReviewer, type ReviewInput } from './contract.js';
+import { conflictReasonPrefix, emptyChangeError, locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, needsHumanLabel, plainReview, type LocatedReview, type MergeFacts, type MergeIntervention, type MergePort, type MergeReview, type MergeReviewer, type ReviewChange, type ReviewInput } from './contract.js';
 import { pullRequestReview } from './review-comments.js';
 import { aboveThreshold, builtinCriticalPaths, classifyRisk, describeRisk, riskRank, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
@@ -17,7 +17,7 @@ import { maxConflictReworks, reconstruct, type Execution } from '../state/recons
 import { reworkOf } from '../runtime/coding-context.js';
 import type { MergeObserver } from '../runtime/merge.js';
 import { dependencies } from '../state/lifecycle.js';
-import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
+import { heldBackIdIn, parseHeldBack, unifiedDiff, type HeldBackData } from './held-back.js';
 import { isGitHubFolderPath } from '../workers/coding.js';
 import { exhaustionOf, type Exhaustion } from '../llm/exhaustion.js';
 import { reviewPausedText } from '../runtime/provider-hold.js';
@@ -34,6 +34,13 @@ const followUps = (review: MergeReview, rework: unknown) => {
   const items = rework ? review.findings.filter(x => x.severity === 'warning' && x.explanation.startsWith('Folgeaufgabe:')) : [];
   return items.length ? `### Folgeaufgaben (nicht blockierend)\n\n${items.map(x => `- ${safe(x.path)} – ${safe(x.explanation.replace(/^Folgeaufgabe:\s*/, ''))}`).join('\n')}\n\n` : '';
 };
+/** The held-back files as changes for the review and the objection check (#538): the broker has not pushed them yet. */
+const heldChanges = (data: HeldBackData): ReviewChange[] => data.files.map(x => {
+  const text = x.content === null ? null : Buffer.from(x.content, 'base64').toString('utf8');
+  return { path: x.path, status: text === null ? 'removed' : 'held-back', content: text,
+    patch: text === null ? 'Datei wird gelöscht (zurückgehaltene Änderung im GitHub-Ordner, noch nicht auf dem Branch).'
+      : `Zurückgehaltene Änderung im GitHub-Ordner, noch nicht auf dem Branch; neuer Inhalt der Datei:\n${unifiedDiff(null, text)}` };
+});
 /** An objection is one more review finding of its head: blocking, so the rework and the next review treat it like the review's own. */
 const objectionReview = (reasons: ObjectionReason[]): MergeReview => ({ decision: 'request_changes',
   reason: clip('Die Einwandprüfung vor dem Merge hat einen konkreten Einwand gefunden. Behebe ihn im Code und pushe einen neuen Commit.', 3000),
@@ -63,19 +70,6 @@ export function mergeGate(f: MergeFacts, config: Config): string | null {
 
 /** A review that stops the merge of its head: changes requested, deferred to a person, or a blocking finding. */
 const rejects = (review: MergeReview | LocatedReview) => review.findings.some(x => x.severity === 'blocking') || ['request_changes', 'defer'].includes(review.decision);
-/** After the validation again run: the review is made only once the run has had time to appear on the head's checks (GitHub registers it late). */
-export const revalidationGraceMs = 2 * 60000;
-/**
- * The review deferred (no blocking finding) and names one of the checks that failed in the run's independent validation as its reason. The
- * checks come from the runtime's own validation record of the published attempt, not from the pull request text people can edit; a name
- * counts only where the reason quotes it or calls it a check, so a deferral for another reason that mentions "validation" in passing does not.
- */
-export function defersForFailedValidation(failed: readonly string[], review: MergeReview | LocatedReview): boolean {
-  if (!failed.length || review.decision !== 'defer' || review.findings.some(x => x.severity === 'blocking')) return false;
-  const text = [review.reason, ...review.findings.map(x => x.explanation)].join('\n').toLowerCase();
-  return failed.some(name => { const n = name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(`["'\`„“»«]${n}["'\`“”«»]|\\b${n}[- ](?:check|job|step|prüfung)|(?:check|job|step|prüfung|prüfschritt)[ :]+${n}\\b`).test(text); });
-}
 const failedCheck = (state: string) => ['failure', 'timed_out', 'cancelled', 'startup_failure', 'error'].includes(state);
 const blockedLabel = (f: MergeFacts) => f.labels.some(l => ['sf:blocked', 'harness:blocked'].includes(l));
 /** What a conflict rework tells the coding worker; the executor leaves the conflicting merge in its workspace. */
@@ -331,10 +325,14 @@ export class MergeManager {
       await this.explain(f, `Änderungen im GitHub-Ordner warten auf Freigabe (critical): ${data.files.map(x => `\`${x.path.replaceAll('`', '')}\``).join(', ')}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
       return false;
     }
+    return this.pushHeld(f, id, data, approver, task);
+  }
+  /** Pushes the held-back files for a person's approval or, with `checkId` (an objection check, #538), for a check without objection. */
+  private async pushHeld(f: MergeFacts, id: string, data: HeldBackData, approver: string, task: Snapshot['issues'][number] | undefined, checkId?: string): Promise<boolean> {
     let pushed: string;
     try {
       if (!this.api.pushHeldBack) throw new Error('HELD_BACK_NO_WORKFLOWS_TOKEN');
-      pushed = await this.api.pushHeldBack(f, data, approver);
+      pushed = await this.api.pushHeldBack(f, data, checkId ?? approver);
     } catch (error) {
       const message = error instanceof Error ? error.message : '', status = error && typeof error === 'object' && 'status' in error ? Number(error.status) : null;
       const why = message === 'HELD_BACK_STALE'
@@ -344,8 +342,8 @@ export class MergeManager {
           : `Freigegeben, aber der Push der zurückgehaltenen Dateien ist fehlgeschlagen (${status ?? 'unbekannt'}). Der nächste Durchlauf versucht es erneut.`;
       this.note(f.number, 'handover', why); await this.needsHuman(f, true, task); await this.explain(f, why); return false;
     }
-    await this.event(f, `held-back-pushed:${id}`, { type: 'held_back_pushed', prNumber: f.number, heldBackId: id, head: pushed, approver },
-      `**Freigegeben von @${approver}.** Die zurückgehaltenen Änderungen im GitHub-Ordner sind als Commit \`${pushed}\` auf dem Branch. Pflichtprüfungen und KI-Review folgen; die Freigabe gilt genau für diesen Head.`);
+    await this.event(f, `held-back-pushed:${id}`, { type: 'held_back_pushed', prNumber: f.number, heldBackId: id, head: pushed, approver: checkId ?? approver },
+      `${checkId ? `**Einwandprüfung ohne Einwand** (\`${checkId}\`).` : `**Freigegeben von @${approver}.**`} Die zurückgehaltenen Änderungen im GitHub-Ordner sind als Commit \`${pushed}\` auf dem Branch. Pflichtprüfungen und KI-Review folgen; die Freigabe gilt genau für diesen Head.`);
     this.note(f.number, 'checks', 'Freigegebene Änderungen im GitHub-Ordner gepusht; Prüfungen folgen.');
     await this.needsHuman(f, false, task);
     return true;
@@ -529,11 +527,6 @@ export class MergeManager {
   private attemptOf(f: MergeFacts, snapshot: Snapshot) {
     return this.ownership(f, snapshot)?.executionId ?? f.headBranch.match(/^sf\/issue-\d+\/([a-f0-9]{32})$/)?.[1];
   }
-  /** The checks that failed in the independent validation of the attempt that published the pull request, from the runtime's own record. */
-  private failedValidationOf = (snapshot: Snapshot, ownership: Ownership | undefined): string[] => {
-    const validation = snapshot.runtimeExecutions?.find(r => r.executionId === ownership?.executionId)?.validation;
-    return validation?.status === 'failed' ? validation.failed.map(c => c.name) : [];
-  };
   private ownership(f: MergeFacts, snapshot: Snapshot): Ownership | undefined {
     const url = `https://github.com/${this.api.repository}/pull/${f.number}`;
     for (const task of snapshot.issues) {
@@ -801,13 +794,19 @@ export class MergeManager {
         // Held-back GitHub folder files (#320): nothing is reviewed or merged before a person approved and the broker pushed them.
         const held = ownership && !adopted ? this.heldBack(f) : null;
         const heldPushed = held ? this.events(f).flatMap(e => e.data.type === 'held_back_pushed' && e.data.heldBackId === held.id ? [e.data] : [])[0] : undefined;
-        if (held && !heldPushed && f.state === 'open' && !f.draft) {
+        // With the objection check on (#538) the held-back files go through it like any other change above the threshold: the
+        // pull request is reviewed and checked with them. A person's approval still replaces the check. Like every objection check
+        // it applies only where the threshold asks for approval (aboveThreshold: block never reaches it).
+        const checkHeld = !!held?.data && !!this.options.objection && !!this.config.merge.risk.objectionCheckFrom && this.config.merge.risk.enabled &&
+          this.config.merge.risk.mode === 'enforce' && this.config.merge.risk.aboveThreshold === 'approval' && stackOrigin === null && permission(this.config, 'merge_pr') === 'allow';
+        if (held && !heldPushed && f.state === 'open' && !f.draft && !(checkHeld && !await this.approverOf(f.comments, held.id, f.number))) {
           phase = 'Zurückgehaltene Änderungen im GitHub-Ordner';
           if (await this.holdBack(f, held, owner, snapshot)) report.updated++;
           continue;
         }
         // The approval of the held-back files covers exactly the head the broker pushed; any later commit needs a new one.
         const heldGate = !!held && f.head !== heldPushed?.head;
+        const heldCheck = heldGate && checkHeld;
         // A conflicting branch gets no pull-request checks from GitHub, so it would wait for them forever: resolve it first.
         if (f.state === 'open' && !f.draft && f.sameRepository && !blockedLabel(f) && f.mergeState === 'DIRTY') {
           phase = 'Merge-Konflikt behandeln';
@@ -916,21 +915,12 @@ export class MergeManager {
           return e?.type === 'merge_changes_requested' && e.prNumber === number && e.head !== f!.head && (!e.cause || e.cause === 'review') ? [e] : [];
         }).at(-1) : undefined;
         const reworkKey = earlierRequest ? { rework: { head: earlierRequest.head, findings: earlierRequest.review.findings } } : {};
-        // The Factory ran the validation of this head again because the review deferred only for its failed independent validation: the next review is a new one.
-        const revalidationKey = `merge-revalidate:${hash({ head: f.head })}`;
-        const revalidatedAt = revalidated ? this.events(f).find(e => e.key === revalidationKey)?.at : undefined;
-        const revalidation = revalidatedAt ? { revalidation: true } : {};
-        // The run just ordered is not yet on the head's checks (GitHub registers it late): a review now would judge the old, green checks.
-        if (revalidatedAt && Date.now() - Date.parse(revalidatedAt) < revalidationGraceMs) {
-          const why = 'Die erneute Validierung dieses Heads läuft; das neue Review folgt, sobald ihre Prüfungen vorliegen.';
-          this.note(number, 'checks', why); await this.explain(f, why); continue;
-        }
-        const reviewKey = hash({ protocol: 'sf-merge-review-v1', repository: this.api.repository.toLowerCase(), sourceTask, ...reworkKey, ...revalidation,
+        const reviewKey = hash({ protocol: 'sf-merge-review-v1', repository: this.api.repository.toLowerCase(), sourceTask, ...reworkKey,
           facts: factsKey(f), merge: mergePolicy, policy: policyVersion(this.config) });
         const cached = this.events(f).find(e => e.data.type === 'merge_review' && e.data.reviewKey === reviewKey);
         // The same head, task, checks and policy without the base: a newer base alone does not change a rejection. Only
         // a new commit, a revised task or a changed configuration earns a new review (controla#123: 16 reviews of one head).
-        const verdictKey = hash({ protocol: 'sf-merge-verdict-v1', repository: this.api.repository.toLowerCase(), sourceTask, ...reworkKey, ...revalidation, head: f.head,
+        const verdictKey = hash({ protocol: 'sf-merge-verdict-v1', repository: this.api.repository.toLowerCase(), sourceTask, ...reworkKey, head: f.head,
           checks: factsKey(f).checks, labels: factsKey(f).labels, merge: mergePolicy, policy: policyVersion(this.config) });
         // A head that only brings base updates (merge commits of the base, the Factory's branch update) has the same own change:
         // the rejection of the earlier head stands for it as well (#595).
@@ -973,15 +963,15 @@ export class MergeManager {
         const cachedRisk = riskKey ? this.events(f).find(e => e.data.type === 'merge_risk' && e.data.riskKey === riskKey) : undefined;
         let context: Promise<ReviewInput> | undefined;
         const current = f;
-        // The names the runtime recorded for the failed checks, as plain words for the note to the second review.
-        const failedList = this.failedValidationOf(snapshot, ownership).slice(0, 5).map(n => `"${n.replace(/[^\w .:/-]/g, '').slice(0, 60)}"`).join(', ');
         const { maxFiles, maxContextBytes } = this.config.merge.review, maxParts = this.config.merge.review.maxParts ?? defaultMaxParts;
         // The whole context may span maxParts review parts; each part stays under maxContextBytes (issue #189).
         const load = () => context ??= this.api.context(current, maxFiles, maxContextBytes * maxParts).then(async input => {
           if (sourceTask) input.sourceTask = sourceTask;
+          // The review, the risk assessment and the objection check see the held-back files with the rest of the diff (#538).
+          if (heldCheck && !heldPushed && held?.data) input.changes = [...input.changes, ...heldChanges(held.data)];
           if (earlierRequest) input.rework = { reviewedHead: earlierRequest.head, findings: earlierRequest.review.findings,
             changesSince: this.api.changesSince ? await this.api.changesSince(earlierRequest.head, current.head) : null };
-          if (revalidated) input.validationNote = `The Factory run that published this pull request was blocked by its independent validation at commit ${revalidated}. The pull request text still describes that commit. People with write access pushed fixes since; the current head was validated again and is judged by its current checks.${revalidation.revalidation ? ` An earlier review deferred because of the check ${failedList}, which failed in that independent validation. The Factory cannot repeat the runtime's independent validation on a head people changed: it ran only the repository's validation workflow again, and its required checks of the current head are green. That check was not run again; judge it by the code and the current checks, and defer again if they do not cover it.` : ''}`;
+          if (revalidated) input.validationNote = `The Factory run that published this pull request was blocked by its independent validation at commit ${revalidated}. The pull request text still describes that commit. People with write access pushed fixes since; the current head was validated again and is judged by its current checks.`;
           return input; });
         let planned: Promise<ReviewInput[]> | undefined;
         const plan = () => planned ??= load().then(input => reviewParts(input, maxContextBytes, maxParts));
@@ -1127,20 +1117,8 @@ export class MergeManager {
           phase = 'Nacharbeit an der Aufgabe vermerken';
           await this.changesRequested(f, owner, snapshot, reviewKey, review);
         }
-        // A deferral that names a check that failed in the independent validation of the published commit (the runtime's record; no blocking
-        // finding, the required checks of the current head are green): no person is asked. The Factory runs the validation workflow again on
-        // this head, once; green checks earn a new review, red ones go back to rework like any red check.
-        if (deferred && !overruledBy && !revalidation.revalidation && revalidated && owner && !adopted && defersForFailedValidation(this.failedValidationOf(snapshot, ownership), review) && this.config.merge.validationWorkflow
-          && await this.api.workflowAvailable(this.config.merge.validationWorkflow, f.headBranch)) {
-          phase = 'Validierung erneut ausführen';
-          const workflow = this.config.merge.validationWorkflow;
-          await this.api.dispatch(workflow, f.headBranch);
-          await this.event(f, revalidationKey, { type: 'workflow_dispatch', workflow, ref: f.headBranch, sha: f.head },
-            '**Validierung wird erneut ausgeführt.** Das KI-Review hat wegen der fehlgeschlagenen unabhängigen Validierung zurückgestellt (kein blockierender Befund, Pflichtprüfungen des Heads grün). Die Factory führt den Validierungs-Workflow für den aktuellen Head noch einmal aus; danach folgt ein neues Review, das ausdrücklich weiß, dass die fehlgeschlagene Prüfung der Runtime-Validierung nicht wiederholt wurde. Eine Freigabe per Kommentar ist dafür nicht nötig.');
-          this.note(number, 'checks', 'Validierung für den aktuellen Head wird erneut ausgeführt; danach folgt ein neues Review.');
-          await this.needsHuman(f, false);
-          continue;
-        }
+        // Held-back files whose review defers: nobody pushes them, so the approval request is the way forward (#538).
+        if (heldCheck && !heldPushed && held && deferred) { await this.holdBack(f, held, owner, snapshot); continue; }
         const handOver = !!owner && !adopted && ((blocked && !this.config.execution.rework) || (review.decision === 'defer' && !overruledBy));
         if (handOver) await this.event(f, `merge-handover:${reviewKey}`, { type: 'merge_handover', prNumber: number, head: f.head, base: f.base,
           reviewKey, decision: review.decision === 'defer' ? 'defer' : 'request_changes' });
@@ -1187,12 +1165,12 @@ export class MergeManager {
         // result of this pull request decides. Where the Factory merges without a person (merge_pr allow) it must not merge past it.
         const latestCheck = this.events(live).flatMap(e => e.data.type === 'merge_objection_check' && e.data.result !== 'error' ? [e.data] : []).at(-1);
         const standing = latestCheck?.result === 'objection' && review.decision === 'merge' && !!this.options.objection && !!risk.objectionCheckFrom && risk.mode === 'enforce'
-          && stackOrigin === null && !!riskKey && !!riskRecord && riskRecord.source !== 'error' && !heldGate && permission(this.config, 'merge_pr') === 'allow' ? latestCheck : undefined;
+          && stackOrigin === null && !!riskKey && !!riskRecord && riskRecord.source !== 'error' && (!heldGate || heldCheck) && permission(this.config, 'merge_pr') === 'allow' ? latestCheck : undefined;
         if (permission(this.config, 'merge_pr') === 'approval' || riskGate || heldGate || standing) {
           const approvalId = approvalFor();
           const held_ = (!!heldPushed && f.head === heldPushed.head);
           // The person who approved the held-back files approved this very head (the one the broker pushed).
-          const approver = held_ ? null : await approverIn(live.comments);
+          const approver = held_ || (heldCheck && !heldPushed) ? null : await approverIn(live.comments);
           let approved = held_ || !!approver;
           // An approval stays valid while the pull request's own change stays the same (issue #378). Held-back GitHub folder
           // changes keep their head-bound approval.
@@ -1230,9 +1208,10 @@ export class MergeManager {
               }
             }
           }
-          // Objection check (#466): merge by default unless a model names a concrete reason against it. Never for held-back
-          // workflow files, a deferral or a failed risk assessment; the result is journaled once per head, base, review and risk key.
-          if (!approved && !held_ && !heldGate && review.decision === 'merge' && this.options.objection && (standing || (riskGate && risk.aboveThreshold === 'approval' && risk.objectionCheckFrom &&
+          // Objection check (#466): merge by default unless a model names a concrete reason against it. Never for a deferral or a
+          // failed risk assessment, and for held-back files (#538) only where objectionCheckFrom is set; the result is journaled once per head, base, review and risk key.
+          if (!approved && !held_ && (!heldGate || heldCheck) && review.decision === 'merge' && this.options.objection && (standing || (heldCheck && riskRecord?.source !== 'error' && !!riskRecord &&
+            riskRank(riskRecord.class) >= riskRank(risk.objectionCheckFrom!)) || (!heldGate && riskGate && risk.aboveThreshold === 'approval' && risk.objectionCheckFrom &&
             riskRecord!.source !== 'error' && riskRank(riskRecord!.class) >= riskRank(risk.objectionCheckFrom)))) {
             const checkKey = hash({ head: f.head, base: f.base, reviewKey, riskKey });
             const prefix = `merge-objection-check:${checkKey}`;
@@ -1268,9 +1247,17 @@ export class MergeManager {
                 riskClass: riskRecord!.class, model: this.options.objection.model, result, reasons, ...(warnings.length ? { warnings } : {}),
                 ...(fingerprint ? { fingerprint } : {}), ...(standing && fixed && result === 'no_objection' ? { fixed } : {}), ...(carried ? { carried } : {}) }, text);
             }
+            // Held-back files (#538): an error leaves the approval request for a person; the check runs again in the next pass.
+            if (result === 'error' && heldCheck && !heldPushed && held) { await this.holdBack(live, held, liveOwner, snapshot); continue; }
             if (result === 'error') {
               this.note(number, 'review', 'Einwandprüfung fehlgeschlagen; sie läuft im nächsten Durchlauf erneut.');
               await this.explain(live, 'Die Einwandprüfung ist fehlgeschlagen oder lieferte keine brauchbare Antwort. Das ist kein Einwand und keine Freigabe nötig; die Prüfung läuft im nächsten Durchlauf erneut.'); continue;
+            }
+            if (result === 'no_objection' && heldCheck && !heldPushed && held?.data) {
+              // No objection to the held-back files: the broker pushes them as after an approval; the next pass checks and merges that head.
+              phase = 'Zurückgehaltene Änderungen pushen';
+              if (await this.pushHeld(live, held.id, held.data, '', liveOwner, `objection-check:${checkKey}`)) report.updated++;
+              continue;
             }
             if (result === 'no_objection') { approved = true; objectionWarnings = warnings; }
             else {
@@ -1294,6 +1281,9 @@ export class MergeManager {
               await this.explain(live, `${status}: ${rejection.findings.map(x => `${x.path}: ${x.explanation}`).join(' | ')}`.slice(0, 3000)); continue;
             }
           }
+          // Held-back files that got no objection check (failed risk assessment, class below the threshold, update_branch): only
+          // the approval of the held-back files pushes them, so ask for exactly that one (#538).
+          if (!approved && heldCheck && !heldPushed && held) { await this.holdBack(live, held, liveOwner, snapshot); continue; }
           if (!approved) {
             const lapseText = lapsed ? `Die Freigabe von @${lapsed.approver} gilt nicht mehr, weil ${lapsed.reason}. ` : '';
             this.note(number, 'approval-required', `${lapseText}${riskGate ? `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe nötig.` : 'Menschliche Freigabe nötig.'} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`, null,
