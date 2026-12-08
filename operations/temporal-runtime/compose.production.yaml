@@ -197,8 +197,8 @@ services:
   # (the pool's token passes through to the broker) and is the only service of the runtime in Traefik's network.
   # The acceptance service (software-factory#602): Claude Code with a browser against the deployed app, one run at a time. It has
   # network access (the app, the model API) but no GitHub token: every write to GitHub is the broker's. Its own memory limit keeps a
-  # browser away from the broker. Model credentials and the test logins named in the repositories' `acceptance.login` come from
-  # acceptance.env on the host (and the deployment's .sf-deploy.env); the service refuses to start with a GitHub credential.
+  # browser away from the broker. Model credentials and the test logins named in the repositories' `acceptance.login` (names with
+  # the prefix SF_ACCEPTANCE_) come from acceptance.env on the host; the service refuses to start with a GitHub credential.
   runtime-acceptance:
     <<: *service
     build:
@@ -208,9 +208,12 @@ services:
       args:
         FACTORY_SHA: ${SF_RELEASE_SHA:?}
     read_only: true
+    # Only this own, filtered file: the model credentials and the SF_ACCEPTANCE_* test logins, no broker secret (.sf-deploy.env and
+    # broker.env stay with the broker). Optional, so a rollout before the secrets exist cannot stop the stack; the service then
+    # stays healthy and defers every run.
     env_file:
-      - ${SFM_CONFIG_DIR:-/home/deploy/sfm-runtime}/acceptance.env
-      - .sf-deploy.env
+      - path: ${SFM_CONFIG_DIR:-/home/deploy/sfm-runtime}/acceptance.env
+        required: false
     environment:
       CLAUDE_CODE_TMP: /run/claude-code
     volumes:

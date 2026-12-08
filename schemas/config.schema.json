@@ -1596,11 +1596,11 @@
           "properties": {
             "usernameEnv": {
               "type": "string",
-              "pattern": "^[A-Z][A-Z0-9_]{0,79}$"
+              "pattern": "^SF_ACCEPTANCE_[A-Z0-9_]{1,60}$"
             },
             "passwordEnv": {
               "type": "string",
-              "pattern": "^[A-Z][A-Z0-9_]{0,79}$"
+              "pattern": "^SF_ACCEPTANCE_[A-Z0-9_]{1,60}$"
             }
           },
           "required": [

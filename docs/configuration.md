@@ -575,13 +575,13 @@ Optional section, **without a default**: a repository without `acceptance` gets 
 acceptance:
   url: https://letterflow.example.com        # base URL of the deployed app (production or a test environment)
   login:
-    usernameEnv: LETTERFLOW_TEST_USER        # names of environment variables of the runtime stack, never the values
-    passwordEnv: LETTERFLOW_TEST_PASSWORD
+    usernameEnv: SF_ACCEPTANCE_LETTERFLOW_USER      # names of environment variables of the acceptance service, never the values
+    passwordEnv: SF_ACCEPTANCE_LETTERFLOW_PASSWORD
   maxTasksPerDay: 5                          # required, 1 to 50
   notes: "Test environment, invented data. Never click approval buttons."   # optional hints for the agent
 ```
 
 - `url`: the browser may reach only this origin; all others are blocked.
-- `login.usernameEnv`, `login.passwordEnv`: the test login. The values come from the deploy secrets (GitHub environment `production`, reaching the `runtime-acceptance` service's environment) and never stand in the repository.
+- `login.usernameEnv`, `login.passwordEnv`: the test login. Only names with the prefix `SF_ACCEPTANCE_` are accepted (configuration check and service), so a repository can never point the login at a model credential or another secret of the stack. The values live in the service's `acceptance.env` on the host and never stand in the repository.
 - `maxTasksPerDay`: the most tasks one daily run checks in this repository (required).
 - `notes`: hints for the agent (at most 2000 characters), handed over as untrusted data.

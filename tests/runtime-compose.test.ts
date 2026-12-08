@@ -34,11 +34,14 @@ it('keeps the names the broker is listened on and reached by in the runtime API 
 
 // software-factory#602: the acceptance service has network access and a browser, but no GitHub credential and its own memory limit.
 it('runs the acceptance service apart from the broker, with its own memory limit and no GitHub token', () => {
-  const service = services['runtime-acceptance'] as unknown as { mem_limit?: string; network_mode?: string; networks?: string[]; environment?: Record<string, string>; env_file?: string[] };
+  const service = services['runtime-acceptance'] as unknown as { mem_limit?: string; network_mode?: string; networks?: string[]; environment?: Record<string, string>; env_file?: ({ path: string; required?: boolean } | string)[] };
   expect(service.network_mode).toBeUndefined();
   expect(service.mem_limit).toBeDefined();
   expect(service.networks).toContain('acceptance');
   expect(Object.keys(service.environment ?? {}).filter(k => /GITHUB|GH_TOKEN/.test(k))).toEqual([]);
-  expect(service.env_file?.some(f => /broker\.env/.test(f))).toBe(false);
+  // Only its own filtered, optional file: no broker secrets (broker.env, .sf-deploy.env), and a missing file never stops the stack.
+  const files = (service.env_file ?? []).map(f => typeof f === 'string' ? { path: f, required: true } : f);
+  expect(files.map(f => f.path)).toEqual([expect.stringMatching(/acceptance\.env$/)]);
+  expect(files.every(f => f.required === false)).toBe(true);
   expect(services['runtime-broker'].environment?.FACTORY_ACCEPTANCE_SERVICE_URL).toBe('http://runtime-acceptance:8097');
 });

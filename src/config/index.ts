@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { parseDocument } from 'yaml';
 import { globPattern, riskClassSchema } from '../merge/risk.js';
+import { acceptanceEnvName } from '../acceptance/contract.js';
 
 export const actionKinds = ['transition', 'close_issue', 'create_followup', 'prioritize', 'approve_task',
   'start_worker', 'retry_worker', 'cancel_worker', 'expand_scope', 'merge_pr'] as const;
@@ -110,12 +111,11 @@ export const maxWorkerTimeoutMinutes = 60;
 /**
  * Acceptance run (software-factory#602): once a day the broker checks recently merged and deployed tasks of the repository
  * against the running app. Optional without a default: without this section there is no acceptance run, and configurations
- * that leave it out keep their hash. The login values never stand here, only the names of the broker stack's environment variables.
+ * that leave it out keep their hash. The login values never stand here, only the names of environment variables of the acceptance service; the names carry the prefix SF_ACCEPTANCE_ so a configuration can never point at a Factory secret.
  */
-const envName = z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/);
 export const acceptanceSchema = z.strictObject({
   url: z.url({ protocol: /^https?$/ }).max(500),
-  login: z.strictObject({ usernameEnv: envName, passwordEnv: envName }),
+  login: z.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
   maxTasksPerDay: z.number().int().min(1).max(50),
   notes: z.string().min(1).max(2000).optional()
 });

@@ -7,6 +7,8 @@ import { z } from 'zod';
  */
 export const acceptanceResult = z.enum(['passed', 'failed', 'not_testable']);
 export type AcceptanceResult = z.infer<typeof acceptanceResult>;
+/** Names of the environment variables that hold a test login: a fixed prefix, so a repository configuration can never name a Factory secret (model credentials, broker secrets). */
+export const acceptanceEnvName = z.string().regex(/^SF_ACCEPTANCE_[A-Z0-9_]{1,60}$/);
 const text = (max: number) => z.string().min(1).max(max);
 const fileName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/);
 
@@ -28,7 +30,7 @@ export type AgentAnswer = z.infer<typeof agentAnswerSchema>;
 export const serviceRequestSchema = z.strictObject({
   runId: z.string().regex(/^[a-z0-9-]{8,80}$/),
   url: z.url({ protocol: /^https?$/ }).max(500),
-  usernameEnv: z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/), passwordEnv: z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/),
+  usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName,
   notes: z.string().max(2000).optional(),
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
   maxCostUsd: z.number().positive().max(10),

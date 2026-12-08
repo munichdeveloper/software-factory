@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { runProcess, type ProcessRunner } from '../llm/claude-code.js';
-import { acceptanceEffort, acceptanceLimits, acceptanceModel, agentAnswerSchema, serviceRequestSchema, type ServiceRequest, type ServiceResponse } from './contract.js';
+import { acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceModel, agentAnswerSchema, serviceRequestSchema, type ServiceRequest, type ServiceResponse } from './contract.js';
 
 /**
  * The acceptance service (`runtime-acceptance`, software-factory#602): one Claude Code run at a time that checks a task's acceptance
@@ -23,6 +23,8 @@ export interface ServiceSettings {
   /** The environment the login names are read from. */
   env: Record<string, string | undefined>;
   run?: ProcessRunner;
+  /** The clock of the run's deadline (tests). */
+  clock?: () => number;
   /** Where Claude Code's HOME and the MCP config live per run (an executable directory). */
   tmp?: string;
 }
@@ -43,6 +45,7 @@ Rules:
 - Tasks without visible effect in the app (backend only, documentation, factory-internal changes) are not_testable, with the reason in "observed". When in doubt: not_testable with a reason.
 - Take at least one screenshot per criterion (browser_take_screenshot with a filename) and name the files in "screenshots".
 - Judge each criterion: passed, failed or not_testable, with one or two sentences of what you observed. outcome: failed if any criterion failed; passed if all passed; otherwise not_testable.
+- When you are done, call browser_close once so that the session video and trace are written completely.
 - On failed, fill followUp: a short title, observation versus expectation, and acceptance criteria for the fix.
 Answer only with the structured result.`;
 
@@ -85,6 +88,10 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
   const outputDir = join(settings.dataDir, request.runId), work = await mkdtemp(join(settings.tmp ?? tmpdir(), 'sf-acceptance-'));
   try {
     await mkdir(outputDir, { recursive: true });
+    // Without model credentials the service stays healthy and answers like an exhausted account: the broker defers the task to the next day.
+    if (!settings.credentials.length) return { status: 'limit', reason: 'usage', costUsd: 0 };
+    // Only variables of the test-login namespace can be typed into a page; never a model credential or another secret of the stack.
+    if (!acceptanceEnvName.safeParse(request.usernameEnv).success || !acceptanceEnvName.safeParse(request.passwordEnv).success) return { status: 'invalid', costUsd: 0 };
     const username = settings.env[request.usernameEnv], password = settings.env[request.passwordEnv];
     // A login that is not configured makes the run unusable (visible after three days as an ops issue), not a model limit.
     if (!username || !password) return { status: 'invalid', costUsd: 0 };
@@ -99,16 +106,22 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     await writeFile(systemFile, systemPrompt);
     const { $schema: _draft, ...jsonSchema } = z.toJSONSchema(agentAnswerSchema) as Record<string, unknown>; void _draft;
     const budgetUsd = Math.min(request.maxCostUsd, acceptanceLimits.runUsd), timeoutMs = Math.min(request.timeoutMs, acceptanceLimits.runMs);
-    const args = claudeArgs({ schema: JSON.stringify(jsonSchema), systemFile, mcpConfig, budgetUsd });
+    const deadline = (settings.clock ?? Date.now)() + timeoutMs;
+    const schema = JSON.stringify(jsonSchema);
     let spent = 0, last: ServiceResponse = { status: 'limit', reason: 'usage', costUsd: 0 };
     for (const credential of settings.credentials) {
-      const result = await run(settings.claudeBin, args, { cwd: work, stdin: buildPrompt(request), timeoutMs, env: {
+      // The limits are per run, not per credential: a second attempt gets only what the first one left of the budget and of the time.
+      const left = budgetUsd - spent, timeLeft = deadline - (settings.clock ?? Date.now)();
+      if (left < 0.01) return { status: 'limit', reason: 'cost', costUsd: spent };
+      if (timeLeft < 10000) return { status: 'limit', reason: 'timeout', costUsd: Math.max(spent, budgetUsd) };
+      const args = claudeArgs({ schema, systemFile, mcpConfig, budgetUsd: Math.round(left * 100) / 100 });
+      const result = await run(settings.claudeBin, args, { cwd: work, stdin: buildPrompt(request), timeoutMs: timeLeft, env: {
         PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', HOME: work, TMPDIR: work, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? '', ...credential,
         CLAUDE_CODE_MAX_RETRIES: '0', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
         ...(process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {}), ...(process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}) } })
         .catch(() => null);
       // Killed by the time limit: the cost is unknown, so the whole budget counts.
-      if (!result || result.code === 128 && !result.stdout) return { status: 'limit', reason: 'timeout', costUsd: Math.min(budgetUsd, acceptanceLimits.runUsd) };
+      if (!result || result.code === 128 && !result.stdout) return { status: 'limit', reason: 'timeout', costUsd: Math.max(spent, budgetUsd) };
       let parsed: z.infer<typeof resultSchema>;
       try { parsed = resultSchema.parse(JSON.parse(result.stdout.trim().split('\n').pop() ?? '')); } catch { return { status: 'invalid', costUsd: spent }; }
       spent += parsed.total_cost_usd ?? 0;
@@ -119,7 +132,7 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
       const answer = agentAnswerSchema.safeParse(parsed.structured_output);
       if (!answer.success) return { status: 'invalid', costUsd: spent };
       // The cost limit is also enforced here, whatever the CLI reported.
-      if (spent > acceptanceLimits.runUsd) return { status: 'limit', reason: 'cost', costUsd: spent };
+      if (spent > budgetUsd + 0.005) return { status: 'limit', reason: 'cost', costUsd: spent };
       return { status: 'ok', answer: answer.data, costUsd: spent, files: await walk(outputDir) };
     }
     return last;
@@ -133,7 +146,7 @@ export function acceptanceServer(settings: ServiceSettings) {
     const send = (code: number, body: unknown) => { response.writeHead(code, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(body)); };
     try {
       const path = new URL(request.url ?? '/', 'http://localhost').pathname;
-      if (path === '/health' && request.method === 'GET') { send(200, { service: 'factory-acceptance', alive: true, busy }); return; }
+      if (path === '/health' && request.method === 'GET') { send(200, { service: 'factory-acceptance', alive: true, busy, credentials: settings.credentials.length > 0 }); return; }
       if (path !== '/v1/run' || request.method !== 'POST') { send(404, { code: 'NOT_FOUND' }); return; }
       const chunks: Buffer[] = []; let size = 0;
       for await (const chunk of request) { size += (chunk as Buffer).length; if (size > 200000) { send(413, { code: 'TOO_LARGE' }); return; } chunks.push(chunk as Buffer); }

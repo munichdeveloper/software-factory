@@ -98,9 +98,13 @@ export class AcceptanceRunner {
     // Runs that a crash left half published are finished first, without a new browser run.
     const records = (await this.deps.store.list(acceptanceLimits.maxInvalidDays + 8, now, port.repository));
     for (const r of records) if (r.status === 'completed' && !(r.published.comment && r.published.label)) await this.publish(port, r).catch(() => undefined);
-    const selected = await selectAcceptanceTasks(port, acceptance.maxTasksPerDay, now);
+    // maxTasksPerDay counts every attempt of the Berlin day, so a restart of the broker after the daily time never gives a second batch.
+    const attemptsToday = records.filter(r => r.day === day).length, quota = acceptance.maxTasksPerDay - attemptsToday;
+    if (quota <= 0) { this.log({ repository: port.repository, outcome: 'daily-task-limit', attemptsToday }); return 'done'; }
+    const selected = await selectAcceptanceTasks(port, acceptance.maxTasksPerDay + attemptsToday, now);
     let taken = 0;
     for (const task of selected) {
+      if (taken >= quota) break;
       // One attempt per task and day; a task with a completed run that was not published yet is not run again.
       if (records.some(r => r.issue === task.issue.number && (r.day === day || r.status === 'completed'))) continue;
       const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;

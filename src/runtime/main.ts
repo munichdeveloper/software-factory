@@ -34,6 +34,7 @@ import { OpsAgent } from './ops-agent.js';
 import { githubOpsRepository } from './ops-agent-github.js';
 import { AcceptanceRunner, startAcceptanceSchedule } from './acceptance.js';
 import { AcceptanceStore } from './acceptance-store.js';
+import { postJson } from './acceptance-client.js';
 import { githubAcceptancePort } from './acceptance-github.js';
 import { acceptanceLimits, serviceResponseSchema } from '../acceptance/contract.js';
 import type { MergeIntervention } from '../merge/contract.js';
@@ -473,9 +474,9 @@ export async function main(args = process.argv.slice(2)) {
     const acceptance = new AcceptanceRunner({ store: acceptanceStore, ports: () => bindings.flatMap(b => b.acceptance ? [b.acceptance()] : []),
       ...(process.env.FACTORY_ACCEPTANCE_MONITOR_URL ? { monitorUrl: process.env.FACTORY_ACCEPTANCE_MONITOR_URL } : {}),
       service: async request => {
-        const response = await fetch(`${acceptanceService}/v1/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request), signal: AbortSignal.timeout(acceptanceLimits.runMs + 60000) });
-        if (!response.ok) throw new Error('ACCEPTANCE_SERVICE_UNAVAILABLE');
-        return serviceResponseSchema.safeParse(await response.json()).data ?? { status: 'invalid', costUsd: 0 };
+        const response = await postJson(`${acceptanceService}/v1/run`, request, acceptanceLimits.runMs + 60000);
+        if (response.status !== 200) throw new Error('ACCEPTANCE_SERVICE_UNAVAILABLE');
+        return serviceResponseSchema.safeParse(response.json()).data ?? { status: 'invalid', costUsd: 0 };
       } });
     const serverOptions = { acceptance: { runner: acceptance, store: acceptanceStore }, limits: { reactivate: (account: Account, actor: string) => providerHolds.reactivate(account, actor) }, monitor, queue, analytics, events, incidents, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
       monitorToken: process.env.FACTORY_MONITOR_TOKEN ?? '', ...(notifications ? { notifications } : {}), ...(runnerFallback?.runnerPool ? { runnerPool: runnerFallback.runnerPool } : {}) };
