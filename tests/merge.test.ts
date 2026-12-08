@@ -8,6 +8,7 @@ import { taskVersion } from '../src/state/identity.js';
 import { maxConflictReworks, reconstruct } from '../src/state/reconstruct.js';
 import { conflictReworkMarker, reworkMarker } from '../src/runtime/coding-context.js';
 import { OpenAIMergeReviewer } from '../src/merge/reviewer.js';
+import type { ConflictRegenerator } from '../src/merge/regenerate-conflict.js';
 import { deliverNotifications } from '../src/notifications/slack.js';
 import { ModelRouter, routedCall, Routing } from '../src/llm/router.js';
 import { ProvidersExhausted } from '../src/llm/exhaustion.js';
@@ -1257,5 +1258,34 @@ describe('objection check (issue #466)', () => {
     const assessor = { assess: vi.fn(async () => ({ class: 'low' as const, reason: 'Klein.', factors: [] })) };
     await new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor, objection: { model: 'm', check } }).run(structuredClone(x.snapshot));
     expect(check).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+  });
+});
+describe('conflict resolved by regenerating generated files (#515) for Factory pull requests', () => {
+  const rework = 'd'.repeat(32), later = () => new Date(clock.getTime() + 60000).toISOString();
+  const resolved = (head: string) => ({ outcome: 'resolved' as const, head, files: ['schemas/event.schema.json'], commands: ['npm run schemas'] });
+  const run = (x: ReturnType<typeof temporal>, regenerateConflict: ConflictRegenerator) =>
+    new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, regenerateConflict }).run(structuredClone(x.snapshot));
+  it('does not move the branch while a rework of the pull request runs', async () => {
+    const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY'; x.f.head = 'f'.repeat(40);
+    addIntent(x, rework, [reworkMarker('e'.repeat(32))], later(), 'Task title');
+    const regenerate = vi.fn(async () => resolved('c'.repeat(40)));
+    await run(x, regenerate);
+    expect(regenerate).not.toHaveBeenCalled();
+  });
+  it('journals the new head like a branch update: validated again and taken as the Factory\'s own commit, although GitHub still reports the old head', async () => {
+    const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY';
+    const pushedSince = vi.fn(async () => ['stranger']); Object.assign(x.api, { pushedSince });
+    const regenerate = vi.fn(async () => resolved('c'.repeat(40)));
+    const first = await run(x, regenerate);
+    expect(first.errors).toEqual([]); expect(regenerate).toHaveBeenCalledTimes(1);
+    expect(x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).filter(Boolean)).toContainEqual(expect.objectContaining({ type: 'branch_update', head: 'a'.repeat(40), base: x.f.base }));
+    expect(x.f.comments.some(c => c.body.includes('schemas/event.schema.json') && c.body.includes('Regenerieren'))).toBe(true);
+    // The branch is updated at GitHub meanwhile (here: still the old head, the dispatch is the next pass's job; then the new one).
+    vi.mocked(x.api.dispatch).mockClear();
+    x.f.head = 'c'.repeat(40); x.f.mergeState = 'CLEAN';
+    await run(x, regenerate);
+    expect(regenerate).toHaveBeenCalledTimes(1);
+    expect(x.api.dispatch).toHaveBeenCalledWith('test.yml', x.f.headBranch);
+    expect(pushedSince).not.toHaveBeenCalled();
   });
 });

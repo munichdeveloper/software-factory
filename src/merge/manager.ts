@@ -369,7 +369,7 @@ export class MergeManager {
       const why = 'Die zugehörige Aufgabe ist ausdrücklich blockiert (z. B. Label `harness:blocked` von Hand oder eine ungelöste Voraussetzung); der Merge-Konflikt wird erst danach aufgelöst.';
       this.note(f.number, 'stopped', why); await this.explain(f, why); return;
     }
-    if (await this.regenerated(f)) return;
+    if (await this.regenerated(f, snapshot, ownership, adopted)) return;
     if (task && executionId && this.config.execution.rework && !limit && continuable) {
       const key = `merge-changes-requested:${conflictKey}`;
       if (!(snapshot.comments.get(task.issue.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
@@ -394,9 +394,11 @@ export class MergeManager {
    * A conflict only in generated files is resolved by regenerating them (#515), without an attempt and outside
    * maxConflictReworks. Tried once per head and base; true when the head branch was updated (the next pass reviews it again).
    */
-  private async regenerated(f: MergeFacts): Promise<boolean> {
+  private async regenerated(f: MergeFacts, snapshot: Snapshot, ownership: Ownership | undefined, adopted: boolean): Promise<boolean> {
     const regenerate = this.options.regenerateConflict;
     if (!regenerate) return false;
+    // A running rework publishes on this branch from the head it continued (compare and swap): moving the branch now would make its publication fail.
+    if (ownership && !adopted && this.reworkRunning(f, snapshot, ownership)) return false;
     const key = `conflict-regenerate:${hash({ head: f.head, base: f.base })}`;
     if (this.events(f).some(e => e.key === key)) return false;
     let result: Awaited<ReturnType<ConflictRegenerator>>;
@@ -407,7 +409,8 @@ export class MergeManager {
       return false;
     }
     const files = result.files.slice(0, 10).join(', ') + (result.files.length > 10 ? ', ...' : '');
-    await this.event(f, key, { type: 'merge_status', head: f.head, base: f.base, reason: `Konflikt durch Regenerieren gelöst: ${files}`.slice(0, 3000) },
+    // Journaled like a branch update of (old head, base): the new head is then validated (pendingUpdate) and, for a Factory pull request, taken as the Factory's own commit.
+    await this.event(f, key, { type: 'branch_update', head: f.head, base: f.base },
       `**Merge-Konflikt durch Regenerieren gelöst.** Die Konflikte lagen nur in generierten Dateien (${files}); die Factory hat die Basis ${f.base.slice(0, 7)} ` +
       `übernommen, ${result.commands.map(c => `\`${c}\``).join(', ')} ausgeführt und den neuen Head ${result.head.slice(0, 7)} gepusht. Es war keine Nacharbeit und kein Versuch nötig; ` +
       'der neue Head durchläuft Pflichtprüfungen, Validierung und ein neues KI-Review.');

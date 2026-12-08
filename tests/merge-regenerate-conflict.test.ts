@@ -127,6 +127,15 @@ describe('gitConflictRegenerator', () => {
     expect(Object.keys(run.env)).toEqual(['PATH']);
     expect(calls.at(-1)!.command).toEqual(['sudo', '-n', 'pkill', '-KILL', '-u', 'sf-validator']);
   });
+  it('takes nothing back while a process of the isolated account is still alive', async () => {
+    const calls: string[][] = [];
+    const alive = sudoSandbox(async command => { calls.push(command); return { code: command[0] === 'pgrep' ? 0 : 0, stdout: '' }; });
+    await expect(alive.finish('/tmp/x')).rejects.toThrow('SANDBOX_PROCESSES_REMAIN');
+    expect(calls.some(c => c.includes('chown'))).toBe(false);
+    const gone = [] as string[][];
+    await sudoSandbox(async command => { gone.push(command); return { code: command[0] === 'pgrep' ? 1 : 0, stdout: '' }; }).finish('/tmp/x');
+    expect(gone.map(c => c[0] === 'sudo' ? c[2] : c[0])).toEqual(['pkill', 'pgrep', 'chown', 'chmod']);
+  }, 10000);
   it('is unavailable without passwordless sudo', async () => {
     expect(await sudoSandbox(async () => ({ code: 1, stdout: '' })).available()).toBe(false);
   });

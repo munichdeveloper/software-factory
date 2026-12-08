@@ -209,25 +209,32 @@ GitHub refuses with a merge conflict) gets no pull-request checks, so the Factor
 not wait for them and does not review it:
 
 - **Generated files first (#515).** Before a conflict rework or hand-over, the broker merges the base into the head in a
-  temporary checkout (it needs the `regenerateConflict` option; the Actions merge job and the Temporal broker set it).
+  temporary checkout (`regenerateConflict` option of `MergeManager`, see *Isolation*).
   If every conflicting path is covered by a `generated` entry with `regenerate: true` of the validation plan *of the base commit*
   (never the one of the head), it takes the base version of those paths, runs `npm ci --ignore-scripts` and the entries' commands
   with the limits of `src/runtime/regenerate.ts` (300 s each), commits the merge with the regenerated files and pushes it to the
   head branch with a compare and swap on the expected head (`--force-with-lease=<branch>:<head>`; the commit descends from that head,
   so a branch that moved is refused and never overwritten, and nothing is forced). The pull request then goes through
-  required checks, validation and review again as after any branch update (the validation workflow is dispatched for the new head),
+  required checks, validation and review again as after any branch update (journaled as a `branch_update` of the old head and the base,
+  so the validation of the new head is dispatched, also in a later pass, and a Factory pull request takes the new head as its own commit),
   and the status comment says that the conflict was resolved by regenerating and names the files. This uses no attempt and does not
   count towards `maxConflictReworks`. If any conflicting path is hand-written, or the regeneration fails or times out, nothing is
-  pushed and the conflict is handled as described below. The outcome is journaled once per head and base (`merge_status`, key
-  `conflict-regenerate:`), so later passes do not repeat it; a branch that moved is not journaled and the next pass tries again.
+  pushed and the conflict is handled as described below. The outcome is journaled once per head and base (key `conflict-regenerate:`:
+  a `branch_update` when resolved, a `merge_status` when not resolvable), so later passes do not repeat it; a branch that moved is not
+  journaled and the next pass tries again. While a rework of the pull request runs, the step waits (the rework publishes on this branch).
   - *Isolation.* The `npm ci` and the generator are code of the pull request's head, so they never run with the broker's identity,
     environment or credentials: the merged tree is exported without `.git` and the commands run there as the separate
     `sf-validator` account (`sudo -n`, empty environment, processes killed afterwards), like the hosted validation. The credential
     reaches only the broker's own git calls, through their environment (never a command line), in a repository the commands cannot
     reach. Only regular files inside the entries' `paths` are taken back from the export (a symbolic link there refuses the
-    resolution); whatever a command changes elsewhere is never adopted. Where no such account can be used (no passwordless
-    `sudo`, as in the unprivileged Temporal broker container) the step is skipped without journal entry and the conflict is
-    handled as below, so nothing of the head runs unisolated.
+    resolution, files are opened without following links, and nothing is read back until no process of the account is left);
+    whatever a command changes elsewhere is never adopted. Where no such account can be used (no passwordless `sudo`) the step is
+    skipped without journal entry and the conflict is handled as below, so nothing of the head runs unisolated.
+  - *Where it is enabled.* Code of the head must not run next to the broker's secrets or on a runner that is reused afterwards, so
+    neither the Actions merge job (`GITHUB_TOKEN`, `OPENAI_API_KEY` in the job; a push with `GITHUB_TOKEN` also starts no
+    `pull_request` workflows) nor the Temporal broker container (`GITHUB_APP_PRIVATE_KEY`, database and Temporal access) passes the
+    option today. It is for a caller that runs the pass on a fresh runner without secrets and pushes with a token whose pushes
+    start the required checks (for example an App installation token); enabling it there is a separate step.
 - A Factory pull request of the attempt the Manager can continue (the task's latest attempt when it succeeded or ended
   blocked by a failed validation, or the attempt that published the pull request when a later rework failed), with `execution.rework: true` and
   fewer than 6 conflict reworks of the task over all versions of its text (`maxConflictReworks`, a safety net against cost): the broker journals a

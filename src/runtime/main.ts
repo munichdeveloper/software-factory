@@ -8,7 +8,6 @@ import { Pool } from 'pg';
 import { Connection, Client } from '@temporalio/client';
 import { bundleWorkflowCode } from '@temporalio/worker';
 import { Octokit } from '@octokit/rest';
-import { createAppAuth } from '@octokit/auth-app';
 import { attemptAgents, loadConfig, type Config } from '../config/index.js';
 import { escalated } from './coding-context.js';
 import { GitHubClient } from '../github/client.js';
@@ -60,7 +59,6 @@ import { defaultValidationPlan, validationPlanSchema } from './validation-contra
 import { RuntimeMerge } from './merge.js';
 import { SlackSink } from '../notifications/slack.js';
 import { GitHubMergePort } from '../merge/github.js';
-import { gitConflictRegenerator } from '../merge/regenerate-conflict.js';
 import { MergeManager } from '../merge/manager.js';
 import { CheckApprovals, GitHubCheckRuns } from '../merge/check-run.js';
 import type { MergeObserver } from './merge.js';
@@ -370,15 +368,10 @@ export async function main(args = process.argv.slice(2)) {
       const workflowsApi = item.githubInstallationId ? scopedRuntimeGitHub({ appId: process.env.GITHUB_APP_ID ?? '',
         privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '', installationId: item.githubInstallationId, repositoryId: item.repositoryId,
         permissions: { contents: 'write', workflows: 'write' } }) : undefined;
-      // Contents write only, for the push of a conflict resolved by regenerating generated files (software-factory#515).
-      const conflictToken = item.githubInstallationId ? async () => {
-        const app = new Octokit({ authStrategy: createAppAuth, auth: { appId: process.env.GITHUB_APP_ID ?? '', privateKey: (process.env.GITHUB_APP_PRIVATE_KEY ?? '').replaceAll('\\n', '\n') } });
-        return z.object({ token: z.string().min(1) }).parse(await app.auth({ type: 'installation', installationId: item.githubInstallationId!, repositoryIds: [item.repositoryId], permissions: { contents: 'write' } })).token;
-      } : undefined;
       const mergeManager = (config: Config, observe?: MergeObserver, intervention?: (i: MergeIntervention) => void) => new MergeManager(
         new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi),
         config, reviewer(config), `temporal-merge:${item.repositoryId}`, github,
-        { ownedOnly: !!item.issueNumbers, ...(conflictToken ? { regenerateConflict: gitConflictRegenerator({ repository: item.repository, token: conflictToken }) } : {}), assessor: assessor(config), objection: objectionChecker(config), ...(observe ? { observe } : {}), ...(intervention ? { intervention } : {}), ...(checkRuns ? { checkRuns, approvals } : {}),
+        { ownedOnly: !!item.issueNumbers, assessor: assessor(config), objection: objectionChecker(config), ...(observe ? { observe } : {}), ...(intervention ? { intervention } : {}), ...(checkRuns ? { checkRuns, approvals } : {}),
           reviewHold: { held: () => providerHolds.reviewHeld(item), exhausted: accounts => providerHolds.reviewExhausted(item, accounts), succeeded: () => providerHolds.reviewSucceeded(item) } });
       const mergePort = (config: Config) => new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi);
       const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe, intervention) => mergeManager(config, observe, intervention).run(snapshot));

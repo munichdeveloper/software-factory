@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { MergeFacts } from './contract.js';
@@ -66,8 +67,17 @@ export function sudoSandbox(exec: Exec = execCommand): Sandbox {
       return result;
     },
     finish: async dir => {
-      await kill();
-      await here(['sudo', '-n', 'chown', '-R', `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`, dir]);
+      // A process that keeps forking can outlive one kill: repeat until none of the account is left, otherwise nothing is taken back.
+      let left = true;
+      for (let attempt = 0; attempt < 10 && left; attempt++) {
+        await kill();
+        left = (await here(['pgrep', '-u', account])).code === 0;
+        if (left) await new Promise(r => setTimeout(r, 100));
+      }
+      if (left) throw new Error('SANDBOX_PROCESSES_REMAIN');
+      // Back to the broker, and no write access for anyone else (a mode set by the commands must not let anything change the files meanwhile).
+      if ((await here(['sudo', '-n', 'chown', '-R', `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`, dir])).code !== 0) throw new Error('SANDBOX_UNAVAILABLE');
+      if ((await here(['chmod', '-R', 'u+rwX,go-rwx', dir])).code !== 0) throw new Error('SANDBOX_UNAVAILABLE');
     },
   };
 }
@@ -98,7 +108,13 @@ async function snapshot(root: string, paths: string[]): Promise<Files> {
     if (!stat.isFile()) throw new Error('NON_REGULAR_REGENERATION_PATH');
     bytes += stat.size;
     if (result.size >= maxFiles || bytes > maxBytes) throw new Error('REGENERATED_FILES_TOO_LARGE');
-    result.set(path, { data: await readFile(full), mode: stat.mode & 0o111 });
+    // Opened without following a link and checked on the descriptor, so a file swapped for a link meanwhile is refused, never read.
+    const handle = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => { throw new Error('NON_REGULAR_REGENERATION_PATH'); });
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.size > maxBytes) throw new Error('NON_REGULAR_REGENERATION_PATH');
+      result.set(path, { data: await handle.readFile(), mode: opened.mode & 0o111 });
+    } finally { await handle.close(); }
   };
   for (const path of paths) await visit(path);
   return result;
