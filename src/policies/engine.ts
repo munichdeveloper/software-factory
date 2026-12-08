@@ -11,7 +11,12 @@ const defaults: Record<Config['autonomy']['profile'], Record<Action['kind'], Per
   supervised: { transition: 'allow', close_issue: 'allow', create_followup: 'approval', prioritize: 'allow', approve_task: 'approval', start_worker: 'approval', retry_worker: 'approval', cancel_worker: 'allow', expand_scope: 'approval', merge_pr: 'deny' },
   autonomous: { transition: 'allow', close_issue: 'allow', create_followup: 'allow', prioritize: 'allow', approve_task: 'allow', start_worker: 'allow', retry_worker: 'allow', cancel_worker: 'allow', expand_scope: 'deny', merge_pr: 'deny' }
 };
-export const policyVersion = (config: Config): string => { const { notifications: _notifications, merge: _merge, ...policy } = config; void _notifications; void _merge; return hash(policy); };
+export const policyVersion = (config: Config): string => {
+  const { notifications: _notifications, merge: _merge, ...policy } = config; void _notifications; void _merge;
+  // execution.overlapCheck: false is the same as the key absent, so the hash of existing repositories stays the same.
+  if (policy.execution.overlapCheck !== true) { const { overlapCheck: _off, ...execution } = policy.execution; void _off; return hash({ ...policy, execution }); }
+  return hash(policy);
+};
 export function permission(config: Config, kind: Action['kind']): Permission {
   return config.autonomy.overrides[kind] ?? defaults[config.autonomy.profile][kind];
 }
@@ -33,7 +38,9 @@ export function openFactoryPullRequests(tasks: readonly Task[], prs: readonly { 
 export const openPullRequestsReason = 'Maximum open pull requests reached';
 export interface PolicyContext { config: Config; task: Task; budget: Budget; approved: boolean; source: 'reconcile' | 'planner' | 'worker';
   /** harness:ready is a person's grant in this repository (approvalMode ready-label). */
-  readyIsGrant?: boolean }
+  readyIsGrant?: boolean;
+  /** Why a start waits for files another pull request or running task occupies (execution.overlapCheck), already worded. */
+  overlapHold?: string }
 export function evaluate(action: Action, ctx: PolicyContext): Decision {
   const { config, task, budget } = ctx;
   const id = actionId(action, policyVersion(config));
@@ -81,6 +88,8 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
     // A rework continues a task's own open pull request, so it adds none (execution.maxOpenPullRequests).
     const prLimit = config.execution.maxOpenPullRequests;
     if (prLimit !== undefined && !rework && budget.openPullRequests !== undefined && budget.openPullRequests >= prLimit) return deny(openPullRequestsReason);
+    // Files another open pull request or a running task occupies (execution.overlapCheck); a rework continues its own pull request.
+    if (ctx.overlapHold && !rework && action.kind === 'start_worker') return deny(ctx.overlapHold);
     // A start the runtime refused is not repeated until something it depends on changed (software-factory#53).
     if (task.refusal?.waiting) return deny(`Runtime refused the last start (${task.refusal.code}); waiting for a new grant, a policy or configuration change, or until ${task.refusal.until}`);
     // A run beyond the Claude subscription's daily cap waits for a person's approval of exactly that run (SF #330).

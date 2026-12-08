@@ -25,5 +25,7 @@ export class IssueScopedGitHub implements GitHubPort {
   async bootstrap(): Promise<never> { throw new Error('BOOTSTRAP_FORBIDDEN_IN_SCOPED_RUNTIME'); }
   async dispatch(): Promise<never> { throw new Error('LEGACY_DISPATCH_FORBIDDEN_IN_SCOPED_RUNTIME'); }
   async runs(): Promise<never> { throw new Error('LEGACY_DISPATCH_FORBIDDEN_IN_SCOPED_RUNTIME'); }
+  pullRequestFiles(number: number) { return this.source.pullRequestFiles?.(number) ?? Promise.resolve([]); }
+  generatedPaths() { return this.source.generatedPaths?.() ?? Promise.resolve([]); }
   async cancelRun(): Promise<never> { throw new Error('LEGACY_DISPATCH_FORBIDDEN_IN_SCOPED_RUNTIME'); }
 }

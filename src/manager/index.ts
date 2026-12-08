@@ -8,6 +8,7 @@ import { decodeEvent, type HarnessEvent, type TimeoutPhase } from '../state/even
 import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailure, providerExhaustedCode, reconstruct, overallLimitMinutes, type Execution, type Task } from '../state/reconstruct.js';
 import { lastBlockLabelEventId } from '../state/blocks.js';
 import { managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
+import { findBlocker, overlapReason, overlapReasonPrefix, taskClaim } from '../policies/overlap.js';
 import { evaluate, openFactoryPullRequests, openPullRequestsReason, policyVersion, type Budget } from '../policies/engine.js';
 import { workerInputSchema, type WorkerInput } from '../workers/contract.js';
 import { conflictReworkMarker, opsReworkMarker, opsRunMarker, opsRunDescription, escalationMarker, retryMarker, reviewEntries, reworkMarker } from '../runtime/coding-context.js';
@@ -90,6 +91,19 @@ export class Manager {
   }
   constructor(private github: GitHubPort, private config: Config, private planner: Planner, private options: ManagerOptions) {
     this.now = options.now ?? (() => new Date());
+  }
+  private generated?: Promise<string[]>;
+  /**
+   * Why this start waits for files an open pull request or a running task occupies, in the status comment's words
+   * (execution.overlapCheck). A GitHub error does not hold the task: the open pull request limit and the merge review still apply.
+   */
+  private async overlapHold(task: Task, tasks: Task[], snapshot: Snapshot, claimed: ReadonlyMap<number, string[]>): Promise<string | undefined> {
+    try {
+      // The plan is read once per pass, not once per candidate.
+      const generated = await (this.generated ??= Promise.resolve(this.github.generatedPaths?.() ?? []).catch(() => []));
+      const blocker = await findBlocker(this.github, task, tasks, snapshot, claimed, generated);
+      return blocker ? overlapReason(blocker) : undefined;
+    } catch { return undefined; }
   }
   private async hasApproval(issue: number, id: string): Promise<boolean> {
     let approved = false;
@@ -212,7 +226,8 @@ export class Manager {
           rejection: this.rejections.find(r => r.issueNumber === task.issue.number)?.code, hold: this.holds.get(task.issue.number),
           providerHold: this.rejections.find(r => r.issueNumber === task.issue.number)?.detail,
           queued: report.decisions.some(d => d.action.issueNumber === task.issue.number && d.decision.reason === 'Maximum parallel workers reached'),
-          prLimit: prLimit && report.decisions.some(d => d.action.issueNumber === task.issue.number && d.decision.reason === openPullRequestsReason) ? prLimit : undefined });
+          prLimit: prLimit && report.decisions.some(d => d.action.issueNumber === task.issue.number && d.decision.reason === openPullRequestsReason) ? prLimit : undefined,
+          overlapHold: report.decisions.find(d => d.action.issueNumber === task.issue.number && d.decision.reason.startsWith(overlapReasonPrefix))?.decision.reason });
         if (awaitsGrant && task.issue.state === 'open') this.grantWaits.push({ number: task.issue.number, title: task.issue.title,
           after: task.latest?.input.executionId });
         if (existing[0]?.body !== body) await this.github.writeComment(task.issue.number, body, existing[0]?.id);
@@ -441,7 +456,7 @@ export class Manager {
         ?? (proposed.some(a => a.kind === 'transition' && a.status === 'blocked') ? 'PLANNER_HELD'
         : proposed.some(a => ['start_worker', 'retry_worker'].includes(a.kind)) ? (run.aborted ? 'RECONCILIATION_ABORTED' : 'START_NOT_EXECUTED')
         : run.planningFailure ? `PLANNING_${run.planningFailure}`.slice(0, 64) : run.aborted ? 'RECONCILIATION_ABORTED' : 'PLANNER_NOT_PROPOSED');
-      if (code !== 'WAITS_FOR_SLOT' && code !== 'WAITS_FOR_PR_LIMIT') holds.set(n, code);
+      if (code !== 'WAITS_FOR_SLOT' && code !== 'WAITS_FOR_PR_LIMIT' && code !== 'WAITS_FOR_OVERLAP') holds.set(n, code);
     }
     return holds;
   }
@@ -504,6 +519,15 @@ export class Manager {
       } catch { /* the view must not fail a reconciliation */ }
     }
     const seen = new Set<string>();
+    // execution.overlapCheck: of tasks whose files overlap, the one with higher priority (then lower number) starts first.
+    const claimed = new Map<number, string[]>();
+    this.generated = undefined;
+    if (this.config.execution.overlapCheck && !this.config.execution.dryRun) {
+      const rank = (n: number) => { const t = tasks.find(x => x.issue.number === n), i = priorityLabels.findIndex(l => t?.issue.labels.includes(l)); return i < 0 ? 1 : i; };
+      const slots = entries.flatMap((e, i) => e.action.kind === 'start_worker' ? [i] : []);
+      const ordered = slots.map(i => entries[i]!).sort((a, b) => rank(a.action.issueNumber) - rank(b.action.issueNumber) || a.action.issueNumber - b.action.issueNumber);
+      slots.forEach((i, k) => { entries[i] = ordered[k]!; });
+    }
     for (const entry of entries) {
       const parsed = actionSchema.safeParse(entry.action);
       if (!parsed.success) { report.errors.push('Rejected malformed action proposal'); continue; }
@@ -521,7 +545,8 @@ export class Manager {
         if (!task) { report.errors.push(`Proposal references unmanaged issue #${action.issueNumber}`); continue; }
         budget.activeWorkers = tasks.reduce((n, t) => n + t.executions.filter(e => e.active).length, 0);
         if (this.config.execution.maxOpenPullRequests !== undefined) budget.openPullRequests = openFactoryPullRequests(tasks, snapshot.prs);
-        const decision = evaluate(action, { config: this.config, task, budget, source: entry.source, readyIsGrant: !!snapshot.readyIsGrant,
+        const overlapHold = this.config.execution.overlapCheck && action.kind === 'start_worker' && !task.hasOpenPR ? await this.overlapHold(task, tasks, snapshot, claimed) : undefined;
+        const decision = evaluate(action, { config: this.config, task, budget, source: entry.source, readyIsGrant: !!snapshot.readyIsGrant, overlapHold,
           approved: await this.hasApproval(action.issueNumber, id) });
         const record = { action, decision, executed: false };
         report.decisions.push(record);
@@ -536,6 +561,7 @@ export class Manager {
         const refused = this.rejections.slice(rejectionsBefore).find(r => !r.recorded && r.issueNumber === action.issueNumber);
         if (refused && /^[A-Z][A-Z0-9_]{0,79}$/.test(refused.code)) await this.audit(action, 'refused', refused.code, grant);
         if (starting && record.executed) { started.add(action.issueNumber); outcomes.delete(action.issueNumber); }
+        if (record.executed && action.kind === 'start_worker' && this.config.execution.overlapCheck) claimed.set(action.issueNumber, await taskClaim(this.github, task, snapshot).catch(() => []));
         if (record.executed) {
           budget.actions++;
           if (action.kind === 'create_followup') { budget.newIssues++; (budget.followupOrigins ??= []).push(action.issueNumber); }
@@ -582,6 +608,7 @@ function startable(t: Task, readyIsGrant: boolean): boolean {
 function deniedCode(reason: string): string {
   if (reason === 'Maximum parallel workers reached') return 'WAITS_FOR_SLOT';
   if (reason === openPullRequestsReason) return 'WAITS_FOR_PR_LIMIT';
+  if (reason.startsWith(overlapReasonPrefix)) return 'WAITS_FOR_OVERLAP';
   if (reason === 'Maximum actions per run reached') return 'ACTION_LIMIT_REACHED';
   if (reason === 'Task changed since proposal or approval' || reason.startsWith('Initial execution must use') || reason.startsWith('Retry proposal is not bound')) return 'STALE_PROPOSAL';
   if (reason.startsWith('Maintainer approval required')) return 'APPROVAL_REQUIRED';
