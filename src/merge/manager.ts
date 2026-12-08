@@ -21,7 +21,7 @@ import { heldBackIdIn, parseHeldBack, type HeldBackData } from './held-back.js';
 import { isGitHubFolderPath } from '../workers/coding.js';
 import { exhaustionOf, type Exhaustion } from '../llm/exhaustion.js';
 import { reviewPausedText } from '../runtime/provider-hold.js';
-import { describeReason, normalizeAnswer, maxObjectionReasons, type ObjectionChecker, type ObjectionReason, type ObjectionResult } from './objection.js';
+import { describeReason, followUpWarnings, normalizeAnswer, maxObjectionReasons, type ObjectionChecker, type ObjectionReason, type ObjectionResult } from './objection.js';
 import { approvalIdentifier, checkRunName, checkRunView, type CheckApprovals, type MergeCheckRuns } from './check-run.js';
 
 const safe = (s: string) => s.replaceAll('@', '@\u200b').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -34,6 +34,11 @@ const followUps = (review: MergeReview, rework: unknown) => {
   const items = rework ? review.findings.filter(x => x.severity === 'warning' && x.explanation.startsWith('Folgeaufgabe:')) : [];
   return items.length ? `### Folgeaufgaben (nicht blockierend)\n\n${items.map(x => `- ${safe(x.path)} – ${safe(x.explanation.replace(/^Folgeaufgabe:\s*/, ''))}`).join('\n')}\n\n` : '';
 };
+/** An objection is one more review finding of its head: blocking, so the rework and the next review treat it like the review's own. */
+const objectionReview = (reasons: ObjectionReason[]): MergeReview => ({ decision: 'request_changes',
+  reason: clip('Die Einwandprüfung vor dem Merge hat einen konkreten Einwand gefunden. Behebe ihn im Code und pushe einen neuen Commit.', 3000),
+  findings: (reasons.length ? reasons : [{ change: 'Einwandprüfung', mechanism: 'Die Einwandprüfung meldet einen Einwand ohne vollständige Begründung.', impact: 'Unbekannt.', evidence: 'Keine.' }]).slice(0, 15)
+    .map(r => ({ path: clip(r.change, 500), severity: 'blocking' as const, explanation: clip(`${r.mechanism} Auswirkung: ${r.impact} Beleg: ${r.evidence}`, 2000) })) });
 const requiredPassing = new Set(['success', 'skipped']);
 export function mergeGate(f: MergeFacts, config: Config): string | null {
   if (f.state !== 'open' || f.draft || !f.sameRepository) return 'PR ist geschlossen, ein Entwurf oder stammt aus einem anderen Repository/Zielbranch.';
@@ -269,19 +274,20 @@ export class MergeManager {
     const data = f.comments.filter(c => this.config.manager.trustedActors.includes(c.author)).map(c => parseHeldBack(c.body)).find(d => d?.id === id) ?? null;
     return { id, data };
   }
-  /** Asks the objection checker about every review part; the first objection decides. Any failure or an unusable answer is an objection. */
+  /** Asks the objection checker about every review part; the first objection decides. A failure or an unusable answer is `error`: no objection, checked again later. */
   private async objectionCheck(load: () => Promise<ReviewInput>, plan: () => Promise<ReviewInput[]>, review: MergeReview, risk: RiskRecord):
-    Promise<{ result: ObjectionResult; reasons: ObjectionReason[] }> {
+    Promise<{ result: ObjectionResult; reasons: ObjectionReason[]; warnings: string[] }> {
     const checker = this.options.objection!;
     try {
       const parts = await plan().catch(async () => [await load()]);
-      const reasons: ObjectionReason[] = [];
+      const warnings: string[] = [];
       for (const part of parts) {
         const answer = normalizeAnswer(await checker.check({ review: part, mergeReview: review, risk }));
-        if (answer.objection) { reasons.push(...answer.reasons); return { result: 'objection', reasons: reasons.slice(0, maxObjectionReasons) }; }
+        if (answer.objection) return { result: 'objection', reasons: answer.reasons.slice(0, maxObjectionReasons), warnings: [] };
+        warnings.push(...followUpWarnings(answer.warnings));
       }
-      return { result: 'no_objection', reasons: [] };
-    } catch { return { result: 'error', reasons: [] }; }
+      return { result: 'no_objection', reasons: [], warnings: warnings.slice(0, 10) };
+    } catch { return { result: 'error', reasons: [], warnings: [] }; }
   }
   /** The person whose last approve/revoke comment or check-run click with `id` decides; null when none approves. */
   private async approverOf(comments: MergeFacts['comments'], id: string, pr: number) {
@@ -1154,6 +1160,7 @@ export class MergeManager {
           this.note(number, 'handover', `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}; bitte selbst mergen.`);
           await this.explain(live, `Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}; die Factory mergt diesen PR nicht. Bitte selbst prüfen und mergen.`); continue;
         }
+        let objectionWarnings: string[] = [];
         if (permission(this.config, 'merge_pr') === 'approval' || riskGate || heldGate) {
           const approvalId = approvalFor();
           const held_ = (!!heldPushed && f.head === heldPushed.head);
@@ -1198,38 +1205,63 @@ export class MergeManager {
           }
           // Objection check (#466): merge by default unless a model names a concrete reason against it. Never for held-back
           // workflow files, a deferral or a failed risk assessment; the result is journaled once per head, base, review and risk key.
-          let objection: ObjectionReason[] = [];
           if (!approved && riskGate && !held_ && !heldGate && review.decision === 'merge' && risk.aboveThreshold === 'approval' && risk.objectionCheckFrom &&
             this.options.objection && riskRecord!.source !== 'error' && riskRank(riskRecord!.class) >= riskRank(risk.objectionCheckFrom)) {
             const checkKey = hash({ head: f.head, base: f.base, reviewKey, riskKey });
-            const journaled = this.events(live).find(e => e.key === `merge-objection-check:${checkKey}`)?.data;
-            let result: ObjectionResult, reasons: ObjectionReason[];
-            if (journaled?.type === 'merge_objection_check') ({ result, reasons } = journaled);
+            const prefix = `merge-objection-check:${checkKey}`;
+            // A failed check is no result: it is journaled per try and the check runs again in the next pass.
+            const checks = this.events(live).filter(e => e.key === prefix || e.key.startsWith(`${prefix}:`)).flatMap(e => e.data.type === 'merge_objection_check' ? [e.data] : []);
+            const journaled = checks.find(d => d.result !== 'error');
+            let result: ObjectionResult, reasons: ObjectionReason[], warnings: string[];
+            if (journaled) { ({ result, reasons } = journaled); warnings = journaled.warnings ?? []; }
             else {
               phase = 'Einwandprüfung'; this.note(number, 'review', 'Einwandprüfung.');
-              ({ result, reasons } = await this.objectionCheck(load, plan, review, riskRecord!));
+              ({ result, reasons, warnings } = await this.objectionCheck(load, plan, review, riskRecord!));
               const text = result === 'no_objection'
-                ? `**Einwandprüfung: kein Einwand.** Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}, die Einwandprüfung (${this.options.objection.model}) hat aber keinen konkreten Grund gegen den Merge gefunden. Die Factory merged ohne menschliche Freigabe.\n\nHead: \`${f.head}\`; Basis: \`${f.base}\`.`
-                : `**Einwandprüfung: Einwand.** ${result === 'error' ? 'Die Prüfung ist fehlgeschlagen oder lieferte keine brauchbare Antwort; das gilt als Einwand.' : 'Es gibt einen konkreten Grund gegen den Merge:'}${reasons.length ? `\n\n${reasons.map(r => `- ${describeReason(r)}`).join('\n')}` : ''}`;
-              await this.event(live, `merge-objection-check:${checkKey}`, { type: 'merge_objection_check', head: f.head, base: f.base, reviewKey, riskKey: riskKey!,
-                riskClass: riskRecord!.class, model: this.options.objection.model, result, reasons }, text);
+                ? `**Einwandprüfung: kein Einwand.** Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}, die Einwandprüfung (${this.options.objection.model}) hat aber keinen konkreten Grund gegen den Merge gefunden. Die Factory merged ohne menschliche Freigabe.${warnings.length ? `\n\n${warnings.map(w => `- ${w}`).join('\n')}` : ''}\n\nHead: \`${f.head}\`; Basis: \`${f.base}\`.`
+                : result === 'error' ? '**Einwandprüfung: fehlgeschlagen.** Die Prüfung ist fehlgeschlagen oder lieferte keine brauchbare Antwort. Das ist kein Einwand; die Prüfung läuft im nächsten Durchlauf erneut.'
+                : `**Einwandprüfung: Einwand.** Es gibt einen konkreten Grund gegen den Merge. Er wird wie ein Befund des Reviews behandelt (Nacharbeit):${reasons.length ? `\n\n${reasons.map(r => `- ${describeReason(r)}`).join('\n')}` : ''}`;
+              await this.event(live, result === 'error' ? `${prefix}:error:${checks.length}` : `${prefix}:${result}`, { type: 'merge_objection_check', head: f.head, base: f.base, reviewKey, riskKey: riskKey!,
+                riskClass: riskRecord!.class, model: this.options.objection.model, result, reasons, ...(warnings.length ? { warnings } : {}) }, text);
             }
-            if (result === 'no_objection') approved = true; else objection = reasons;
+            if (result === 'error') {
+              this.note(number, 'review', 'Einwandprüfung fehlgeschlagen; sie läuft im nächsten Durchlauf erneut.');
+              await this.explain(live, 'Die Einwandprüfung ist fehlgeschlagen oder lieferte keine brauchbare Antwort. Das ist kein Einwand und keine Freigabe nötig; die Prüfung läuft im nächsten Durchlauf erneut.'); continue;
+            }
+            if (result === 'no_objection') { approved = true; objectionWarnings = warnings; }
+            else {
+              // An objection is one more review finding (Johannes, 2026-12-07): the same rework as a rejected review, and the
+              // same review_rejected state once no rework is left. A person is asked only when a run reports blocked.
+              phase = 'Nacharbeit wegen Einwand';
+              const objectionKey = hash({ protocol: 'sf-merge-objection-rework-v1', repository: this.api.repository.toLowerCase(), head: f.head });
+              const rejection = objectionReview(reasons);
+              if (owner && !adopted) await this.changesRequested(live, owner, snapshot, objectionKey, rejection);
+              const handOver = !!owner && !adopted && !this.config.execution.rework;
+              if (handOver) await this.event(live, `merge-handover:${objectionKey}`, { type: 'merge_handover', prNumber: number, head: f.head, base: f.base,
+                reviewKey: objectionKey, decision: 'request_changes' });
+              await this.needsHuman(live, handOver, liveOwner);
+              // Like reworkOrHandOver: a rework starts only while attempts are left and for the task's latest attempt.
+              const executionId = owner && !adopted ? this.attemptOf(f, snapshot) : undefined;
+              const taskState = executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === owner!.number) : undefined;
+              const reworks = !!owner && !adopted && this.config.execution.rework && !!taskState && taskState.attemptsUsed <= this.config.execution.maxRetries
+                && taskState.latest?.input.executionId === executionId;
+              const status = reworks ? 'Einwandprüfung: Einwand, Nacharbeit läuft' : 'Die Einwandprüfung hat einen Einwand gefunden und keine Nacharbeit ist übrig; das KI-Review gilt als abgelehnt';
+              this.note(number, handOver ? 'handover' : 'review-rejected', status);
+              await this.explain(live, `${status}: ${rejection.findings.map(x => `${x.path}: ${x.explanation}`).join(' | ')}`.slice(0, 3000)); continue;
+            }
           }
           if (!approved) {
-            const objectionText = objection.length ? { objection: objection.slice(0, maxObjectionReasons).map(describeReason) } : {};
-            const objectionLine = objection.length ? `Einwandprüfung: ${objection.map(describeReason).join(' | ')} ` : '';
             const lapseText = lapsed ? `Die Freigabe von @${lapsed.approver} gilt nicht mehr, weil ${lapsed.reason}. ` : '';
             this.note(number, 'approval-required', `${lapseText}${riskGate ? `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe nötig.` : 'Menschliche Freigabe nötig.'} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`, null,
               riskRecord?.class !== 'critical' ? { id: approvalId, overrule: false } : undefined);
             if (riskGate) await this.event(live, `merge-approval-required:${approvalId}`, { type: 'merge_approval_required', prNumber: number,
-              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo, ...(lapsed ? { lapsed } : {}), ...objectionText });
+              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo, ...(lapsed ? { lapsed } : {}) });
             // Visible where people look: on the pull request and on its task, with the reason and the command (issue #204).
             phase = 'Übergabe-Label setzen';
             await this.needsHuman(live, true, liveOwner, 'approval');
             if (liveOwner && riskGate) await this.approvalOnTask(liveOwner, snapshot, { type: 'merge_approval_required', prNumber: number,
-              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo, ...(lapsed ? { lapsed } : {}), ...objectionText });
-            await this.explain(live, `${lapseText}${riskGate ? `Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}. ` : ''}${objectionLine}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`); continue;
+              head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo, ...(lapsed ? { lapsed } : {}) });
+            await this.explain(live, `${lapseText}${riskGate ? `Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}. ` : ''}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`); continue;
           }
         }
         // Nothing waits for a person any more: the review lets the change through and no approval is (still) missing.
@@ -1257,7 +1289,7 @@ export class MergeManager {
         this.note(number, 'merged');
         f.state = 'closed'; f.mergeSha = sha;
         await this.event(live, `merge-completed:${f.head}`, { type: 'merge_completed', prNumber: number, head: f.head, mergeSha: sha },
-          `**Gemergt.** Die KI hat den geprüften Commit freigegeben; GitHub hat den Merge bestätigt: \`${sha}\`.${followUps(review, earlierRequest) ? `\n\n${followUps(review, earlierRequest).trimEnd()}` : ''}`);
+          `**Gemergt.** Die KI hat den geprüften Commit freigegeben; GitHub hat den Merge bestätigt: \`${sha}\`.${followUps(review, earlierRequest) ? `\n\n${followUps(review, earlierRequest).trimEnd()}` : ''}${objectionWarnings.length ? `\n\n### Folgeaufgaben (nicht blockierend)\n\n${objectionWarnings.map(w => `- ${safe(w.replace(/^Folgeaufgabe:\s*/, ''))}`).join('\n')}` : ''}`);
         if (stackOrigin !== null) { phase = 'Stack-Teil abschließen'; await this.closeStackPart(live, snapshot); continue; }
         phase = 'Workflows nach Merge';
         await this.postMerge(live, sha);
