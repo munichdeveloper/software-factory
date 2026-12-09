@@ -481,6 +481,33 @@ describe('ops agent ops run', () => {
     expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain('der Lauf hat nichts verändert'); expect(w.created[0]).toContain('Eine Person muss entscheiden');
     expect(w.rework).toHaveBeenCalledTimes(1);
   });
+  it('asks for the output of a red check that is not required and names it in the context as untrusted data', async () => {
+    const red = redHead([{ name: 'ci', state: 'success', required: true }, { name: 'GitGuardian Security Checks', state: 'failure', required: false }]);
+    const w = runWorld({ ...red, outputs: [{ name: 'GitGuardian Security Checks', source: 'check-output', text: 'Generic password in tests/a.test.ts' }] });
+    expect(await w.pass()).toMatchObject({ opsRuns: 1 });
+    expect(w.checkOutputs).toHaveBeenCalledWith({ head: 'a'.repeat(40), checks: ['GitGuardian Security Checks'] });
+    const context = w.order().context!;
+    expect(context).toContain('Red required checks: none'); expect(context).toContain('Other red checks (not required): GitGuardian Security Checks (failure)');
+    expect(context).toContain('<untrusted-data source="check-output: GitGuardian Security Checks">'); expect(context).toContain('Generic password in tests/a.test.ts');
+  });
+  it('tells the run it may replace the pull request and when that helps', async () => {
+    const w = runWorld(); await w.pass();
+    expect(w.order().context).toContain('Replace:'); expect(w.order().context).toContain('earlier commits of the branch');
+  });
+  it('ends a series of ops runs that were lost without a published result in a dead end instead of ordering the next one', async () => {
+    const lost = (id: string) => ({ latestAttempt: { executionId: id, status: 'failed', infrastructure: false, opsRun: true } });
+    const w = runWorld();
+    expect(await w.pass()).toMatchObject({ opsRuns: 1 });
+    // The ordered run is lost: that is one new state (the first order's outcome), then every further lost run is the same state.
+    w.context.latestAttempt = lost('c'.repeat(32)).latestAttempt;
+    expect(await w.pass()).toMatchObject({ opsRuns: 1 });
+    w.context.latestAttempt = lost('d'.repeat(32)).latestAttempt;
+    expect(await w.pass()).toMatchObject({ opsRuns: 0 }); expect(w.rework).toHaveBeenCalledTimes(2);
+    advance(unchangedAfterMs / 60000);
+    w.context.latestAttempt = lost('e'.repeat(32)).latestAttempt;
+    expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
+    expect(w.created[0]).toContain('Sackgasse'); expect(w.rework).toHaveBeenCalledTimes(2);
+  });
   it('does the same for a task with harness:failed whose pull request is still open', async () => {
     const w = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'], pullRequests: [5] })], pulls: [pull({ mergeStep: 'review-rejected' })] },
       context: { latestAttempt: { executionId: 'c'.repeat(32), status: 'failed', infrastructure: false } } });

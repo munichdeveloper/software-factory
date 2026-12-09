@@ -47,6 +47,8 @@ export const opsRunMarker = 'urn:sf-ops-run';
 export const opsRunOfTask = (input: { contextReferences: string[] }) => input.contextReferences.includes(opsRunMarker);
 /** Any run the ops agent ordered: a rework on a pull request's branch or a run of the task on a new branch. */
 export const opsOrdered = (input: { contextReferences: string[] }) => opsRework(input) || opsRunOfTask(input);
+/** The summary prefix of an ops run that replaces the pull request: the Factory publishes its complete change as one commit on a new branch. */
+export const replaceMarker = 'Replace:';
 /** The most characters of hang context the ops agent journals for one ops run (software-factory#540). */
 export const opsContextMax = 14000;
 /** The harness limit of a request's description (harnessRequestLimits.descriptionChars, repeated here to keep this module free of imports). */

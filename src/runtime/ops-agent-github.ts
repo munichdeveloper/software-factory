@@ -71,7 +71,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const real = intents.filter(i => i.input.taskVersion === version && !refused(i)).sort((x, y) => x.attempt - y.attempt).at(-1);
       const latestResult = real ? results.get(real.input.executionId) : undefined;
       const latestAttempt = real ? { executionId: real.input.executionId, status: latestResult?.status ?? 'running',
-        infrastructure: latestResult?.status === 'failed' && infrastructureFailure(latestResult.error) } : null;
+        infrastructure: latestResult?.status === 'failed' && infrastructureFailure(latestResult.error), opsRun: opsOrdered(real.input) } : null;
       // The latest attempt ended blocked by a failed independent validation and its branch is this pull request's: the failed checks and their output.
       const latest = latestAttempt?.executionId;
       let failedValidation: OpsContext['failedValidation'] = null;
