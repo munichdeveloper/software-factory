@@ -1,4 +1,4 @@
-import { quota } from './quota.js';
+import { githubPause, quota, quotaExhausted, quotaWaitMs, type GitHubPause } from './quota.js';
 import { reconcileBinding, type RuntimeBinding, type ServerOptions } from './server.js';
 import type { MergeStep } from './merge.js';
 
@@ -29,7 +29,7 @@ type Options = Pick<ServerOptions, 'store' | 'notifications' | 'monitor' | 'queu
  * pass. An interval of 0 turns the schedule off; nudges still work.
  */
 export function startReconcileSchedule(bindings: RuntimeBinding[], options: Options, intervalMs: number,
-  settings: { parallel?: number; busyRetryMs?: number; now?: () => Date; deferred?: () => boolean } = {}): ReconcileSchedule {
+  settings: { parallel?: number; busyRetryMs?: number; now?: () => Date; deferred?: () => boolean; pause?: GitHubPause } = {}): ReconcileSchedule {
   const parallel = settings.parallel ?? 2, busyRetryMs = settings.busyRetryMs ?? 10000, now = settings.now ?? (() => new Date());
   let timer: NodeJS.Timeout | undefined, stopped = false, pass: Promise<void> = Promise.resolve();
   const retries = new Set<NodeJS.Timeout>();
@@ -37,6 +37,7 @@ export function startReconcileSchedule(bindings: RuntimeBinding[], options: Opti
   const repositories = new Map<number, { running: Promise<void>; again: boolean }>();
   /** Repositories whose last reconciliation did nothing. */
   const idle = new Set<number>();
+  const pause = settings.pause ?? githubPause;
   const deferred = settings.deferred ?? (() => quota.deferred());
   let free = parallel; const waiting: (() => void)[] = [];
   const slot = async () => { if (free > 0) { free--; return; } await new Promise<void>(resolve => waiting.push(resolve)); };
@@ -46,6 +47,8 @@ export function startReconcileSchedule(bindings: RuntimeBinding[], options: Opti
   const once = async (binding: RuntimeBinding): Promise<string | null> => {
     await slot();
     try {
+      // The GitHub quota is used up (software-factory#588): no request until the reset time; nothing fails because of it.
+      if (pause.until() !== null) return 'GITHUB_QUOTA_PAUSED';
       const report = await reconcileBinding(binding, options);
       // Idle: no managed task, nothing done or failed, and no pull request the merge pass still works on. Only such a
       // repository re-reads unchanged state; running work, waiting merges and status comments must keep going.
@@ -55,6 +58,15 @@ export function startReconcileSchedule(bindings: RuntimeBinding[], options: Opti
       return null;
     }
     catch (error) {
+      const exhausted = quotaExhausted(error);
+      if (exhausted) {
+        // A quota error stops the pass: neither the repository nor a task is marked failed, the next pass runs after the reset.
+        const wait = quotaWaitMs(exhausted.resetAt);
+        if (pause.until() === null) console.warn(JSON.stringify({ event: 'factory-github-quota-wait', step: 'reconcile', repositoryId: binding.repository.repositoryId,
+          resource: exhausted.resource, resetAt: new Date(exhausted.resetAt).toISOString(), waitSeconds: Math.ceil(wait / 1000) }));
+        pause.pause(now().getTime() + wait);
+        return 'GITHUB_QUOTA_PAUSED';
+      }
       const reason = error instanceof Error && /^[A-Z_]+$/.test(error.message) ? error.message : 'OPERATION_FAILED';
       // Fixed codes only: never external error text, repository content or connection strings.
       if (!quiet.has(reason)) console.warn(JSON.stringify({ event: 'factory-reconcile-failed', repositoryId: binding.repository.repositoryId, reason,
@@ -83,7 +95,7 @@ export function startReconcileSchedule(bindings: RuntimeBinding[], options: Opti
   const run = async () => {
     options.queue?.schedule({ passStartedAt: now().toISOString(), nextPassAt: null });
     for (const binding of [...bindings]) {
-      if (stopped) return;
+      if (stopped || pause.until() !== null) return;
       // Under the limit reserve (software-factory#530) the scheduled pass leaves idle repositories alone until the window resets;
       // nudges (changed state) and repositories with running work or merges still reconcile.
       if (idle.has(binding.repository.repositoryId) && deferred()) continue;
@@ -96,8 +108,10 @@ export function startReconcileSchedule(bindings: RuntimeBinding[], options: Opti
   };
   const plan = () => {
     if (stopped || !intervalMs) return;
-    options.queue?.schedule({ passStartedAt: null, nextPassAt: new Date(now().getTime() + intervalMs).toISOString() });
-    timer = setTimeout(() => { pass = run().finally(plan); }, intervalMs);
+    // After the quota's reset when GitHub work is paused.
+    const delay = Math.max(intervalMs, (pause.until() ?? 0) - now().getTime());
+    options.queue?.schedule({ passStartedAt: null, nextPassAt: new Date(now().getTime() + delay).toISOString() });
+    timer = setTimeout(() => { pass = run().finally(plan); }, delay);
   };
   plan();
   return {

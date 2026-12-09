@@ -1,7 +1,7 @@
 import { Octokit } from '@octokit/rest';
 import { createAppAuth } from '@octokit/auth-app';
 import { z } from 'zod';
-import { lowFraction, quota, windowName, type QuotaReserve } from './quota.js';
+import { githubPause, lowFraction, pausedError, quota, quotaExhausted, quotaWaitMs, windowName, type QuotaReserve } from './quota.js';
 
 /**
  * What the broker asks GitHub for, per route template, and what GitHub reports about the installation's limit.
@@ -139,6 +139,9 @@ export function scopedRuntimeGitHub(options: { appId: string; privateKey: string
   const app = new Octokit({ authStrategy: createAppAuth, auth: { appId: options.appId, privateKey: options.privateKey.replaceAll('\\n', '\n') }, request: { timeout: 20000, fetch: fetcher }, log: silent });
   const scoped = new Octokit({ request: { timeout: 20000, fetch: fetcher }, log: silent });
   scoped.hook.wrap('request', async (request, parameters) => {
+    // An exhausted quota is a wait (software-factory#588): no request leaves the broker until the reset time.
+    const paused = githubPause.until();
+    if (paused !== null) throw pausedError(paused);
     const authentication = z.object({ token: z.string().min(1) }).parse(await app.auth({
       type: 'installation', installationId: options.installationId, repositoryIds: [options.repositoryId],
       permissions: options.permissions ?? runtimePermissions,
@@ -161,6 +164,8 @@ export function scopedRuntimeGitHub(options: { appId: string; privateKey: string
       const cached = key && failed.status === 304 ? conditional.cached<Awaited<ReturnType<typeof request>>>(key) : undefined;
       if (cached) { usage.record(route, failed.response?.headers ?? {}, undefined, true); return cached; }
       usage.record(route, failed.response?.headers ?? {}, typeof failed.status === 'number' ? failed.status : 0);
+      const exhausted = quotaExhausted(error);
+      if (exhausted) githubPause.pause(Date.now() + quotaWaitMs(exhausted.resetAt));
       throw error;
     }
   });
