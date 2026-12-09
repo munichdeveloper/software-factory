@@ -71,7 +71,7 @@ import { BrokerLife, WorkerWatch } from './broker-health.js';
 import { ProviderHolds } from './provider-hold.js';
 import { probeClaude, probeCodex, type ProbeOutcome } from './agent-selection.js';
 import { exhaustionOf, ProvidersExhausted, type Account } from '../llm/exhaustion.js';
-import { assertCanaryConfig, bindCanaryRepository, canaryLabel, canaryRepository, runCanary } from './canary.js';
+import { assertCanaryConfig, bindCanaryRepository, canaryLabel, canaryRepository, judgeReconcileLog, runCanary } from './canary.js';
 import { ClaudeMergeReviewer, FallbackMergeReviewer, OpenAIMergeReviewer } from '../merge/reviewer.js';
 import { ClaudeObjectionChecker, FallbackObjectionChecker, OpenAIObjectionChecker } from '../merge/objection.js';
 import { ClaudeRiskAssessor, FallbackRiskAssessor, OpenAIRiskAssessor } from '../merge/risk.js';
@@ -116,7 +116,7 @@ export async function main(args = process.argv.slice(2)) {
   const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
     file: { type: 'string' }, output: { type: 'string' }, 'factory-sha': { type: 'string' }, 'harness-sha': { type: 'string' },
     harness: { type: 'string' }, deployment: { type: 'string' }, build: { type: 'string' }, queue: { type: 'string' },
-    release: { type: 'string' }, timeout: { type: 'string' },
+    release: { type: 'string' }, timeout: { type: 'string' }, 'repository-id': { type: 'string' },
   } });
   if (positionals[0] === 'pack') {
     const out = resolve(values.output ?? '.runtime/temporal-package'), harness = resolve(z.string().min(1).parse(values.harness));
@@ -137,7 +137,16 @@ export async function main(args = process.argv.slice(2)) {
       process.env.FACTORY_BROKER_URL ?? '', process.env.FACTORY_WORKER_TOKEN ?? ''); return;
   }
   if (positionals[0] === 'canary') { process.exitCode = await canary(values.release ?? '', values.timeout); return; }
-  if (positionals[0] !== 'serve') throw new Error('Use serve, worker, pack or canary');
+  if (positionals[0] === 'canary-reconcile') {
+    // The broker's log of the canary window on stdin: fails on any reconcile error that is not an isolated transient one.
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+    const verdict = judgeReconcileLog(Buffer.concat(chunks).toString('utf8'), Number(values['repository-id']));
+    if (verdict.ignored.count) console.log(`Ignored ${verdict.ignored.count} transient upstream error(s) (HTTP ${verdict.ignored.statuses.join(', ')}) followed by a successful reconcile`);
+    if (!verdict.ok) { console.log(`Canary failed at stage reconcile: the broker reported errors for repository ${values['repository-id']}:`); console.log(verdict.failures.slice(-5).join('\n')); process.exitCode = 1; }
+    return;
+  }
+  if (positionals[0] !== 'serve') throw new Error('Use serve, worker, pack, canary or canary-reconcile');
   const registry = registrySchema.parse(JSON.parse(await readFile(resolve(z.string().min(1).parse(values.file)), 'utf8')));
   // A stack that builds its PINNED worker itself names that worker's release here, and the previous worker's release
   // it still runs; they replace the registry's release entries, so a release rollout needs no edit on the host. Runs of
