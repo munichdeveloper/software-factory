@@ -41,7 +41,13 @@ it('runs the acceptance service apart from the broker, with its own memory limit
   expect(Object.keys(service.environment ?? {}).filter(k => /GITHUB|GH_TOKEN/.test(k))).toEqual([]);
   // Only its own filtered, optional file: no broker secrets (broker.env, .sf-deploy.env), and a missing file never stops the stack.
   const files = (service.env_file ?? []).map(f => typeof f === 'string' ? { path: f, required: true } : f);
-  expect(files.map(f => f.path)).toEqual([expect.stringMatching(/acceptance\.env$/)]);
+  expect(files.map(f => f.path)).toEqual(['.sf-acceptance.env']);
   expect(files.every(f => f.required === false)).toBe(true);
+  // No other service reads the acceptance file, and the acceptance service reads nothing of the host's config dir.
+  for (const [name, other] of Object.entries(services)) {
+    if (name === 'runtime-acceptance') continue;
+    expect(JSON.stringify((other as { env_file?: unknown }).env_file ?? [])).not.toContain('.sf-acceptance.env');
+  }
+  expect(readFileSync(new URL('../operations/temporal-runtime/compose.production.yaml', import.meta.url), 'utf8')).not.toContain('/acceptance.env');
   expect(services['runtime-broker'].environment?.FACTORY_ACCEPTANCE_SERVICE_URL).toBe('http://runtime-acceptance:8097');
 });
