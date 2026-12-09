@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assertCanaryConfig, bindCanaryRepository, canaryRepository, runCanary, type CanaryPorts } from '../src/runtime/canary.js';
+import { assertCanaryConfig, bindCanaryRepository, canaryRepository, judgeReconcileLog, runCanary, type CanaryPorts } from '../src/runtime/canary.js';
 import { marker, type HarnessEvent } from '../src/state/events.js';
 import type { RuntimeObservation } from '../src/runtime/contract.js';
 import type { Comment, Issue } from '../src/types.js';
@@ -94,5 +94,24 @@ describe('deployment canary (software-factory#27)', () => {
     expect(assertCanaryConfig(cfg)).toBe(cfg);
     expect(() => assertCanaryConfig({ ...cfg, workers: { ...cfg.workers, coding: { enabled: true } as never } })).toThrow('CANARY_CODING_FORBIDDEN');
     expect(() => assertCanaryConfig({ ...cfg, workers: { ...cfg.workers, test: { ...cfg.workers.test, enabled: false } } })).toThrow('CANARY_TEST_WORKER_DISABLED');
+  });
+});
+
+describe('judgeReconcileLog', () => {
+  const failed = (httpStatus?: number) => JSON.stringify({ event: 'factory-reconcile-failed', repositoryId: 7, reason: 'OPERATION_FAILED', ...(httpStatus ? { httpStatus } : {}) });
+  const ok = JSON.stringify({ event: 'factory-reconcile', repositoryId: 7, outcome: 'success', errors: [] });
+  it('ignores one 504 followed by a clean reconcile and names it', () => {
+    const v = judgeReconcileLog([failed(504), ok].join('\n'), 7);
+    expect(v.ok).toBe(true); expect(v.ignored).toEqual({ count: 1, statuses: [504] });
+  });
+  it('fails a 504 as the last reconcile line', () => expect(judgeReconcileLog([ok, failed(504)].join('\n'), 7).ok).toBe(false));
+  it('fails a 403 or a status-less failure even when a clean reconcile follows', () => {
+    expect(judgeReconcileLog([failed(403), ok].join('\n'), 7).ok).toBe(false);
+    expect(judgeReconcileLog([failed(), ok].join('\n'), 7).ok).toBe(false);
+  });
+  it('fails a reconcile line with errors and ignores other repositories', () => {
+    const bad = JSON.stringify({ event: 'factory-reconcile', repositoryId: 7, outcome: 'success', errors: ['x'] });
+    expect(judgeReconcileLog([bad, ok].join('\n'), 7).ok).toBe(false);
+    expect(judgeReconcileLog(bad, 8).ok).toBe(true);
   });
 });

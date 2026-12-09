@@ -104,3 +104,29 @@ export async function runCanary(ports: CanaryPorts, options: { release: string; 
     await ports.close(issue.number).catch(() => {});
   }
 }
+
+const transientStatuses = new Set([502, 503, 504]);
+export interface ReconcileVerdict { ok: boolean; failures: string[]; ignored: { count: number; statuses: number[] } }
+/**
+ * Judges the broker's reconcile log lines of the acceptance repository within the canary window. Any line with errors
+ * fails, except a `factory-reconcile-failed` with a transient upstream status (502, 503, 504) that a later clean
+ * `factory-reconcile` of the same repository followed.
+ */
+export function judgeReconcileLog(log: string, repositoryId: number): ReconcileVerdict {
+  const entries: { line: string; event: string; status?: number; clean: boolean }[] = [];
+  for (const line of log.split('\n')) {
+    const json = line.slice(Math.max(0, line.indexOf('{')));
+    let parsed: Record<string, unknown>;
+    try { parsed = JSON.parse(json) as Record<string, unknown>; } catch { continue; }
+    if (parsed.repositoryId !== repositoryId || (parsed.event !== 'factory-reconcile' && parsed.event !== 'factory-reconcile-failed')) continue;
+    const clean = parsed.event === 'factory-reconcile' && parsed.outcome === 'success' && Array.isArray(parsed.errors) && parsed.errors.length === 0;
+    entries.push({ line: json, event: String(parsed.event), ...(typeof parsed.httpStatus === 'number' ? { status: parsed.httpStatus } : {}), clean });
+  }
+  const failures: string[] = [], statuses: number[] = [];
+  entries.forEach((entry, index) => {
+    if (entry.event === 'factory-reconcile') { if (!entry.line.includes('"errors":[]')) failures.push(entry.line); return; }
+    if (entry.status !== undefined && transientStatuses.has(entry.status) && entries.slice(index + 1).some(later => later.clean)) statuses.push(entry.status);
+    else failures.push(entry.line);
+  });
+  return { ok: failures.length === 0, failures, ignored: { count: statuses.length, statuses: [...new Set(statuses)].sort() } };
+}

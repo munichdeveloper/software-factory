@@ -13,12 +13,10 @@ echo "$line"
 case "$line" in *'"outcome":"skipped"'*) exit 0 ;; esac
 # The broker's own reconciliation of the acceptance repository must not have reported an error meanwhile.
 repository_id=$(printf '%s' "$line" | sed -n 's/.*"repositoryId":\([0-9]*\).*/\1/p')
-errors=$(compose logs --no-color --since "$since" runtime-broker 2>/dev/null \
-  | grep -E '"event":"factory-reconcile(-failed)?"' | grep "\"repositoryId\":$repository_id[,}]" \
-  | grep -Ev '"errors":\[\]' || true)
-if [ -n "$errors" ]; then
-  echo "Canary failed at stage reconcile: the broker reported errors for repository $repository_id:"
-  printf '%s\n' "$errors" | tail -n 5
-  exit 1
-fi
+# Transient GitHub gateway errors (502, 503, 504) followed by a successful reconcile are ignored by the broker's own filter.
+reconcile_status=0
+compose logs --no-color --since "$since" runtime-broker 2>/dev/null \
+  | { grep -E '"event":"factory-reconcile(-failed)?"' || true; } \
+  | compose exec -T runtime-broker node dist/runtime/main.js canary-reconcile --repository-id "$repository_id" || reconcile_status=$?
+[ "$reconcile_status" = 0 ] || exit 1
 echo "Canary passed"

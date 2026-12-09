@@ -1,11 +1,11 @@
 import { Octokit } from '@octokit/rest';
 import { expect, it } from 'vitest';
 import { heldBackId, heldBackTrailer } from '../src/merge/held-back.js';
-import { dispatchTrigger, GitHubMergePort } from '../src/merge/github.js';
+import { dispatchTrigger, GitHubMergePort, textPatch } from '../src/merge/github.js';
 
 const head = 'a'.repeat(40), base = 'b'.repeat(40);
 function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatch?: boolean; largeFile?: boolean; failMerge?: boolean; forbidden?: boolean;
-  files?: { filename: string; status: string; changes: number; patch?: string }[]; basePlan?: string; headPlan?: string; compare?: Record<string, unknown> } = {}) {
+  files?: { filename: string; status: string; changes: number; patch?: string }[]; basePlan?: string; headPlan?: string; baseText?: string; compare?: Record<string, unknown> } = {}) {
   let currentHead = head;
   const calls: { path: string; method: string; body: Record<string, unknown> }[] = [];
   const fetcher = (async (input, init) => {
@@ -50,7 +50,10 @@ function fixture(options: { approval?: boolean; tooManyThreads?: boolean; noPatc
       if (plan === undefined) return new Response('{"message":"Not Found"}', { status: 404, headers: { 'content-type': 'application/json' } });
       value = { encoding: 'base64', size: plan.length, content: Buffer.from(plan).toString('base64') };
     } else if (path.endsWith('/contents/bundle/factory.cjs')) value = { encoding: 'base64', size: 3200000, content: '' };
-    else if (path.includes('/contents/')) value = { encoding: 'base64', size: options.largeFile ? 999999 : 3, content: Buffer.from('new').toString('base64') };
+    else if (path.includes('/contents/')) {
+      const text = options.baseText !== undefined && url.searchParams.get('ref') === base ? options.baseText : 'new';
+      value = { encoding: 'base64', size: options.largeFile ? 999999 : text.length, content: Buffer.from(text).toString('base64') };
+    }
     else if (path.includes('/collaborators/')) value = { permission: 'write' };
     else if (path.endsWith('/dispatches')) return new Response(null, { status: 204 });
     else value = { default_branch: 'main' };
@@ -347,7 +350,10 @@ it('reviews a check-only entry without summarize in full', async () => {
 });
 it('ignores a summarize flag added by the pull request head', async () => {
   const x = fixture({ files: drizFiles, headPlan: driz });
-  await expect(x.api.context(await x.api.facts(52), 60, 250000)).rejects.toThrow(/cannot be reviewed completely|incomplete/);
+  // Reviewed in full instead: GitHub's missing patch is rebuilt from the file itself (#518).
+  const context = await x.api.context(await x.api.facts(52), 60, 250000);
+  expect(context.changes[1]).toMatchObject({ path: 'drizzle/meta/0001_snapshot.json', content: 'new', patch: '@@ -0,0 +1,1 @@\n+new\n\\ No newline at end of file' });
+  expect(context.changes[1]!.contentScope).toBeUndefined();
 });
 it('reads the plan from the base commit, not the head', async () => {
   const x = fixture({ files: bundleFiles, headPlan: plan });
@@ -374,4 +380,20 @@ it('changesSince marks a missing patch as incomplete', async () => {
 it.each([{ status: 'diverged' }, { status: 'ahead', merge_base_commit: { sha: 'c'.repeat(40) } }])('changesSince is null for diverging heads (%j)', async compare => {
   const x = fixture({ compare });
   expect(await x.api.changesSince(base, head)).toBeNull();
+});
+
+it('builds the patch itself when GitHub leaves it out of a large text diff (#518)', async () => {
+  const x = fixture({ noPatch: true, baseText: 'old' });
+  const context = await x.api.context(await x.api.facts(52), 60, 250000);
+  expect(context.changes[0]).toMatchObject({ path: 'file.txt', content: 'new' });
+  expect(context.changes[0]!.patch).toBe('@@ -1,1 +1,1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file');
+});
+it('still refuses a missing patch of an oversized file', async () => {
+  const x = fixture({ noPatch: true, baseText: 'old', largeFile: true });
+  await expect(x.api.context(await x.api.facts(52), 60, 250000)).rejects.toThrow(/cannot be reviewed completely/);
+});
+it('formats hunks like GitHub patches', () => {
+  expect(textPatch('a\nb\nc\n', 'a\nB\nc\n')).toBe('@@ -1,3 +1,3 @@\n a\n-b\n+B\n c');
+  expect(textPatch('same\n', 'same\n')).toBe('');
+  expect(textPatch('', 'x\n')).toBe('@@ -0,0 +1,1 @@\n+x');
 });
