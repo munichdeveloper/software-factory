@@ -389,10 +389,11 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const extraDue = converging && attemptsUsed >= baseLimit && extraUsed < maxProgressAttempts && !rescueAvailable;
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
-    // An ops order (software-factory#579) passes the block of a text the harness rejected, once: a rejected ops run blocks it again.
-    // Every other block (a person's harness:blocked, protected paths, missing criteria, request limits, the planner) still stops it.
-    const opsUnblocked = !blockReason || blockReason === rejectedRequest && !explicitBlock && !semanticBlock && !latest?.opsRework;
-    const reworkable = config.execution.rework && issue.state === 'open' && (requestedBy?.cause === 'ops' ? opsUnblocked : !blockReason) && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
+    // An ops order (software-factory#579) starts directly: only a person's own harness:blocked, open dependencies and a text
+    // without acceptance criteria (the worker contract needs at least one) stop it. Every other block, execution.rework and the
+    // attempt limit do not; a run that changes nothing ends as a dead end in the ops agent.
+    const opsUnblocked = !explicitBlock && !unresolvedNames.length && criteria.length > 0;
+    const reworkable = (config.execution.rework || requestedBy?.cause === 'ops') && issue.state === 'open' && (requestedBy?.cause === 'ops' ? opsUnblocked : !blockReason) && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
       // A conflict is mechanical (software-factory#495): its rework starts whatever attempts the task used; maxConflictReworks
       // bounds it. A failed conflict rework counts as an attempt but does not stop the next one.
       repairable && (requestedBy?.cause === 'ops' ? !opsOrderSpent : requestedBy?.cause === 'conflict' ? conflictReworkAllowed : attemptsUsed < attemptLimit);

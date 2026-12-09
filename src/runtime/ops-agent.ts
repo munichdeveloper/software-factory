@@ -269,14 +269,16 @@ const redRequired = (p: OpsPull) => p.checks.filter(c => c.required === true && 
 const age = (since: string, now: Date) => now.getTime() - Date.parse(since);
 
 /**
+ * A task that waits for its predecessors (open dependencies), for a person's own harness:blocked or
+ * for the acceptance criteria a person has to write is no hang of its own: no
+ * ops run can start it (reconstruct holds it), so it is neither an item nor a "Hänger ohne Lauf" (as in sanity.ts and events.ts).
+ */
+const waitsForOthers = (t: OpsTask) => !!t.reason && (t.reason.startsWith('Unresolved dependencies') || t.reason.startsWith('Issue explicitly marked blocked') ||
+  t.reason.startsWith('Missing Acceptance criteria'));
+/**
  * The stuck items of one repository. Deterministic: data only, no model. `events`: the repository's inbox events; one that still
  * applies (eventKind) becomes a stuck item, or part of one, under the same keys as the rest of the detection.
  */
-/**
- * A task that waits for its predecessors (open dependencies) or for a person's own harness:blocked is no hang of its own: no
- * ops run can start it (reconstruct holds it), so it is neither an item nor a "Hänger ohne Lauf" (as in sanity.ts and events.ts).
- */
-const waitsForOthers = (t: OpsTask) => !!t.reason && (t.reason.startsWith('Unresolved dependencies') || t.reason.startsWith('Issue explicitly marked blocked'));
 export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Date, conflictsOwned = false, events: readonly RuntimeEvent[] = []): Stuck[] {
   const stuck = new Map<string, Stuck>();
   const add = (s: Omit<Stuck, 'key' | 'repository' | 'maxCostUsd'> & { key?: string }) => {
