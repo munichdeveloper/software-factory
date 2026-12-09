@@ -7,7 +7,7 @@ import type { RunSnapshot } from './contract.js';
 import type { EffectPort } from './effects.js';
 import { hash } from '../state/identity.js';
 import { bindValidation, type ValidationReport } from './validation-contract.js';
-import { reworkOf } from './coding-context.js';
+import { opsRework, replaceMarker, reworkOf } from './coding-context.js';
 
 const sha = z.string().regex(/^[a-f0-9]{40}$/);
 const objectReceipt = z.strictObject({ sha });
@@ -60,7 +60,12 @@ export class RuntimeCodingPublisher {
     const baseBranch = snapshot.baseRef ?? live.default_branch;
     // A rework continues the open pull request of the attempt it follows: same branch, the earlier head as parent.
     const previousId = reworkOf(input);
-    const continued = !legacy && previousId ? await this.continuation(target, snapshot, previousId, baseBranch) : null;
+    // An ops run that reports `Replace:` replaces the pull request: its complete change is one commit on a new branch from the base.
+    // The decision and the replaced number come from the earlier attempt's receipt alone, so a retry after the old pull request
+    // was closed decides the same (same body, same effect payloads); only the closing effect asks whether it is still open.
+    const replacing = !legacy && !!previousId && opsRework(input) && artifact.result.summary.trimStart().startsWith(replaceMarker);
+    const replaced = replacing ? await this.previousPublication(previousId!) : null;
+    const continued = !legacy && previousId && !replacing ? await this.continuation(target, snapshot, previousId, baseBranch) : null;
     const branch = continued?.branch ?? `sf/issue-${input.issueNumber}/${input.executionId}`;
     const authorize = async () => {
       await this.authorize();
@@ -160,7 +165,8 @@ export class RuntimeCodingPublisher {
     const summary = artifact.result.summary.replaceAll('@', '＠').replaceAll('<', '&lt;').replaceAll('>', '&gt;').split('\n').map(line => `> ${line}`).join('\n');
     const validationText = validation ? `\n\nOriginal model status: **${artifact.result.status}**\nIndependent automated validation: **${validation.status}**\n${validation.checks.map(c => `- ${c.name}: ${c.status}`).join('\n')}\n\nValidation run: https://github.com/${snapshot.repository}/actions/runs/${validation.workflowRunId}\nValidation digest: ${hash(validation)}\nPassing automated checks does not verify manual acceptance criteria.` : '';
     const heldNote = heldData ? `\n\n**Held back:** ${heldData.files.length} file(s) under \`.github/\` are not on this branch yet; they are pushed only after a person approves them (see the comment "Ausstehende Änderungen im GitHub-Ordner").\n${heldBackBodyMarker(heldData.id)}` : '';
-    const body = `Closes #${input.issueNumber}\n\n${summary}${validationText}${heldNote}\n\n${marker}\n\nReview changes and required checks before merging.`;
+    const replaceNote = replaced ? `Replaces #${replaced.number}: the ops run published its complete change as one commit on a new branch from the base.\n\n` : '';
+    const body = `Closes #${input.issueNumber}\n\n${replaceNote}${summary}${validationText}${heldNote}\n\n${marker}\n\nReview changes and required checks before merging.`;
     const review = validation && (artifact.result.status !== 'success' || validation.status !== 'passed');
     // The validation result stays in the body; the title names the change.
     const title = legacy ? `${review ? 'Review' : 'Implement'} #${input.issueNumber} with ${agentName}` : pullRequestTitle(input.title!, input.issueNumber);
@@ -198,6 +204,17 @@ export class RuntimeCodingPublisher {
           await this.api.pulls.update({ ...target, pull_number: old.number, state: 'closed' });
         }
         return { closed: open.map(p => p.number) };
+      } });
+    // The replaced pull request is closed only once the new one exists.
+    if (replaced) await this.effects.perform({ key: 'replace-pr', payload: { replaced: replaced.number, by: pr.number }, authorize, contentAddressed: true,
+      validate: z.strictObject({ closed: z.number().int().positive() }).parse, reconcile: async () => null,
+      apply: async () => {
+        const old = (await this.api.pulls.get({ ...target, pull_number: replaced.number })).data;
+        if (old.state === 'open' && this.trustedActors.includes(old.user?.login ?? '')) {
+          await this.api.issues.createComment({ ...target, issue_number: old.number, body: `Replaced by #${pr.number}: the ops run published its complete change as one commit on a new branch from the base.` });
+          await this.api.pulls.update({ ...target, pull_number: old.number, state: 'closed' });
+        }
+        return { closed: old.number };
       } });
     if (heldData && heldText) await this.effects.perform({ key: 'held-back-comment', payload: { pr: pr.number, id: heldData.id }, authorize,
       validate: commentReceipt.parse, reconcile: async () => {

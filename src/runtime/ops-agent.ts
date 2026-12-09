@@ -4,7 +4,7 @@ import { needsHumanLabel, type MergeReview } from '../merge/contract.js';
 import type { Status } from '../types.js';
 import { recordLlmCall, withLlmContext, type LlmTokens } from '../llm/analytics.js';
 import { quota } from './quota.js';
-import { opsContextMax } from './coding-context.js';
+import { opsContextMax, replaceMarker } from './coding-context.js';
 import { harnessRequestLimits } from './coding-contract.js';
 import { defaultCodingBudgetUsd } from './usage.js';
 import type { OpsInboxEvent, RuntimeEvent } from './events.js';
@@ -44,6 +44,8 @@ export const activeRunMaxAgeMs = 6 * 3600000;
 export const stuckAfterMs = 30 * 60000;
 /** An ops run ordered this long ago for a state that is still unchanged, with nothing running, changed nothing: a dead end. */
 export const unchangedAfterMs = 2 * 3600000;
+/** An ops run that ended with one of these ended without a published result: like a run that changed nothing, no new state. */
+const lostStatuses = ['failed', 'cancelled', 'timed_out'];
 /** Limits of the action "resolve a merge conflict", fixed here and not in the task text. */
 export const conflictRunLimits = { perHeadAndBase: 1, perPullRequestAndDay: 2, perRepositoryAndDay: 10 } as const;
 /** At most this many new issues of tasks and pull requests per day over all repositories; beyond it one collective issue lists the rest. */
@@ -68,6 +70,8 @@ const collectiveKey = 'collective';
 /** The one fixed order the agent gives the coding executor for a merge conflict. */
 export const conflictInstruction = 'Merge the current base branch into this branch. Resolve the conflicts so that both changes are kept. '
   + 'Regenerate generated files and lockfiles with the repository\'s own commands. Change nothing else.';
+/** What the run may do when the problem lies in the branch's history (software-factory#634). */
+const replaceInstruction = `If the problem lies in earlier commits of the branch and not in the current files (a secret scanner that flags a password an earlier commit held, a huge or binary commit, a broken merge history), do not patch the branch: leave the workspace with the clean, complete change and start your summary with \`${replaceMarker}\`. The Factory then publishes your complete change as a single commit on a new branch from the current base, opens a new pull request that names the old one and closes the old one. Only you decide this.`;
 /** The one general order of every ops run (software-factory#579); the facts of the hang follow it as untrusted data. */
 export const opsInstruction = 'This task did not reach done: it is stuck. 1. Find out the state of the task and of its pull request, if there is one. '
   + '2. Find where and why it hangs. 3. Take the steps that solve it: change code or tests on this branch, finish the task, or report `blocked`. '
@@ -75,7 +79,8 @@ export const opsInstruction = 'This task did not reach done: it is stuck. 1. Fin
   + 'validation, review findings) and reproduce the failure where you can. `blocked` is the only stop and means a dead end: there are reasons '
   + 'against the merge that cannot be solved without a person (a decision only a person can make, a token, secret or setting that must be '
   + 'configured before the merge, missing credit, contradictory requirements). Report it with a one-paragraph explanation and what a person has '
-  + 'to decide, for example a proposed split of a task that is too large. A timeout, an infrastructure failure or a red check is no dead end: work on it.';
+  + 'to decide, for example a proposed split of a task that is too large. A timeout, an infrastructure failure or a red check is no dead end: work on it. '
+  + replaceInstruction;
 
 export type StuckKind = 'conflict' | 'needs-human' | 'review-rejected' | 'failed' | 'blocked' | 'stalled' | 'sanity' | 'starts-refused' | 'reconcile-failing';
 const kindOrder: StuckKind[] = ['conflict', 'needs-human', 'review-rejected', 'failed', 'blocked', 'sanity', 'starts-refused', 'reconcile-failing', 'stalled'];
@@ -142,7 +147,7 @@ export interface OpsContext {
    * The task's latest real attempt at the text of its latest attempt (no refused or held start): what the Manager starts a
    * rework from. `infrastructure`: it failed before the agent started (the Manager retries it itself). Null without one.
    */
-  latestAttempt?: { executionId: string; status: string; infrastructure: boolean } | null;
+  latestAttempt?: { executionId: string; status: string; infrastructure: boolean; opsRun?: boolean } | null;
   /** The result status of the execution that published the pull request's branch, null where it has none. */
   branchStatus?: string | null;
   /**
@@ -266,6 +271,8 @@ export function untrustedText(text: string, max: number, tail = true): string {
  */
 const redCheckStates = ['failure', 'timed_out', 'startup_failure', 'error'];
 const redRequired = (p: OpsPull) => p.checks.filter(c => c.required === true && redCheckStates.includes(c.state));
+/** Every red check of the head, required ones first: a red external check (a secret scanner, say) blocks a merge just as well. */
+const redChecks = (p: OpsPull) => p.checks.filter(c => redCheckStates.includes(c.state)).sort((a, b) => Number(b.required === true) - Number(a.required === true));
 const age = (since: string, now: Date) => now.getTime() - Date.parse(since);
 
 /**
@@ -461,6 +468,7 @@ const blockOverhead = 160;
 export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext | null, outputs: CheckOutput[], budget: number = opsContextMax, task?: OpsTask): string {
   const max = Math.max(0, Math.min(budget, opsContextMax));
   const red = p ? redRequired(p) : [];
+  const others = p ? redChecks(p).filter(c => c.required !== true) : [];
   const latest = context?.latestAttempt;
   const head = [
     '## Ops run (Software Factory)', '', opsInstruction, '',
@@ -469,7 +477,8 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
     ...(task ? [`- Task #${task.number}: stage ${blockLabel(task.stage)}, status ${blockLabel(task.status)}, labels ${task.labels.map(blockLabel).join(', ') || '-'}`] : []),
     ...(latest ? [`- Latest attempt of the task: ${blockLabel(latest.status)}${latest.infrastructure ? ' (infrastructure failure)' : ''}`] : ['- The task has no attempt at its current text']),
     ...(p ? [`- Pull request #${p.number}, branch ${blockLabel(p.headBranch)}, head ${p.head.slice(0, 12)}, merge state ${blockLabel(p.mergeState)}, merge step ${blockLabel(p.mergeStep ?? '-')}`,
-      `- Red required checks: ${red.length ? red.map(c => `${blockLabel(c.name)} (${blockLabel(c.state)})`).join(', ') : 'none'}`]
+      `- Red required checks: ${red.length ? red.map(c => `${blockLabel(c.name)} (${blockLabel(c.state)})`).join(', ') : 'none'}`,
+      `- Other red checks (not required): ${others.length ? others.map(c => `${blockLabel(c.name)} (${blockLabel(c.state)})`).join(', ') : 'none'}`]
       : ['- The task has no open pull request of its own: this run starts on a new branch from the base and publishes a pull request when it succeeds']), '',
     '### The Factory\'s last status or failure reason', '',
     untrustedBlock('factory-status', [...s.reasons, ...(p?.mergeDetail && !s.reasons.includes(lineOf(p.mergeDetail, 300)) ? [lineOf(p.mergeDetail, 300)] : [])].map(r => lineOf(r, 300)).join('\n') || 'none'),
@@ -480,8 +489,8 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
   const sections = [
     ...(context?.failedValidation?.checks ?? []).map(c => ({ title: `Failed validation check ${blockLabel(c.name)} of the latest attempt (tail of its output)`, source: `validation: ${c.name}`, text: c.excerpt, cap: opsRunContextLimits.validationOutput })),
     ...outputs.map(o => o.source === 'actions-log'
-      ? { title: `Red required check ${blockLabel(o.name)}: tail of its Actions job log (secrets masked)`, source: `job-log: ${o.name}`, text: o.text, cap: opsRunContextLimits.jobLogTail }
-      : { title: `Red required check ${blockLabel(o.name)}: its output (title, summary, text)`, source: `check-output: ${o.name}`, text: o.text, cap: opsRunContextLimits.checkOutput }),
+      ? { title: `Red check ${blockLabel(o.name)}: tail of its Actions job log (secrets masked)`, source: `job-log: ${o.name}`, text: o.text, cap: opsRunContextLimits.jobLogTail }
+      : { title: `Red check ${blockLabel(o.name)}: its output (title, summary, text)`, source: `check-output: ${o.name}`, text: o.text, cap: opsRunContextLimits.checkOutput }),
   ].filter(x => x.text.trim()).slice(0, opsRunContextLimits.checks * 2);
   let text = head.join('\n');
   if (sections.length) {
@@ -852,7 +861,7 @@ export class OpsAgent {
     const fingerprint = createHash('sha256').update(JSON.stringify([stuck.kinds.filter(k => k !== 'stalled'),
       p ? [p.head, p.base, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep] : null,
       task ? [task.stage, task.status, [...task.labels].sort()] : null,
-      latest ? [latest.status, latest.infrastructure, latest.status === 'success' ? null : latest.executionId] : null, context?.refusedStarts ?? 0])).digest('hex').slice(0, 16);
+      latest ? (latest.opsRun && lostStatuses.includes(latest.status) && !latest.infrastructure ? ['ops-lost'] : [latest.status, latest.infrastructure, latest.status === 'success' ? null : latest.executionId]) : null, context?.refusedStarts ?? 0])).digest('hex').slice(0, 16);
     const stateKey = `${stuck.key}@${fingerprint}`;
     // An order that could not be written is tried again on the next pass (at most three times per state).
     let key = stateKey, tries = 0;
@@ -873,7 +882,7 @@ export class OpsAgent {
     // The claims come before the order: a crash or a second pass never orders the same state twice.
     if (!await store.opsClaim({ repository: port.repository, kind: 'ops-run', key, pullRequest: p?.number ?? null, at: now.toISOString() })) return waiting('already-ordered');
     // The context of the hang: what the red required checks report (their job-log tails), read only now.
-    const red = p ? redRequired(p).slice(0, opsRunContextLimits.checks) : [];
+    const red = p ? redChecks(p).slice(0, opsRunContextLimits.checks) : [];
     let outputs: CheckOutput[] = [];
     if (p && red.length && port.checkOutputs) try { outputs = await port.checkOutputs({ head: p.head, checks: red.map(c => c.name) }); } catch { outputs = []; }
     // The task text comes first in the run's description: the context gets what the harness limit leaves (the Manager cuts as well).
