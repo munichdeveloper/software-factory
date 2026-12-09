@@ -224,7 +224,8 @@ export class GitHubClient implements GitHubPort {
     for (const [n, isClosed] of native.closed) dependencyStates.set(n, isClosed);
     for (const n of new Set(issues.flatMap(i => declaredDependencies(i)))) {
       if (dependencyStates.has(n)) continue;
-      try { dependencyStates.set(n, (await this.getIssue(n)).state === 'closed'); }
+      // Only the state counts, so a `Depends on:` naming a pull request resolves once it is merged or closed (controla #235).
+      try { dependencyStates.set(n, (await this.api.issues.get({ ...this.target, issue_number: n })).data.state === 'closed'); }
       catch { dependencyStates.set(n, false); }
     }
     return { issues, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates, nativeDependencies: native.blockers,

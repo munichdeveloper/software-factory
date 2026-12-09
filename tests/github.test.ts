@@ -102,6 +102,21 @@ describe('Octokit adapter against simulated REST and GraphQL HTTP responses', ()
     expect(requested.filter(p => p.endsWith('/timeline')).sort()).toEqual(['/repos/owner/target/issues/1/timeline', '/repos/owner/target/issues/2/timeline']);
     expect(requested.filter(p => p.endsWith('/comments')).sort()).toEqual(['/repos/owner/target/issues/1/comments', '/repos/owner/target/issues/2/comments']);
   });
+  it('resolves a dependency on a merged pull request like one on a closed issue', async () => {
+    const gh = new GitHubClient('owner/target', 'token', 1000, transport((url, _method, body) => {
+      if (isHistory(url, body)) return history();
+      if (url.pathname === '/graphql') return json({ data: { repository: { pullRequests: { nodes: [], pageInfo: { hasNextPage: false } } } } });
+      if (url.pathname.endsWith('/issues')) return json([{ number: 1, title: 'task', body: 'Depends on: #7, #8', state: 'open', labels: [{ name: 'harness:managed' }], updated_at: '2020-01-01T00:00:00Z' }]);
+      if (/\/issues\/1\/(comments|timeline)$/.test(url.pathname)) return json([]);
+      if (url.pathname.endsWith('/issues/7')) return json({ number: 7, title: 'pr', body: '', state: 'closed', labels: [], pull_request: { merged_at: '2026-12-07T17:29:08Z' } });
+      if (url.pathname.endsWith('/issues/8')) return json({ number: 8, title: 'pr', body: '', state: 'open', labels: [], pull_request: {} });
+      if (url.pathname === '/repos/owner/target') return json({ default_branch: 'main', has_issues: true });
+      throw new Error(`Unexpected request ${url.pathname}`);
+    }));
+    const state = await gh.snapshot(null);
+    expect(state.dependencyStates.get(7)).toBe(true);
+    expect(state.dependencyStates.get(8)).toBe(false);
+  });
   it('bootstrap preserves existing labels and is repeatable', async () => {
     const labels = [{ name: allLabels[0], color: 'custom' }]; let posts = 0;
     const gh = new GitHubClient('owner/target', 'token', 1000, transport((_url, method, body) => {
