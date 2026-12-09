@@ -1,6 +1,7 @@
 import { heldBackTrailer, type HeldBackData } from './held-back.js';
 import { Octokit } from '@octokit/rest';
 import { parse } from 'yaml';
+import { structuredPatch } from 'diff';
 import { emptyChangeError, needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, type ReviewComment, type ReviewInput } from './contract.js';
 import { findingMarker } from './review-comments.js';
 import { isWorkflowFile } from './workflow-risk.js';
@@ -179,11 +180,16 @@ export class GitHubMergePort implements MergePort {
           continue;
         }
       }
-      if (!file.patch) throw Object.assign(new Error('Diff is incomplete or contains binary changes'), { path: file.filename });
-      const content = file.status === 'removed' ? await read(file.filename, facts.base) : await read(file.filename, facts.head);
+      // GitHub leaves out the patch of a text file whose diff is too large (e.g. a module that moves 1300 lines out, #518):
+      // the patch is built here from both versions. `read` still refuses binary and oversized files.
+      const before = !file.patch && file.status !== 'added' ? await read(file.previous_filename ?? file.filename, facts.base) : undefined;
+      const after = !file.patch && file.status !== 'removed' ? await read(file.filename, facts.head) : undefined;
+      const patch = file.patch ?? textPatch(before ?? '', after ?? '');
+      if (!patch) throw Object.assign(new Error('Diff is incomplete or contains binary changes'), { path: file.filename });
+      const content = file.status === 'removed' ? before ?? await read(file.filename, facts.base) : after ?? await read(file.filename, facts.head);
       // A modified workflow file also carries its base version: the risk classification compares both (workflow-risk.ts).
       const baseContent = file.status === 'modified' && isWorkflowFile(file.filename) ? await read(file.filename, facts.base) : undefined;
-      changes.push({ path: file.filename, status: file.status, patch: file.patch, content, ...(baseContent !== undefined ? { baseContent } : {}),
+      changes.push({ path: file.filename, status: file.status, patch, content, ...(baseContent !== undefined ? { baseContent } : {}),
         ...(file.previous_filename ? { previousPath: file.previous_filename } : {}) });
       if (Buffer.byteLength(JSON.stringify({ facts: { ...facts, comments: [] }, instructions, changes })) > maxBytes) throw new Error('Review context exceeds limit; no truncated approval');
     }
@@ -408,4 +414,12 @@ export function dispatchTrigger(source: string): boolean {
   if (typeof on === 'string') return on === 'workflow_dispatch';
   if (Array.isArray(on)) return on.includes('workflow_dispatch');
   return !!on && typeof on === 'object' && Object.hasOwn(on, 'workflow_dispatch');
+}
+
+/** A unified diff in GitHub's patch format (hunks only, no file header); empty when both texts are equal. */
+export function textPatch(before: string, after: string): string {
+  return structuredPatch('a', 'b', before, after, '', '', { context: 3 }).hunks
+    // An empty side starts one line earlier, as in `diff -u` and GitHub (`@@ -0,0 +1,2 @@`).
+    .map(h => [`@@ -${h.oldLines ? h.oldStart : h.oldStart - 1},${h.oldLines} +${h.newLines ? h.newStart : h.newStart - 1},${h.newLines} @@`, ...h.lines].join('\n'))
+    .join('\n');
 }
