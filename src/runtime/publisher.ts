@@ -60,10 +60,12 @@ export class RuntimeCodingPublisher {
     const baseBranch = snapshot.baseRef ?? live.default_branch;
     // A rework continues the open pull request of the attempt it follows: same branch, the earlier head as parent.
     const previousId = reworkOf(input);
-    const found = !legacy && previousId ? await this.continuation(target, snapshot, previousId, baseBranch) : null;
     // An ops run that reports `Replace:` replaces the pull request: its complete change is one commit on a new branch from the base.
-    const replaced = found && opsRework(input) && artifact.result.summary.trimStart().startsWith(replaceMarker) ? found : null;
-    const continued = replaced ? null : found;
+    // The decision and the replaced number come from the earlier attempt's receipt alone, so a retry after the old pull request
+    // was closed decides the same (same body, same effect payloads); only the closing effect asks whether it is still open.
+    const replacing = !legacy && !!previousId && opsRework(input) && artifact.result.summary.trimStart().startsWith(replaceMarker);
+    const replaced = replacing ? await this.previousPublication(previousId!) : null;
+    const continued = !legacy && previousId && !replacing ? await this.continuation(target, snapshot, previousId, baseBranch) : null;
     const branch = continued?.branch ?? `sf/issue-${input.issueNumber}/${input.executionId}`;
     const authorize = async () => {
       await this.authorize();

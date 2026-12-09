@@ -43,9 +43,9 @@ export const activeRunMaxAgeMs = 6 * 3600000;
 /** An item whose state did not change for this long is stuck: every task that is neither done nor in progress for 30 minutes gets an ops run. */
 export const stuckAfterMs = 30 * 60000;
 /** An ops run ordered this long ago for a state that is still unchanged, with nothing running, changed nothing: a dead end. */
+export const unchangedAfterMs = 2 * 3600000;
 /** An ops run that ended with one of these ended without a published result: like a run that changed nothing, no new state. */
 const lostStatuses = ['failed', 'cancelled', 'timed_out'];
-export const unchangedAfterMs = 2 * 3600000;
 /** Limits of the action "resolve a merge conflict", fixed here and not in the task text. */
 export const conflictRunLimits = { perHeadAndBase: 1, perPullRequestAndDay: 2, perRepositoryAndDay: 10 } as const;
 /** At most this many new issues of tasks and pull requests per day over all repositories; beyond it one collective issue lists the rest. */
@@ -70,8 +70,9 @@ const collectiveKey = 'collective';
 /** The one fixed order the agent gives the coding executor for a merge conflict. */
 export const conflictInstruction = 'Merge the current base branch into this branch. Resolve the conflicts so that both changes are kept. '
   + 'Regenerate generated files and lockfiles with the repository\'s own commands. Change nothing else.';
-/** The one general order of every ops run (software-factory#579); the facts of the hang follow it as untrusted data. */
+/** What the run may do when the problem lies in the branch's history (software-factory#634). */
 const replaceInstruction = `If the problem lies in earlier commits of the branch and not in the current files (a secret scanner that flags a password an earlier commit held, a huge or binary commit, a broken merge history), do not patch the branch: leave the workspace with the clean, complete change and start your summary with \`${replaceMarker}\`. The Factory then publishes your complete change as a single commit on a new branch from the current base, opens a new pull request that names the old one and closes the old one. Only you decide this.`;
+/** The one general order of every ops run (software-factory#579); the facts of the hang follow it as untrusted data. */
 export const opsInstruction = 'This task did not reach done: it is stuck. 1. Find out the state of the task and of its pull request, if there is one. '
   + '2. Find where and why it hangs. 3. Take the steps that solve it: change code or tests on this branch, finish the task, or report `blocked`. '
   + 'Keep the work already done and the acceptance criteria. Read the hang context below (the Factory\'s status, job logs, check output, failed '
