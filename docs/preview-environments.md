@@ -14,7 +14,7 @@ Ein fester `staging`-Branch, in den alle Kandidaten zusammenlaufen, wurde verwor
 - **Drift.** Abgelehnte oder geänderte PRs bleiben in `staging`, bis jemand den Branch neu aufsetzt. Getestet würde ein
   Stand, der so nie auf `main` landet.
 - **Bruch mit dem Broker.** Der Broker merged nur den exakt geprüften Head (`api.merge(number, f.head, …)` in
-  `src/merge/manager.ts`). Ein Staging-Ergebnis hätte mit diesem Head nichts zu tun.
+  `src/merge/completion.ts`). Ein Staging-Ergebnis hätte mit diesem Head nichts zu tun.
 
 Stattdessen bekommt jeder Kandidat eine eigene, kurzlebige Umgebung. `staging` bleibt optional als **Spiegel von
 `main`** für Smoke-Tests nach dem Merge (Abschnitt 8), nie als Sammelbecken.
