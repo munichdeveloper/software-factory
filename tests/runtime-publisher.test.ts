@@ -42,11 +42,12 @@ const artifact = (): CodingArtifact => ({ contractVersion: '3.0', baseSha: snaps
     status: 'success', summary: 'Implemented and tested; @nobody <untrusted>', artifacts: [], error: null },
   changes: [{ path: 'result.txt', content: Buffer.from('verified').toString('base64'), mode: '100644' }] });
 const previousAttempt = '7'.repeat(32);
-function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex') {
+function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex', previous?: (id: string) => Promise<{ number: number; head: string } | null>) {
   const store = new Store(), writes: { kind: string; body: Record<string, unknown> }[] = [];
   const blobs = new Map<string, string>();
   let branch: string | null = null, pr: Record<string, unknown> | null = null, comment: Record<string, unknown> | null = null, heldComment: Record<string, unknown> | null = null;
   const baseTree: { path: string; type: string; mode: string; sha: string }[] = [];
+  let previousBranch = '6'.repeat(40);
   let lost: string | null = null, before: string | null = null, collision = false, duplicate = false, moved: false | 'forward' | 'rewritten' = false;
   const closed: number[] = [];
   const object = (body: unknown) => createHash('sha1').update(JSON.stringify(body)).digest('hex');
@@ -67,13 +68,17 @@ function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex
     else if (path.startsWith('/git/blobs/') && method === 'GET') { const sha = path.split('/').at(-1)!; data = blobs.has(sha) ? { sha, content: blobs.get(sha) } : {}; if (!blobs.has(sha)) status = 404; }
     else if (path === '/git/blobs') { const bytes = Buffer.from(body.content, 'base64'); const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'); blobs.set(sha, body.content); data = { sha }; }
     else if (path === '/git/trees' || path === '/git/commits') data = { sha: object(body) };
+    else if (path === `/git/ref/heads/sf/issue-2/${previousAttempt}`) data = { object: { sha: previousBranch } };
+    else if (path === `/git/refs/heads/sf/issue-2/${previousAttempt}` && method === 'PATCH') { previousBranch = body.sha; writes.push({ kind: 'branch-update', body }); data = { object: { sha: previousBranch } }; }
     else if (path.startsWith('/git/ref/heads/sf/')) { data = { object: { sha: collision ? '8'.repeat(40) : branch } }; if (!branch && !collision) status = 404; }
     else if (path === '/git/refs') { branch = body.sha; data = { object: { sha: branch } }; }
     else if (path === '/pulls' && method === 'POST') { pr = { ...body, number: 9, html_url: 'https://github.com/owner/target/pull/9', head: { sha: branch }, user: { login: 'factory[bot]' }, state: 'open', merged_at: null }; data = pr; }
     else if (path === '/pulls' && new URL(String(input)).searchParams.get('head') === `owner:sf/issue-2/${previousAttempt}`) data = new URL(String(input)).searchParams.get('state') === 'open'
       ? [{ number: 5, user: { login: 'factory[bot]' } }, { number: 6, user: { login: 'stranger' } }].filter(p => !closed.includes(p.number)) : [];
+    else if (path === '/pulls/5' && method === 'GET') data = { number: 5, state: closed.includes(5) ? 'closed' : 'open', merged_at: null, base: { ref: 'main' }, head: { ref: `sf/issue-2/${previousAttempt}`, repo: { id: 42 } }, user: { login: 'factory[bot]' } };
     else if (path === '/pulls') data = pr ? duplicate ? [pr, pr] : [pr] : [];
     else if (/^\/issues\/[56]\/comments$/.test(path) && method === 'POST') data = { id: 2 };
+    else if (path === '/pulls/5' && method === 'PATCH' && body.state === undefined) { writes.push({ kind: 'pr-update', body }); data = { number: 5, html_url: 'https://github.com/owner/target/pull/5', ...body }; }
     else if (/^\/pulls\/[56]$/.test(path) && method === 'PATCH') { closed.push(Number(path.split('/').at(-1))); writes.push({ kind: 'close-pr', body: { ...body, number: Number(path.split('/').at(-1)) } }); data = {}; }
     else if (path === '/issues/9/comments' && method === 'POST') { heldComment = { id: 3, body: body.body, user: { login: 'factory[bot]' } }; data = heldComment; }
     else if (path === '/issues/9/comments') data = heldComment ? [heldComment] : [];
@@ -85,7 +90,7 @@ function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex
   };
   const api = new Octokit({ auth: 'test-only', request: { fetch: fetcher }, log: { debug() {}, info() {}, warn() {}, error() {} } });
   const authorize = vi.fn(async () => {});
-  const publisher = (identity?: { name: string; email: string }) => new RuntimeCodingPublisher(api, new RuntimeEffects(store, 42, snapshot.admission.input.executionId, hash(selectedSnapshot)), authorize, ['factory[bot]'], agent, identity);
+  const publisher = (identity?: { name: string; email: string }) => new RuntimeCodingPublisher(api, new RuntimeEffects(store, 42, snapshot.admission.input.executionId, hash(selectedSnapshot)), authorize, ['factory[bot]'], agent, identity, previous);
   const publish = (source = artifact(), validation?: ValidationReport) => publisher().publish(selectedSnapshot, source, '2026-11-09T13:00:00.000Z', validation);
   const publishAs = (identity: { name: string; email: string }) => publisher(identity).publish(selectedSnapshot, artifact(), '2026-11-09T13:00:00.000Z');
   return { store, writes, publish, publishAs, authorize, base: (path: string, text: string) => { const content = Buffer.from(text).toString('base64'); const bytes = Buffer.from(text); const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'); blobs.set(sha, content); baseTree.push({ path, type: 'blob', mode: '100644', sha }); }, lose: (key: string) => { lost = key; }, failBefore: (key: string) => { before = key; }, collide: () => { collision = true; }, duplicate: () => { duplicate = true; }, move: (how: 'forward' | 'rewritten' = 'rewritten') => { moved = how; } };
@@ -117,6 +122,43 @@ it('replaces the draft of the attempt a rework continues, and no pull request of
   expect(f.writes.filter(w => w.kind === 'superseded-comment').map(w => w.body.body)).toEqual(['Superseded by #9: a further attempt that continues these changes after the failed validation.']);
   const plain = fixture(); await plain.publish();
   expect(plain.writes.some(w => w.kind === 'close-pr')).toBe(false);
+});
+it('publishes the complete change of a replacing ops run as one commit on a new branch from the base and closes the replaced pull request', async () => {
+  const opsInput = { ...snapshot.admission.input, title: 'Safe change', contextReferences: [`urn:sf-rework:${previousAttempt}`, 'urn:sf-ops-rework'] };
+  const replacing = snapshotSchema.parse({ ...snapshot, admission: { ...snapshot.admission, input: opsInput } });
+  const source = artifact(); source.result.summary = 'Replace: an earlier commit held a test password; the current files are clean.';
+  const f = fixture(replacing, 'codex', async id => id === previousAttempt ? { number: 5, head: '6'.repeat(40) } : null);
+  const pr = await f.publish(source);
+  expect(pr.number).toBe(9);
+  const commit = f.writes.find(w => w.kind === 'commit')!.body;
+  expect(commit.parents).toEqual([snapshot.baseSha]);
+  expect(f.writes.filter(w => w.kind === 'commit')).toHaveLength(1);
+  expect(f.writes.find(w => w.kind === 'branch')!.body.ref).toBe(`refs/heads/sf/issue-2/${snapshot.admission.input.executionId}`);
+  expect(f.writes.find(w => w.kind === 'draft-pr')!.body.body).toContain('Replaces #5');
+  expect(f.writes.filter(w => w.kind === 'close-pr').map(w => w.body)).toEqual([{ state: 'closed', number: 5 }]);
+  expect(f.writes.filter(w => w.kind === 'superseded-comment').map(w => w.body.body)).toEqual(['Replaced by #9: the ops run published its complete change as one commit on a new branch from the base.']);
+  // Without the report the run continues the pull request's branch: the earlier head is the parent, no new branch, nothing replaced.
+  const plain = fixture(replacing, 'codex', async () => ({ number: 5, head: '6'.repeat(40) }));
+  const continuing = await plain.publish();
+  expect(continuing.number).toBe(5);
+  expect((plain.writes.find(w => w.kind === 'commit')!.body.parents as string[])[0]).toBe('6'.repeat(40));
+  expect(plain.writes.some(w => w.kind === 'branch-update')).toBe(true);
+  expect(plain.writes.some(w => w.kind === 'branch' || w.kind === 'draft-pr' || w.kind === 'close-pr')).toBe(false);
+  expect(plain.writes.some(w => JSON.stringify(w.body).includes('Replaces'))).toBe(false);
+});
+it('finishes a replacing publication whose later effect was lost after the replaced pull request was closed', async () => {
+  const opsInput = { ...snapshot.admission.input, title: 'Safe change', contextReferences: [`urn:sf-rework:${previousAttempt}`, 'urn:sf-ops-rework'] };
+  const replacing = snapshotSchema.parse({ ...snapshot, admission: { ...snapshot.admission, input: opsInput } });
+  const source = artifact(); source.result.summary = 'Replace: an earlier commit held a test password; the current files are clean.';
+  const f = fixture(replacing, 'codex', async id => id === previousAttempt ? { number: 5, head: '6'.repeat(40) } : null);
+  f.lose('publication-comment'); await expect(f.publish(source)).rejects.toThrow('Response lost after acceptance');
+  // The replaced pull request is closed now: the retry decides the same and neither conflicts nor closes it twice.
+  expect(f.writes.filter(w => w.kind === 'close-pr')).toHaveLength(1);
+  const pr = await f.publish(source);
+  expect(pr.number).toBe(9);
+  expect(f.writes.filter(w => w.kind === 'close-pr')).toHaveLength(1);
+  expect(f.writes.filter(w => w.kind === 'draft-pr')).toHaveLength(1);
+  expect(f.writes.filter(w => w.kind === 'commit')).toHaveLength(1);
 });
 it('publishes canary changes only against the frozen integration branch', async () => {
   const f = fixture(snapshotSchema.parse({...snapshot,baseRef:'test/temporal-rc'})); await f.publish();
