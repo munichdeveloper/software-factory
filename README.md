@@ -42,7 +42,7 @@ For persisted-state compatibility, SF retains existing `harness:*` GitHub labels
 follow-up keys and SF delegation envelope 1.0. New journals use
 `software-factory:v1`; legacy `dev-agent-harness:v1` comments and old worker run
 names are accepted. These are SF's storage compatibility, not Harness features.
-See [migration](docs/migration.md) and [configuration](docs/configuration.md).
+See [migration](docs/migration.md) and [configuration](docs/configuration/README.md).
 
 ## Development
 
@@ -50,12 +50,12 @@ See [migration](docs/migration.md) and [configuration](docs/configuration.md).
 Build the pinned Harness separately, set `HARNESS_ENTRYPOINT` to its absolute
 `dist/cli.js` path, then run `npm run test:integration`. CI checks out that exact
 runtime, runs the real cross-repository protocol test and rejects bundle/schema
-drift. Optional [AI-reviewed PR merging](docs/merging.md) is disabled by default.
+drift. Optional [AI-reviewed PR merging](docs/merging/README.md) is disabled by default.
 It requires a real code-review decision and native GitHub gates; green CI alone
 does not authorize a merge. Existing PRs can be explicitly enrolled by label.
 A [concept for per-PR preview environments](docs/preview-environments.md) on Coolify
 (not implemented) describes an additional E2E gate before merging. Optional
-[risk-based auto-merge](docs/merging.md#risk-based-auto-merge) lets the Factory merge
+[risk-based auto-merge](docs/merging/risk-based-auto-merge.md#risk-based-auto-merge) lets the Factory merge
 low- and medium-risk PRs on its own and ask for approval above a threshold.
 A [concept for failure events](docs/failure-events.md) (not implemented) publishes failed
 validation steps and refused starts and resumes a refused start once its cause is gone.

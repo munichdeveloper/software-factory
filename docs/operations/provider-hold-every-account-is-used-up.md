@@ -1,0 +1,46 @@
+## Provider hold: every account is used up
+
+When every account configured for a purpose is verifiably used up, the broker holds that purpose per repository
+instead of letting each run or review fail on its own (SF #393). Only definite provider answers count, the same ones the
+credit probe uses (`src/runtime/agent-selection.ts`): Anthropic 400 "credit balance" or "reached your specified API
+usage limits", the enforced spend limit (or 402); OpenAI 429 `insufficient_quota` or "Quota exceeded"; the Claude
+subscription's usage limit (its 5-hour or weekly window, a 429 or Claude Code's usage-limit message); and, for coding,
+the Factory's own daily subscription cap. A timeout, a rate limit without a quota code, a 5xx or a network error never
+starts a hold.
+
+- **Coding.** When every agent of `workers.coding.agents` (`retryAgents` for an escalated attempt, plus the router's
+  coding candidates) is used up or capped, the runtime preflight refuses the start with `PROVIDER_HOLD` before any
+  intent exists: no run is dispatched, no attempt is counted and no `harness:failed` is set. The task stays queued; its
+  status comment and the monitor queue show the reason, e.g. "Alle konfigurierten Konten erschöpft: Anthropic API, Abo
+  (Tageslimit), OpenAI". A run whose probed agents all answered exhausted, or whose agent's provider answered so during
+  the run (a run of at most two turns and a few cents whose code job log shows the provider's own answer), ends with
+  `PROVIDER_EXHAUSTED` and costs no attempt either, without the limit of three that applies to
+  `EXECUTOR_INFRASTRUCTURE_FAILURE`.
+- **Lost runs.** A run whose workflow ended without an inner error code (`WORKFLOW_FAILED`, e.g. a deploy restarted the
+  runtime while it ran) is a run the runtime lost, not a failure of the agent (SF #458). Like
+  `EXECUTOR_INFRASTRUCTURE_FAILURE` it costs no attempt, within the same three free failures per task version, and does
+  not escalate to `retryAgents`. A lost rework starts again as the same rework of the same attempt (a conflict rework
+  stays a conflict rework and still counts toward `maxConflictReworks`).
+- **Merge review and risk assessment.** When the reviewer chain (Claude, OpenAI, the subscription, or the routed
+  candidates) or the risk chain answers only with exhaustion, the merge pass makes no further review or risk call. Pull
+  requests that wait for one get the step `waiting` with "KI-Review pausiert: alle Review-Konten erschöpft" instead of
+  a per-PR error, keep their order, and are reviewed in the next pass after the hold ends. Checks, branch updates and
+  merges of already reviewed heads go on.
+- **The subscription's usage window.** A usage-limit answer of the Claude subscription counts as exhaustion of that
+  account and never asks a person for approval: the subscription is held until the reset time the answer names, or,
+  without one, probed again every 15 minutes, and used again on its own. The Factory's own daily cap
+  (`FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY`) and its per-run approval (`SUBSCRIPTION_APPROVAL_REQUIRED`) stay as they are.
+
+**Recovery.** While a hold lasts, the broker asks at most once per purpose and repository every 15 minutes with the
+existing probe request: for coding, one start goes through and its executor probes every agent before the agent runs;
+for reviews, the broker probes its own accounts (the minimal Messages and Responses requests, one tiny Claude Code call
+for the subscription). The first successful probe or call lifts the hold and the queue continues in its previous order;
+nobody needs to re-apply labels. Topping up a balance only shortens the wait until the next probe.
+
+**How to recognise it.** One Slack message when a hold starts ("SF Coding pausiert" or "SF KI-Review pausiert", with
+the used-up accounts) and one when it ends ("… läuft wieder"), in the repository's `attention_required` channel
+(`#factory-todo`), never one per task or pull request. `GET /v1/queue` lists the active holds per repository in
+`providerHolds` (purpose, since, reason, accounts, next probe); held tasks are at stage `queued` with the hold reason,
+and pull requests show the paused step. The broker logs `factory-provider-hold` with `outcome: started` or `ended`, and
+the report of each reconciliation names `PROVIDER_HOLD` for the held starts. The hold is kept in the broker's memory: after
+a restart the first run or review finds out again.
