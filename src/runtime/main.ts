@@ -26,6 +26,7 @@ import { hash } from '../state/identity.js';
 import { releaseSchema, baseRefSchema, executorWorkflowSchema } from './contract.js';
 import { RuntimeStore, type Registration } from './store.js';
 import { RuntimeController, type RuntimeRepository } from './controller.js';
+import { githubPause, untilQuota } from './quota.js';
 import { startReconcileSchedule, type ReconcileSchedule } from './schedule.js';
 import { QueueBoard } from './queue.js';
 import { AnalyticsIssueSync } from './analytics.js';
@@ -145,18 +146,6 @@ export async function main(args = process.argv.slice(2)) {
   const packageFile = async (name: string) => process.env[name] ? JSON.parse(await readFile(resolve(process.env[name]!), 'utf8')) as unknown : undefined;
   const workerPackage = await packageFile('FACTORY_RELEASE_FILE'), previousPackage = await packageFile('FACTORY_PREVIOUS_RELEASE_FILE');
   const host = workerPackage === undefined ? null : hostReleases(workerPackage, previousPackage);
-  // The acceptance repository of the deployment canary (software-factory#27): bound without a ready grant and with the
-  // test worker only. Configured through the deployment (FACTORY_CANARY_REPOSITORY), never by editing the host.
-  // A canary that cannot be bound is logged and left out: it must never keep the broker from serving the others.
-  const canaryItem = await boundCanary().catch(error => {
-    console.error(JSON.stringify({ event: 'factory-canary', outcome: 'unbound', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
-    return null;
-  });
-  if (canaryItem && host && !registry.repositories.some(r => r.repositoryId === canaryItem.repositoryId)) {
-    registry.repositories.push(registrySchema.shape.repositories.element.parse({ ...canaryItem, release: host.release,
-      approvalMode: 'manual', requireHumanGate: false, validateCoding: false }));
-  }
-  if (workerPackage !== undefined) supersedeRelease(registry.repositories, workerPackage, previousPackage);
   // Runs of the previous release are ended after this many hours; 0 keeps them until they end by themselves.
   const retainedRunMs = z.coerce.number().min(0).max(720).parse(process.env.FACTORY_RETAINED_RUN_HOURS ?? '2') * 3600000;
   const store = new RuntimeStore(new Pool({ connectionString: process.env.FACTORY_RUNTIME_DATABASE_URL, max: 8, connectionTimeoutMillis: 5000 }));
@@ -405,17 +394,6 @@ export async function main(args = process.argv.slice(2)) {
         outcomes: new GitHubOutcomeReader(api, owner, repo) };
     };
     const bindings: RuntimeBinding[] = [];
-    for (const item of registry.repositories) bindings.push(await bind(item));
-    // Private repositories the runtime does not serve but whose CI should follow the fallback too (for example the
-    // SF Manager itself): "id:owner/name" pairs, reached through the App installation of the bound repositories.
-    const runnerInstallation = registry.repositories.find(item => item.githubInstallationId)?.githubInstallationId;
-    for (const entry of (process.env.FACTORY_RUNNER_REPOSITORIES ?? '').split(',').map(e => e.trim()).filter(Boolean)) {
-      const [, id, repository] = /^([0-9]+):([\w.-]+\/[\w.-]+)$/.exec(entry) ?? [];
-      if (!id || !repository || !runnerInstallation) throw new Error(`INVALID_RUNNER_REPOSITORY ${entry}`);
-      const item = { repositoryId: Number(id), repository, githubInstallationId: runnerInstallation } as Item;
-      addRunnerPort(item, scopedRuntimeGitHub({ appId: z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID),
-        privateKey: z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY), installationId: runnerInstallation, repositoryId: item.repositoryId }));
-    }
     // Repositories the SF Manager registered (Temporal rollout): served with the PINNED worker release, the ready
     // label as grant and independent validation. A registration that cannot be bound is reported, never fatal for
     // the repositories of the static registry.
@@ -423,17 +401,12 @@ export async function main(args = process.argv.slice(2)) {
       if (!host) throw new Error('REGISTRATION_REQUIRES_PINNED_RELEASE');
       return bind(registeredItem(registration, host.release, host.retainedReleases));
     };
-    for (const registration of await store.registrations()) {
-      if (bindings.some(b => b.repository.repositoryId === registration.repositoryId)) continue;
-      try { bindings.push(await registered(registration)); }
-      catch (error) { console.warn(JSON.stringify({ event: 'factory-registration-unavailable', repositoryId: registration.repositoryId,
-        reason: error instanceof Error && /^[A-Z_]+$/.test(error.message) ? error.message : 'BINDING_FAILED' })); }
-    }
     const register = async (registration: Registration) => {
       const binding = await registered(registration);
       await store.register(registration);
       return binding;
     };
+
     const notifications = process.env.SLACK_BOT_TOKEN ? new SlackSink(process.env.SLACK_BOT_TOKEN) : undefined;
     const monitor = new SanityMonitor(store, undefined, process.env.SLACK_BOT_TOKEN ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined);
     // The broker reconciles its repositories itself; 0 leaves it to external callers (the SF Manager) as before.
@@ -445,6 +418,7 @@ export async function main(args = process.argv.slice(2)) {
     const queue = new QueueBoard(undefined, interval || null);
     queue.providerHolds = repositoryId => providerHolds.view(repositoryId);
     queue.accountLimits = () => providerHolds.limits();
+    queue.githubPausedUntil = () => githubPause.until();
     // Cost analytics (GET /v1/analytics, same token as the queue): issue titles and merges from each reconciliation.
     const analytics = new AnalyticsIssueSync(store);
     // Intervention log (software-factory#437): measures how often a person has to step in; GET /v1/incidents and /v1/intervention-rate.
@@ -480,11 +454,47 @@ export async function main(args = process.argv.slice(2)) {
       } });
     const serverOptions = { acceptance: { runner: acceptance, store: acceptanceStore }, limits: { reactivate: (account: Account, actor: string) => providerHolds.reactivate(account, actor) }, monitor, queue, analytics, events, incidents, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
       monitorToken: process.env.FACTORY_MONITOR_TOKEN ?? '', ...(notifications ? { notifications } : {}), ...(runnerFallback?.runnerPool ? { runnerPool: runnerFallback.runnerPool } : {}) };
+    let serving: Promise<{ port: number; addresses: string[]; servers: ReturnType<typeof runtimeServer>[] }> | undefined;
+    // The HTTP API listens before the first GitHub call that may have to wait for the quota (software-factory#588), else at the latest here.
+    const serve = () => serving ??= (async () => {
     const port = z.coerce.number().int().min(1024).max(65535).parse(process.env.FACTORY_RUNTIME_PORT ?? '8095');
     const addresses = await listenAddresses(process.env.FACTORY_RUNTIME_LISTEN_ALIAS);
     // One server per address; they share the options, so a registration through either is served by both.
     const servers = addresses.map(() => runtimeServer(serverOptions));
     await Promise.all(servers.map((server, i) => new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(port, addresses[i], resolve); })));
+    return { port, addresses, servers };
+    })();
+
+    // The acceptance repository of the deployment canary (software-factory#27): bound without a ready grant and with the
+    // test worker only. Configured through the deployment (FACTORY_CANARY_REPOSITORY), never by editing the host.
+    // A canary that cannot be bound is logged and left out: it must never keep the broker from serving the others.
+    const canaryItem = await untilQuota('canary', () => boundCanary(), { waiting: async () => { await serve(); } }).catch(error => {
+      console.error(JSON.stringify({ event: 'factory-canary', outcome: 'unbound', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
+      return null;
+    });
+    if (canaryItem && host && !registry.repositories.some(r => r.repositoryId === canaryItem.repositoryId)) {
+      registry.repositories.push(registrySchema.shape.repositories.element.parse({ ...canaryItem, release: host.release,
+        approvalMode: 'manual', requireHumanGate: false, validateCoding: false }));
+    }
+    if (workerPackage !== undefined) supersedeRelease(registry.repositories, workerPackage, previousPackage);
+    for (const item of registry.repositories) bindings.push(await untilQuota(`bind ${item.repository}`, () => bind(item), { waiting: async () => { await serve(); } }));
+    // Private repositories the runtime does not serve but whose CI should follow the fallback too (for example the
+    // SF Manager itself): "id:owner/name" pairs, reached through the App installation of the bound repositories.
+    const runnerInstallation = registry.repositories.find(item => item.githubInstallationId)?.githubInstallationId;
+    for (const entry of (process.env.FACTORY_RUNNER_REPOSITORIES ?? '').split(',').map(e => e.trim()).filter(Boolean)) {
+      const [, id, repository] = /^([0-9]+):([\w.-]+\/[\w.-]+)$/.exec(entry) ?? [];
+      if (!id || !repository || !runnerInstallation) throw new Error(`INVALID_RUNNER_REPOSITORY ${entry}`);
+      const item = { repositoryId: Number(id), repository, githubInstallationId: runnerInstallation } as Item;
+      addRunnerPort(item, scopedRuntimeGitHub({ appId: z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID),
+        privateKey: z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY), installationId: runnerInstallation, repositoryId: item.repositoryId }));
+    }
+    for (const registration of await store.registrations()) {
+      if (bindings.some(b => b.repository.repositoryId === registration.repositoryId)) continue;
+      try { bindings.push(await untilQuota(`bind ${registration.repository}`, () => registered(registration), { waiting: async () => { await serve(); } })); }
+      catch (error) { console.warn(JSON.stringify({ event: 'factory-registration-unavailable', repositoryId: registration.repositoryId,
+        reason: error instanceof Error && /^[A-Z_]+$/.test(error.message) ? error.message : 'BINDING_FAILED' })); }
+    }
+    const { port, addresses, servers } = await serve();
     const schedule = scheduled.current = startReconcileSchedule(bindings, { store, monitor, queue, analytics, events, incidents, ...(notifications ? { notifications } : {}) }, interval * 1000);
     // The ops agent (software-factory#438): looks for stuck work every 15 minutes; nothing else calls it. FACTORY_OPS_AGENT=off turns it off.
     // Issues for repository-wide stuck items go to the factory repository (FACTORY_OPS_HOME_REPOSITORY).

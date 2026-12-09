@@ -111,7 +111,9 @@ export interface QueuePullRequest {
 export interface QueueSchedule { passStartedAt: string | null; nextPassAt: string | null }
 export interface QueueView extends QueueSchedule { generatedAt: string; reconcileIntervalSeconds: number | null; repositories: QueueRepository[];
   /** The global account limits (SF #590): exhausted subscriptions and deactivated API accounts, with when the pause is expected to end. */
-  accountLimits: AccountLimitView[] }
+  accountLimits: AccountLimitView[];
+  /** While GitHub's request quota is used up (software-factory#588): when GitHub work resumes; null otherwise. */
+  githubPausedUntil: string | null }
 interface Target { repositoryId: number; repository: string }
 
 /** The order of the queue: what runs first, then what the Factory will most likely start next. */
@@ -232,6 +234,8 @@ export class QueueBoard {
   providerHolds?: (repositoryId: number) => ProviderHoldView[];
   /** The global account limits; set by the broker, without it none are shown. */
   accountLimits?: () => AccountLimitView[];
+  /** When GitHub work is paused until (epoch milliseconds), or null; set by the broker. */
+  githubPausedUntil?: () => number | null;
   /** Tasks whose ops run waits for the daily budget (software-factory#594), by repository; their reason in the view names the wait. */
   private opsWaits = new Map<number, ReadonlyMap<number, string>>();
   setOpsWaits(repositoryId: number, waits: ReadonlyMap<number, string>) { if (waits.size) this.opsWaits.set(repositoryId, new Map(waits)); else this.opsWaits.delete(repositoryId); }
@@ -289,6 +293,7 @@ export class QueueBoard {
     let accountLimits: AccountLimitView[] = [];
     try { accountLimits = this.accountLimits?.() ?? []; } catch { /* the limits never fail the view */ }
     return { generatedAt: this.now().toISOString(), reconcileIntervalSeconds: this.reconcileIntervalSeconds, ...this.plan, accountLimits,
+      githubPausedUntil: (() => { try { const until = this.githubPausedUntil?.() ?? null; return until === null ? null : new Date(until).toISOString(); } catch { return null; } })(),
       repositories: targets.map(t => { const holds = this.holdsOf(t.repositoryId);
         const current = this.current(t), waits = this.opsWaits.get(t.repositoryId);
         const entries = waits ? current.entries.map(e => waits.has(e.issueNumber) && !e.run ? { ...e, reason: waits.get(e.issueNumber)! } : e) : current.entries;

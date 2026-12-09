@@ -48,3 +48,67 @@ export function rateLimitReset(error: unknown): number | null {
   const reset = Number(headers['x-ratelimit-reset']);
   return Number.isFinite(reset) && reset > 0 ? reset * 1000 : null;
 }
+
+/** Safety margin after the reset time, and the longest single wait (one limit window plus five minutes). */
+export const quotaMarginMs = 5000, quotaMaxWaitMs = 65 * 60000;
+/**
+ * What an exhausted GitHub limit looks like: the primary limit (403 or 429 with `x-ratelimit-remaining: 0`, see
+ * `rateLimitReset`) or a secondary limit (403 or 429 with `retry-after`). `resetAt` is epoch milliseconds, `resource`
+ * the limit's resource name (`core` where GitHub does not say). Null for every other error.
+ */
+export function quotaExhausted(error: unknown, now: number = Date.now()): { resetAt: number; resource: string } | null {
+  const primary = rateLimitReset(error);
+  const { response } = (error ?? {}) as { response?: { headers?: Record<string, unknown> } };
+  const headers = response?.headers ?? {};
+  const resource = typeof headers['x-ratelimit-resource'] === 'string' && headers['x-ratelimit-resource'] ? headers['x-ratelimit-resource'] : 'core';
+  if (primary !== null) return { resetAt: primary, resource };
+  const { status } = (error ?? {}) as { status?: unknown };
+  if (status !== 403 && status !== 429) return null;
+  const retry = Number(headers['retry-after']);
+  return Number.isFinite(retry) && retry > 0 ? { resetAt: now + retry * 1000, resource: 'secondary' } : null;
+}
+/** How long to wait for a reset time: until then plus a small margin, at most 65 minutes. */
+export const quotaWaitMs = (resetAt: number, now: number = Date.now()) => Math.min(Math.max(resetAt - now, 0) + quotaMarginMs, quotaMaxWaitMs);
+
+/**
+ * The broker-wide pause of GitHub work (software-factory#588): set when GitHub says the quota is used up. While it lasts
+ * the scoped GitHub clients send no request and the reconcile schedule starts no pass.
+ */
+export class GitHubPause {
+  private until_ = 0;
+  constructor(private now: () => number = Date.now) {}
+  /** Pauses until `untilMs` (epoch milliseconds); never shortens a pause. */
+  pause(untilMs: number) { if (untilMs > this.until_) this.until_ = untilMs; }
+  /** The end of the pause (epoch milliseconds), or null when none applies. */
+  until(): number | null { return this.now() < this.until_ ? this.until_ : null; }
+}
+export const githubPause = new GitHubPause();
+
+/** The error the scoped clients throw while paused instead of sending a request; it reads as an exhausted primary limit. */
+export function pausedError(untilMs: number) {
+  return Object.assign(new Error('GITHUB_QUOTA_PAUSED'), { status: 403,
+    response: { headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.ceil(untilMs / 1000)) } } });
+}
+
+interface WaitOptions { pause?: GitHubPause; now?: () => number; sleep?: (ms: number) => Promise<void>; log?: (line: Record<string, unknown>) => void;
+  /** Called before the wait starts (the broker starts serving its HTTP API there). */
+  waiting?: () => Promise<void> | void }
+/**
+ * Runs a startup step; when GitHub answers that the quota is used up, logs `factory-github-quota-wait`, waits for the
+ * reset (plus a margin, at most 65 minutes) and runs the step again. Every other error is thrown unchanged.
+ */
+export async function untilQuota<T>(step: string, run: () => Promise<T>, options: WaitOptions = {}): Promise<T> {
+  const pause = options.pause ?? githubPause, now = options.now ?? Date.now, sleep = options.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const log = options.log ?? (line => console.log(JSON.stringify(line)));
+  for (;;) {
+    try { return await run(); } catch (error) {
+      const exhausted = quotaExhausted(error, now());
+      if (!exhausted) throw error;
+      const wait = quotaWaitMs(exhausted.resetAt, now());
+      pause.pause(now() + wait);
+      log({ event: 'factory-github-quota-wait', step, resource: exhausted.resource, resetAt: new Date(exhausted.resetAt).toISOString(), waitSeconds: Math.ceil(wait / 1000) });
+      await options.waiting?.();
+      await sleep(wait);
+    }
+  }
+}
