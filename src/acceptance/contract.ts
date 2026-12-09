@@ -11,7 +11,7 @@ export type AcceptanceResult = z.infer<typeof acceptanceResult>;
 export const acceptanceEnvName = z.string().regex(/^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$/);
 /**
  * The only test-login names a repository may use: `SF_ACCEPTANCE_<repository id>_USERNAME` and `…_PASSWORD`, matched exactly.
- * All logins live in one `acceptance.env`, so the prefix alone would let one repository's configuration name another
+ * All logins live in one `.sf-acceptance.env` (written by the deployment from the `acceptance-env` input), so the prefix alone would let one repository's configuration name another
  * repository's login and send it to a URL it controls. The numeric GitHub repository id is unique and cannot collide the
  * way encoded names do (owner/name-x vs owner/name, a-b/c vs a/b-c). Broker and service both check it.
  */

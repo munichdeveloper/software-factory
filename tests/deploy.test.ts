@@ -227,6 +227,29 @@ describe('docker-ssh deployment', () => {
     expect(await readFile(join(root, 'srv', 'app', 'releases', next, '.sf-deploy.env'), 'utf8')).toBe('');
   });
 
+  it('writes the acceptance environment into its own file, apart from .sf-deploy.env', async () => {
+    const sha = await commit({ 'compose.yaml': 'services: {}\n' });
+    const lines: string[] = [];
+    const report = await executeDeploy({ config: config({ path: join(root, 'srv', 'app'), project: 'app', healthcheck: { timeoutSeconds: 10 } }),
+      sha, sourceDir: repo, transport: new LocalTransport(env), port: new FakePort(), log: line => lines.push(line),
+      environment: parseDeployEnvironment('DEPLOY_ONLY=deploy-value'),
+      acceptanceEnvironment: parseDeployEnvironment('SF_ACCEPTANCE_1_USERNAME=user-x\nSF_ACCEPTANCE_1_PASSWORD=not-a-real-password\nEMPTY=', 'acceptance-env') });
+    expect(report.outcome).toBe('deployed');
+    const dir = join(root, 'srv', 'app', 'releases', sha);
+    const acceptance = await readFile(join(dir, '.sf-acceptance.env'), 'utf8');
+    expect(acceptance).toBe("SF_ACCEPTANCE_1_USERNAME='user-x'\nSF_ACCEPTANCE_1_PASSWORD='not-a-real-password'\n");
+    expect((await stat(join(dir, '.sf-acceptance.env'))).mode & 0o777).toBe(0o600);
+    const deployed = await readFile(join(dir, '.sf-deploy.env'), 'utf8');
+    expect(deployed).toBe("DEPLOY_ONLY='deploy-value'\n");
+    expect(acceptance).not.toContain('deploy-value');
+    expect(deployed).not.toContain('SF_ACCEPTANCE');
+    expect(lines).toContain('Acceptance environment left out (empty): EMPTY');
+    expect(lines.join('\n')).not.toContain('not-a-real-password');
+    const next = await commit({ 'app.txt': 'v2' });
+    expect((await deploy(next)).outcome).toBe('deployed');
+    expect(await readFile(join(root, 'srv', 'app', 'releases', next, '.sf-acceptance.env'), 'utf8')).toBe('');
+  });
+
   it('keeps only the configured number of releases', async () => {
     const shas = [];
     for (let i = 0; i < 4; i++) {

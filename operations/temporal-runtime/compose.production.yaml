@@ -202,7 +202,7 @@ services:
   # The acceptance service (software-factory#602): Claude Code with a browser against the deployed app, one run at a time. It has
   # network access (the app, the model API) but no GitHub token: every write to GitHub is the broker's. Its own memory limit keeps a
   # browser away from the broker. Model credentials and the test logins named in the repositories' `acceptance.login` (names with
-  # the prefix SF_ACCEPTANCE_) come from acceptance.env on the host; the service refuses to start with a GitHub credential.
+  # the prefix SF_ACCEPTANCE_) come from the release's .sf-acceptance.env (the deployment writes it from the wrapper's acceptance-env, i.e. GitHub secrets of the environment production; nothing is kept on the host); the service refuses to start with a GitHub credential.
   runtime-acceptance:
     <<: *service
     build:
@@ -212,11 +212,11 @@ services:
       args:
         FACTORY_SHA: ${SF_RELEASE_SHA:?}
     read_only: true
-    # Only this own, filtered file: the model credentials and the SF_ACCEPTANCE_* test logins, no broker secret (.sf-deploy.env and
-    # broker.env stay with the broker). Optional, so a rollout before the secrets exist cannot stop the stack; the service then
+    # Only this own file, written by the deployment next to .sf-deploy.env: the model credentials and the SF_ACCEPTANCE_* test logins, no broker secret (.sf-deploy.env and
+    # broker.env stay with the broker). Optional, so a deploy with an older action version cannot stop the stack; the service then
     # stays healthy and defers every run.
     env_file:
-      - path: ${SFM_CONFIG_DIR:-/home/deploy/sfm-runtime}/acceptance.env
+      - path: .sf-acceptance.env
         required: false
     environment:
       CLAUDE_CODE_TMP: /run/claude-code
