@@ -667,6 +667,19 @@ describe('the broker merges validated pull requests', () => {
         ...(opsContext ? { opsContext } : {}) } }) });
     w.github.state.comments.set(1, rows);
   };
+  it('starts an ops rework in a repository without execution.rework (SF #579)', async () => {
+    const w = new World({ merging: true, rework: false, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number; w.refusedHeads.add(w.pulls.get(pr)!.head);
+    await w.mergePass(); await w.mergePass();
+    await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    orderOpsRework(w, pr, first);
+    await w.tick(); await w.tick();
+    expect(execution(w, 1)).not.toBe(first);
+    expect(w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input.contextReferences).toContain('urn:sf-ops-rework');
+  });
   it('says in the status comment that a rejected pull request without rework left will not merge, instead of waiting for a merge (SF #467)', async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);
@@ -812,7 +825,7 @@ describe('the broker merges validated pull requests', () => {
     const input = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input;
     expect(input.contextReferences).toEqual(expect.arrayContaining([`urn:sf-retry:${first}`, 'urn:sf-ops-run']));
   });
-  it('starts one ops run of a task the harness rejected (blocked text) on the ops agent\'s order; a rejected ops run blocks it again (SF #579)', async () => {
+  it('starts an ops run of a task the harness rejected (blocked text) on each order of the ops agent (SF #579)', async () => {
     const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);
     await w.finish(first, 'failed', 'HARNESS_REQUEST_REJECTED'); await w.tick(); await w.tick(); await w.tick();
@@ -824,12 +837,13 @@ describe('the broker merges validated pull requests', () => {
     const opsRun = execution(w, 1);
     const input = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input;
     expect(input.contextReferences).toContain('urn:sf-ops-run');
-    // The harness rejects the ops run too: no further order starts (no loop of rejected runs).
+    // The harness rejects the ops run too: without a new order nothing starts; a new order starts one more run
+    // (the ops agent ends the series as a dead end once a run changed nothing).
     await w.finish(opsRun, 'failed', 'HARNESS_REQUEST_REJECTED'); await w.tick(); await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
     orderOpsRun(w);
     await w.tick(); await w.tick();
-    expect(w.running()).toEqual([]);
-    expect(reconstruct(await w.github.snapshot(), w.cfg, w.now)[0]).toMatchObject({ blocked: true, opsUnblocked: false });
+    expect(w.running()).toHaveLength(1);
   });
   it('does not start an ops run of a harness-rejected task a person also blocked (SF #579 review)', async () => {
     const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
@@ -851,15 +865,12 @@ describe('the broker merges validated pull requests', () => {
     expect(w.running()).toEqual([]);
     expect(reconstruct(await w.github.snapshot(), w.cfg, w.now)[0]).toMatchObject({ blocked: true, opsUnblocked: false });
   });
-  it('does not start an ops run of a task without acceptance criteria (SF #579 review)', async () => {
-    for (const body of [() => 'No criteria here.']) {
-      const w = new World({ rework: true, maxRetries: 0 }); w.open(1);
-      w.issue(1).body = body(w.issue(1).body); await w.tick();
-      expect(w.running()).toEqual([]);
-      orderOpsRun(w); await w.tick(); await w.tick();
-      expect(w.running()).toEqual([]);
-      expect(reconstruct(await w.github.snapshot(), w.cfg, w.now)[0]).toMatchObject({ blocked: true, opsUnblocked: false });
-    }
+  it('does not start an ops run of a task without acceptance criteria: it waits for the person to write them (SF #579)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1);
+    w.issue(1).body = 'No criteria here.'; await w.tick();
+    orderOpsRun(w); await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    expect(reconstruct(await w.github.snapshot(), w.cfg, w.now)[0]).toMatchObject({ blocked: true, opsUnblocked: false });
   });
   it('holds an ops order back while the task waits for an open dependency (SF #579)', async () => {
     const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
