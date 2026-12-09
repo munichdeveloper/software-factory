@@ -195,3 +195,10 @@ needs no person; its configuration must enable the test worker and must not enab
 it needs no model secret and changes no code. Its installation must be in `GITHUB_ALLOWED_INSTALLATION_IDS` and its
 `manager.trustedActors` must name the broker's App bot. Without the variable the canary is skipped and the deployment
 passes as before.
+
+After the task passed, `canary.sh` hands the broker's `factory-reconcile` and `factory-reconcile-failed` log lines of the
+acceptance repository since the canary started to `main.js canary-reconcile`. Any line with errors fails the deployment,
+with one exception: a `factory-reconcile-failed` line with `httpStatus` 502, 503 or 504 (transient GitHub gateway error)
+is ignored when a later `factory-reconcile` line of the same repository has `"outcome":"success"` and `"errors":[]`.
+Other statuses (401, 403, 404, 422, ...), lines without `httpStatus`, `factory-reconcile` lines with errors and a 5xx
+without a later successful reconcile still fail. Ignored errors are named in one line of the canary output (count and status).
