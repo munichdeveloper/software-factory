@@ -178,7 +178,7 @@ Regel „wenn das Agenten-Kontingent aufgebraucht ist, übernimmt Claude“ wird
 ### 6.4 „blocked“-PR nach behobenem Fehler
 
 Heute bleibt ein PR, dessen Lauf als `blocked` veröffentlicht wurde, für immer vom Merge ausgeschlossen
-(`src/merge/manager.ts`: „nicht als erfolgreich validiert“). Das gilt auch, wenn der Fehler später auf dem Branch
+(`src/merge/intake.ts`: „nicht als erfolgreich validiert“). Das gilt auch, wenn der Fehler später auf dem Branch
 behoben wird und die CI grün ist (Backofficer#76 am 19.11.2026; gelöst nur durch das Label `sf:automerge`).
 
 Vorschlag: Ändert sich der Head eines solchen PRs (Nachbesserung oder Fix von Hand), startet der Broker die
