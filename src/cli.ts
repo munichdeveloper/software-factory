@@ -26,6 +26,7 @@ import { codingExecutionSchema } from './runtime/coding-contract.js';
 import { providerProbe, selectAgent } from './runtime/agent-selection.js';
 import { validationPlanSchema } from './runtime/validation-contract.js';
 import { hostedValidationCommand, hostedWritable, materializeCodingArtifact, runCodingValidation } from './runtime/validation.js';
+import { installMavenSettings } from './runtime/maven-settings.js';
 import { regenerateCodingArtifact } from './runtime/regenerate.js';
 import { mkdir, stat } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
@@ -58,6 +59,11 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     const text = JSON.stringify(request);
     const validation = validationPlanSchema.parse(JSON.parse(process.env.SF_VALIDATION_PLAN || '{}'));
     await appendFile(process.env.GITHUB_OUTPUT, `request=${text}\nexecution-id=${request.executionId}\nbase-sha=${request.baseSha}\nvalidation=${JSON.stringify(validation)}\ncredential=${credential}\n`); return;
+  }
+  if (command === 'write-maven-settings') {
+    if (process.platform !== 'linux' || process.env.GITHUB_ACTIONS !== 'true' || !values.source || !values.output) throw new Error('Invalid Maven settings request');
+    const pom = await readFile(resolve(values.source, 'pom.xml'), 'utf8').catch(() => '');
+    console.log(JSON.stringify({ mavenServers: installMavenSettings(pom, process.env.SF_PACKAGES_USER ?? '', process.env.SF_PACKAGES_TOKEN ?? '', resolve(values.output)) })); return;
   }
   if (command === 'validate-coding-artifact') {
     if (process.platform !== 'linux' || process.env.GITHUB_ACTIONS !== 'true' || !(await isFreshValidationRunner()) || process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Validation requires a fresh hosted job');
