@@ -1,5 +1,6 @@
 import { WorkflowExecutionAlreadyStartedError, type Client } from '@temporalio/client';
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { attemptAgents, type Config } from '../config/index.js';
 import type { GitHubPort } from '../github/port.js';
 import { hash } from '../state/identity.js';
@@ -372,12 +373,23 @@ export class RuntimeController implements WorkerRuntimePort {
   async authorize(snapshot: RunSnapshot, binding: string): Promise<StoredRun> { return (await this.authorized(snapshot, binding)).stored; }
   /** One complete authorization, with the configuration it found current. */
   private async authorized(snapshot: RunSnapshot, binding: string): Promise<{ stored: StoredRun; config: Config }> {
+    // A worker request its caller gave up on (timeout) must not start anything: the retry decides again (software-factory#663).
+    const call = this.calls.getStore();
+    if (call?.signal.aborted) throw new Error('WORKER_REQUEST_ABORTED');
     this.scope(snapshot.admission.input.issueNumber);
     const stored = await this.store.get(this.repo.repositoryId, snapshot.admission.input.executionId);
     if (!stored || stored.binding !== binding || hash(snapshot) !== binding || stored.cancelled) throw new Error('UNKNOWN_OR_CANCELLED_RUN');
     if (snapshot.requireHumanGate && !stored.approved) throw new Error('APPROVAL_REQUIRED');
-    return { stored, config: await this.current(snapshot) };
+    // Within one worker call every effect authorizes again; the GitHub reads behind it (timeline, comments, grants: hundreds of
+    // requests for a long task) are done once per call. The stored run above stays fresh, so a cancellation still ends it at once.
+    if (!call) return { stored, config: await this.current(snapshot) };
+    let config = call.currents.get(binding);
+    if (!config) { config = this.current(snapshot); call.currents.set(binding, config); config.catch(() => call.currents.delete(binding)); }
+    const value = await config;
+    if (call.signal.aborted) throw new Error('WORKER_REQUEST_ABORTED');
+    return { stored, config: value };
   }
+  private readonly calls = new AsyncLocalStorage<{ signal: AbortSignal; currents: Map<string, Promise<Config>> }>();
   async gateApproved(snapshot: RunSnapshot, binding: string) {
     this.scope(snapshot.admission.input.issueNumber);
     const row = await this.store.get(this.repo.repositoryId, snapshot.admission.input.executionId);
@@ -450,7 +462,11 @@ export class RuntimeController implements WorkerRuntimePort {
         : artifact.result.status === 'success' && (!artifact.changes.length || validationBlocked) ? 'blocked' : artifact.result.status,
       summary, error: artifact.result.error, artifacts: [`urn:sf-artifact:${hash(artifact)}`, ...(validation ? [`urn:sf-validation:${hash(validation)}`] : [])], proposedActions: [] });
   }
-  async executeCoding(snapshot: RunSnapshot, binding: string): Promise<WorkerResult | null> {
+  /** `signal` ends when the worker gave up on the request: nothing is dispatched from then on. */
+  async executeCoding(snapshot: RunSnapshot, binding: string, signal: AbortSignal = new AbortController().signal): Promise<WorkerResult | null> {
+    return this.calls.run({ signal, currents: new Map() }, () => this.executeCodingOnce(snapshot, binding));
+  }
+  private async executeCodingOnce(snapshot: RunSnapshot, binding: string): Promise<WorkerResult | null> {
     // Authorized once per poll. Each poll used to check three times (about 30 GitHub requests every 15 seconds),
     // which alone exceeds an App installation's hourly budget during a run (software-factory#93).
     const { config } = await this.authorized(snapshot, binding);

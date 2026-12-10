@@ -24,6 +24,21 @@ describe('Octokit adapter against simulated REST and GraphQL HTTP responses', ()
     expect(await gh.readyApproval(1,[])).toMatchObject({eventId:123,actor:'maintainer'});
     permission='read';await expect(gh.readyApproval(1,[])).rejects.toThrow('READY_ACTOR_NOT_AUTHORIZED');
   });
+  it('reads a 700-entry timeline once for the task, its grant and its managed grant (software-factory#663)', async () => {
+    let pages = 0;
+    const gh = new GitHubClient('owner/target', 'token', 1000, transport((url, _m, body) => {
+      if (isHistory(url, body)) return history();
+      if (url.pathname.endsWith('/permission')) return json({ permission: 'write' });
+      if (url.pathname.endsWith('/timeline')) {
+        pages++; const page = Number(url.searchParams.get('page') ?? 1), rows = Array.from({ length: 100 }, (_, i) => ({ id: page * 1000 + i, event: 'commented', created_at: '2026-11-06T10:00:00Z' }));
+        if (page === 1) rows[0] = { id: 123, event: 'labeled', label: { name: 'harness:managed' }, actor: { login: 'maintainer' }, created_at: '2026-11-06T10:00:00Z' } as never;
+        return json(rows, page < 7 ? { link: `<https://api.github.com/repos/owner/target/issues/1/timeline?per_page=100&page=${page + 1}>; rel="next"` } : {});
+      }
+      return json({ number: 1, title: 'Task', body: 'Implement', state: 'open', labels: ['harness:managed', 'harness:ready'], updated_at: '2026-11-06T10:00:00Z' });
+    }));
+    await gh.getIssue(1); await gh.managedApproval(1, []).catch(() => undefined); await gh.readyApproval(1, []).catch(() => undefined);
+    expect(pages).toBe(7);
+  });
   it('paginates managed issues/comments, includes merged PRs and targets the caller repository', async () => {
     const requested: string[] = [];
     const gh = new GitHubClient('owner/target', 'token', 1000, transport((url, _method, body) => {
