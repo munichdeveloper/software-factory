@@ -77858,6 +77858,9 @@ function hostedValidationCommand(target, logs) {
 
 // src/runtime/maven-settings.ts
 var import_node_child_process6 = require("node:child_process");
+var import_node_fs = require("node:fs");
+var import_node_os3 = require("node:os");
+var import_node_path5 = require("node:path");
 var prefix = "https://maven.pkg.github.com/";
 var xml = (text3) => text3.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 var unxml = (text3) => text3.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
@@ -77885,26 +77888,35 @@ ${servers}  </servers>
 </settings>
 `;
 }
-function installMavenSettings(pom, user, token, path4) {
+function installMavenSettings(pom, user, token, path4, run = (file2, args) => {
+  (0, import_node_child_process6.execFileSync)(file2, args, { stdio: ["ignore", "ignore", "inherit"] });
+}) {
   const ids = githubPackagesServers(pom);
   if (!ids.length) return 0;
   if (!token || !user) throw new Error("Maven settings need the job token and actor");
   const dir = path4.replace(/\/[^/]*$/, "");
-  (0, import_node_child_process6.execFileSync)("sudo", ["-n", "install", "-d", "-o", "sf-validator", "-g", "sf-validator", "-m", "700", dir], { stdio: "ignore" });
-  (0, import_node_child_process6.execFileSync)("sudo", ["-n", "install", "-o", "sf-validator", "-g", "sf-validator", "-m", "600", "/dev/stdin", path4], { input: mavenSettings(ids, user, token), stdio: ["pipe", "ignore", "ignore"] });
+  const temp = (0, import_node_fs.mkdtempSync)((0, import_node_path5.join)((0, import_node_os3.tmpdir)(), "sf-maven-"));
+  try {
+    const source = (0, import_node_path5.join)(temp, "settings.xml");
+    (0, import_node_fs.writeFileSync)(source, mavenSettings(ids, user, token), { mode: 384 });
+    run("sudo", ["-n", "install", "-d", "-o", "sf-validator", "-g", "sf-validator", "-m", "700", dir]);
+    run("sudo", ["-n", "install", "-o", "sf-validator", "-g", "sf-validator", "-m", "600", source, path4]);
+  } finally {
+    (0, import_node_fs.rmSync)(temp, { recursive: true, force: true });
+  }
   return ids.length;
 }
 
 // src/runtime/regenerate.ts
 var import_promises5 = require("node:fs/promises");
-var import_node_path5 = require("node:path");
+var import_node_path6 = require("node:path");
 var import_node_child_process7 = require("node:child_process");
 var regenerateCommandSeconds = 300;
 var regenerationFailure = "GENERATED_FILES_FAILED";
 async function regularFile(root, path4) {
-  const full = (0, import_node_path5.resolve)(root, path4), part = (0, import_node_path5.relative)(root, full);
-  if (!part || part.startsWith("..") || (0, import_node_path5.isAbsolute)(part)) throw new Error("INVALID_REGENERATION_PATH");
-  for (let current = (0, import_node_path5.dirname)(full); current !== root; current = (0, import_node_path5.dirname)(current)) if ((await (0, import_promises5.lstat)(current)).isSymbolicLink()) throw new Error("NON_REGULAR_REGENERATION_PATH");
+  const full = (0, import_node_path6.resolve)(root, path4), part = (0, import_node_path6.relative)(root, full);
+  if (!part || part.startsWith("..") || (0, import_node_path6.isAbsolute)(part)) throw new Error("INVALID_REGENERATION_PATH");
+  for (let current = (0, import_node_path6.dirname)(full); current !== root; current = (0, import_node_path6.dirname)(current)) if ((await (0, import_promises5.lstat)(current)).isSymbolicLink()) throw new Error("NON_REGULAR_REGENERATION_PATH");
   return full;
 }
 async function files(root) {
@@ -77934,7 +77946,7 @@ async function regenerateCodingArtifact(options) {
   const entries = (plan.generated ?? []).filter((e) => e.regenerate);
   const unchanged = { artifact: original, regenerated: [], commands: [], failure: null };
   if (!entries.length || original.result.status !== "success" || !original.changes.length) return unchanged;
-  const root = (0, import_node_path5.resolve)(options.target), environment = { ...plan.environment, CI: "true" };
+  const root = (0, import_node_path6.resolve)(options.target), environment = { ...plan.environment, CI: "true" };
   const block = (reason) => {
     log(`::warning::Generated files were not regenerated: ${reason}`);
     const note2 = `
@@ -77998,7 +78010,7 @@ Software Factory regenerated after the run: ${entries.map((e) => `\`${e.command}
 
 // src/cli.ts
 var import_promises7 = require("node:fs/promises");
-var import_node_path6 = require("node:path");
+var import_node_path7 = require("node:path");
 var import_node_child_process8 = require("node:child_process");
 async function main(args = process.argv.slice(2)) {
   const { values, positionals } = (0, import_node_util2.parseArgs)({ args, allowPositionals: true, options: {
@@ -78040,8 +78052,8 @@ credential=${credential2}
   }
   if (command === "write-maven-settings") {
     if (process.platform !== "linux" || process.env.GITHUB_ACTIONS !== "true" || !values.source || !values.output) throw new Error("Invalid Maven settings request");
-    const pom = await (0, import_promises6.readFile)((0, import_node_path6.resolve)(values.source, "pom.xml"), "utf8").catch(() => "");
-    console.log(JSON.stringify({ mavenServers: installMavenSettings(pom, process.env.SF_PACKAGES_USER ?? "", process.env.SF_PACKAGES_TOKEN ?? "", (0, import_node_path6.resolve)(values.output)) }));
+    const pom = await (0, import_promises6.readFile)((0, import_node_path7.resolve)(values.source, "pom.xml"), "utf8").catch(() => "");
+    console.log(JSON.stringify({ mavenServers: installMavenSettings(pom, process.env.SF_PACKAGES_USER ?? "", process.env.SF_PACKAGES_TOKEN ?? "", (0, import_node_path7.resolve)(values.output)) }));
     return;
   }
   if (command === "validate-coding-artifact") {
@@ -78052,19 +78064,19 @@ credential=${credential2}
     const request2 = codingExecutionSchema.parse(JSON.parse(process.env.SF_CODING_REQUEST ?? ""));
     const plan = validationPlanSchema.parse(JSON.parse(process.env.SF_VALIDATION_PLAN ?? "{}"));
     const artifact = await materializeCodingArtifact(values.source, JSON.parse(await (0, import_promises6.readFile)(values.file, "utf8")), request2);
-    (0, import_node_child_process8.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path6.resolve)(values.source)]);
-    const output2 = (0, import_node_path6.resolve)(values.output);
-    await (0, import_promises7.mkdir)((0, import_node_path6.dirname)(output2), { recursive: true });
+    (0, import_node_child_process8.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path7.resolve)(values.source)]);
+    const output2 = (0, import_node_path7.resolve)(values.output);
+    await (0, import_promises7.mkdir)((0, import_node_path7.dirname)(output2), { recursive: true });
     const report = await runCodingValidation({
-      target: (0, import_node_path6.resolve)(values.source),
+      target: (0, import_node_path7.resolve)(values.source),
       artifact,
       plan,
       workflowRunId: Number(process.env.GITHUB_RUN_ID),
       sourceRunId: Number(process.env.SF_SOURCE_RUN_ID),
       hosted: true,
-      command: hostedValidationCommand((0, import_node_path6.resolve)(values.source), (0, import_node_path6.resolve)((0, import_node_path6.dirname)(output2), "logs")),
-      note: (name, text3) => (0, import_promises6.appendFile)((0, import_node_path6.resolve)((0, import_node_path6.dirname)(output2), "logs", `${name}.log`), text3),
-      writable: hostedWritable((0, import_node_path6.resolve)(values.source))
+      command: hostedValidationCommand((0, import_node_path7.resolve)(values.source), (0, import_node_path7.resolve)((0, import_node_path7.dirname)(output2), "logs")),
+      note: (name, text3) => (0, import_promises6.appendFile)((0, import_node_path7.resolve)((0, import_node_path7.dirname)(output2), "logs", `${name}.log`), text3),
+      writable: hostedWritable((0, import_node_path7.resolve)(values.source))
     });
     await (0, import_promises6.writeFile)(output2, JSON.stringify(report, null, 2));
     console.log(JSON.stringify({ validation: report.status, executionId: report.executionId, originalModelStatus: artifact.result.status }));
@@ -78076,16 +78088,16 @@ credential=${credential2}
     if (!values.file || !values.source || !values.output || (await (0, import_promises7.stat)(values.file)).size > 7e6) throw new Error("Invalid validation files");
     const request2 = codingExecutionSchema.parse(JSON.parse(process.env.SF_CODING_REQUEST ?? ""));
     const plan = validationPlanSchema.parse(JSON.parse(process.env.SF_VALIDATION_PLAN ?? "{}"));
-    const output2 = (0, import_node_path6.resolve)(values.output);
-    await (0, import_promises7.mkdir)((0, import_node_path6.dirname)(output2), { recursive: true });
+    const output2 = (0, import_node_path7.resolve)(values.output);
+    await (0, import_promises7.mkdir)((0, import_node_path7.dirname)(output2), { recursive: true });
     const artifact = await materializeCodingArtifact(values.source, JSON.parse(await (0, import_promises6.readFile)(values.file, "utf8")), request2);
-    (0, import_node_child_process8.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path6.resolve)(values.source)]);
+    (0, import_node_child_process8.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path7.resolve)(values.source)]);
     const result = await regenerateCodingArtifact({
-      target: (0, import_node_path6.resolve)(values.source),
+      target: (0, import_node_path7.resolve)(values.source),
       artifact,
       plan,
       log: (line) => console.log(line),
-      command: hostedValidationCommand((0, import_node_path6.resolve)(values.source), (0, import_node_path6.resolve)((0, import_node_path6.dirname)(output2), "logs"))
+      command: hostedValidationCommand((0, import_node_path7.resolve)(values.source), (0, import_node_path7.resolve)((0, import_node_path7.dirname)(output2), "logs"))
     });
     await (0, import_promises6.writeFile)(output2, JSON.stringify(result.artifact));
     if (process.env.GITHUB_STEP_SUMMARY && (result.regenerated.length || result.failure)) await (0, import_promises6.appendFile)(process.env.GITHUB_STEP_SUMMARY, result.failure ? `### Generated files
