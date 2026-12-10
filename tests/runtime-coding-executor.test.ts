@@ -329,12 +329,13 @@ it('names the repository\'s coding agent, model and effort in the request and pa
     const wrapper = executorWrapper('a'.repeat(40), 'b'.repeat(40), validated);
     expect(wrapper).toContain('      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n');
     // The ChatGPT subscription's OIDC grant at workflow and job level; a wrapper rolled out without it still matches.
-    const grants = validated ? 'contents: read\n  actions: read\n  id-token: write\n' : 'contents: read\n  id-token: write\n';
+    const grants = validated ? 'contents: read\n  actions: read\n  id-token: write\n  packages: read\n' : 'contents: read\n  id-token: write\n';
     expect(wrapper).toContain(`permissions:\n  ${grants}`);
     expect(wrapper).toContain(`    permissions:\n      ${grants.replaceAll('\n  ', '\n      ')}`);
     const legacy = executorWrapper('a'.repeat(40), 'b'.repeat(40), validated, false);
     expect(legacy).not.toContain('id-token');
     expect(wrapper.replaceAll(/ *id-token: write\n/g, '')).toBe(legacy);
+    expect(wrapper.includes('packages: read')).toBe(validated);
     for (const content of [wrapper, legacy]) expect(executorWrapperMatches(content, 'a'.repeat(40), 'b'.repeat(40), validated)).toBe(true);
     expect(executorWrapperMatches(wrapper, 'a'.repeat(40), 'c'.repeat(40), validated)).toBe(false);
     expect(executorWrapperMatches(null, 'a'.repeat(40), 'b'.repeat(40), validated)).toBe(false);
