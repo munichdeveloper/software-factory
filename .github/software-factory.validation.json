@@ -16,6 +16,13 @@
       "paths": [
         "src"
       ]
+    },
+    {
+      "command": "npm run check:bundle:validation",
+      "paths": [
+        "bundle"
+      ],
+      "summarize": true
     }
   ],
   "environment": {}
