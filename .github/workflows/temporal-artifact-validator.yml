@@ -24,6 +24,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      # Read-only token for GitHub Packages (Maven requires one even for public packages); a platform credential.
+      packages: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -82,6 +84,12 @@ jobs:
         run: |
           maven=$(command -v mvn || true)
           if [[ -n "$maven" ]]; then echo "SF_MAVEN_HOME=$(dirname "$(dirname "$(readlink -f "$maven")")")" >> "$GITHUB_ENV"; fi
+      - name: Write Maven settings for GitHub Packages repositories of the target
+        if: fromJSON(steps.request.outputs.validation).profile == 'maven'
+        env:
+          SF_PACKAGES_USER: ${{ github.actor }}
+          SF_PACKAGES_TOKEN: ${{ github.token }}
+        run: node .runtime/factory/bundle/factory.cjs write-maven-settings --source "$GITHUB_WORKSPACE/target" --output /home/sf-validator/.m2/settings.xml
       - name: Apply bounded artifact and run checks without model or broker credentials
         env:
           SF_CODING_REQUEST: ${{ steps.request.outputs.request }}
