@@ -339,6 +339,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      packages: read
     uses: ./.github/workflows/temporal-artifact-validator.yml
     with:
       factory-ref: ${{ inputs.factory-ref }}
