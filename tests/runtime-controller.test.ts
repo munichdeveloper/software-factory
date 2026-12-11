@@ -358,3 +358,32 @@ it('authorizes a coding poll once and hands the executor that configuration (sof
   expect(await f.controller.executeCoding(row.snapshot, row.binding)).toBeNull();
   expect(config).toHaveBeenCalledOnce(); expect(poll).toHaveBeenCalledWith(row.snapshot, row.binding, f.cfg);
 });
+
+describe('a dispatch that outlives its worker request (software-factory#663)', () => {
+  it('reads the GitHub state once per worker call, however many effects authorize', async () => {
+    const f = await fixture(false, true); await f.controller.start(f.admission); const row = f.store.row!;
+    const poll = vi.fn(async () => { for (let i = 0; i < 15; i++) await f.controller.authorize(row.snapshot, row.binding); return null; });
+    Object.assign(f.repo, { coding: { executor: { poll, cancel: vi.fn() }, publish: vi.fn() } });
+    const config = vi.spyOn(f.repo, 'config');
+    expect(await f.controller.executeCoding(row.snapshot, row.binding)).toBeNull();
+    expect(config).toHaveBeenCalledOnce();
+  });
+  it('dispatches nothing for a request the worker gave up on, and a retry creates at most one run', async () => {
+    const f = await fixture(false, true); await f.controller.start(f.admission); const row = f.store.row!;
+    const runs: string[] = [];
+    // Like the executor: the run is found again when it exists; a dispatch authorizes first, so an abandoned request never reaches it.
+    const poll = vi.fn(async () => {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      await f.controller.authorize(row.snapshot, row.binding);
+      if (!runs.length) runs.push('dispatched');
+      return null;
+    });
+    Object.assign(f.repo, { coding: { executor: { poll, cancel: vi.fn() }, publish: vi.fn() } });
+    const gone = new AbortController(), first = f.controller.executeCoding(row.snapshot, row.binding, gone.signal);
+    gone.abort();
+    await expect(first).rejects.toThrow('WORKER_REQUEST_ABORTED');
+    expect(runs).toHaveLength(0);
+    for (let i = 0; i < 3; i++) await f.controller.executeCoding(row.snapshot, row.binding);
+    expect(runs).toHaveLength(1);
+  });
+});

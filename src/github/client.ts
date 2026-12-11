@@ -40,8 +40,24 @@ export class GitHubClient implements GitHubPort {
     const issue = normalizeIssue(data);
     return issue.labels.includes(managedLabel) ? this.withTimeline(issue) : issue;
   }
+  private readonly timelines = new Map<number, { at: number; rows: ReturnType<GitHubClient['readTimeline']> }>();
+  private readTimeline(number: number) { return this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number, per_page: 100 }); }
+  /**
+   * The timeline of an issue, shared by the reads of one check (the task, its ready grant and its managed grant each read it): a task with
+   * hundreds of Factory comments has seven pages, and the repeated reads made a dispatch slower than the worker's timeout (software-factory#663).
+   * Kept for a few seconds only, so a label change is seen by the next check.
+   */
+  private timelineOf(number: number) {
+    const now = Date.now(), hit = this.timelines.get(number);
+    if (hit && now - hit.at < 5000) return hit.rows;
+    for (const [n, e] of this.timelines) if (now - e.at >= 5000) this.timelines.delete(n);
+    const rows = this.readTimeline(number);
+    this.timelines.set(number, { at: now, rows });
+    rows.catch(() => { if (this.timelines.get(number)?.rows === rows) this.timelines.delete(number); });
+    return rows;
+  }
   private async withTimeline(issue: Issue): Promise<Issue> {
-    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: issue.number, per_page: 100 });
+    const timeline = await this.timelineOf(issue.number);
     const reopenings = timeline.flatMap(e => e.event === 'reopened' && 'created_at' in e && typeof e.created_at === 'string' ? [e.created_at] : []);
     issue.reopenedAt = reopenings.sort().at(-1);
     issue.blockedLabelEvents = timeline.flatMap(e => {
@@ -96,7 +112,7 @@ export class GitHubClient implements GitHubPort {
       trustedActors, expected, rework);
   }
   private async readyEvents(number: number): Promise<BlockLabelEvent[]> {
-    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number, per_page: 100 });
+    const timeline = await this.timelineOf(number);
     return timeline.flatMap(e => {
       if ((e.event !== 'labeled' && e.event !== 'unlabeled') || !('label' in e) || e.label?.name !== 'harness:ready' ||
         !('id' in e) || typeof e.id !== 'number' || !('created_at' in e) || typeof e.created_at !== 'string') return [];
@@ -106,7 +122,7 @@ export class GitHubClient implements GitHubPort {
   /** The `managed-label` grant: who applied `harness:managed`; Factory follow-ups inherit their origin's, at most three levels deep. */
   async managedApproval(number: number, trustedActors: string[], depth = 0): Promise<ReadyApproval> {
     const issue = await this.getIssue(number);
-    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number, per_page: 100 });
+    const timeline = await this.timelineOf(number);
     const events: BlockLabelEvent[] = timeline.flatMap(e => {
       if ((e.event !== 'labeled' && e.event !== 'unlabeled') || !('label' in e) || e.label?.name !== managedLabel ||
         !('id' in e) || typeof e.id !== 'number' || !('created_at' in e) || typeof e.created_at !== 'string') return [];
