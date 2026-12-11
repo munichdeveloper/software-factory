@@ -5,7 +5,8 @@ import { decodeEvent, type BlockCause, type HarnessEvent } from './events.js';
 import { currentAutomaticBlock } from './blocks.js';
 import { acceptanceCriteria, acceptanceCriteriaItems, declaredDependencies, issueStatus } from './lifecycle.js';
 import { requestLimitBlockSuffix, requestLimitViolation } from '../runtime/coding-contract.js';
-import { taskVersion } from './identity.js';
+import { hash, taskVersion } from './identity.js';
+import { inputFingerprint, resultFingerprint, type ResultFingerprint } from './loop.js';
 import { protectedPathBlockReason } from './protected-paths.js';
 import { splitComplete, splitPartsOf, waitsForPart } from './size-split.js';
 import { issueMeta } from './meta.js';
@@ -81,7 +82,11 @@ export interface Execution { input: WorkerInput; attempt: number; actionId: stri
   /** A run the ops agent ordered (a rework on a pull request's branch, or a run of the task on a new branch): it uses no attempt unless it fails (the ops agent's cost ceiling bounds it). */
   opsRework?: boolean;
   /** The run ended held for a person's approval of a run beyond the Claude subscription's daily cap (SF #330): no attempt. */
-  subscriptionHeld?: boolean }
+  subscriptionHeld?: boolean;
+  /** Fingerprint of the run's inputs (see state/loop.ts). */
+  inputFingerprint?: string;
+  /** Fingerprint of the run's outcome; absent where the run has no result of its own (lost run, infrastructure failure before the agent). */
+  resultFingerprint?: ResultFingerprint }
 /** A task whose latest execution is held for the approval of one run beyond the subscription cap (SF #330). */
 export interface SubscriptionHold { executionId: string; runs: number | null; max: number | null;
   /** A person approved; the next start of this task version carries the approval and is the one run it releases. */
@@ -228,7 +233,19 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       const rejected = result?.status === 'cancelled' && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? 'UNKNOWN'
         // A dispatch the runtime refused before an executor run existed: only its own observation says so, never a result's text.
         : runtime?.dispatchRefused && runtime.status !== 'running' ? runtime.dispatchRefused : undefined;
+      const intentIndex = events.indexOf(event);
+      const nextIntent = events.findIndex((e, i) => i > intentIndex && e.data.type === 'intent');
+      const during = events.slice(intentIndex + 1, nextIntent < 0 ? undefined : nextIntent);
+      const dispatched = during.find(e => e.data.type === 'workflow_dispatch');
+      const prHead = snapshot.prs.find(p => p.state === 'open' && p.headRefName?.startsWith(`sf/issue-${issue.number}/`))?.headSha;
+      const approvals = events.slice(0, intentIndex).flatMap(e => e.data.type === 'subscription_approved' ? [e.data.approvalId] : []);
+      const dependencies = new Map(declaredDependencies(issue).map(n => [n, snapshot.dependencyStates.get(n) === true] as const));
+      const hasOwnResult = result !== undefined && !rejected && !infrastructureFailure(result.error);
+      const diffHash = result?.artifacts.length ? hash(result.artifacts.filter(a => /\/pull\/\d+$/.test(a) || /^[0-9a-f]{40}$/.test(a))) : null;
       executions.push({ input, attempt, actionId, at: event.at, run, runtime, result, active,
+        inputFingerprint: inputFingerprint({ baseCommit: dispatched?.data.type === 'workflow_dispatch' ? dispatched.data.sha : null, prHead, taskVersion: input.taskVersion,
+          configHash: hash(config.execution), dependencies, approvals }),
+        ...(hasOwnResult && result ? { resultFingerprint: resultFingerprint({ result, diffHash }) } : {}),
         ...(!rejected && result?.status === 'failed' && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {}),
         ...(!rejected && result?.status === 'failed' && result.error === providerExhaustedCode ? { exhausted: true } : {}),
         ...(rejected ? { rejected, ...(rejection?.data.type === 'admission_rejected' ? { rejectedPolicy: rejection.data.policyHash } : {}) } : {}),
