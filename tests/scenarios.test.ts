@@ -757,7 +757,7 @@ describe('the broker merges validated pull requests', () => {
     const [task] = reconstruct(await w.github.snapshot(), w.cfg, w.now);
     expect(task).toMatchObject({ attemptsUsed: 2, opsReworks: 1 });
   });
-  it('starts no second ops rework on its own when the ordered one fails: only a newer order of the agent starts one (SF #467)', async () => {
+  it('starts no second ops rework on its own when the ordered one fails: only a newer order of the agent starts one (SF #467)', { timeout: 60000 }, async () => {
     const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);
     await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
@@ -779,7 +779,11 @@ describe('the broker merges validated pull requests', () => {
     const references = w.events(1).flatMap(e => e.type === 'intent' ? [e] : []).at(-1)!.input.contextReferences;
     expect(references).toEqual(expect.arrayContaining([`urn:sf-rework:${first}`, 'urn:sf-ops-rework', 'sf-context review-changes: Anweisung des Ops-Agenten: Nur die Quellenangabe ergänzen']));
     await w.finish(third, 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
-    // There is no limit of two per task version any more (SF #579): a further order of the agent starts the next run.
+    // The ops run ended the same way again (#676): the loop holds and a further order starts none, until the input changes.
+    orderOpsRework(w, pr, first);
+    await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    w.github.state.baseCommit = 'f'.repeat(40);
     orderOpsRework(w, pr, first);
     await w.tick(); await w.tick();
     expect(w.running()).toHaveLength(1);
@@ -815,6 +819,20 @@ describe('the broker merges validated pull requests', () => {
     expect(task).toMatchObject({ attemptsUsed: 1, opsReworks: 1 });
     expect(task!.opsRun).toBeUndefined();
   });
+  it('starts exactly one ops run on a held loop; the next order of the ops agent starts none while the same result repeats (#676)', async () => {
+    const failRun = async (w: World) => { await w.finish(execution(w, 1), 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick(); };
+    const w = new World({ rework: true, maxRetries: 5 }); w.open(1); await w.tick();
+    for (let i = 0; i < 2; i++) { await failRun(w); }
+    expect(reconstruct(await w.github.snapshot(), w.cfg, w.now)[0]!.loop).toMatchObject({ kind: 'result', reason: 'loop_detected' });
+    expect(w.running()).toEqual([]);
+    orderOpsRun(w); await w.tick(); await w.tick();
+    expect(w.running()).toHaveLength(1);
+    // The ops run ends the same way: the loop holds again and the order is spent.
+    await failRun(w);
+    expect(reconstruct(await w.github.snapshot(), w.cfg, w.now)[0]!.loop).toMatchObject({ kind: 'result', reason: 'loop_detected' });
+    orderOpsRun(w); await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+  }, 30000);
   it('starts an ops run after a blocked attempt too and names that attempt, so its grant carries over (SF #579 review)', async () => {
     const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);

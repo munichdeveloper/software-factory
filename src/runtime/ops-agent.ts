@@ -155,6 +155,11 @@ export interface OpsContext {
    * code. Its explanation (the run's summary, untrusted) goes into the item's issue. Null otherwise.
    */
   opsBlocked?: { executionId: string; explanation: string } | null;
+  /**
+   * The last two runs of the task version ended the same way (a loop the Manager holds, #644). The ops agent orders at most one run on
+   * it (`opsRunSpent`: the latest run already was that run) and gives it both results. Null without a repeat.
+   */
+  loop?: { repeated: string; results: { executionId: string; status: string; summary: string }[]; opsRunSpent: boolean } | null;
   /** The recorded cost in USD of all runs of the current task version (the cost ceiling sums it); absent where unknown. */
   costUsd?: number;
   /** Starts of the current task version the runtime refused or held: each one is a change of state (the next run is not a repeat). */
@@ -485,6 +490,8 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
   ];
   if (context?.review) head.push('### Latest merge review', '', 'Its findings are in the context references (`sf-context review-finding`).', '',
     untrustedBlock(`review (${context.review.cause})`, lineOf(context.review.reason, 1000)));
+  if (context?.loop) head.push('### Detected loop', '', 'The last two runs ended the same way on an input that has not changed. This is your one run on this loop: find what repeats and change the approach; if the same result comes again the task stays held.', '',
+    untrustedBlock('loop', [`repeated: ${lineOf(context.loop.repeated, 300)}`, ...context.loop.results.map(r => `${r.executionId.slice(0, 7)} ${blockLabel(r.status)}: ${lineOf(r.summary, 400)}`)].join('\n')));
   if (context?.attempts.length) head.push('### Earlier attempts', '', untrustedBlock('attempts', context.attempts.map(a => `${a.attempt}: ${blockLabel(a.status)}: ${lineOf(a.summary, 200)}`).join('\n')));
   const sections = [
     ...(context?.failedValidation?.checks ?? []).map(c => ({ title: `Failed validation check ${blockLabel(c.name)} of the latest attempt (tail of its output)`, source: `validation: ${c.name}`, text: c.excerpt, cap: opsRunContextLimits.validationOutput })),
@@ -854,6 +861,12 @@ export class OpsAgent {
       const costText = `${context.costUsd.toFixed(2)} $ von höchstens ${ceiling.toFixed(2)} $ (${opsCostCeilingFactor}-fache Kostengrenze je Lauf)`;
       return deadEnd(`ops-cost:${port.repository}:${stuck.task}@${context.taskVersion ?? '-'}`, `Kostengrenze der Aufgabe erreicht: ${costText}`, `Kostengrenze der Aufgabe erreicht (${costText}), Sackgasse, eskaliert`,
         `Sackgasse: die Kosten der Läufe dieser Aufgabe haben die Grenze erreicht: ${costText}. Eine Person muss entscheiden, ob die Aufgabe geteilt, anders beschrieben oder abgebrochen wird oder ob die Grenze angehoben wird.`, 'cost-ceiling');
+    }
+    // One run per held loop (#676): the run the agent ordered on it ended the same way again, the task stays held for a person.
+    if (context?.loop?.opsRunSpent) {
+      const l = context.loop;
+      return deadEnd(`ops-loop:${port.repository}:${stuck.task}:${l.results.at(-1)!.executionId}`, `Schleife erkannt: ${l.repeated}`, 'Ops-Lauf auf die Schleife endete wieder gleich, Aufgabe bleibt zurückgehalten, eskaliert',
+        `Sackgasse: der Ops-Lauf auf die erkannte Schleife endete wieder gleich (${lineOf(l.repeated, 300)}). Die Aufgabe bleibt zurückgehalten, bis sich die Eingabe ändert. Eine Person muss entscheiden, wie es weitergeht.`, 'ops-loop-held');
     }
     // Once per item state: the state of the task, its pull request (if any) and its latest attempt, without 'stalled' (no new state, only time).
     // A new result, a refused start or an infrastructure failure of a run is a new state: the next run follows.

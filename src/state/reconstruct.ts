@@ -449,8 +449,9 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       opsRunAt > events.findLastIndex(e => e.data.type === 'intent') && !refusal?.waiting && !(subscriptionApproval && !subscriptionApproval.approved) &&
       config.execution.engine === 'temporal';
     // An order of the ops agent starts its one run even on a held loop: the agent decided that run with the loop in view.
-    // At most one run per held loop, with the loop as context, is part 3 (#676); until then each order starts one run.
-    const opsOrdered = !!opsRunOrder || (!!reworkReview && requestedBy?.cause === 'ops');
+    // At most one run per held loop (#676): where the latest completed run already was an ops run and the loop holds again, that run ended the
+    // same way and the order is spent; the task stays held until the input changes.
+    const opsOrdered = (!!opsRunOrder || (!!reworkReview && requestedBy?.cause === 'ops')) && !(loop && completed.at(-1)?.opsRework);
     // A task whose retry budget is spent gets no further run anyway: its status keeps saying so instead of naming a loop.
     const budgetSpent = !reworkable && !rescueAvailable && !!latest?.result && !infrastructureFailure(latest.result.error) && attemptsUsed >= attemptLimit;
     const held = loop && !opsOrdered && !budgetSpent ? loop : undefined;

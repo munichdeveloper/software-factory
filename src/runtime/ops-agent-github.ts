@@ -10,6 +10,7 @@ import { factoryPullRequest } from './incidents.js';
 import { admissionRejectedSummary, infrastructureFailure } from '../state/reconstruct.js';
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
 import { opsOrdered } from './coding-context.js';
+import { describeResult, resultFingerprint } from '../state/loop.js';
 import { activeRunMaxAgeMs, checkExcerptMax, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
   type OpsRepository } from './ops-agent.js';
 
@@ -93,9 +94,16 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       // Cost of all runs of the current task version (the ops agent's cost ceiling), and the starts the runtime refused or held.
       const versionIds = intents.filter(i => i.input.taskVersion === version).map(i => i.input.executionId);
       const refusedStarts = intents.filter(i => i.input.taskVersion === version && refused(i)).length;
+      // A loop (#644): the last two runs ended the same way. The Manager's hold is authoritative (state/loop.ts, it also knows the
+      // input); here the ops agent sees the repeat to hand it to its run, and whether its one run on this loop was already spent.
+      const done = intents.filter(i => i.input.taskVersion === version && !refused(i) && results.has(i.input.executionId)).sort((x, y) => x.attempt - y.attempt);
+      const [older, newer] = done.slice(-2).map(i => ({ i, r: results.get(i.input.executionId)!, f: resultFingerprint({ result: results.get(i.input.executionId)! }) }));
+      const loop: OpsContext['loop'] = older && newer && newer.r.status !== 'success' && older.f.fingerprint === newer.f.fingerprint
+        ? { repeated: describeResult(newer.f), results: [older, newer].map(x => ({ executionId: x.i.input.executionId, status: x.r.status, summary: untrustedText(x.r.summary, 600, false) })),
+          opsRunSpent: opsOrdered(newer.i.input) } : null;
       let costUsd: number | undefined;
       if (task !== null && versionIds.length) try { costUsd = await a.store.usageCost(a.repositoryId, task, versionIds); } catch { costUsd = undefined; }
-      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, refusedStarts, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, refusedStarts, loop, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
         review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null };
     },
     /**
