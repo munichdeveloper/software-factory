@@ -387,7 +387,7 @@ export class Manager {
           allowedActions: ['publish_result'], limits: { timeoutMinutes: this.config.execution.workerTimeoutMinutes, maxOutputBytes: 16000 },
           operation: this.config.workers.test.operation,
           worker: this.config.workers.coding && this.config.workers.coding.enabled ? 'codex' : 'test' });
-        await this.event(live.number, `intent:${id}`, { type: 'intent', input, actionId: actionId(action, policyVersion(this.config)), attempt });
+        await this.event(live.number, `intent:${id}`, { type: 'intent', input, actionId: actionId(action, policyVersion(this.config)), attempt, inputFingerprint: task.inputNow });
         if (this.config.execution.engine === 'temporal') {
           if (!this.options.workerRuntime) throw new Error('Temporal runtime is required; legacy dispatch is forbidden');
           const receipt = await this.admit(input, actionId(action, policyVersion(this.config)));
@@ -494,8 +494,10 @@ export class Manager {
       if (t.issue.state === 'open' && t.latest?.result && ['blocked', 'needs_approval'].includes(t.latest.result.status)) report.blockers.push(`#${t.issue.number}: worker reports ${t.latest.result.status}; revise task or provide missing input`);
       if (t.issue.state === 'open' && t.latest?.result && ['failed', 'cancelled'].includes(t.latest.result.status) && t.attemptsUsed >= t.attemptLimit) report.blockers.push(`#${t.issue.number}: retry budget exhausted`);
     }
+    // A task in a loop (#675) or paused after runs without a result gets no new run of any kind until its input changes or the pause ends.
+    const looped = new Set(tasks.filter(t => t.loop?.waiting).map(t => t.issue.number));
     const entries: { action: Action; source: 'reconcile' | 'planner' | 'worker' }[] = reconciliationPlan(tasks).map(action => ({ action, source: 'reconcile' }));
-    const eligible = tasks.filter(t => t.issue.state === 'open' && !t.blocked && !t.hasClosingMerge && !t.executions.some(e => e.active) && !t.splitParts && !t.waitsForPart && !t.stackWaits);
+    const eligible = tasks.filter(t => !t.loop?.waiting && t.issue.state === 'open' && !t.blocked && !t.hasClosingMerge && !t.executions.some(e => e.active) && !t.splitParts && !t.waitsForPart && !t.stackWaits);
     // What kept a startable task back in this run, by issue (software-factory#313); see heldStarts.
     const outcomes = new Map<number, string>(), started = new Set<number>();
     let planningFailure: string | undefined, aborted = false;
@@ -509,6 +511,7 @@ export class Manager {
     for (const t of tasks) {
       if (t.latest?.result) entries.push(...t.latest.result.proposedActions.map(action => ({ action, source: 'worker' as const })));
     }
+    for (let i = entries.length - 1; i >= 0; i--) if (looped.has(entries[i]!.action.issueNumber) && ['start_worker', 'retry_worker'].includes(entries[i]!.action.kind)) entries.splice(i, 1);
     const budget: Budget = { actions: 0, newIssues: 0, activeWorkers: tasks.reduce((n, t) => n + t.executions.filter(e => e.active).length, 0) };
     if (this.options.planned) {
       try {
@@ -611,7 +614,7 @@ export class Manager {
 /** A first start the Factory would make now: open, unblocked, not run in this version, nothing pending, grant present. */
 function startable(t: Task, readyIsGrant: boolean): boolean {
   return t.issue.state === 'open' && !t.blocked && !t.latest && !t.hasOpenPR && !t.hasClosingMerge && !t.executions.some(e => e.active) &&
-    !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes('harness:ready'));
+    !t.refusal?.waiting && !t.loop?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes('harness:ready'));
 }
 /** The fixed code of a start the policy did not allow; a full slot is a normal wait, not a hold. */
 function deniedCode(reason: string): string {

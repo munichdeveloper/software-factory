@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { statusComment } from '../src/manager/status.js';
+import { statusComment, statusView } from '../src/manager/status.js';
 import { reconstruct, type Task } from '../src/state/reconstruct.js';
 import { World } from './scenario-world.js';
 
@@ -145,3 +145,16 @@ describe('status comment: the model router of a coding run', () => {
   });
 });
 
+
+describe('status comment of a loop hold', () => {
+  it('says Schleife erkannt, names the repeated result and the wait for a change', async () => {
+    const { task, cfg } = await blockedTask('Check build failed', []);
+    task.latest!.result!.status = 'failed';
+    task.loop = { kind: 'result', reason: 'loop_detected', repeated: 'failed (CHECK_FAILED): check build failed', waiting: true };
+    const view = statusView(task, cfg, context);
+    expect(view.body).toContain('Schleife erkannt');
+    expect(view.body).toContain('check build failed');
+    expect(view.body).toContain('wartet auf eine Änderung');
+    expect(view.reason).toBe('loop_detected');
+  });
+});
