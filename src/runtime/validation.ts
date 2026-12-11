@@ -279,7 +279,9 @@ export function hostedValidationCommand(target: string, logs: string): Validatio
     const tool = (value: string | undefined) => value && /^\/[\w./-]+$/.test(value) && !value.includes('..') ? value : undefined;
     const java = tool(process.env.JAVA_HOME), maven = tool(process.env.SF_MAVEN_HOME);
     const path = [java && `${java}/bin`, maven && `${maven}/bin`, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].filter(Boolean).join(':');
-    const argv = ['-n', '-u', 'sf-validator', '--', 'env', '-i', 'HOME=/home/sf-validator', `PATH=${path}`, ...(java ? [`JAVA_HOME=${java}`] : []),
+    // env -i drops the locale: without LANG the JDK falls back to ASCII and javac cannot write class files with
+    // non-ASCII names ("bad filename", n8n-instance-manager-premium#56), unlike the repository's own CI.
+    const argv = ['-n', '-u', 'sf-validator', '--', 'env', '-i', 'HOME=/home/sf-validator', 'LANG=C.UTF-8', `PATH=${path}`, ...(java ? [`JAVA_HOME=${java}`] : []),
       ...Object.entries(values).map(([key, value]) => `${key}=${value}`), ...(docker ? [`DOCKER_HOST=${docker}`] : []), 'timeout', '--kill-after=5s', `${seconds}s`, ...args];
     const result = await spawnCaptured('sudo', argv, { cwd: target, env: { PATH: process.env.PATH, LANG: 'C.UTF-8' } });
     await appendFile(join(logs, `${name}.log`), capturedLog(result)).catch(() => undefined);
