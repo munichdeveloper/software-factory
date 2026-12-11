@@ -43,7 +43,7 @@ export function resultFingerprint(facts: ResultFacts): ResultFingerprint {
   return { ...base, fingerprint: hash(base) };
 }
 
-/** Pause after runs without a result of their own, by consecutive count: 15 min, 1 h, then 6 h. */
+/** Pause after consecutive runs without a result of their own, by count of pauses so far: 15 min, 1 h, then 6 h. */
 export const noResultPauseMinutes = (runs: number) => [15, 60, 360][Math.min(Math.max(runs, 1), 3) - 1]!;
 export const loopDetectedCode = 'loop_detected';
 
@@ -70,7 +70,9 @@ export function loopHold(runs: readonly LoopRun[], currentInput: string, now: Da
   if (!last.resultFingerprint) {
     let n = 0;
     for (let i = runs.length - 1; i >= 0 && !runs[i]!.resultFingerprint; i--) n++;
-    const until = new Date(new Date(last.endedAt).getTime() + noResultPauseMinutes(n) * 60000).toISOString();
+    // A single failure before the agent started is retried at once (the pause is for repeats); the pauses start with the second run in a row.
+    if (n < 2) return undefined;
+    const until = new Date(new Date(last.endedAt).getTime() + noResultPauseMinutes(n - 1) * 60000).toISOString();
     return { kind: 'pause', runs: n, until, waiting: now.toISOString() < until };
   }
   const older = runs.at(-2);

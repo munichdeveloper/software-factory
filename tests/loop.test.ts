@@ -47,10 +47,12 @@ describe('loopHold', () => {
   it('pauses runs without a result 15 minutes, 1 hour, then 6 hours', () => {
     const end = '2026-01-01T11:55:00Z';
     const pause = (n: number) => loopHold(Array.from({ length: n }, () => run('i1', null, end)), 'i1', now) as Extract<ReturnType<typeof loopHold>, { kind: 'pause' }>;
+    expect(pause(1)).toBeUndefined();
     expect(noResultPauseMinutes(1)).toBe(15); expect(noResultPauseMinutes(2)).toBe(60); expect(noResultPauseMinutes(3)).toBe(360); expect(noResultPauseMinutes(9)).toBe(360);
-    expect(pause(1)).toMatchObject({ runs: 1, until: '2026-01-01T12:10:00.000Z', waiting: true });
-    expect(pause(2).until).toBe('2026-01-01T12:55:00.000Z');
-    expect(pause(3).until).toBe('2026-01-01T17:55:00.000Z');
-    expect(loopHold([run('i1', null, '2026-01-01T11:00:00Z')], 'i1', now)).toMatchObject({ waiting: false });
+    expect(pause(2)).toMatchObject({ runs: 2, until: '2026-01-01T12:10:00.000Z', waiting: true });
+    expect(pause(3).until).toBe('2026-01-01T12:55:00.000Z');
+    expect(pause(4).until).toBe('2026-01-01T17:55:00.000Z');
+    expect(pause(7).until).toBe('2026-01-01T17:55:00.000Z');
+    expect(loopHold([run('i1', null, '2026-01-01T11:00:00Z'), run('i1', null, '2026-01-01T11:00:00Z')], 'i1', now)).toMatchObject({ waiting: false });
   });
 });
