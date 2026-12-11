@@ -175,19 +175,13 @@ describe('queue view', () => {
       expect(view.entries[0]).toMatchObject({ stage: 'awaiting-pr', pullRequests: [`https://github.com/${w.repo.repository}/pull/97`], merge: { pullRequest: 97, step: 'checks' } });
       expect(view.pullRequests).toEqual([]);
     });
-    it('keeps showing the closed pull request when no pull request replaces it', async () => {
-      const { w, board, factory } = await replaced([]);
-      w.github.state.prs.pop();
-      const view = await observe(w, board);
-      expect(view.entries[0]!.pullRequests).toEqual([`https://github.com/${w.repo.repository}/pull/${factory}`]);
-      expect(view.entries[0]!.stage).not.toBe('running');
-    });
-    it('ignores an open pull request from a fork head and one that closes another task', async () => {
+    it('keeps showing the closed pull request when no pull request replaces it (a fork head or another task\'s pull request does not)', async () => {
       const { w, board, factory } = await replaced([]);
       Object.assign(w.github.state.prs[1]!, { foreignHead: true });
       w.github.state.prs.push({ number: 98, state: 'open', merged: false, closingIssues: [2], referencedIssues: [2], headRefName: 'claude/other' });
       const view = await observe(w, board);
       expect(view.entries[0]!.pullRequests).toEqual([`https://github.com/${w.repo.repository}/pull/${factory}`]);
+      expect(view.entries[0]!.stage).not.toBe('running');
     });
   });
 
