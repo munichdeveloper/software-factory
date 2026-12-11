@@ -15,7 +15,9 @@ export type TimeoutPhase = z.infer<typeof timeoutPhaseSchema>;
 export const eventSchema = z.strictObject({
   version: z.literal(1), key: z.string().min(1).max(200), at: z.iso.datetime(), correlationId: z.string().max(100),
   data: z.discriminatedUnion('type', [
-    z.strictObject({ type: z.literal('intent'), input: workerInputSchema, actionId: z.string().length(64), attempt: z.number().int().nonnegative() }),
+    z.strictObject({ type: z.literal('intent'), input: workerInputSchema, actionId: z.string().length(64), attempt: z.number().int().nonnegative(),
+      /** Fingerprint of the run's inputs when it was started (see state/loop.ts); the loop check compares the current input with it. */
+      inputFingerprint: z.string().length(64).optional() }),
     z.strictObject({ type: z.literal('receipt'), executionId: z.string().length(32), runId: z.number().int().positive() }),
     z.strictObject({ type: z.literal('temporal_receipt'), executionId: z.string().length(32), workflowId: z.string().max(200), runId: z.uuid(), binding: z.string().length(64) }),
     z.strictObject({ type: z.literal('result'), result: workerResultSchema }),

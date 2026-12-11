@@ -116,6 +116,17 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
       : task.blockReason.endsWith(requestLimitBlockSuffix) ? `Shorten the task text or split it into smaller tasks: the coding request allows at most ${harnessRequestLimits.acceptanceCriteria} acceptance criteria of at most ${harnessRequestLimits.acceptanceCriterionChars} characters each and a description of at most ${harnessRequestLimits.descriptionChars} characters. The edited text is a new task version and starts again${context.readyIsGrant ? ' once `harness:ready` is applied' : ' on its own'}.`
       : task.automaticBlockCause === 'planner' ? 'The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is.'
       : 'Remove the label `harness:blocked` when the task may continue.';
+  } else if (task.loop?.waiting && !(result?.status === 'success' && !task.reworkReview)) {
+    if (task.loop.kind === 'result') {
+      // The last two runs ended the same way on an input that has not changed since (#675): no run starts until something changes.
+      stage = 'failed'; reason = task.loop.reason;
+      state = ['**Schleife erkannt.** Die letzten zwei Läufe endeten gleich, und an der Eingabe hat sich seitdem nichts geändert.', '', `Wiederholtes Ergebnis: ${quoted(task.loop.repeated)}`];
+      needs = 'Nichts, die Aufgabe wartet auf eine Änderung (Basis-Commit, PR-Head, Aufgabentext, Factory-Release, Konfiguration, Abhängigkeiten oder Freigabe). Danach läuft sie im nächsten Durchlauf weiter.';
+    } else {
+      stage = 'retry';
+      state = [`Die letzten ${task.loop.runs} Läufe endeten ohne Ergebnis. Die nächste Wiederholung wartet bis ${task.loop.until}.`];
+      needs = 'Nichts; die Factory versucht es nach der Pause von selbst erneut (15 Minuten, 1 Stunde, dann 6 Stunden).';
+    }
   } else if (task.subscriptionApproval && !task.subscriptionApproval.approved && !rejection) {
     // The last run ended on the Claude subscription's daily cap (SF #330); no attempt was spent.
     const { runs, max } = task.subscriptionApproval;

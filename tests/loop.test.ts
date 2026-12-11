@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { errorSignature, inputFingerprint, resultFingerprint } from '../src/state/loop.js';
+import { errorSignature, inputFingerprint, loopHold, noResultPauseMinutes, resultFingerprint } from '../src/state/loop.js';
 
 const v = 'a'.repeat(64);
 describe('errorSignature', () => {
@@ -27,5 +27,30 @@ describe('inputFingerprint', () => {
     expect(inputFingerprint({ ...base, baseCommit: 'b2' })).not.toBe(inputFingerprint(base));
     expect(inputFingerprint({ ...base, taskVersion: 'b'.repeat(64) })).not.toBe(inputFingerprint(base));
     expect(inputFingerprint({ ...base, dependencies: new Map([[1, false]]) })).not.toBe(inputFingerprint(base));
+  });
+});
+
+describe('loopHold', () => {
+  const rf = (error: string) => resultFingerprint({ result: { status: 'failed', error, summary: 'Check build failed' }, diffHash: null });
+  const run = (input: string, error: string | null, at: string) => ({ inputFingerprint: input, ...(error ? { resultFingerprint: rf(error) } : {}), endedAt: at });
+  const now = new Date('2026-01-01T12:00:00Z');
+  it('holds when the last two results are equal and the input is unchanged since the older run', () => {
+    const hold = loopHold([run('i1', 'CHECK_FAILED', '2026-01-01T09:00:00Z'), run('i1', 'CHECK_FAILED', '2026-01-01T10:00:00Z')], 'i1', now);
+    expect(hold).toMatchObject({ kind: 'result', reason: 'loop_detected', waiting: true });
+  });
+  it('releases when the input changed or the results differ', () => {
+    const runs = [run('i1', 'CHECK_FAILED', '2026-01-01T09:00:00Z'), run('i1', 'CHECK_FAILED', '2026-01-01T10:00:00Z')];
+    expect(loopHold(runs, 'i2', now)).toBeUndefined();
+    expect(loopHold([run('i1', 'OTHER', '2026-01-01T09:00:00Z'), runs[1]!], 'i1', now)).toBeUndefined();
+    expect(loopHold(runs.slice(1), 'i1', now)).toBeUndefined();
+  });
+  it('pauses runs without a result 15 minutes, 1 hour, then 6 hours', () => {
+    const end = '2026-01-01T11:55:00Z';
+    const pause = (n: number) => loopHold(Array.from({ length: n }, () => run('i1', null, end)), 'i1', now) as Extract<ReturnType<typeof loopHold>, { kind: 'pause' }>;
+    expect(noResultPauseMinutes(1)).toBe(15); expect(noResultPauseMinutes(2)).toBe(60); expect(noResultPauseMinutes(3)).toBe(360); expect(noResultPauseMinutes(9)).toBe(360);
+    expect(pause(1)).toMatchObject({ runs: 1, until: '2026-01-01T12:10:00.000Z', waiting: true });
+    expect(pause(2).until).toBe('2026-01-01T12:55:00.000Z');
+    expect(pause(3).until).toBe('2026-01-01T17:55:00.000Z');
+    expect(loopHold([run('i1', null, '2026-01-01T11:00:00Z')], 'i1', now)).toMatchObject({ waiting: false });
   });
 });

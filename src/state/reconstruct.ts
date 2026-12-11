@@ -6,7 +6,7 @@ import { currentAutomaticBlock } from './blocks.js';
 import { acceptanceCriteria, acceptanceCriteriaItems, declaredDependencies, issueStatus } from './lifecycle.js';
 import { requestLimitBlockSuffix, requestLimitViolation } from '../runtime/coding-contract.js';
 import { hash, taskVersion } from './identity.js';
-import { inputFingerprint, resultFingerprint, type ResultFingerprint } from './loop.js';
+import { inputFingerprint, loopHold, resultFingerprint, type LoopHold, type ResultFingerprint } from './loop.js';
 import { protectedPathBlockReason } from './protected-paths.js';
 import { splitComplete, splitPartsOf, waitsForPart } from './size-split.js';
 import { issueMeta } from './meta.js';
@@ -86,7 +86,9 @@ export interface Execution { input: WorkerInput; attempt: number; actionId: stri
   /** Fingerprint of the run's inputs (see state/loop.ts). */
   inputFingerprint?: string;
   /** Fingerprint of the run's outcome; absent where the run has no result of its own (lost run, infrastructure failure before the agent). */
-  resultFingerprint?: ResultFingerprint }
+  resultFingerprint?: ResultFingerprint;
+  /** The base commit the run was dispatched on, where the journal records it. */
+  baseCommit?: string }
 /** A task whose latest execution is held for the approval of one run beyond the subscription cap (SF #330). */
 export interface SubscriptionHold { executionId: string; runs: number | null; max: number | null;
   /** A person approved; the next start of this task version carries the approval and is the one run it releases. */
@@ -123,6 +125,10 @@ export interface Task {
   /** The attempt number of the next intent; refused starts keep their numbers, so execution IDs stay unique. */
   nextAttempt: number;
   refusal?: AdmissionRefusal;
+  /** The task is held back from a new run: the last two runs ended the same way on unchanged input, or runs without a result pause it (#675). */
+  loop?: LoopHold;
+  /** Fingerprint of the input a run started now would have; the Manager records it with the run's intent. */
+  inputNow: string;
   /** Set while the last execution of the current task version waits for, or has just received, the approval of a run beyond the subscription cap. */
   subscriptionApproval?: SubscriptionHold;
   blocked: boolean; blockReason?: string;
@@ -205,6 +211,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     for (const event of events) {
       if (event.data.type !== 'intent' || executions.some(e => e.input.executionId === (event.data.type === 'intent' ? event.data.input.executionId : ''))) continue;
       const { input, attempt, actionId } = event.data;
+      const recordedInput = event.data.inputFingerprint;
       if (input.issueNumber !== issue.number) continue;
       const matching = snapshot.runs.filter(r => [`Factory worker ${input.executionId}`, `Harness worker ${input.executionId}`].includes(r.title));
       const run = matching.find(r => r.status !== 'completed') ?? matching[0];
@@ -243,8 +250,9 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       const hasOwnResult = result !== undefined && !rejected && !infrastructureFailure(result.error);
       const diffHash = result?.artifacts.length ? hash(result.artifacts.filter(a => /\/pull\/\d+$/.test(a) || /^[0-9a-f]{40}$/.test(a))) : null;
       executions.push({ input, attempt, actionId, at: event.at, run, runtime, result, active,
-        inputFingerprint: inputFingerprint({ baseCommit: dispatched?.data.type === 'workflow_dispatch' ? dispatched.data.sha : null, prHead, taskVersion: input.taskVersion,
+        inputFingerprint: recordedInput ?? inputFingerprint({ baseCommit: dispatched?.data.type === 'workflow_dispatch' ? dispatched.data.sha : null, prHead, taskVersion: input.taskVersion,
           configHash: hash(config.execution), dependencies, approvals }),
+        ...(dispatched?.data.type === 'workflow_dispatch' ? { baseCommit: dispatched.data.sha } : {}),
         ...(hasOwnResult && result ? { resultFingerprint: resultFingerprint({ result, diffHash }) } : {}),
         ...(!rejected && result?.status === 'failed' && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {}),
         ...(!rejected && result?.status === 'failed' && result.error === providerExhaustedCode ? { exhausted: true } : {}),
@@ -284,6 +292,15 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       const changed = cleared || (!!lastRefused.rejectedPolicy && lastRefused.rejectedPolicy !== policyVersion(config)) || (!!issue.readyAt && issue.readyAt > at) || (!!issue.managedAt && issue.managedAt > at);
       refusal = { code: lastRefused.rejected!, at, refusals: refused.length, until, waiting: !changed && now.toISOString() < until };
     }
+    // Loop detection (#675): two completed runs that ended the same way on an input that has not changed since the older one,
+    // or runs without a result, hold the next run of every kind (first start, rework, retry).
+    const completed = currentExecutions.filter(e => !e.active && !e.rejected && !e.subscriptionHeld && !e.exhausted && !!e.result);
+    const currentInput = inputFingerprint({ baseCommit: snapshot.baseCommit ?? [...completed].reverse().find(e => e.baseCommit)?.baseCommit ?? null,
+      prHead: snapshot.prs.find(p => p.state === 'open' && p.headRefName?.startsWith(`sf/issue-${issue.number}/`))?.headSha, taskVersion: version,
+      configHash: hash(config.execution), dependencies: new Map(declaredDependencies(issue).map(n => [n, snapshot.dependencyStates.get(n) === true] as const)),
+      approvals: events.flatMap(e => e.data.type === 'subscription_approved' ? [e.data.approvalId] : []) });
+    const loop = issue.state === 'open' ? loopHold(completed.map(e => ({ inputFingerprint: e.inputFingerprint, resultFingerprint: e.resultFingerprint,
+      endedAt: (events.find(ev => ev.data.type === 'result' && ev.data.result.executionId === e.input.executionId) ?? { at: e.at }).at })), currentInput, now) : undefined;
     // Held for approval: the last execution of this version ended on the subscription cap, and nothing started after it.
     const heldLast = currentExecutions.at(-1)?.subscriptionHeld && issue.state === 'open' ? currentExecutions.at(-1) : undefined;
     const approvedEvent = heldLast ? events.find(e => e.data.type === 'subscription_approved' && e.data.executionId === heldLast.input.executionId) : undefined;
@@ -467,7 +484,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, conflictReworks, conflictReworkAllowed, ...(conflictReworkFor ? { conflictReworkFor } : {}), opsReworks, ...(opsRunOrder ? { opsRun: { ...(opsRunData?.type === 'ops_run_requested' && opsRunData.opsContext ? { context: opsRunData.opsContext } : {}) } } : {}), ...(rejectedNoRework ? { rejectedNoRework, ...(requestedBy ? { rejectedHead: requestedBy.head } : {}) } : {}), nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
       ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
-      ...(refusal ? { refusal } : {}), ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
+      ...(refusal ? { refusal } : {}), ...(loop ? { loop } : {}), inputNow: currentInput, ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
       blocked: !!blockReason, blockReason, opsUnblocked, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
       ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review', ...(requestedBy?.cause === 'ops' && requestedBy.opsContext ? { reworkContext: requestedBy.opsContext } : {}) } : {}), ...(reworkFrom ? { reworkFrom } : {}), ...(reworkBridge ? { reworkBridge } : {}),

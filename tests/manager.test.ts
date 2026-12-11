@@ -179,11 +179,26 @@ describe('manager integration with simulated GitHub responses', () => {
     let id = reconstruct(github.state, cfg, clock)[0]!.latest!.input.executionId;
     await executeDelegation(github, cfg, 1, id, 'worker', fakeHarness); github.state.runs[0]!.status = 'completed';
     report = await run(); const firstRetry = report.decisions.find(d => d.action.kind === 'retry_worker')!;
+    // The input changed between the attempts (otherwise two equal failures would be held as a loop).
+    github.state.baseCommit = 'b'.repeat(40);
     github.approve(1, firstRetry.decision.actionId); await run(); expect(github.dispatches).toBe(2);
     id = reconstruct(github.state, cfg, clock)[0]!.latest!.input.executionId;
     await executeDelegation(github, cfg, 1, id, 'worker', fakeHarness); github.state.runs[1]!.status = 'completed';
     report = await run(); const secondRetry = report.decisions.find(d => d.action.kind === 'retry_worker')!;
     expect(secondRetry.decision.outcome).toBe('approval'); expect(secondRetry.decision.actionId).not.toBe(firstRetry.decision.actionId); expect(github.dispatches).toBe(2);
+  });
+  it('holds a task whose last two runs ended the same way on unchanged input, until the input changes', async () => {
+    const { github, cfg, run } = setup(); cfg.workers.test.operation = 'fail'; cfg.execution.maxRetries = 5; github.state.issues.push(issue());
+    const fail = async () => {
+      const id = reconstruct(github.state, cfg, clock)[0]!.latest!.input.executionId;
+      await executeDelegation(github, cfg, 1, id, 'worker', fakeHarness); github.state.runs.at(-1)!.status = 'completed';
+    };
+    await run(); await fail(); await run(); await fail(); expect(github.dispatches).toBe(2);
+    const report = await run();
+    expect(github.dispatches).toBe(2); expect(report.decisions.some(d => ['start_worker', 'retry_worker'].includes(d.action.kind))).toBe(false);
+    expect(reconstruct(github.state, cfg, clock)[0]!.loop).toMatchObject({ kind: 'result', reason: 'loop_detected' });
+    github.state.baseCommit = 'c'.repeat(40);
+    await run(); expect(github.dispatches).toBe(3);
   });
   it('preserves an explicit human block without dependencies', async () => {
     const { github, run } = setup(); github.state.issues.push(issue(1, ['harness:managed', 'harness:blocked']));

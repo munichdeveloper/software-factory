@@ -56,5 +56,7 @@ export interface Snapshot { issues: Issue[]; comments: Map<number, Comment[]>; p
   /** harness:ready is a person's grant in this repository; the Manager must never apply it itself. */
   readyIsGrant?: boolean;
   /** Refusal codes whose cause is gone; asked only for codes the journal holds (issue #188 step 3). */
-  clearedRefusals?: string[] }
+  clearedRefusals?: string[];
+  /** The current commit of the default branch, where known: part of the input fingerprint of a run (#675). */
+  baseCommit?: string }
 export type Decision = { outcome: 'allow' | 'deny' | 'approval'; reason: string; actionId: string };
