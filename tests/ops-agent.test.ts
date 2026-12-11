@@ -624,6 +624,25 @@ describe('ops agent ops run', () => {
     const blockedTask = runWorld({ obs: { tasks: [task({ stage: 'blocked', status: 'blocked', labels: ['harness:blocked'] })], pulls: [] }, context: { review: null, executionId: null, latestAttempt: null, attempts: [] } });
     expect(await blockedTask.pass()).toMatchObject({ opsRuns: 1 }); expect(blockedTask.run).toHaveBeenCalledTimes(1);
   });
+  describe('one run per held loop (#676)', () => {
+    const loopOf = (opsRunSpent: boolean): OpsContext['loop'] => ({ repeated: 'failed (CODING_DEADLINE)', opsRunSpent,
+      results: [{ executionId: 'a'.repeat(32), status: 'failed', summary: 'Zeit abgelaufen 1' }, { executionId: 'b'.repeat(32), status: 'failed', summary: 'Zeit abgelaufen 2' }] });
+    const base = (loop: OpsContext['loop']) => ({ obs: { tasks: [task({ stage: 'failed', status: 'failed', labels: ['harness:failed'] })], pulls: [] },
+      context: { review: null, executionId: null, latestAttempt: { executionId: 'b'.repeat(32), status: 'failed', infrastructure: false }, loop } });
+    it('orders one run on a held loop and hands it both results', async () => {
+      const w = runWorld(base(loopOf(false)));
+      expect(await w.pass()).toMatchObject({ opsRuns: 1, actions: 1 });
+      expect(w.run).toHaveBeenCalledTimes(1);
+      const context = w.run.mock.calls[0]![0].context!;
+      expect(context).toContain('### Detected loop'); expect(context).toContain('Zeit abgelaufen 1'); expect(context).toContain('Zeit abgelaufen 2');
+    });
+    it('orders no second run when the run on the loop ended the same way again; the task stays held', async () => {
+      const w = runWorld(base(loopOf(true)));
+      expect(await w.pass()).toMatchObject({ opsRuns: 0, actions: 0, issuesCreated: 1 });
+      expect(w.run).not.toHaveBeenCalled(); expect(w.rework).not.toHaveBeenCalled();
+      expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain('zurückgehalten');
+    });
+  });
   it('declares a dead end for a task without a pull request whose run changed nothing, and for one whose run reported blocked', async () => {
     const w = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'] })], pulls: [] }, context: { review: null, executionId: null } });
     await w.pass(); advance(unchangedAfterMs / 60000);
