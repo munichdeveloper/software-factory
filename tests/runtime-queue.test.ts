@@ -141,6 +141,56 @@ describe('queue view', () => {
       state: 'open', mergedAt: null, merge: progress.get(43) }]);
   });
 
+  describe('replacement pull request', () => {
+    /** A task whose Factory pull request was closed unmerged and which has an open pull request "Closes #1" on a foreign branch. */
+    async function replaced(labels: string[]) {
+      const w = new World({ merging: true }), board = new QueueBoard(() => w.now);
+      w.open(1); await w.tick();
+      await w.finishCoding(w.running()[0]!.snapshot.admission.input.executionId, 'passed'); await w.tick(); await w.tick();
+      const factory = w.github.state.prs[0]!; factory.state = 'closed';
+      const replacement = { number: 97, state: 'open' as const, merged: false, closingIssues: [1], referencedIssues: [1], title: 'Ersatz', headRefName: 'claude/thread-1', labels };
+      w.github.state.prs.push(replacement);
+      return { w, board, factory: factory.number };
+    }
+    const observe = async (w: World, board: QueueBoard, progress?: Map<number, MergeProgress>) => {
+      const manager = new Manager(w.github, w.cfg, new StaticPlanner(), { correlationId: 'temporal:42', now: () => w.now, workerRuntime: w.controller });
+      const report = await manager.run();
+      board.observed(w.repo, w.cfg, manager.settledSnapshot, report, manager.lastRejections, progress);
+      return repository(board, w);
+    };
+    it('shows only the open replacement pull request at the task, awaiting-pr, also without sf:automerge', async () => {
+      const { w, board, factory } = await replaced([]);
+      const view = await observe(w, board);
+      expect(view.entries).toHaveLength(1);
+      expect(view.entries[0]).toMatchObject({ issueNumber: 1, stage: 'awaiting-pr', run: null, merge: null, pullRequests: [`https://github.com/${w.repo.repository}/pull/97`] });
+      expect(view.entries[0]!.pullRequests.join()).not.toContain(`/pull/${factory}`);
+      expect(view.pullRequests).toEqual([]);
+    });
+    it('shows the merge progress of the replacement pull request, not of the closed one, and does not list it as adopted', async () => {
+      const { w, board, factory } = await replaced(['sf:automerge']);
+      const at = w.now.toISOString();
+      const progress = new Map<number, MergeProgress>([[factory, { pullRequest: factory, step: 'review-rejected', detail: null, risk: null, at: new Date(w.now.getTime() + 1000).toISOString() }],
+        [97, { pullRequest: 97, step: 'checks', detail: null, risk: null, at }]]);
+      const view = await observe(w, board, progress);
+      expect(view.entries[0]).toMatchObject({ stage: 'awaiting-pr', pullRequests: [`https://github.com/${w.repo.repository}/pull/97`], merge: { pullRequest: 97, step: 'checks' } });
+      expect(view.pullRequests).toEqual([]);
+    });
+    it('keeps showing the closed pull request when no pull request replaces it', async () => {
+      const { w, board, factory } = await replaced([]);
+      w.github.state.prs.pop();
+      const view = await observe(w, board);
+      expect(view.entries[0]!.pullRequests).toEqual([`https://github.com/${w.repo.repository}/pull/${factory}`]);
+      expect(view.entries[0]!.stage).not.toBe('running');
+    });
+    it('ignores an open pull request from a fork head and one that closes another task', async () => {
+      const { w, board, factory } = await replaced([]);
+      Object.assign(w.github.state.prs[1]!, { foreignHead: true });
+      w.github.state.prs.push({ number: 98, state: 'open', merged: false, closingIssues: [2], referencedIssues: [2], headRefName: 'claude/other' });
+      const view = await observe(w, board);
+      expect(view.entries[0]!.pullRequests).toEqual([`https://github.com/${w.repo.repository}/pull/${factory}`]);
+    });
+  });
+
   it('keeps the last view when a reconciliation fails and lists repositories never reconciled', async () => {
     const w = new World({ readyLabel: true }), board = new QueueBoard(() => w.now);
     w.open(1); await reconcile(w, board);

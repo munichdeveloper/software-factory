@@ -149,7 +149,7 @@ function runs(task: Task): QueueRun[] {
 
 function entry(task: Task, config: Config, snapshot: Snapshot, repository: string, rejection: string | undefined, waitsForSlot: boolean,
   merges: ReadonlyMap<number, MergeProgress>, hold?: string, providerHold?: string, prLimit?: { open: number; max: number }, overlapHold?: string): QueueEntry {
-  const { stage, reason: viewReason } = statusView(task, config, { repository, readyIsGrant: !!snapshot.readyIsGrant, rejection, queued: waitsForSlot, hold, prLimit, overlapHold });
+  const { stage: viewStage, reason: viewReason } = statusView(task, config, { repository, readyIsGrant: !!snapshot.readyIsGrant, rejection, queued: waitsForSlot, hold, prLimit, overlapHold });
   const active = task.executions.find(e => e.active), result = task.latest?.result;
   const label = task.issue.labels.find(l => priorityLabels.includes(l));
   const startedAt = active ? active.runtime?.createdAt ?? active.run?.createdAt ?? active.at : null;
@@ -159,12 +159,32 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
   const ownOpen = snapshot.prs.filter(p => p.state === 'open' && !p.foreignHead && task.executions.some(e => p.headRefName === `sf/issue-${task.issue.number}/${e.input.executionId}`))
     .filter(p => !fromResult.some(u => pullNumber(u) === p.number)).sort((a, b) => a.number - b.number)
     .map(p => `https://github.com/${repository}/pull/${p.number}`);
-  const pullRequests = [...fromResult, ...ownOpen];
+  // An open pull request that closes the task belongs to it on any branch and without the adopt label (a replacement pull
+  // request, e.g. from a Claude thread).
+  const known = new Set([...fromResult, ...ownOpen].map(pullNumber));
+  const replacements = snapshot.prs.filter(p => p.state === 'open' && !p.foreignHead && p.closingIssues.includes(task.issue.number) && !known.has(p.number))
+    .sort((a, b) => a.number - b.number).map(p => `https://github.com/${repository}/pull/${p.number}`);
+  let pullRequests = [...fromResult, ...ownOpen, ...replacements];
+  // Closed, unmerged pull requests are replaced once an open or merged pull request closes the task: they are not shown.
+  const closes = snapshot.prs.filter(p => p.closingIssues.includes(task.issue.number) && (p.merged || (p.state === 'open' && !p.foreignHead)));
+  const replaced = closes.length ? snapshot.prs.filter(p => p.state === 'closed' && !p.merged && pullRequests.some(u => pullNumber(u) === p.number)) : [];
+  if (replaced.length) {
+    const dropped = new Set(replaced.map(p => p.number));
+    pullRequests = pullRequests.filter(u => !dropped.has(pullNumber(u)));
+    // A merged replacement stays visible at the task, so the list is not left without the pull request that finished it.
+    for (const p of closes.filter(c => c.merged).sort((a, b) => a.number - b.number)) {
+      const url = `https://github.com/${repository}/pull/${p.number}`;
+      if (!pullRequests.includes(url)) pullRequests.push(url);
+    }
+  }
   // The pull request of the latest attempt, else a merged one that closes the task (a person may have merged it).
   const prs = snapshot.prs.filter(p => pullRequests.some(u => pullNumber(u) === p.number) || (p.merged && p.closingIssues.includes(task.issue.number)));
   const merged = prs.filter(p => p.merged && p.mergedAt).sort((a, b) => (b.mergedAt ?? '').localeCompare(a.mergedAt ?? ''))[0];
   const tracked = [...pullRequests.map(pullNumber), ...prs.map(p => p.number)].flatMap(n => merges.get(n) ?? [])
     .sort((a, b) => b.at.localeCompare(a.at))[0] ?? null;
+  // A replacement pull request is open and no run is active: the task awaits that pull request, whatever else the lifecycle says
+  // (the view only; desiredStatus and labels stay).
+  const stage = replacements.length && !active && !['starting', 'running', 'awaiting-approval', 'closed'].includes(viewStage) ? 'awaiting-pr' as const : viewStage;
   const reason = viewReason && stage === 'failed' ? viewReason : stage === 'blocked' && task.blockReason ? task.blockReason
     : stage === 'refused' || stage === 'awaiting-grant' ? fixedCode(rejection ?? (task.refusal?.waiting ? task.refusal.code : null))
     // A retry the open pull request limit holds names that wait rather than the last run's error.
