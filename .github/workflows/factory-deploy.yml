@@ -54,3 +54,10 @@ jobs:
             FACTORY_MONITOR_TOKEN=${{ secrets.BROKER_MONITOR_TOKEN }}
             FACTORY_RUNNER_POOL_TOKEN=${{ secrets.BROKER_RUNNER_POOL_TOKEN }}
             FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY=${{ vars.FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY }}
+          # Written to the release's .sf-acceptance.env, read only by runtime-acceptance (#602, #621): the model credentials
+          # and the test logins, exactly SF_ACCEPTANCE_<repository id>_USERNAME/_PASSWORD (1465464184 = letterflow).
+          acceptance-env: |
+            ANTHROPIC_API_KEY=${{ secrets.BROKER_ANTHROPIC_API_KEY }}
+            CLAUDE_CODE_OAUTH_TOKEN=${{ secrets.BROKER_CLAUDE_CODE_OAUTH_TOKEN }}
+            SF_ACCEPTANCE_1465464184_USERNAME=${{ secrets.SF_ACCEPTANCE_1465464184_USERNAME }}
+            SF_ACCEPTANCE_1465464184_PASSWORD=${{ secrets.SF_ACCEPTANCE_1465464184_PASSWORD }}
