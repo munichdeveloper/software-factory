@@ -27,16 +27,16 @@ jobs:
       # Read-only token for GitHub Packages (Maven requires one even for public packages); a platform credential.
       packages: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: munichdeveloper/software-factory
           ref: ${{ inputs.factory-ref }}
           path: .runtime/factory
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: coding-request-${{ inputs.execution-id }}
           path: ${{ runner.temp }}/sf-request
@@ -52,12 +52,12 @@ jobs:
           [[ "$FACTORY_REF" =~ ^[a-f0-9]{40}$ ]]
           [[ "$SOURCE_RUN" =~ ^[1-9][0-9]{0,15}$ ]]
           SF_CODING_REQUEST="$(cat "$RUNNER_TEMP/sf-request/coding-request.json")" node .runtime/factory/bundle/factory.cjs validate-coding-execution
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ steps.request.outputs.base-sha }}
           path: target
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: coding-result-${{ steps.request.outputs.execution-id }}
           path: ${{ runner.temp }}/coding-source
@@ -74,7 +74,7 @@ jobs:
           # database (services.postgres, started with docker run as the validation account in any profile).
           if [[ "$VALIDATION_PROFILE" == npm-docker || "$VALIDATION_PROFILE" == maven || "$VALIDATION_POSTGRES" == true ]]; then sudo usermod -aG docker sf-validator; fi
           sudo chmod o+x /home/runner /home/runner/work "$GITHUB_WORKSPACE"
-      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: fromJSON(steps.request.outputs.validation).profile == 'maven' && fromJSON(steps.request.outputs.validation).javaVersion
         with:
           distribution: temurin
@@ -96,13 +96,13 @@ jobs:
           SF_VALIDATION_PLAN: ${{ steps.request.outputs.validation }}
           SF_SOURCE_RUN_ID: ${{ inputs.source-run-id }}
         run: node .runtime/factory/bundle/factory.cjs validate-coding-artifact --source "$GITHUB_WORKSPACE/target" --file "$RUNNER_TEMP/coding-source/artifact.json" --output "$RUNNER_TEMP/sf-validation/validation.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: coding-validation-${{ steps.request.outputs.execution-id }}
           path: ${{ runner.temp }}/sf-validation/validation.json
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: coding-validation-logs-${{ steps.request.outputs.execution-id }}
