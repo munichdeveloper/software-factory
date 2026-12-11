@@ -245,7 +245,7 @@ export class GitHubClient implements GitHubPort {
       catch { dependencyStates.set(n, false); }
     }
     // The base commit is part of a run's input fingerprint; without it a change of the base cannot release a loop hold.
-    const baseCommit = await this.api.repos.getBranch({ ...this.target, branch: repo.default_branch }).then(r => r.data.commit.sha, () => undefined);
+    const baseCommit = await this.api.repos.getBranch({ ...this.target, branch: repo.default_branch }).then(r => r.data.commit?.sha as string | undefined).catch(() => undefined);
     return { issues, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates, nativeDependencies: native.blockers, ...(baseCommit ? { baseCommit } : {}),
       ...(native.external.size ? { externalBlockers: native.external } : {}) };
   }

@@ -448,6 +448,12 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const opsRunOrder = issue.state === 'open' && !hasOpenPR && !hasClosingMerge && opsUnblocked && !executions.some(e => e.active) && opsRunAt >= 0 &&
       opsRunAt > events.findLastIndex(e => e.data.type === 'intent') && !refusal?.waiting && !(subscriptionApproval && !subscriptionApproval.approved) &&
       config.execution.engine === 'temporal';
+    // An order of the ops agent starts its one run even on a held loop: the agent decided that run with the loop in view.
+    // At most one run per held loop, with the loop as context, is part 3 (#676); until then each order starts one run.
+    const opsOrdered = !!opsRunOrder || (!!reworkReview && requestedBy?.cause === 'ops');
+    // A task whose retry budget is spent gets no further run anyway: its status keeps saying so instead of naming a loop.
+    const budgetSpent = !reworkable && !rescueAvailable && !!latest?.result && !infrastructureFailure(latest.result.error) && attemptsUsed >= attemptLimit;
+    const held = loop && !opsOrdered && !budgetSpent ? loop : undefined;
     let desiredStatus: Status = issueStatus(issue) ?? 'backlog';
     if (issue.state === 'closed') desiredStatus = 'done';
     else if (explicitBlock) desiredStatus = 'blocked';
@@ -484,7 +490,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, conflictReworks, conflictReworkAllowed, ...(conflictReworkFor ? { conflictReworkFor } : {}), opsReworks, ...(opsRunOrder ? { opsRun: { ...(opsRunData?.type === 'ops_run_requested' && opsRunData.opsContext ? { context: opsRunData.opsContext } : {}) } } : {}), ...(rejectedNoRework ? { rejectedNoRework, ...(requestedBy ? { rejectedHead: requestedBy.head } : {}) } : {}), nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
       ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
-      ...(refusal ? { refusal } : {}), ...(loop ? { loop } : {}), inputNow: currentInput, ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
+      ...(refusal ? { refusal } : {}), ...(held ? { loop: held } : {}), inputNow: currentInput, ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
       blocked: !!blockReason, blockReason, opsUnblocked, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
       ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review', ...(requestedBy?.cause === 'ops' && requestedBy.opsContext ? { reworkContext: requestedBy.opsContext } : {}) } : {}), ...(reworkFrom ? { reworkFrom } : {}), ...(reworkBridge ? { reworkBridge } : {}),

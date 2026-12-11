@@ -75,6 +75,8 @@ export function loopHold(runs: readonly LoopRun[], currentInput: string, now: Da
     const until = new Date(new Date(last.endedAt).getTime() + noResultPauseMinutes(n - 1) * 60000).toISOString();
     return { kind: 'pause', runs: n, until, waiting: now.toISOString() < until };
   }
+  // A success is followed by its review, and a rework moves the pull request's head: no repeat to hold.
+  if (last.resultFingerprint.status === 'success') return undefined;
   const older = runs.at(-2);
   if (!older?.resultFingerprint || older.resultFingerprint.fingerprint !== last.resultFingerprint.fingerprint || older.inputFingerprint !== currentInput) return undefined;
   return { kind: 'result', reason: loopDetectedCode, repeated: describeResult(last.resultFingerprint), waiting: true };

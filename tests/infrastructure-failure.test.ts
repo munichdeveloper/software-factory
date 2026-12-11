@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { dependenciesStep, failedBeforeAgent, failedDependencies } from '../src/runtime/coding-executor.js';
 import { statusComment } from '../src/manager/status.js';
 import { dependenciesFailureCode, freeInfrastructureFailures, infrastructureFailureCode, infrastructureFailureSummary, reconstruct } from '../src/state/reconstruct.js';
@@ -38,12 +38,17 @@ describe('a coding run that failed before the agent started', () => {
   });
 });
 
-async function failures(count: number, error: string) {
-  // A failed run is retried under the grant that admitted it, as long as the budget allows.
+async function failures(count: number, error: string, changes = true) {
+  // A failed run is retried under the grant that admitted it, as long as the budget allows. Between the runs the base
+  // moves on and the pause after runs without a result passes, so the loop check (#675) holds none of them back.
   const w = new World({ readyLabel: true }); w.open(1); w.grant(1); await w.tick();
   for (let i = 0; i < count; i++) {
     const id = w.running()[0]!.snapshot.admission.input.executionId;
-    await w.finish(id, 'failed', error, infrastructureFailureSummary); await w.tick(); await w.tick();
+    // The runtime stamps the result with the wall clock; it must agree with the world's clock for the pause to be measured.
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(w.now);
+    try { await w.finish(id, 'failed', error, infrastructureFailureSummary); } finally { vi.useRealTimers(); }
+    if (changes) { w.github.state.baseCommit = `${i}`.repeat(40).slice(0, 40); w.advance(400); }
+    await w.tick(); await w.tick();
   }
   const observations = await w.controller.observations([...w.store.rows.keys()]);
   return { w, task: reconstruct({ ...structuredClone(w.github.state), runtimeExecutions: observations, readyIsGrant: true }, w.cfg, w.now)[0]!, cfg: w.cfg };
@@ -84,6 +89,20 @@ describe('the retry budget', () => {
     // The failure beyond the allowance and the run now started are attempts.
     expect(task.attemptsUsed).toBe(2);
     expect(w.status(1)).toEqual(['running']);
+  });
+  it('holds a third run after two equal failures on an unchanged input, and runs it once the base moves on (#675)', async () => {
+    const { task, w } = await failures(2, dependenciesFailureCode, false);
+    expect(task.loop).toMatchObject({ kind: 'result', reason: 'loop_detected', waiting: true });
+    expect(w.running()).toEqual([]);
+    w.github.state.baseCommit = 'f'.repeat(40); await w.tick(); await w.tick();
+    expect(w.running()).toHaveLength(1);
+  });
+  it('pauses after two runs in a row without a result, then starts again (#675)', async () => {
+    const { task, w } = await failures(2, infrastructureFailureCode, false);
+    expect(task.loop).toMatchObject({ kind: 'pause', runs: 2, waiting: true });
+    expect(w.running()).toEqual([]);
+    w.advance(16); await w.tick(); await w.tick();
+    expect(w.running()).toHaveLength(1);
   });
   it('still counts every other failure', async () => {
     const { task } = await failures(3, 'Inspect the scoped executor run');

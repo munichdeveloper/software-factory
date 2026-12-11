@@ -196,6 +196,8 @@ export class World {
           this.publishedPr.set(input.executionId, number);
           if (!continued) this.github.state.prs.push({ number, state: 'open', merged: false, closingIssues: [input.issueNumber], referencedIssues: [input.issueNumber], headRefName: `sf/issue-${input.issueNumber}/${input.executionId}` });
           const url = `https://github.com/${this.github.repository}/pull/${number}`, head = `${input.executionId}00000000`;
+          // Every publication moves the pull request's head, as a pushed commit does (part of a run's input, #675).
+          this.github.state.prs.find(pr => pr.number === number)!.headSha = head;
           // The pull request's CI ran on the published commit; the publication record names it.
           this.pulls.set(number, { draft: true, head, base: this.base, checks: [{ name: 'test', state: 'success' }], comments: [], mergeSha: null });
           const rows = this.github.state.comments.get(input.issueNumber) ?? [];

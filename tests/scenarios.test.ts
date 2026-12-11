@@ -219,12 +219,13 @@ describe('lifecycle scenarios', () => {
       // At the limit the task stays failed; a new attempt needs a revised task. A crashed workflow is a run the runtime
       // lost (WORKFLOW_FAILED, SF #458): it uses no attempt, up to freeInfrastructureFailures per task version.
       if (end === 'crash') {
-        w.crash(second); await w.tick(); await w.tick();
+        // Two lost runs in a row pause the next one (15 min, 1 h, 6 h, #675); the clock passes each pause.
+        w.crash(second); w.advance(400); await w.tick(); await w.tick();
         const third = execution(w, 1); expect(third).not.toBe(second); expect(w.status(1)).toEqual(['running']);
-        w.crash(third); await w.tick(); await w.tick();
+        w.crash(third); w.advance(400); await w.tick(); await w.tick();
         const fourth = execution(w, 1); expect(fourth).not.toBe(third);
         // The free budget (3) is used up: further crashes count, and after two counted ones the limit (maxRetries 1) is reached.
-        w.crash(fourth); await w.tick(); await w.tick();
+        w.crash(fourth); w.advance(400); await w.tick(); await w.tick();
         const fifth = execution(w, 1); expect(fifth).not.toBe(fourth);
         w.crash(fifth);
       } else await w.finish(second, 'failed');
