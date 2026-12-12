@@ -178,6 +178,7 @@ export class AcceptanceRunner {
         const escalated: RunRecord = { ...finished, status: 'escalated', reason: 'invalid-answer', costUsd: cost, followUpIssue: number };
         await this.deps.store.write(escalated);
         await port.addLabel(task.issue.number, acceptanceLabels.not_testable);
+        if (task.issue.labels.includes(repeatLabel)) await port.removeLabel(task.issue.number, repeatLabel);
         await this.deps.store.write({ ...escalated, published: { ...escalated.published, label: true } });
       } else await this.deps.store.write({ ...finished, status: 'invalid', reason: 'invalid-answer', costUsd: cost });
       this.log({ repository: port.repository, issue: task.issue.number, outcome: 'invalid', invalidDays });
@@ -250,6 +251,9 @@ export class AcceptanceRunner {
     }
     if (!current.published.label) {
       await port.addLabel(record.issue, acceptanceLabels[outcome]);
+      // The person's request is spent once the new result label is set, so no further run starts until the label is set again.
+      const requested = task ? task.issue.labels.includes(repeatLabel) : (await port.candidates(this.now()).catch(() => [])).find(c => c.issue.number === record.issue)?.issue.labels.includes(repeatLabel);
+      if (requested) await port.removeLabel(record.issue, repeatLabel);
       await save({ published: { ...current.published, label: true } });
     }
     // A passed acceptance of a follow-up issue closes the whole chain: result label on every issue before it, the old results removed.
