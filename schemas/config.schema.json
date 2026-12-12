@@ -1621,6 +1621,24 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 2000
+        },
+        "api": {
+          "type": "object",
+          "properties": {
+            "baseUrl": {
+              "type": "string",
+              "maxLength": 500,
+              "format": "uri"
+            },
+            "tokenEnv": {
+              "type": "string",
+              "pattern": "^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$"
+            }
+          },
+          "required": [
+            "baseUrl"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

@@ -117,7 +117,9 @@ export const acceptanceSchema = z.strictObject({
   url: z.url({ protocol: /^https?$/ }).max(500),
   login: z.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
   maxTasksPerDay: z.number().int().min(1).max(50),
-  notes: z.string().min(1).max(2000).optional()
+  notes: z.string().min(1).max(2000).optional(),
+  /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding). */
+  api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional()
 });
 export type AcceptanceConfig = z.infer<typeof acceptanceSchema>;
 export const configSchema = z.strictObject({

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { AcceptanceConfig } from '../config/index.js';
-import { acceptanceLabels, acceptanceLimits, acceptanceLoginBound, acceptanceLoginNames, followUpLabel, maxFollowUpChain, repeatLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, followUpLabel, maxFollowUpChain, repeatLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, RunRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
@@ -106,6 +106,10 @@ export class AcceptanceRunner {
       this.log({ repository: port.repository, outcome: 'login-not-bound', expected: acceptanceLoginNames(port.repositoryId) });
       return 'done';
     }
+    if (!acceptanceApiBound(port.repositoryId, acceptance.api?.tokenEnv)) {
+      this.log({ repository: port.repository, outcome: 'api-token-not-bound', expected: acceptanceApiTokenName(port.repositoryId) });
+      return 'done';
+    }
     const now = this.now(), { day } = berlinTime(now);
     // Runs that a crash left half published are finished first, without a new browser run.
     const records = (await this.deps.store.list(acceptanceLimits.maxInvalidDays + 8, now, port.repository));
@@ -148,7 +152,7 @@ export class AcceptanceRunner {
     let response: ServiceResponse | null = null, unavailable = false;
     try {
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv,
-        ...(acceptance.notes ? { notes: acceptance.notes } : {}),
+        ...(acceptance.notes ? { notes: acceptance.notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
         ...(task.chain ? { origin: { number: task.chain.origin.number, title: task.chain.origin.title.slice(0, 300), body: task.chain.origin.body.slice(0, 20000) } } : {}), maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: this.deps.timeoutMs ?? acceptanceLimits.runMs,
         task: { issue: { number: task.issue.number, title: task.issue.title.slice(0, 300), body: task.issue.body.slice(0, 20000) },
           pullRequest: { number: task.pullRequest.number, title: task.pullRequest.title.slice(0, 300), body: task.pullRequest.body.slice(0, 10000),
@@ -186,7 +190,7 @@ export class AcceptanceRunner {
     const files = [...known].filter(([name]) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,299}$/.test(name)).map(([name, path]) => ({ name, path }));
     const byBase = (shot: string) => files.find(f => f.name === shot || f.path.split('/').pop() === shot)?.name;
     const completed: RunRecord = { ...finished, status: 'completed', outcome: answer.outcome, costUsd: cost, summary: answer.summary, files,
-      criteria: answer.criteria.map(c => ({ ...c, screenshots: c.screenshots.flatMap(s => byBase(s) ?? []) })), followUp: answer.followUp ?? null };
+      criteria: answer.criteria.map(({ evidenceFiles, ...c }) => ({ ...c, screenshots: [...c.screenshots, ...evidenceFiles].flatMap(s => byBase(s) ?? []) })), followUp: answer.followUp ?? null };
     await this.deps.store.write(completed);
     // A GitHub error while publishing never stops the other tasks of the day; the next pass publishes what is missing.
     await this.publish(port, completed, task).catch(error => this.log({ repository: port.repository, issue: task.issue.number, outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));

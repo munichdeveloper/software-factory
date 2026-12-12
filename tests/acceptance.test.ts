@@ -654,3 +654,73 @@ describe('acceptance service', () => {
     expect(await post({ code: 0, stdout: JSON.stringify({ is_error: false, total_cost_usd: 2.5, structured_output: { outcome: 'passed', summary: 's', criteria: [{ criterion: 'c', result: 'passed', observed: 'o', screenshots: [] }] } }) })).toMatchObject({ status: 'limit', reason: 'cost' });
   });
 });
+
+describe('acceptance API tool (#708)', () => {
+  const token = ['test', 'api', 'token'].join('-');
+  const setup = async (handler: (req: { url?: string; method?: string; headers: Record<string, unknown> }) => { status: number; body: string; headers?: Record<string, string> }) => {
+    const { createApiTool } = await import('../src/acceptance/api-tool.js');
+    const dir = await mkdtemp(join(tmpdir(), 'api-out-'));
+    const seen: string[] = [];
+    const fake = (async (url: URL, init: RequestInit) => {
+      seen.push(`${init.method} ${url.href}`);
+      const r = handler({ url: url.href, method: init.method, headers: init.headers as Record<string, unknown> });
+      return new Response(r.body, { status: r.status, headers: r.headers });
+    }) as unknown as typeof fetch;
+    return { tool: createApiTool({ baseUrl: 'https://api.example.test/v1', token, outputDir: dir, fetch: fake }), dir, seen };
+  };
+  it('rejects a foreign origin and non-GET methods', async () => {
+    const { tool, seen } = await setup(() => ({ status: 200, body: '{}' }));
+    expect((await tool({ path: 'https://evil.example.test/x' })).ok).toBe(false);
+    expect((await tool({ path: '//evil.example.test/x' })).ok).toBe(false);
+    expect((await tool({ method: 'POST', path: '/x' })).ok).toBe(false);
+    expect(seen).toEqual([]);
+  });
+  it('blocks redirects to another origin', async () => {
+    const { tool } = await setup(() => ({ status: 302, body: '', headers: { location: 'https://evil.example.test/' } }));
+    const r = await tool({ path: '/x' });
+    expect(r.ok).toBe(false);
+  });
+  it('sends the token, masks it and writes an evidence file', async () => {
+    const { tool, dir } = await setup(req => ({ status: 200, body: JSON.stringify({ echo: req.headers.Authorization, big: 'x'.repeat(300000) }) }));
+    const r = await tool({ path: '/items?a=1' });
+    expect(r.ok).toBe(true);
+    expect(r.text).not.toContain(token);
+    const file = await readFile(join(dir, 'api-1.json'), 'utf8');
+    expect(file).not.toContain(token);
+    const evidence = JSON.parse(file) as { method: string; path: string; status: number; body: string };
+    expect(evidence).toMatchObject({ method: 'GET', path: '/items?a=1', status: 200 });
+    expect(evidence.body).toContain('***');
+    expect((await tool({ path: '/y' })).file).toBe('api-2.json');
+  });
+  it('answers MCP requests', async () => {
+    const { handleMessage } = await import('../src/acceptance/api-tool.js');
+    const { tool } = await setup(() => ({ status: 200, body: 'ok' }));
+    const list = await handleMessage(tool, { id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } };
+    expect(list.result.tools.map(t => t.name)).toEqual(['http_get']);
+    const call = await handleMessage(tool, { id: 2, method: 'tools/call', params: { name: 'http_get', arguments: { path: '/a' } } }) as { result: { isError: boolean } };
+    expect(call.result.isError).toBe(false);
+  });
+  it('accepts only the repository-bound token name', async () => {
+    const { acceptanceApiBound } = await import('../src/acceptance/contract.js');
+    expect(acceptanceApiBound(1, 'SF_ACCEPTANCE_1_API_TOKEN')).toBe(true);
+    expect(acceptanceApiBound(1, undefined)).toBe(true);
+    expect(acceptanceApiBound(1, 'SF_ACCEPTANCE_2_API_TOKEN')).toBe(false);
+    expect(acceptanceApiBound(1, 'SF_ACCEPTANCE_1_API_TOKEN_X')).toBe(false);
+    const { acceptanceSchema } = await import('../src/config/index.js');
+    expect(acceptanceSchema.safeParse({ ...acceptance, api: { baseUrl: 'https://api.example.test' } }).success).toBe(true);
+    expect(acceptanceSchema.safeParse({ ...acceptance, api: { baseUrl: 'https://api.example.test', other: 1 } }).success).toBe(false);
+    expect(acceptanceSchema.safeParse({ ...acceptance, api: { baseUrl: 'https://api.example.test', tokenEnv: 'GITHUB_TOKEN' } }).success).toBe(false);
+  });
+  it('starts no run with a token name of another repository, and allows the tool only with api', async () => {
+    const { port } = fakePort([candidate(1, 1)]);
+    let called = 0;
+    const bad = { ...acceptance, api: { baseUrl: 'https://api.example.test', tokenEnv: 'SF_ACCEPTANCE_2_API_TOKEN' } };
+    const { runner: r } = await runner({ ...port, config: async () => ({ acceptance: bad }) }, async () => { called++; return okAnswer('passed'); });
+    await r.runDaily();
+    expect(called).toBe(0);
+    const base = { schema: '{}', systemFile: 's', mcpConfig: 'm', budgetUsd: 1 };
+    expect(claudeArgs(base)).toContain('mcp__playwright');
+    expect(claudeArgs(base)).not.toContain('mcp__api');
+    expect(claudeArgs({ ...base, api: true })).toContain('mcp__api');
+  });
+});
