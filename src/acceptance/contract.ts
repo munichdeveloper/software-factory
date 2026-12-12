@@ -53,6 +53,8 @@ export const serviceRequestSchema = z.strictObject({
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
   maxCostUsd: z.number().positive().max(10),
   timeoutMs: z.number().int().min(10000).max(15 * 60000),
+  /** The original ticket of a follow-up issue (untrusted data): the agent also judges the criteria of it that are still open. */
+  origin: z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(20000) }).optional(),
   task: z.strictObject({
     issue: z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(20000) }),
     pullRequest: z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(10000), files: z.array(z.string().max(300)).max(200) })

@@ -10,28 +10,35 @@ import { opsLabel } from './ops-agent.js';
  * the result to GitHub. The service has no GitHub token; every write here.
  */
 export interface AcceptanceIssue { number: number; title: string; body: string; labels: string[] }
-export interface AcceptanceCandidate { issue: AcceptanceIssue; pullRequest: { number: number; title: string; body: string; mergedAt: string; mergeSha: string } }
+/**
+ * `pullRequest`: the task's own merged factory pull request; for a follow-up issue closed without one, the pull request of its predecessor or origin, with
+ * `mergedAt` set to the closing of the issue (the 7-day window). `chain` only exists for an `sf:abnahme` issue the Factory bot created: its origin and
+ * all issues before it (nearest first, origin last). A chain reference written by anybody else is never read.
+ */
+export interface AcceptanceCandidate { issue: AcceptanceIssue; pullRequest: { number: number; title: string; body: string; mergedAt: string; mergeSha: string }; chain?: { origin: AcceptanceIssue; issues: number[] } }
 /** The repository as the acceptance run sees it. */
 export interface AcceptancePort {
   repository: string; repositoryId: number;
   config(): Promise<{ acceptance?: AcceptanceConfig | undefined }>;
-  /** Closed `harness:done` tasks whose factory pull request was merged; selection filters age, labels and deploy. */
+  /** Closed `harness:done` tasks whose factory pull request was merged, and closed `sf:abnahme` follow-up issues (with or without pull request); selection filters age, labels and deploy. */
   candidates(now: Date): Promise<AcceptanceCandidate[]>;
   /** A successful deployment of this commit or of a later one on the default branch. */
   deployed(mergeSha: string): Promise<boolean>;
   files(pullRequest: number): Promise<string[]>;
   comment(issue: number, body: string): Promise<void>;
   addLabel(issue: number, label: string): Promise<void>;
+  /** A label that the issue does not carry is no error. */
+  removeLabel(issue: number, label: string): Promise<void>;
   createIssue(title: string, body: string, labels: string[]): Promise<number>;
 }
 export type AcceptanceService = (request: ServiceRequest) => Promise<unknown>;
 
 const abnahmeLabels: string[] = Object.values(acceptanceLabels);
-/** The deterministic selection: closed harness:done tasks, merged within 7 days (or labeled sf:abnahme-wiederholen by a person), deployed on or after the merge, without an acceptance label; oldest merge first, at most `limit`. */
+/** The deterministic selection: closed harness:done tasks or sf:abnahme follow-up issues, merged (without own pull request: closed) within 7 days (or labeled sf:abnahme-wiederholen by a person), deployed on or after the merge, without an acceptance label; oldest merge first, at most `limit`. */
 export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidates' | 'deployed'>, limit: number, now: Date): Promise<AcceptanceCandidate[]> {
   const since = now.getTime() - acceptanceLimits.mergedWithinDays * 86400000;
   const eligible = (await port.candidates(now))
-    .filter(c => c.issue.labels.includes('harness:done') && !c.issue.labels.some(l => abnahmeLabels.includes(l)))
+    .filter(c => (c.issue.labels.includes('harness:done') || c.issue.labels.includes(followUpLabel)) && !c.issue.labels.some(l => abnahmeLabels.includes(l)))
     .filter(c => { const merged = Date.parse(c.pullRequest.mergedAt); return Number.isFinite(merged) && (merged >= since || c.issue.labels.includes(repeatLabel)) && merged <= now.getTime(); })
     .sort((a, b) => Date.parse(a.pullRequest.mergedAt) - Date.parse(b.pullRequest.mergedAt) || a.issue.number - b.issue.number);
   const out: AcceptanceCandidate[] = [];
@@ -103,7 +110,7 @@ export class AcceptanceRunner {
     // Runs that a crash left half published are finished first, without a new browser run.
     const records = (await this.deps.store.list(acceptanceLimits.maxInvalidDays + 8, now, port.repository));
     for (const r of records) {
-      if (r.status === 'completed' && !(r.published.comment && r.published.label)) await this.publish(port, r).catch(() => undefined);
+      if (r.status === 'completed' && !(r.published.comment && r.published.label && (r.outcome !== 'passed' || !r.chain?.length || r.published.chain))) await this.publish(port, r).catch(() => undefined);
       // An escalation whose label failed after the ops issue was opened: only the label is retried, never a second issue.
       if (r.status === 'escalated' && !r.published.label) {
         await port.addLabel(r.issue, acceptanceLabels.not_testable).then(() => this.deps.store.write({ ...r, published: { ...r.published, label: true } })).catch(() => undefined);
@@ -135,13 +142,14 @@ export class AcceptanceRunner {
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-${task.issue.number}-${randomBytes(4).toString('hex')}`;
     const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, issue: task.issue.number, issueTitle: task.issue.title.slice(0, 300),
       pullRequest: task.pullRequest.number, status: 'running', outcome: null, day: berlinTime(now).day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0,
-      criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, published: { followUp: false, comment: false, label: false } };
+      criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, ...(task.chain ? { chain: task.chain.issues } : {}), published: { followUp: false, comment: false, label: false } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
     let response: ServiceResponse | null = null, unavailable = false;
     try {
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv,
-        ...(acceptance.notes ? { notes: acceptance.notes } : {}), maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: this.deps.timeoutMs ?? acceptanceLimits.runMs,
+        ...(acceptance.notes ? { notes: acceptance.notes } : {}),
+        ...(task.chain ? { origin: { number: task.chain.origin.number, title: task.chain.origin.title.slice(0, 300), body: task.chain.origin.body.slice(0, 20000) } } : {}), maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: this.deps.timeoutMs ?? acceptanceLimits.runMs,
         task: { issue: { number: task.issue.number, title: task.issue.title.slice(0, 300), body: task.issue.body.slice(0, 20000) },
           pullRequest: { number: task.pullRequest.number, title: task.pullRequest.title.slice(0, 300), body: task.pullRequest.body.slice(0, 10000),
             files: (await port.files(task.pullRequest.number).catch(() => [])).slice(0, 200).map(f => f.slice(0, 300)) } } };
@@ -198,6 +206,7 @@ export class AcceptanceRunner {
       let number = current.followUpIssue;
       if (!number) {
         const issue = task?.issue ?? (await port.candidates(this.now())).find(c => c.issue.number === record.issue)?.issue;
+        const chain = task?.chain ?? (await port.candidates(this.now()).catch(() => [])).find(c => c.issue.number === record.issue)?.chain;
         const isFollowUp = issue?.labels.includes(followUpLabel) ?? false;
         const all = await this.deps.store.list(365, this.now(), record.repository);
         // Depth of this task in the chain: 0 for the original task, n for the n-th follow-up (found through the follow-up issue numbers of earlier runs).
@@ -209,7 +218,7 @@ export class AcceptanceRunner {
           seen.add(parent.issue); depth++; cursor = parent.issue;
         }
         if (isFollowUp && depth === 0) depth = 1;
-        const origin = (isFollowUp ? /^Abnahme-Ursprung: #(\d+)\s*$/m.exec(issue?.body ?? '')?.[1] : undefined) ?? String(cursor);
+        const origin = chain ? String(chain.origin.number) : String(cursor);
         const evidence = this.link(record.id);
         const notOk = record.criteria.filter(c => c.result !== 'passed').map(c => `- ${line(c.criterion, 400)} (${verdict[c.result]}): ${line(c.observed, 500)}`).join('\n');
         const failedRun = outcome === 'failed';
@@ -234,6 +243,16 @@ export class AcceptanceRunner {
     if (!current.published.label) {
       await port.addLabel(record.issue, acceptanceLabels[outcome]);
       await save({ published: { ...current.published, label: true } });
+    }
+    // A passed acceptance of a follow-up issue closes the whole chain: result label on every issue before it, the old results removed.
+    if (outcome === 'passed' && record.chain?.length && !current.published.chain) {
+      const body = `### Abnahme bestanden\n\nDie Kette der Folge-Issues ist abgenommen: Die Abnahme von #${record.issue} bestand, zusammen mit den Kriterien des Ursprungs. Abschließender Lauf: ${this.link(record.id)}\n`;
+      for (const issue of record.chain) {
+        await port.addLabel(issue, acceptanceLabels.passed);
+        for (const old of [acceptanceLabels.failed, acceptanceLabels.not_testable]) await port.removeLabel(issue, old);
+        await port.comment(issue, body);
+      }
+      await save({ published: { ...current.published, chain: true } });
     }
   }
 

@@ -1,30 +1,72 @@
 import type { Octokit } from '@octokit/rest';
-import type { AcceptanceCandidate, AcceptancePort } from './acceptance.js';
+import type { AcceptanceCandidate, AcceptanceIssue, AcceptancePort } from './acceptance.js';
+import { followUpLabel, maxFollowUpChain } from '../acceptance/contract.js';
 import type { Config } from '../config/index.js';
 
 /** The acceptance run's GitHub access for one repository (software-factory#602). Only the broker holds these credentials. */
-export function githubAcceptancePort(a: { repositoryId: number; repository: string; api: Octokit; config(): Promise<Config> }): AcceptancePort {
+export function githubAcceptancePort(a: { repositoryId: number; repository: string; api: Octokit; config(): Promise<Config>;
+  /** Login of the Factory's GitHub App bot; only issues it created count as chain members. Without it, no chain is read. */
+  factoryLogin?: () => Promise<string> }): AcceptancePort {
   const [owner, repo] = a.repository.split('/') as [string, string];
   return {
     repository: a.repository, repositoryId: a.repositoryId, config: a.config,
     async candidates(now) {
-      const issues = await a.api.paginate(a.api.issues.listForRepo, { owner, repo, state: 'closed', labels: 'harness:done', sort: 'updated', direction: 'desc',
+      const closed = (labels: string) => a.api.paginate(a.api.issues.listForRepo, { owner, repo, state: 'closed', labels, sort: 'updated', direction: 'desc',
         since: new Date(now.getTime() - 30 * 86400000).toISOString(), per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; });
-      const byNumber = new Map(issues.filter(i => !i.pull_request).map(i => [i.number, i] as const));
+      const issues = [...await closed('harness:done'), ...await closed(followUpLabel)].filter(i => !i.pull_request);
+      const byNumber = new Map(issues.map(i => [i.number, i] as const));
       const out: AcceptanceCandidate[] = [];
       // Factory pull requests are named sf/issue-<n>/…; the newest merged one of a task is its acceptance subject.
       const seen = new Set<number>();
+      const prs = new Map<number, AcceptanceCandidate['pullRequest']>();
       for (let page = 1; page <= 5; page++) {
         const { data } = await a.api.pulls.list({ owner, repo, state: 'closed', sort: 'updated', direction: 'desc', per_page: 100, page });
         for (const p of data) {
           const n = Number(/^sf\/issue-(\d+)\//.exec(p.head.ref)?.[1]);
-          const issue = byNumber.get(n);
-          if (!issue || !p.merged_at || !p.merge_commit_sha || seen.has(n)) continue;
+          if (!n || !p.merged_at || !p.merge_commit_sha || seen.has(n)) continue;
           seen.add(n);
-          out.push({ issue: { number: issue.number, title: issue.title, body: issue.body ?? '', labels: issue.labels.map(l => typeof l === 'string' ? l : l.name ?? '') },
-            pullRequest: { number: p.number, title: p.title, body: p.body ?? '', mergedAt: p.merged_at, mergeSha: p.merge_commit_sha } });
+          prs.set(n, { number: p.number, title: p.title, body: p.body ?? '', mergedAt: p.merged_at, mergeSha: p.merge_commit_sha });
         }
         if (data.length < 100 || data.every(p => Date.parse(p.updated_at) < now.getTime() - 14 * 86400000)) break;
+      }
+      const label = (i: { labels: (string | { name?: string | undefined })[] }) => i.labels.map(l => typeof l === 'string' ? l : l.name ?? '');
+      const toIssue = (i: { number: number; title: string; body?: string | null | undefined; labels: (string | { name?: string | undefined })[] }): AcceptanceIssue => ({ number: i.number, title: i.title, body: i.body ?? '', labels: label(i) });
+      const botLogin = await a.factoryLogin?.().catch(() => undefined);
+      const fetched = new Map<number, Awaited<ReturnType<typeof a.api.issues.get>>['data'] | null>();
+      const issueOf = async (n: number) => {
+        if (!fetched.has(n)) fetched.set(n, byNumber.get(n) as never ?? (await a.api.issues.get({ owner, repo, issue_number: n }).then(r => r.data, () => null)));
+        return fetched.get(n) ?? null;
+      };
+      const byFactory = (i: { user?: { login: string } | null }) => !!botLogin && i.user?.login === botLogin;
+      /** The chain of an issue the Factory bot created; references in any other issue are ignored. */
+      const chainOf = async (issue: NonNullable<Awaited<ReturnType<typeof issueOf>>>) => {
+        if (!byFactory(issue)) return undefined;
+        const issuesBefore: number[] = [];
+        let cursor = issue;
+        for (let step = 0; step < maxFollowUpChain + 2 && byFactory(cursor); step++) {
+          const n = Number(/^Abnahme-Vorgänger: #(\d+)\s*$/m.exec(cursor.body ?? '')?.[1]);
+          const before = n && n !== issue.number && !issuesBefore.includes(n) ? await issueOf(n) : null;
+          if (!before || before.pull_request) break;
+          issuesBefore.push(n); cursor = before;
+        }
+        const originNumber = Number(/^Abnahme-Ursprung: #(\d+)\s*$/m.exec(issue.body ?? '')?.[1]);
+        const origin = originNumber && originNumber !== issue.number ? await issueOf(originNumber) : null;
+        if (!origin || origin.pull_request) return undefined;
+        if (!issuesBefore.includes(originNumber)) issuesBefore.push(originNumber);
+        return { origin: toIssue(origin), issues: issuesBefore };
+      };
+      for (const [n, pullRequest] of prs) {
+        const issue = byNumber.get(n);
+        if (!issue) continue;
+        const chain = label(issue).includes(followUpLabel) ? await chainOf(issue) : undefined;
+        out.push({ issue: toIssue(issue), pullRequest, ...(chain ? { chain } : {}) });
+      }
+      // A follow-up issue closed without a pull request (e.g. a precondition a person fulfilled): the pull request of its predecessor or origin is the reference, the closing counts as the merge.
+      for (const issue of issues) {
+        if (prs.has(issue.number) || !label(issue).includes(followUpLabel) || !issue.closed_at) continue;
+        const chain = await chainOf(issue);
+        const reference = chain?.issues.map(n => prs.get(n)).find(p => p);
+        if (chain && reference) out.push({ issue: toIssue(issue), pullRequest: { ...reference, mergedAt: issue.closed_at }, chain });
       }
       return out;
     },
@@ -57,6 +99,10 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
     async files(pullRequest) { return (await a.api.paginate(a.api.pulls.listFiles, { owner, repo, pull_number: pullRequest, per_page: 100 })).map(f => f.filename); },
     async comment(issue, body) { await a.api.issues.createComment({ owner, repo, issue_number: issue, body }); },
     async addLabel(issue, label) { await a.api.issues.addLabels({ owner, repo, issue_number: issue, labels: [label] }); },
+    async removeLabel(issue, label) {
+      try { await a.api.issues.removeLabel({ owner, repo, issue_number: issue, name: label }); }
+      catch (error) { if ((error as { status?: number }).status !== 404) throw error; }
+    },
     async createIssue(title, body, labels) { return (await a.api.issues.create({ owner, repo, title, body, labels })).data.number; }
   };
 }

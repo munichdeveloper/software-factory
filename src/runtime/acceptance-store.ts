@@ -26,8 +26,10 @@ export const runRecordSchema = z.strictObject({
   followUp: z.strictObject({ kind: z.enum(['fix', 'precondition']).default('fix'), title: z.string(), observed: z.string(), expected: z.string(), acceptanceCriteria: z.array(z.string()) }).nullable(),
   files: z.array(fileEntry),
   followUpIssue: z.number().int().positive().nullable(),
+  /** Issues of the follow-up chain (predecessors and origin) that get the result label when the run passes. */
+  chain: z.array(z.number().int().positive()).max(20).optional(),
   /** The GitHub steps already done, so a crash between them never repeats one. */
-  published: z.strictObject({ followUp: z.boolean(), comment: z.boolean(), label: z.boolean() })
+  published: z.strictObject({ followUp: z.boolean(), comment: z.boolean(), label: z.boolean(), chain: z.boolean().optional() })
 });
 export type RunRecord = z.infer<typeof runRecordSchema>;
 

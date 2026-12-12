@@ -34,11 +34,11 @@ const candidate = (n: number, ageDays: number, labels: string[] = ['harness:done
   pullRequest: { number: n + 100, title: `PR ${n}`, body: 'body', mergedAt: new Date(now.getTime() - ageDays * day).toISOString(), mergeSha: `sha${n}` } });
 
 function fakePort(candidates: AcceptanceCandidate[], deployed: (sha: string) => boolean = () => true) {
-  const calls = { comments: [] as [number, string][], labels: [] as [number, string][], issues: [] as { title: string; body: string; labels: string[] }[] };
+  const calls = { comments: [] as [number, string][], labels: [] as [number, string][], removed: [] as [number, string][], issues: [] as { title: string; body: string; labels: string[] }[] };
   let next = 900;
   const port: AcceptancePort = { repository: 'o/letterflow', repositoryId: 1, config: async () => ({ acceptance }),
     candidates: async () => candidates, deployed: async sha => deployed(sha), files: async () => ['src/a.ts'],
-    comment: async (n, b) => { calls.comments.push([n, b]); }, addLabel: async (n, l) => { calls.labels.push([n, l]); },
+    comment: async (n, b) => { calls.comments.push([n, b]); }, addLabel: async (n, l) => { calls.labels.push([n, l]); }, removeLabel: async (n, l) => { calls.removed.push([n, l]); },
     createIssue: async (title, body, labels) => { calls.issues.push({ title, body, labels }); return next++; } };
   return { port, calls };
 }
@@ -187,6 +187,7 @@ describe('results', () => {
   it('opens a chained follow-up for a failed follow-up task with origin and predecessor', async () => {
     const task = candidate(5, 1, ['harness:done', 'sf:abnahme']);
     task.issue.body = 'Abnahme-Ursprung: #2\nAbnahme-Vorgänger: #4\n\n## Acceptance criteria\n- x';
+    task.chain = { origin: { number: 2, title: 'Origin', body: 'x', labels: [] }, issues: [4, 2] };
     const { port, calls } = fakePort([task]);
     const { runner: r } = await runner(port, async () => okAnswer('failed'));
     await r.runDaily();
@@ -267,6 +268,73 @@ describe('results', () => {
     await new AcceptanceRunner({ ports: () => [flaky], store, service: async () => ({ status: 'invalid', costUsd: 0.1 }), now: () => new Date(now.getTime() + 3 * day), log: () => {} }).runDaily();
     expect(calls.issues).toHaveLength(1);
     expect(calls.labels).toEqual([[1, 'sf:abnahme-nicht-pruefbar']]);
+  });
+});
+
+describe('follow-up chain', () => {
+  const chained = (n: number, issues: number[]): AcceptanceCandidate => ({ ...candidate(n, 1, ['sf:abnahme']),
+    chain: { origin: { number: issues[issues.length - 1]!, title: 'Ursprung', body: 'Ursprungskriterium', labels: [] }, issues } });
+  it('selects a closed follow-up issue without harness:done, but not without sf:abnahme', async () => {
+    const list = [chained(5, [4, 3]), candidate(6, 1, ['sf:needs-human']), candidate(7, 1, ['sf:abnahme', 'sf:abgenommen'])];
+    expect((await selectAcceptanceTasks({ candidates: async () => list, deployed: async () => true }, 10, now)).map(c => c.issue.number)).toEqual([5]);
+  });
+  it('sends title and text of the origin with the request', async () => {
+    const { port } = fakePort([chained(5, [4, 3])]);
+    const requests: { origin?: unknown }[] = [];
+    const { runner: r } = await runner(port, async req => { requests.push(req as never); return okAnswer('not_testable'); });
+    await r.runDaily();
+    expect(requests[0]!.origin).toEqual({ number: 3, title: 'Ursprung', body: 'Ursprungskriterium' });
+  });
+  it('labels a chain of three issues on passed and removes the old result labels', async () => {
+    const { port, calls } = fakePort([chained(5, [4, 3])]);
+    const { runner: r } = await runner(port, async () => okAnswer('passed'));
+    await r.runDaily();
+    expect(calls.labels).toEqual([[5, 'sf:abgenommen'], [4, 'sf:abgenommen'], [3, 'sf:abgenommen']]);
+    expect(calls.removed).toEqual([4, 3].flatMap(n => [[n, 'sf:abnahme-fehlgeschlagen'], [n, 'sf:abnahme-nicht-pruefbar']]));
+    expect(calls.comments.map(([n]) => n).sort()).toEqual([3, 4, 5]);
+    expect(calls.comments.find(([n]) => n === 3)![1]).toContain('/abnahmen/');
+  });
+  it('labels only a failed follow-up task itself on failure', async () => {
+    const { port, calls } = fakePort([chained(5, [4, 3])]);
+    const { runner: r } = await runner(port, async () => okAnswer('failed'));
+    await r.runDaily();
+    expect(calls.labels).toEqual([[5, 'sf:abnahme-fehlgeschlagen']]);
+    expect(calls.issues[0]!.body).toContain('Abnahme-Ursprung: #3\n');
+  });
+  it('reads the chain from the Factory bot\'s issues only and selects a follow-up without pull request', async () => {
+    const issue = (n: number, login: string, body: string, labels: string[]) => ({ number: n, title: `Issue ${n}`, body, labels: labels.map(name => ({ name })), user: { login }, closed_at: new Date(now.getTime() - day).toISOString(), pull_request: undefined });
+    const bot = 'factory[bot]';
+    const issues = [issue(3, 'person', 'Original', ['harness:done']), issue(4, bot, 'Abnahme-Ursprung: #3\nAbnahme-Vorgänger: #3', ['sf:abnahme']),
+      issue(8, 'stranger', 'Abnahme-Ursprung: #3\nAbnahme-Vorgänger: #3', ['sf:abnahme']), issue(9, bot, 'Abnahme-Ursprung: #3\nAbnahme-Vorgänger: #4', ['sf:abnahme'])];
+    const api = { paginate: async (_fn: unknown, q: { labels: string }) => issues.filter(i => i.labels.some(l => l.name === q.labels)),
+      issues: { listForRepo: 0, get: async ({ issue_number }: { issue_number: number }) => ({ data: issues.find(i => i.number === issue_number)! }) },
+      pulls: { list: async () => ({ data: [{ number: 103, title: 'PR 3', body: 'b', merged_at: new Date(now.getTime() - 3 * day).toISOString(), merge_commit_sha: 'sha3', head: { ref: 'sf/issue-3/x' }, updated_at: now.toISOString() }] }) } } as unknown as Octokit;
+    const port = githubAcceptancePort({ repositoryId: 1, repository: 'o/letterflow', api, config: async () => ({}) as Config, factoryLogin: async () => bot });
+    const found = await port.candidates(now);
+    expect(found.map(c => c.issue.number).sort()).toEqual([3, 4, 9]);
+    const four = found.find(c => c.issue.number === 4)!;
+    expect(four.pullRequest).toMatchObject({ number: 103, mergeSha: 'sha3', mergedAt: issues[1]!.closed_at });
+    expect(four.chain?.issues).toEqual([3]);
+    expect(found.find(c => c.issue.number === 9)!.chain).toMatchObject({ origin: { number: 3 }, issues: [4, 3] });
+    // The stranger's issue forges an origin line: it has no chain and is no candidate at all (no own pull request, no trusted reference).
+    expect(found.some(c => c.issue.number === 8)).toBe(false);
+    // With a pull request of its own it is still checked, but its chain stays empty, so a pass labels nothing but itself.
+    const own = { ...api, pulls: { list: async () => ({ data: [{ number: 108, title: 'PR 8', body: 'b', merged_at: new Date(now.getTime() - day).toISOString(), merge_commit_sha: 'sha8', head: { ref: 'sf/issue-8/x' }, updated_at: now.toISOString() }] }) } } as unknown as Octokit;
+    const forged = (await githubAcceptancePort({ repositoryId: 1, repository: 'o/letterflow', api: own, config: async () => ({}) as Config, factoryLogin: async () => bot }).candidates(now)).find(c => c.issue.number === 8)!;
+    expect(forged.chain).toBeUndefined();
+    const { port: fake, calls } = fakePort([forged]);
+    const { runner: r } = await runner(fake, async () => okAnswer('passed'));
+    await r.runDaily();
+    expect(calls.labels).toEqual([[8, 'sf:abgenommen']]);
+    expect(calls.removed).toEqual([]);
+  });
+  it('ignores a 404 when removing a label the issue does not carry', async () => {
+    let removed = 0;
+    const api = { issues: { removeLabel: async () => { removed++; throw Object.assign(new Error('Label does not exist'), { status: 404 }); } } } as unknown as Octokit;
+    await expect(githubAcceptancePort({ repositoryId: 1, repository: 'o/letterflow', api, config: async () => ({}) as Config }).removeLabel(1, 'sf:abnahme-fehlgeschlagen')).resolves.toBeUndefined();
+    expect(removed).toBe(1);
+    const broken = { issues: { removeLabel: async () => { throw Object.assign(new Error('boom'), { status: 500 }); } } } as unknown as Octokit;
+    await expect(githubAcceptancePort({ repositoryId: 1, repository: 'o/letterflow', api: broken, config: async () => ({}) as Config }).removeLabel(1, 'x')).rejects.toThrow('boom');
   });
 });
 
