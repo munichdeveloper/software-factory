@@ -42,9 +42,9 @@ Der System-Prompt trennt Browser (was Nutzer sehen und tun) von API (Backend-Kri
 Nur wenn `acceptance.database` gesetzt ist, startet der Dienst den MCP-Server `src/acceptance/db-tool.ts` (stdio, Paket `pg`) und erlaubt ihn per `--allowedTools` (`mcp__db`). Er stellt `sql_query` und `list_tables` bereit:
 
 - jede Abfrage läuft in `BEGIN READ ONLY` mit `SET LOCAL statement_timeout = '5s'` und `search_path` auf die erlaubten Schemas und endet mit `ROLLBACK`;
-- nur eine Anweisung pro Aufruf, beginnend mit `SELECT`, `WITH` oder `EXPLAIN`; Verweise auf nicht erlaubte Schemas werden abgelehnt; höchstens 200 Zeilen, Zellen auf 1000 Zeichen gekürzt;
+- nur eine Anweisung pro Aufruf, beginnend mit `SELECT`, `WITH` oder `EXPLAIN`; Verweise auf nicht erlaubte Schemas und nicht geschlossene Kommentare, Strings oder Dollar-Quotes werden abgelehnt; die Anweisung läuft im Extended-Query-Protokoll; höchstens 200 Zeilen, Zellen auf 1000 Zeichen gekürzt;
 - die Verbindungs-URL (`SF_ACCEPTANCE_<repository id>_DATABASE_URL`, in `.sf-acceptance.env`) steht nur in der Umgebung des Servers und wird in Antworten, Fehlern und Nachweisen maskiert;
 - jede Abfrage landet mit SQL, Zeilenzahl und gekürztem Ergebnis als `db-<n>.json` im Laufverzeichnis; der Agent nennt sie je Kriterium in `evidenceFiles`;
 - der System-Prompt nennt die Schemas und betont: nur lesen, Testdaten.
 
-**Voraussetzung (macht ein Mensch, nicht Teil des Werkzeugs):** Die DB-Rolle soll eine eigene Rolle nur mit SELECT auf die erlaubten Schemas sein; außerdem Netzwerkzugang des Abnahmedienstes zur Test-Datenbank und das Secret im Deploy.
+**Voraussetzung (macht ein Mensch, nicht Teil des Werkzeugs):** Die DB-Rolle muss eine eigene Rolle nur mit SELECT auf die erlaubten Schemas sein (Pflicht: die Werkzeugprüfungen sind nur eine zusätzliche Absicherung); außerdem Netzwerkzugang des Abnahmedienstes zur Test-Datenbank und das Secret im Deploy.

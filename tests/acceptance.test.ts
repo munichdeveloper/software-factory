@@ -730,9 +730,11 @@ describe('acceptance database tool (#709)', () => {
   const setup = async (rowCount = 3) => {
     const { createDbTool } = await import('../src/acceptance/db-tool.js');
     const dir = await mkdtemp(join(tmpdir(), 'db-out-'));
-    const log: string[] = [];
+    const log: string[] = [], extended: (string | undefined)[] = [];
     const connect = async () => ({
-      query: async (text: string) => {
+      query: async (query: string | { text: string; queryMode?: string }) => {
+        const text = typeof query === 'string' ? query : query.text;
+        if (typeof query !== 'string') extended.push(query.queryMode);
         log.push(text);
         if (text.startsWith('SELECT nspname')) return { rows: [{ nspname: 'public' }, { nspname: 'secret' }, { nspname: 'pg_catalog' }] };
         if (/^(BEGIN|SET|ROLLBACK)/.test(text)) return { rows: [] };
@@ -741,7 +743,7 @@ describe('acceptance database tool (#709)', () => {
       },
       end: async () => undefined
     });
-    return { tool: createDbTool({ url, schemas: ['public'], outputDir: dir, connect }), dir, log };
+    return { tool: createDbTool({ url, schemas: ['public'], outputDir: dir, connect }), dir, log, extended };
   };
   it('rejects writes, multiple statements and foreign schemas without querying', async () => {
     const { tool, log } = await setup();
@@ -751,11 +753,29 @@ describe('acceptance database tool (#709)', () => {
     expect(log.some(l => l.includes('FROM t') || l.includes('secret.users'))).toBe(false);
     expect((await tool.sqlQuery({ sql: "SELECT ';' AS x FROM public.t t1 WHERE t1.a = 1;" })).ok).toBe(true);
   });
+  it('cannot be bypassed with dollar quotes in identifiers, unclosed quotes or E-strings', async () => {
+    const { tool, log, extended } = await setup();
+    const attacks = [
+      'SELECT 1 AS x$$; COMMIT; DELETE FROM t',
+      'SELECT 1 AS a$b$; COMMIT; DELETE FROM t',
+      "SELECT 'unclosed; COMMIT; DELETE FROM t",
+      'SELECT $$unclosed; COMMIT; DELETE FROM t',
+      'SELECT 1 /* unclosed; COMMIT; DELETE FROM t',
+      'SELECT "unclosed; COMMIT; DELETE FROM t',
+      "SELECT E'\\'' ; COMMIT; DELETE FROM t; --'",
+      'SELECT 1 /* /* nested */ ; COMMIT; DELETE FROM t; */ ; DELETE FROM t'
+    ];
+    for (const sql of attacks) expect((await tool.sqlQuery({ sql })).ok, sql).toBe(false);
+    expect(log.some(l => l.includes('DELETE'))).toBe(false);
+    for (const sql of ['SELECT $$a;b$$ AS x', 'SELECT $tag$a;b$tag$', "SELECT E'it\\'s;' AS x", 'SELECT /* a /* b */ ; */ 1']) expect((await tool.sqlQuery({ sql })).ok, sql).toBe(true);
+    expect(extended.at(-1)).toBe('extended');
+  });
   it('runs read-only with timeout and search_path, rolls back, limits rows and cells, writes evidence and hides the URL', async () => {
     const { tool, dir, log } = await setup(250);
     const r = await tool.sqlQuery({ sql: 'WITH a AS (SELECT 1) SELECT * FROM a' });
     expect(r.ok).toBe(true);
-    expect(log.slice(0, 3)).toEqual(['BEGIN READ ONLY', "SET LOCAL statement_timeout = '5s'", 'SET LOCAL search_path = "public"']);
+    expect(log.slice(0, 3)).toEqual(['BEGIN READ ONLY', "SET LOCAL statement_timeout = '5s'", 'SET LOCAL standard_conforming_strings = on']);
+    expect(log).toContain('SET LOCAL search_path = "public"');
     expect(log.at(-1)).toBe('ROLLBACK');
     const evidence = JSON.parse(await readFile(join(dir, 'db-1.json'), 'utf8')) as { sql: string; rowCount: number; returnedRows: number; truncated: boolean; rows: { note: string }[] };
     expect(evidence).toMatchObject({ rowCount: 250, returnedRows: 200, truncated: true });

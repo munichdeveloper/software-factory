@@ -12,7 +12,8 @@ import pg from 'pg';
  */
 export const dbLimits = { rows: 200, cellChars: 1000, statementTimeout: '5s', sqlChars: 20000 } as const;
 
-export interface DbClient { query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[]; fields?: { name: string }[] }>; end(): Promise<void> }
+export interface DbQuery { text: string; values?: unknown[]; queryMode?: 'extended' }
+export interface DbClient { query(query: string | DbQuery): Promise<{ rows: Record<string, unknown>[]; fields?: { name: string }[] }>; end(): Promise<void> }
 export interface DbToolOptions { url: string; schemas: string[]; outputDir: string; connect?: () => Promise<DbClient> }
 export interface DbCallResult { ok: boolean; text: string; file?: string }
 
@@ -25,17 +26,47 @@ export function maskUrl(value: string, url: string): string {
   return [...new Set(secrets)].sort((a, b) => b.length - a.length).reduce((text, secret) => text.split(secret).join('***'), value);
 }
 
-/** The SQL without comments and string literals (identifiers in double quotes stay). */
-export function stripSql(sql: string): string {
+const identChar = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_$\u0080-￿]/.test(c);
+
+/**
+ * The SQL without comments and string literals (identifiers in double quotes stay), or null when a comment, string, dollar quote or quoted
+ * identifier is not closed: then the text cannot be checked reliably and the statement is refused.
+ */
+export function stripSql(sql: string): string | null {
   let out = '';
   for (let i = 0; i < sql.length;) {
-    const rest = sql.slice(i);
+    const c = sql[i]!, rest = sql.slice(i);
     let m: RegExpMatchArray | null;
     if (rest.startsWith('--')) { const end = sql.indexOf('\n', i); i = end < 0 ? sql.length : end; out += ' '; }
-    else if (rest.startsWith('/*')) { const end = sql.indexOf('*/', i + 2); i = end < 0 ? sql.length : end + 2; out += ' '; }
-    else if (sql[i] === "'") { let j = i + 1; while (j < sql.length) { if (sql[j] === "'") { if (sql[j + 1] === "'") { j += 2; continue; } break; } j++; } i = j + 1; out += "''"; }
-    else if ((m = rest.match(/^\$([A-Za-z_][A-Za-z0-9_]*)?\$/))) { const end = sql.indexOf(m[0], i + m[0].length); i = end < 0 ? sql.length : end + m[0].length; out += "''"; }
-    else if (sql[i] === '"') { let j = i + 1; while (j < sql.length) { if (sql[j] === '"') { if (sql[j + 1] === '"') { j += 2; continue; } break; } j++; } out += sql.slice(i, j + 1); i = j + 1; }
+    else if (rest.startsWith('/*')) {
+      let depth = 1, j = i + 2;
+      while (j < sql.length && depth > 0) { if (sql.startsWith('/*', j)) { depth++; j += 2; } else if (sql.startsWith('*/', j)) { depth--; j += 2; } else j++; }
+      if (depth > 0) return null;
+      i = j; out += ' ';
+    }
+    else if (c === "'") {
+      // E'...' strings take backslash escapes; after a possible E prefix the previous character must not belong to an identifier.
+      const escapes = /^[eE]$/.test(sql[i - 1] ?? '') && !identChar(sql[i - 2]);
+      let j = i + 1, closed = false;
+      while (j < sql.length) {
+        if (escapes && sql[j] === '\\') { j += 2; continue; }
+        if (sql[j] === "'") { if (sql[j + 1] === "'") { j += 2; continue; } closed = true; break; }
+        j++;
+      }
+      if (!closed) return null;
+      i = j + 1; out += "''";
+    }
+    else if (c === '$' && !identChar(sql[i - 1]) && (m = rest.match(/^\$([A-Za-z_\u0080-￿][A-Za-z0-9_\u0080-￿]*)?\$/))) {
+      const end = sql.indexOf(m[0], i + m[0].length);
+      if (end < 0) return null;
+      i = end + m[0].length; out += "''";
+    }
+    else if (c === '"') {
+      let j = i + 1, closed = false;
+      while (j < sql.length) { if (sql[j] === '"') { if (sql[j + 1] === '"') { j += 2; continue; } closed = true; break; } j++; }
+      if (!closed) return null;
+      out += sql.slice(i, j + 1); i = j + 1;
+    }
     else out += sql[i++];
   }
   return out;
@@ -44,7 +75,9 @@ export function stripSql(sql: string): string {
 /** Why a statement is refused, or null. `foreignSchemas` are the schemas of the database that are not allowed. */
 export function checkSql(sql: string, foreignSchemas: string[] = []): string | null {
   if (!sql.trim() || sql.length > dbLimits.sqlChars) return 'sql is required (at most 20000 characters).';
-  const code = stripSql(sql).trim().replace(/;\s*$/, '');
+  const stripped = stripSql(sql);
+  if (stripped === null) return 'The statement has an unclosed comment, string, dollar quote or quoted identifier.';
+  const code = stripped.trim().replace(/;\s*$/, '');
   if (code.includes(';')) return 'Only one statement per call is allowed.';
   if (!/^(select|with|explain)\b/i.test(code) && !/^\(\s*select\b/i.test(code)) return 'Only statements starting with SELECT, WITH or EXPLAIN are allowed.';
   const foreign = new Set(foreignSchemas.map(s => s.toLowerCase()));
@@ -75,6 +108,7 @@ export function createDbTool(options: DbToolOptions) {
       await client.query('BEGIN READ ONLY');
       try {
         await client.query(`SET LOCAL statement_timeout = '${dbLimits.statementTimeout}'`);
+        await client.query('SET LOCAL standard_conforming_strings = on');
         await client.query(`SET LOCAL search_path = ${schemas.map(quoteIdent).join(', ')}`);
         if (!internal) {
           const all = await client.query('SELECT nspname FROM pg_namespace');
@@ -82,7 +116,7 @@ export function createDbTool(options: DbToolOptions) {
           error = checkSql(sql, foreign) ?? undefined;
         }
         if (!error) {
-          const result = await client.query(sql, values);
+          const result = await client.query({ text: sql, values: values ?? [], queryMode: 'extended' });
           total = result.rows.length;
           columns = result.fields?.map(f => f.name) ?? Object.keys(result.rows[0] ?? {});
           rows = result.rows.slice(0, dbLimits.rows).map(r => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, cell(v)])));

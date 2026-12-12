@@ -46,4 +46,4 @@ acceptance:
 - `urlEnv`: muss exakt `SF_ACCEPTANCE_<GitHub-Repository-ID>_DATABASE_URL` heißen (gleiche Bindung ans Repo wie beim Login); sonst startet kein Lauf. Die URL steht nur in der Umgebung des Abnahmedienstes, der Agent sieht sie nie.
 - `schemas`: erlaubte Schemas; sie bilden den `search_path`, Verweise auf andere Schemas werden abgelehnt.
 - Unbekannte Felder werden abgelehnt.
-- Die DB-Rolle soll eine eigene Rolle nur mit SELECT auf die erlaubten Schemas sein; die Prüfungen des Werkzeugs sind eine zusätzliche, keine alleinige Absicherung.
+- Die DB-Rolle muss eine eigene Rolle nur mit SELECT auf die erlaubten Schemas sein (kein Zugriff auf andere Schemas, `pg_catalog`-Funktionen mit Schreibwirkung usw.). Die Prüfungen des Werkzeugs (Textprüfung, `BEGIN READ ONLY`, ein Statement pro Aufruf im Extended-Query-Protokoll) sind nur eine zusätzliche Absicherung, keine alleinige: Die Schemaprüfung ist eine Textprüfung und erkennt z. B. Funktionen nicht, die SQL aus einem String-Literal ausführen.
