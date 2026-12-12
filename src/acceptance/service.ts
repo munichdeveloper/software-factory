@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -95,6 +95,28 @@ async function walk(dir: string, prefix = ''): Promise<string[]> {
   return out;
 }
 
+/** The .webm files below a directory (recursive), with their paths relative to it. */
+async function videos(dir: string): Promise<string[]> { return (await walk(dir)).filter(name => name.endsWith('.webm')); }
+
+/**
+ * Playwright MCP records the video into its temporary directory and moves it into the run directory only when it closes the browser,
+ * which happens when the agent calls browser_close or, after the CLI ended, while the server shuts down (up to 15 s). The first runs on
+ * 2026-12-11 had no video: the service listed the evidence and removed the temporary directory right after the CLI returned. So wait
+ * for that move, and save a recording still left in the temporary directory into the run directory instead of losing it.
+ */
+export async function settleVideo(outputDir: string, videoTmp: string, waitMs = 20000, stepMs = 500): Promise<void> {
+  for (let waited = 0; waited < waitMs; waited += stepMs) {
+    // Nothing left in the temporary directory: moved into the run directory, or nothing was recorded.
+    if (!(await videos(videoTmp)).length) return;
+    await new Promise(resolve => setTimeout(resolve, stepMs));
+  }
+  let n = 0;
+  for (const name of await videos(videoTmp)) {
+    const size = await stat(join(videoTmp, name)).then(s => s.size, () => 0);
+    if (size > 0) await rename(join(videoTmp, name), join(outputDir, `video-unvollstaendig-${++n}.webm`)).catch(() => undefined);
+  }
+}
+
 export async function acceptanceRun(settings: ServiceSettings, request: ServiceRequest): Promise<ServiceResponse> {
   const run = settings.run ?? runProcess;
   const outputDir = join(settings.dataDir, request.runId), work = await mkdtemp(join(settings.tmp ?? tmpdir(), 'sf-acceptance-'));
@@ -115,10 +137,15 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     // A login that cannot be written to the secrets file unchanged would fail in the form for a reason nobody sees: the run is unusable.
     if (quotedUser === null || quotedPassword === null) return { status: 'invalid', costUsd: 0 };
     await writeFile(secretsFile, `USERNAME=${quotedUser}\nPASSWORD=${quotedPassword}\n`, { mode: 0o600 });
+    // Which login the run used, never the password: a rejected login can then be told apart from a wrong value in the secrets.
+    await writeFile(join(outputDir, 'anmeldung.txt'), `Benutzername: ${username}\nPasswort: nicht protokolliert (${password.length} Zeichen)\n`);
+    console.log(JSON.stringify({ service: 'factory-acceptance', event: 'login', runId: request.runId, repositoryId: request.repositoryId, username, passwordLength: password.length }));
+    const videoTmp = join(work, 'browser-tmp');
+    await mkdir(videoTmp, { recursive: true });
     const origin = new URL(request.url).origin;
     const [command, ...fixed] = settings.mcpCommand;
     const mcpConfig = join(work, 'mcp.json');
-    await writeFile(mcpConfig, JSON.stringify({ mcpServers: { playwright: { command, args: [...fixed, ...mcpArgs(origin, outputDir, secretsFile)], env: { PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? '', HOME: work } } } }));
+    await writeFile(mcpConfig, JSON.stringify({ mcpServers: { playwright: { command, args: [...fixed, ...mcpArgs(origin, outputDir, secretsFile)], env: { PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? '', HOME: work, TMPDIR: videoTmp } } } }));
     const systemFile = join(work, 'system.txt');
     await writeFile(systemFile, systemPrompt);
     const { $schema: _draft, ...jsonSchema } = z.toJSONSchema(agentAnswerSchema) as Record<string, unknown>; void _draft;
@@ -150,6 +177,7 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
       if (!answer.success) return { status: 'invalid', costUsd: spent };
       // The cost limit is also enforced here, whatever the CLI reported.
       if (spent > budgetUsd + 0.005) return { status: 'limit', reason: 'cost', costUsd: spent };
+      await settleVideo(outputDir, videoTmp);
       return { status: 'ok', answer: answer.data, costUsd: spent, files: await walk(outputDir) };
     }
     return last;
