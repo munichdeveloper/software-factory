@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { AcceptanceConfig } from '../config/index.js';
-import { acceptanceLabels, acceptanceLimits, acceptanceLoginBound, acceptanceLoginNames, followUpLabel, repeatLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { acceptanceLabels, acceptanceLimits, acceptanceLoginBound, acceptanceLoginNames, followUpLabel, maxFollowUpChain, repeatLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, RunRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
@@ -186,34 +186,48 @@ export class AcceptanceRunner {
     return 'ok';
   }
 
-  /** The GitHub side of a completed run: the follow-up (at most one per task), the comment, the label. Each step once. */
+  /** The GitHub side of a completed run: the follow-up (at most one per run), the comment, the label. Each step once. */
   async publish(port: AcceptancePort, record: RunRecord, task?: AcceptanceCandidate): Promise<void> {
     if (record.status !== 'completed' || !record.outcome) return;
     let current = record;
     const save = async (patch: Partial<RunRecord>) => { current = { ...current, ...patch }; await this.deps.store.write(current); };
     const outcome = record.outcome;
-    if (outcome === 'failed' && record.followUp && !current.published.followUp) {
-      // At most one follow-up per task, ever; a task that is itself a follow-up of an acceptance escalates as an ops issue instead.
-      const all = await this.deps.store.list(365, this.now(), record.repository);
-      const existing = all.find(r => r.issue === record.issue && r.followUpIssue);
-      const secondLevel = (task?.issue.labels ?? (await port.candidates(this.now())).find(c => c.issue.number === record.issue)?.issue.labels ?? []).includes(followUpLabel);
-      let number = existing?.followUpIssue ?? null;
+    if ((outcome === 'failed' || outcome === 'not_testable') && record.followUp && !current.published.followUp) {
+      // At most one follow-up per run. The chain (original task, then follow-ups) is limited; after that a person gets an sf:ops issue.
+      const followUp = record.followUp;
+      let number = current.followUpIssue;
       if (!number) {
+        const issue = task?.issue ?? (await port.candidates(this.now())).find(c => c.issue.number === record.issue)?.issue;
+        const isFollowUp = issue?.labels.includes(followUpLabel) ?? false;
+        const all = await this.deps.store.list(365, this.now(), record.repository);
+        // Depth of this task in the chain: 0 for the original task, n for the n-th follow-up (found through the follow-up issue numbers of earlier runs).
+        let depth = 0, cursor = record.issue;
+        const seen = new Set<number>();
+        for (;;) {
+          const parent = all.find(r => r.followUpIssue === cursor && r.issue !== cursor && !seen.has(r.issue));
+          if (!parent) break;
+          seen.add(parent.issue); depth++; cursor = parent.issue;
+        }
+        if (isFollowUp && depth === 0) depth = 1;
+        const origin = (isFollowUp ? /^Abnahme-Ursprung: #(\d+)\s*$/m.exec(issue?.body ?? '')?.[1] : undefined) ?? String(cursor);
         const evidence = this.link(record.id);
-        const failed = record.criteria.filter(c => c.result === 'failed').map(c => `- ${line(c.criterion, 400)}: ${line(c.observed, 500)}`).join('\n');
-        const body = `Die Abnahme von #${record.issue} (Pull Request #${record.pullRequest}) gegen die laufende App ist fehlgeschlagen.\n\n` +
-          `## Beobachtung und Erwartung\n\nBeobachtet: ${line(record.followUp.observed, 2000)}\n\nErwartet: ${line(record.followUp.expected, 2000)}\n\n${failed ? `Fehlgeschlagene Kriterien:\n${failed}\n\n` : ''}` +
-          `Nachweise (Screenshots, Video, Trace): ${evidence}\n\n## Acceptance criteria\n\n${record.followUp.acceptanceCriteria.map(c => `- ${line(c, 500)}`).join('\n')}\n`;
-        number = secondLevel
-          ? await port.createIssue(`Abnahme zweiter Stufe fehlgeschlagen: ${record.issueTitle}`.slice(0, 250), `${body}\n\nDie Aufgabe war selbst schon ein Folge-Issue einer Abnahme (#${record.issue}); es wird kein weiteres Folge-Issue eröffnet, ein Mensch soll den Befund prüfen.`, [opsLabel])
-          : await port.createIssue(`Abnahme fehlgeschlagen: ${record.issueTitle}`.slice(0, 250), body, ['harness:managed', followUpLabel]);
+        const notOk = record.criteria.filter(c => c.result !== 'passed').map(c => `- ${line(c.criterion, 400)} (${verdict[c.result]}): ${line(c.observed, 500)}`).join('\n');
+        const failedRun = outcome === 'failed';
+        const body = `Die Abnahme von #${record.issue} (Pull Request #${record.pullRequest}) gegen die laufende App ${failedRun ? 'ist fehlgeschlagen' : 'war nicht möglich'}.\n\n` +
+          `Abnahme-Ursprung: #${origin}\nAbnahme-Vorgänger: #${record.issue}\n\n` +
+          `## Beobachtung und Erwartung\n\nBeobachtet: ${line(followUp.observed, 2000)}\n\nErwartet: ${line(followUp.expected, 2000)}\n\n${notOk ? `Monierte Kriterien:\n${notOk}\n\n` : ''}` +
+          `Nachweise (Screenshots, Video, Trace): ${evidence}\n\n## Acceptance criteria\n\n${followUp.acceptanceCriteria.map(c => `- ${line(c, 500)}`).join('\n')}\n`;
+        const prefix = failedRun ? 'Abnahme fehlgeschlagen' : 'Abnahme nicht möglich';
+        number = depth >= maxFollowUpChain
+          ? await port.createIssue(`${prefix}: Kette erreicht Höchstlänge: ${record.issueTitle}`.slice(0, 250), `${body}\n\nDie Kette der Folge-Issues dieser Abnahme (Ursprung #${origin}) hat die Höchstlänge von ${maxFollowUpChain} erreicht; es wird kein weiteres Folge-Issue eröffnet, ein Mensch soll den Befund prüfen.`, [opsLabel])
+          : await port.createIssue(`${prefix}: ${record.issueTitle}`.slice(0, 250), body, [followUp.kind === 'fix' ? 'harness:managed' : 'sf:needs-human', followUpLabel]);
       }
       await save({ followUpIssue: number, published: { ...current.published, followUp: true } });
     }
     if (!current.published.comment) {
       const rows = record.criteria.map(c => `| ${cell(c.criterion).slice(0, 400)} | ${verdict[c.result]} | ${cell(c.observed).slice(0, 500)} |`).join('\n');
       const body = `### ${headline[outcome]}\n\nAbnahme von #${record.issue} (Pull Request #${record.pullRequest}) gegen die laufende App.\n\n| Kriterium | Ergebnis | Beobachtung |\n| --- | --- | --- |\n${rows}\n\n${line(record.summary, 3000)}\n\n` +
-        `${outcome === 'failed' && current.followUpIssue ? `Folge-Issue: #${current.followUpIssue}\n\n` : ''}Nachweise: ${this.link(record.id)}\n`;
+        `${current.followUpIssue ? `Folge-Issue: #${current.followUpIssue}\n\n` : ''}Nachweise: ${this.link(record.id)}\n`;
       await port.comment(record.issue, body);
       await save({ published: { ...current.published, comment: true } });
     }

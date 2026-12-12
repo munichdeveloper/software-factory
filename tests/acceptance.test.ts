@@ -44,7 +44,7 @@ function fakePort(candidates: AcceptanceCandidate[], deployed: (sha: string) => 
 }
 const okAnswer = (outcome: 'passed' | 'failed' | 'not_testable', costUsd = 0.5): ServiceResponse => ({ status: 'ok', costUsd, files: ['shot-1.png', 'traces/trace.zip', 'session.webm'],
   answer: { outcome, summary: 'Zusammenfassung', criteria: [{ criterion: 'shows it', result: outcome === 'failed' ? 'failed' : outcome, observed: 'Seen | piped', screenshots: ['shot-1.png'] }],
-    ...(outcome === 'failed' ? { followUp: { title: 'Fix it', observed: 'nothing', expected: 'something', acceptanceCriteria: ['It shows something'] } } : {}) } });
+    ...(outcome === 'failed' ? { followUp: { kind: 'fix' as const, title: 'Fix it', observed: 'nothing', expected: 'something', acceptanceCriteria: ['It shows something'] } } : {}) } });
 async function runner(port: AcceptancePort, service: (r: unknown) => Promise<unknown>, at = now) {
   const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
   return { store, runner: new AcceptanceRunner({ ports: () => [port], store, service, now: () => at, log: () => {} }) };
@@ -163,13 +163,52 @@ describe('results', () => {
     expect(runs).toBe(1);
     expect(calls.labels.map(([, l]) => l)).toEqual(['sf:abnahme-nicht-pruefbar', 'sf:abgenommen']);
   });
-  it('escalates a failed acceptance of a follow-up task as an sf:ops issue', async () => {
-    const { port, calls } = fakePort([candidate(1, 1, ['harness:done', 'sf:abnahme'])]);
+  it('opens a precondition follow-up for a not_testable task with sf:needs-human and without harness:managed', async () => {
+    const { port, calls } = fakePort([candidate(1, 1)]);
+    const answer = okAnswer('not_testable');
+    if (answer.status === 'ok') answer.answer.followUp = { kind: 'precondition', title: 'Testseite anlegen', observed: 'Seite fehlt', expected: 'Seite vorhanden', acceptanceCriteria: ['Seite test existiert'] };
+    const { runner: r } = await runner(port, async () => answer);
+    await r.runDaily();
+    expect(calls.issues).toHaveLength(1);
+    expect(calls.issues[0]!.title).toBe('Abnahme nicht möglich: Task 1');
+    expect(calls.issues[0]!.labels).toEqual(['sf:needs-human', 'sf:abnahme']);
+    expect(calls.issues[0]!.body).toContain('Abnahme-Ursprung: #1\n');
+    expect(calls.issues[0]!.body).toContain('Abnahme-Vorgänger: #1\n');
+    expect(calls.comments[0]![1]).toContain('Folge-Issue: #900');
+    expect(calls.labels).toEqual([[1, 'sf:abnahme-nicht-pruefbar']]);
+  });
+  it('opens no issue for a not_testable task without follow-up', async () => {
+    const { port, calls } = fakePort([candidate(1, 1)]);
+    const { runner: r } = await runner(port, async () => okAnswer('not_testable'));
+    await r.runDaily();
+    expect(calls.issues).toHaveLength(0);
+    expect(calls.comments[0]![1]).not.toContain('Folge-Issue');
+  });
+  it('opens a chained follow-up for a failed follow-up task with origin and predecessor', async () => {
+    const task = candidate(5, 1, ['harness:done', 'sf:abnahme']);
+    task.issue.body = 'Abnahme-Ursprung: #2\nAbnahme-Vorgänger: #4\n\n## Acceptance criteria\n- x';
+    const { port, calls } = fakePort([task]);
     const { runner: r } = await runner(port, async () => okAnswer('failed'));
     await r.runDaily();
     expect(calls.issues).toHaveLength(1);
+    expect(calls.issues[0]!.title).toBe('Abnahme fehlgeschlagen: Task 5');
+    expect(calls.issues[0]!.labels).toEqual(['harness:managed', 'sf:abnahme']);
+    expect(calls.issues[0]!.body).toContain('Abnahme-Ursprung: #2\n');
+    expect(calls.issues[0]!.body).toContain('Abnahme-Vorgänger: #5\n');
+  });
+  it('opens an sf:ops issue when the chain of follow-ups reached 5', async () => {
+    const task = candidate(15, 1, ['harness:done', 'sf:abnahme']);
+    const { port, calls } = fakePort([task]);
+    const { runner: r, store } = await runner(port, async () => okAnswer('failed'));
+    for (const [issue, followUpIssue] of [[10, 11], [11, 12], [12, 13], [13, 14], [14, 15]] as const) {
+      await store.create(`20261204-1-${issue}-aaaa`); await store.write({ id: `20261204-1-${issue}-aaaa`, repository: 'o/letterflow', repositoryId: 1, issue, issueTitle: 't', pullRequest: 1, status: 'completed', outcome: 'failed', day: '2026-12-01',
+        startedAt: new Date(now.getTime() - 5 * day).toISOString(), finishedAt: new Date(now.getTime() - 5 * day).toISOString(), costUsd: 1, criteria: [], summary: '', followUp: null, files: [], followUpIssue,
+        published: { followUp: true, comment: true, label: true } });
+    }
+    await r.runDaily();
+    expect(calls.issues).toHaveLength(1);
     expect(calls.issues[0]!.labels).toEqual(['sf:ops']);
-    expect(calls.labels).toEqual([[1, 'sf:abnahme-fehlgeschlagen']]);
+    expect(calls.labels).toEqual([[15, 'sf:abnahme-fehlgeschlagen']]);
   });
   it('gives an invalid answer no label and no comment, retries the next day and escalates after three days', async () => {
     const { port, calls } = fakePort([candidate(1, 1)]);
