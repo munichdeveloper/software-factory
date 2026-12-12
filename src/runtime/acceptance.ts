@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { AcceptanceConfig } from '../config/index.js';
-import { acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, followUpLabel, maxFollowUpChain, repeatLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, followUpLabel, maxFollowUpChain, repeatLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, RunRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
@@ -110,6 +110,10 @@ export class AcceptanceRunner {
       this.log({ repository: port.repository, outcome: 'api-token-not-bound', expected: acceptanceApiTokenName(port.repositoryId) });
       return 'done';
     }
+    if (!acceptanceDatabaseBound(port.repositoryId, acceptance.database?.urlEnv)) {
+      this.log({ repository: port.repository, outcome: 'database-url-not-bound', expected: acceptanceDatabaseUrlName(port.repositoryId) });
+      return 'done';
+    }
     const now = this.now(), { day } = berlinTime(now);
     // Runs that a crash left half published are finished first, without a new browser run.
     const records = (await this.deps.store.list(acceptanceLimits.maxInvalidDays + 8, now, port.repository));
@@ -152,7 +156,7 @@ export class AcceptanceRunner {
     let response: ServiceResponse | null = null, unavailable = false;
     try {
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv,
-        ...(acceptance.notes ? { notes: acceptance.notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
+        ...(acceptance.notes ? { notes: acceptance.notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}), ...(acceptance.database ? { database: acceptance.database } : {}),
         ...(task.chain ? { origin: { number: task.chain.origin.number, title: task.chain.origin.title.slice(0, 300), body: task.chain.origin.body.slice(0, 20000) } } : {}), maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: this.deps.timeoutMs ?? acceptanceLimits.runMs,
         task: { issue: { number: task.issue.number, title: task.issue.title.slice(0, 300), body: task.issue.body.slice(0, 20000) },
           pullRequest: { number: task.pullRequest.number, title: task.pullRequest.title.slice(0, 300), body: task.pullRequest.body.slice(0, 10000),

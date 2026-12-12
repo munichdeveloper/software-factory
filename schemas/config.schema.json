@@ -1639,6 +1639,29 @@
             "baseUrl"
           ],
           "additionalProperties": false
+        },
+        "database": {
+          "type": "object",
+          "properties": {
+            "urlEnv": {
+              "type": "string",
+              "pattern": "^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$"
+            },
+            "schemas": {
+              "minItems": 1,
+              "maxItems": 20,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,62}$"
+              }
+            }
+          },
+          "required": [
+            "urlEnv",
+            "schemas"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

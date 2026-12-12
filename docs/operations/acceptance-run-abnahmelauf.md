@@ -35,4 +35,16 @@ Ist `acceptance.api` gesetzt, startet der Dienst zusätzlich den MCP-Server `src
 - der Token wird vom Server als `Authorization`-Header gesetzt; der Agent sieht ihn nie, er wird in Antworten und Nachweisen maskiert;
 - jeder Aufruf landet als `api-<n>.json` (Methode, Pfad, Status, gekürzter Körper) im Laufverzeichnis. Der Agent nennt diese Dateien je Kriterium in `evidenceFiles`; sie werden wie Screenshots als Nachweis abgelegt.
 
-Der System-Prompt trennt Browser (was Nutzer sehen und tun) von API (Backend-Kriterien) und bleibt bei „nichts Unumkehrbares“. Datenbankabfragen sind nicht Teil davon.
+Der System-Prompt trennt Browser (was Nutzer sehen und tun) von API (Backend-Kriterien) und bleibt bei „nichts Unumkehrbares“. Datenbankabfragen sind ein eigenes Werkzeug (siehe unten).
+
+**Datenbank-Werkzeug (`acceptance.database`)**
+
+Nur wenn `acceptance.database` gesetzt ist, startet der Dienst den MCP-Server `src/acceptance/db-tool.ts` (stdio, Paket `pg`) und erlaubt ihn per `--allowedTools` (`mcp__db`). Er stellt `sql_query` und `list_tables` bereit:
+
+- jede Abfrage läuft in `BEGIN READ ONLY` mit `SET LOCAL statement_timeout = '5s'` und `search_path` auf die erlaubten Schemas und endet mit `ROLLBACK`;
+- nur eine Anweisung pro Aufruf, beginnend mit `SELECT`, `WITH` oder `EXPLAIN`; Verweise auf nicht erlaubte Schemas werden abgelehnt; höchstens 200 Zeilen, Zellen auf 1000 Zeichen gekürzt;
+- die Verbindungs-URL (`SF_ACCEPTANCE_<repository id>_DATABASE_URL`, in `.sf-acceptance.env`) steht nur in der Umgebung des Servers und wird in Antworten, Fehlern und Nachweisen maskiert;
+- jede Abfrage landet mit SQL, Zeilenzahl und gekürztem Ergebnis als `db-<n>.json` im Laufverzeichnis; der Agent nennt sie je Kriterium in `evidenceFiles`;
+- der System-Prompt nennt die Schemas und betont: nur lesen, Testdaten.
+
+**Voraussetzung (macht ein Mensch, nicht Teil des Werkzeugs):** Die DB-Rolle soll eine eigene Rolle nur mit SELECT auf die erlaubten Schemas sein; außerdem Netzwerkzugang des Abnahmedienstes zur Test-Datenbank und das Secret im Deploy.

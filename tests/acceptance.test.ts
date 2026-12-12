@@ -724,3 +724,74 @@ describe('acceptance API tool (#708)', () => {
     expect(claudeArgs({ ...base, api: true })).toContain('mcp__api');
   });
 });
+
+describe('acceptance database tool (#709)', () => {
+  const url = ['postgres:', '', 'reader:not-a-real-password@db.example.test:5432/testdb'].join('/');
+  const setup = async (rowCount = 3) => {
+    const { createDbTool } = await import('../src/acceptance/db-tool.js');
+    const dir = await mkdtemp(join(tmpdir(), 'db-out-'));
+    const log: string[] = [];
+    const connect = async () => ({
+      query: async (text: string) => {
+        log.push(text);
+        if (text.startsWith('SELECT nspname')) return { rows: [{ nspname: 'public' }, { nspname: 'secret' }, { nspname: 'pg_catalog' }] };
+        if (/^(BEGIN|SET|ROLLBACK)/.test(text)) return { rows: [] };
+        if (text.includes('boom')) throw new Error(`connection to ${url} failed`);
+        return { rows: Array.from({ length: rowCount }, (_, i) => ({ id: i, note: 'x'.repeat(1500) })), fields: [{ name: 'id' }, { name: 'note' }] };
+      },
+      end: async () => undefined
+    });
+    return { tool: createDbTool({ url, schemas: ['public'], outputDir: dir, connect }), dir, log };
+  };
+  it('rejects writes, multiple statements and foreign schemas without querying', async () => {
+    const { tool, log } = await setup();
+    for (const sql of ['DELETE FROM t', 'INSERT INTO t VALUES (1)', 'SELECT 1; SELECT 2', 'SELECT 1; DROP TABLE t', 'SELECT * FROM pg_catalog.pg_user']) expect((await tool.sqlQuery({ sql })).ok, sql).toBe(false);
+    expect((await tool.sqlQuery({ sql: 'SELECT * FROM secret.users' })).ok).toBe(false);
+    expect((await tool.sqlQuery({ sql: 'SELECT * FROM "secret"."users"' })).ok).toBe(false);
+    expect(log.some(l => l.includes('FROM t') || l.includes('secret.users'))).toBe(false);
+    expect((await tool.sqlQuery({ sql: "SELECT ';' AS x FROM public.t t1 WHERE t1.a = 1;" })).ok).toBe(true);
+  });
+  it('runs read-only with timeout and search_path, rolls back, limits rows and cells, writes evidence and hides the URL', async () => {
+    const { tool, dir, log } = await setup(250);
+    const r = await tool.sqlQuery({ sql: 'WITH a AS (SELECT 1) SELECT * FROM a' });
+    expect(r.ok).toBe(true);
+    expect(log.slice(0, 3)).toEqual(['BEGIN READ ONLY', "SET LOCAL statement_timeout = '5s'", 'SET LOCAL search_path = "public"']);
+    expect(log.at(-1)).toBe('ROLLBACK');
+    const evidence = JSON.parse(await readFile(join(dir, 'db-1.json'), 'utf8')) as { sql: string; rowCount: number; returnedRows: number; truncated: boolean; rows: { note: string }[] };
+    expect(evidence).toMatchObject({ rowCount: 250, returnedRows: 200, truncated: true });
+    expect(evidence.rows).toHaveLength(200);
+    expect(evidence.rows[0]!.note.length).toBe(1001);
+    const failed = await tool.sqlQuery({ sql: 'SELECT boom' });
+    expect(failed.ok).toBe(false);
+    for (const text of [r.text, failed.text, await readFile(join(dir, 'db-2.json'), 'utf8')]) { expect(text).not.toContain('not-a-real-password'); expect(text).not.toContain(url); }
+    expect(failed.text).toContain('***');
+  });
+  it('lists tables and answers MCP requests', async () => {
+    const { handleMessage } = await import('../src/acceptance/db-tool.js');
+    const { tool } = await setup(1);
+    const list = await handleMessage(tool, { id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } };
+    expect(list.result.tools.map(t => t.name)).toEqual(['sql_query', 'list_tables']);
+    const call = await handleMessage(tool, { id: 2, method: 'tools/call', params: { name: 'list_tables' } }) as { result: { isError: boolean } };
+    expect(call.result.isError).toBe(false);
+  });
+  it('binds the URL name to the repository and rejects unknown fields', async () => {
+    const { acceptanceDatabaseBound } = await import('../src/acceptance/contract.js');
+    expect(acceptanceDatabaseBound(1, 'SF_ACCEPTANCE_1_DATABASE_URL')).toBe(true);
+    expect(acceptanceDatabaseBound(1, undefined)).toBe(true);
+    expect(acceptanceDatabaseBound(1, 'SF_ACCEPTANCE_2_DATABASE_URL')).toBe(false);
+    const { acceptanceSchema } = await import('../src/config/index.js');
+    const database = { urlEnv: 'SF_ACCEPTANCE_1_DATABASE_URL', schemas: ['public'] };
+    expect(acceptanceSchema.safeParse({ ...acceptance, database }).success).toBe(true);
+    expect(acceptanceSchema.safeParse({ ...acceptance, database: { ...database, schemas: [] } }).success).toBe(false);
+    expect(acceptanceSchema.safeParse({ ...acceptance, database: { ...database, other: 1 } }).success).toBe(false);
+  });
+  it('names the schemas in the system prompt only with a database', async () => {
+    const { systemPrompt, systemPromptFor, claudeArgs } = await import('../src/acceptance/service.js');
+    expect(systemPromptFor({})).toBe(systemPrompt);
+    const text = systemPromptFor({ database: { urlEnv: 'SF_ACCEPTANCE_1_DATABASE_URL', schemas: ['public', 'cms'] } });
+    expect(text).toContain('public, cms');
+    expect(text).toContain('Only read');
+    expect(claudeArgs({ schema: '{}', systemFile: 's', mcpConfig: 'm', budgetUsd: 1, database: true })).toContain('mcp__db');
+    expect(claudeArgs({ schema: '{}', systemFile: 's', mcpConfig: 'm', budgetUsd: 1 })).not.toContain('mcp__db');
+  });
+});
