@@ -148,6 +148,21 @@ describe('results', () => {
     await next.runDaily();
     expect(calls.issues).toHaveLength(1);
   });
+  it('runs a task with an earlier result again only after a person set sf:abnahme-wiederholen, once per day', async () => {
+    const list = [candidate(1, 1)];
+    const { port, calls } = fakePort(list);
+    const { runner: first, store } = await runner(port, async () => okAnswer('not_testable'));
+    await first.runDaily();
+    let runs = 0;
+    const later = (at: Date) => new AcceptanceRunner({ ports: () => [port], store, service: async () => { runs++; return okAnswer('passed'); }, now: () => at, log: () => {} });
+    await later(new Date(now.getTime() + day)).runDaily();
+    expect(runs).toBe(0);
+    list[0] = { ...list[0]!, issue: { ...list[0]!.issue, labels: ['harness:done', 'sf:abnahme-wiederholen'] } };
+    await later(new Date(now.getTime() + day)).runDaily();
+    await later(new Date(now.getTime() + day + 3600000)).runDaily();
+    expect(runs).toBe(1);
+    expect(calls.labels.map(([, l]) => l)).toEqual(['sf:abnahme-nicht-pruefbar', 'sf:abgenommen']);
+  });
   it('escalates a failed acceptance of a follow-up task as an sf:ops issue', async () => {
     const { port, calls } = fakePort([candidate(1, 1, ['harness:done', 'sf:abnahme'])]);
     const { runner: r } = await runner(port, async () => okAnswer('failed'));
