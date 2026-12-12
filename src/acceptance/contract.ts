@@ -70,3 +70,5 @@ export const acceptanceLimits = { runMs: 15 * 60000, runUsd: 2, dayUsd: 10, rete
 export const acceptanceModel = 'claude-sonnet-5-5', acceptanceEffort = 'medium';
 export const acceptanceLabels = { passed: 'sf:abgenommen', failed: 'sf:abnahme-fehlgeschlagen', not_testable: 'sf:abnahme-nicht-pruefbar' } as const;
 export const followUpLabel = 'sf:abnahme';
+/** Set by a person: check the task again although its merge is older than the 7-day window (still within the 30 days the GitHub port reads). Remove the result label as well. */
+export const repeatLabel = 'sf:abnahme-wiederholen';

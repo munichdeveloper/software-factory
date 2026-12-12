@@ -72,6 +72,10 @@ describe('selection', () => {
     expect(picked.map(c => c.issue.number)).toEqual([3, 2]);
     expect((await selectAcceptanceTasks({ candidates: async () => list, deployed: async () => true }, 10, now)).map(c => c.issue.number)).toEqual([3, 9, 2, 1]);
   });
+  it('takes an older task again only when a person labeled it sf:abnahme-wiederholen and removed the result label', async () => {
+    const list = [candidate(1, 8, ['harness:done', 'sf:abnahme-wiederholen']), candidate(2, 8), candidate(3, 9, ['harness:done', 'sf:abnahme-wiederholen', 'sf:abnahme-nicht-pruefbar']), candidate(4, 2)];
+    expect((await selectAcceptanceTasks({ candidates: async () => list, deployed: async () => true }, 10, now)).map(c => c.issue.number)).toEqual([1, 4]);
+  });
   it('skips tasks that are not deployed yet and stops asking about the deploy at the limit', async () => {
     const asked: string[] = [];
     const picked = await selectAcceptanceTasks({ candidates: async () => [candidate(1, 3), candidate(2, 2), candidate(3, 1)], deployed: async sha => { asked.push(sha); return sha !== 'sha1'; } }, 1, now);

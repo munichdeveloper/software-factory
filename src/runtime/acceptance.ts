@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { AcceptanceConfig } from '../config/index.js';
-import { acceptanceLabels, acceptanceLimits, acceptanceLoginBound, acceptanceLoginNames, followUpLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { acceptanceLabels, acceptanceLimits, acceptanceLoginBound, acceptanceLoginNames, followUpLabel, repeatLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, RunRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
@@ -27,12 +27,12 @@ export interface AcceptancePort {
 export type AcceptanceService = (request: ServiceRequest) => Promise<unknown>;
 
 const abnahmeLabels: string[] = Object.values(acceptanceLabels);
-/** The deterministic selection: closed harness:done tasks, merged within 7 days, deployed on or after the merge, without an acceptance label; oldest merge first, at most `limit`. */
+/** The deterministic selection: closed harness:done tasks, merged within 7 days (or labeled sf:abnahme-wiederholen by a person), deployed on or after the merge, without an acceptance label; oldest merge first, at most `limit`. */
 export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidates' | 'deployed'>, limit: number, now: Date): Promise<AcceptanceCandidate[]> {
   const since = now.getTime() - acceptanceLimits.mergedWithinDays * 86400000;
   const eligible = (await port.candidates(now))
     .filter(c => c.issue.labels.includes('harness:done') && !c.issue.labels.some(l => abnahmeLabels.includes(l)))
-    .filter(c => { const merged = Date.parse(c.pullRequest.mergedAt); return Number.isFinite(merged) && merged >= since && merged <= now.getTime(); })
+    .filter(c => { const merged = Date.parse(c.pullRequest.mergedAt); return Number.isFinite(merged) && (merged >= since || c.issue.labels.includes(repeatLabel)) && merged <= now.getTime(); })
     .sort((a, b) => Date.parse(a.pullRequest.mergedAt) - Date.parse(b.pullRequest.mergedAt) || a.issue.number - b.issue.number);
   const out: AcceptanceCandidate[] = [];
   for (const c of eligible) {
