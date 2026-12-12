@@ -24,6 +24,14 @@ export const acceptanceLoginBound = (repositoryId: number, usernameEnv: string, 
 /** The only API-token name a repository may use: `SF_ACCEPTANCE_<repository id>_API_TOKEN`, bound to the repository like the login. */
 export const acceptanceApiTokenName = (repositoryId: number) => ['SF_ACCEPTANCE', String(repositoryId), 'API_TOKEN'].join('_');
 export const acceptanceApiBound = (repositoryId: number, tokenEnv: string | undefined) => tokenEnv === undefined || tokenEnv === acceptanceApiTokenName(repositoryId);
+/** The only database-URL name a repository may use: `SF_ACCEPTANCE_<repository id>_DATABASE_URL`, bound to the repository like the login. */
+export const acceptanceDatabaseUrlName = (repositoryId: number) => ['SF_ACCEPTANCE', String(repositoryId), 'DATABASE_URL'].join('_');
+export const acceptanceDatabaseBound = (repositoryId: number, urlEnv: string | undefined) => urlEnv === undefined || urlEnv === acceptanceDatabaseUrlName(repositoryId);
+/** Test database (`acceptance.database`): the agent gets the read-only tools sql_query and list_tables for the allowed schemas. */
+export const acceptanceDatabaseSchema = z.strictObject({
+  urlEnv: acceptanceEnvName,
+  schemas: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,62}$/)).min(1).max(20)
+});
 const text = (max: number) => z.string().min(1).max(max);
 const fileName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/);
 
@@ -55,6 +63,7 @@ export const serviceRequestSchema = z.strictObject({
   notes: z.string().max(2000).optional(),
   /** Test API of the repository (`acceptance.api`): the agent gets the read-only http_get tool for it. */
   api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
+  database: acceptanceDatabaseSchema.optional(),
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
   maxCostUsd: z.number().positive().max(10),
   timeoutMs: z.number().int().min(10000).max(15 * 60000),

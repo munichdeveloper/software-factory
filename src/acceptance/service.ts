@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { runProcess, type ProcessRunner } from '../llm/claude-code.js';
-import { acceptanceApiBound, acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, serviceRequestSchema, type ServiceRequest, type ServiceResponse } from './contract.js';
+import { acceptanceApiBound, acceptanceDatabaseBound, acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, serviceRequestSchema, type ServiceRequest, type ServiceResponse } from './contract.js';
 
 /**
  * The acceptance service (`runtime-acceptance`, software-factory#602): one Claude Code run at a time that checks a task's acceptance
@@ -21,6 +21,8 @@ export interface ServiceSettings {
   mcpCommand: string[];
   /** Command of the API tool's MCP server (default: the compiled api-tool.js next to this file). */
   apiToolCommand?: string[];
+  /** Command of the database tool's MCP server (default: the compiled db-tool.js next to this file). */
+  dbToolCommand?: string[];
   /** Credentials of the model, tried in this order: the API key first, then the subscription token. */
   credentials: Record<string, string>[];
   /** The environment the login names are read from. */
@@ -82,14 +84,20 @@ export function dotenvValue(value: string): string | null {
 }
 
 /** The browser server's arguments: only the origin of the app, a video and a trace of the session in the run's directory, the login as masked secrets. */
+/** The system prompt; with a test database it names the allowed schemas and stresses read-only, test data. */
+export function systemPromptFor(request: Pick<ServiceRequest, 'database'>): string {
+  if (!request.database) return systemPrompt;
+  return `${systemPrompt}
+- Database: the tools sql_query and list_tables (server "db") read the test database, schemas: ${request.database.schemas.join(', ')}. Only read (one SELECT, WITH or EXPLAIN per call, at most 200 rows); this is test data, never production data. Use it for backend criteria that the browser and the API cannot show (e.g. whether a column exists). Every query is stored as an evidence file db-<n>.json; name these files in "evidenceFiles". You never see or need the connection URL.`;
+}
 export function mcpArgs(origin: string, outputDir: string, secretsFile: string): string[] {
   return ['--headless', '--browser', 'chromium', '--isolated', '--no-sandbox', '--allowed-origins', origin, '--output-dir', outputDir, '--save-trace', '--save-video=1280x720',
     '--secrets', secretsFile, '--viewport-size', '1280x720'];
 }
-export function claudeArgs(a: { schema: string; systemFile: string; mcpConfig: string; budgetUsd: number; api?: boolean }): string[] {
+export function claudeArgs(a: { schema: string; systemFile: string; mcpConfig: string; budgetUsd: number; api?: boolean; database?: boolean }): string[] {
   return ['--print', '--model', acceptanceModel, '--effort', acceptanceEffort, '--output-format', 'json', '--json-schema', a.schema, '--system-prompt-file', a.systemFile,
     // No built-in tool (no shell, no file access); only the browser server's tools, without the one that reads local files.
-    '--tools', '', '--mcp-config', a.mcpConfig, '--strict-mcp-config', '--allowedTools', ...(a.api ? ['mcp__playwright', 'mcp__api'] : ['mcp__playwright']), '--disallowedTools', 'mcp__playwright__browser_file_upload',
+    '--tools', '', '--mcp-config', a.mcpConfig, '--strict-mcp-config', '--allowedTools', 'mcp__playwright', ...(a.api ? ['mcp__api'] : []), ...(a.database ? ['mcp__db'] : []), '--disallowedTools', 'mcp__playwright__browser_file_upload',
     '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence', '--max-budget-usd', String(a.budgetUsd)];
 }
 
@@ -162,9 +170,17 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
       const [apiCommand, ...apiFixed] = settings.apiToolCommand ?? [process.execPath, fileURLToPath(new URL('./api-tool.js', import.meta.url))];
       mcpServers.api = { command: apiCommand, args: [...apiFixed, request.api.baseUrl, outputDir], env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', ...(token ? { SF_API_TOKEN: token } : {}) } };
     }
+    if (request.database) {
+      // The database URL is the repository's own and reaches only the database server's environment, never the agent.
+      if (!acceptanceDatabaseBound(request.repositoryId, request.database.urlEnv)) return { status: 'invalid', costUsd: 0 };
+      const url = settings.env[request.database.urlEnv];
+      if (!url) return { status: 'invalid', costUsd: 0 };
+      const [dbCommand, ...dbFixed] = settings.dbToolCommand ?? [process.execPath, fileURLToPath(new URL('./db-tool.js', import.meta.url))];
+      mcpServers.db = { command: dbCommand, args: [...dbFixed, request.database.schemas.join(','), outputDir], env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', SF_DATABASE_URL: url } };
+    }
     await writeFile(mcpConfig, JSON.stringify({ mcpServers }));
     const systemFile = join(work, 'system.txt');
-    await writeFile(systemFile, systemPrompt);
+    await writeFile(systemFile, systemPromptFor(request));
     const { $schema: _draft, ...jsonSchema } = z.toJSONSchema(agentAnswerSchema) as Record<string, unknown>; void _draft;
     const budgetUsd = Math.min(request.maxCostUsd, acceptanceLimits.runUsd), timeoutMs = Math.min(request.timeoutMs, acceptanceLimits.runMs);
     const deadline = (settings.clock ?? Date.now)() + timeoutMs;
@@ -175,7 +191,7 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
       const left = budgetUsd - spent, timeLeft = deadline - (settings.clock ?? Date.now)();
       if (left < 0.01) return { status: 'limit', reason: 'cost', costUsd: spent };
       if (timeLeft < 10000) return { status: 'limit', reason: 'timeout', costUsd: Math.max(spent, budgetUsd) };
-      const args = claudeArgs({ schema, systemFile, mcpConfig, budgetUsd: Math.round(left * 100) / 100, ...(request.api ? { api: true } : {}) });
+      const args = claudeArgs({ schema, systemFile, mcpConfig, budgetUsd: Math.round(left * 100) / 100, ...(request.api ? { api: true } : {}), ...(request.database ? { database: true } : {}) });
       const result = await run(settings.claudeBin, args, { cwd: work, stdin: buildPrompt(request), timeoutMs: timeLeft, env: {
         PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', HOME: work, TMPDIR: work, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? '', ...credential,
         CLAUDE_CODE_MAX_RETRIES: '0', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',

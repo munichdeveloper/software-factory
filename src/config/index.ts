@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { parseDocument } from 'yaml';
 import { globPattern, riskClassSchema } from '../merge/risk.js';
-import { acceptanceEnvName } from '../acceptance/contract.js';
+import { acceptanceDatabaseSchema, acceptanceEnvName } from '../acceptance/contract.js';
 
 export const actionKinds = ['transition', 'close_issue', 'create_followup', 'prioritize', 'approve_task',
   'start_worker', 'retry_worker', 'cancel_worker', 'expand_scope', 'merge_pr'] as const;
@@ -119,7 +119,9 @@ export const acceptanceSchema = z.strictObject({
   maxTasksPerDay: z.number().int().min(1).max(50),
   notes: z.string().min(1).max(2000).optional(),
   /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding). */
-  api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional()
+  api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
+  /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */
+  database: acceptanceDatabaseSchema.optional()
 });
 export type AcceptanceConfig = z.infer<typeof acceptanceSchema>;
 export const configSchema = z.strictObject({

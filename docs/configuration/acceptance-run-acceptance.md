@@ -31,3 +31,19 @@ acceptance:
 - `baseUrl`: nur Aufrufe auf diesen Origin sind erlaubt.
 - `tokenEnv`: muss exakt `SF_ACCEPTANCE_<GitHub-Repository-ID>_API_TOKEN` heißen (gleiche Bindung ans Repo wie beim Login); sonst startet kein Lauf. Der Wert steht nur in der Umgebung des Abnahmedienstes.
 - Unbekannte Felder werden abgelehnt.
+
+**`acceptance.database` (optional): lesende Datenbankabfragen für Backend-Tickets**
+
+Ohne diesen Unterabschnitt ändert sich nichts. Mit ihm bekommt der Abnahme-Agent die lesenden Werkzeuge `sql_query` und `list_tables` gegen die Test-Datenbank.
+
+```yaml
+acceptance:
+  database:
+    urlEnv: SF_ACCEPTANCE_<repository id>_DATABASE_URL
+    schemas: [public]   # erlaubte Schemas, mindestens eines
+```
+
+- `urlEnv`: muss exakt `SF_ACCEPTANCE_<GitHub-Repository-ID>_DATABASE_URL` heißen (gleiche Bindung ans Repo wie beim Login); sonst startet kein Lauf. Die URL steht nur in der Umgebung des Abnahmedienstes, der Agent sieht sie nie.
+- `schemas`: erlaubte Schemas; sie bilden den `search_path`, Verweise auf andere Schemas werden abgelehnt.
+- Unbekannte Felder werden abgelehnt.
+- Die DB-Rolle muss eine eigene Rolle nur mit SELECT auf die erlaubten Schemas sein (kein Zugriff auf andere Schemas, `pg_catalog`-Funktionen mit Schreibwirkung usw.). Die Prüfungen des Werkzeugs (Textprüfung, `BEGIN READ ONLY`, ein Statement pro Aufruf im Extended-Query-Protokoll) sind nur eine zusätzliche Absicherung, keine alleinige: Die Schemaprüfung ist eine Textprüfung und erkennt z. B. Funktionen nicht, die SQL aus einem String-Literal ausführen.
