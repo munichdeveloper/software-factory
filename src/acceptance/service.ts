@@ -2,9 +2,10 @@ import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { runProcess, type ProcessRunner } from '../llm/claude-code.js';
-import { acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, serviceRequestSchema, type ServiceRequest, type ServiceResponse } from './contract.js';
+import { acceptanceApiBound, acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, serviceRequestSchema, type ServiceRequest, type ServiceResponse } from './contract.js';
 
 /**
  * The acceptance service (`runtime-acceptance`, software-factory#602): one Claude Code run at a time that checks a task's acceptance
@@ -18,6 +19,8 @@ export interface ServiceSettings {
   claudeBin: string;
   /** The Playwright MCP server's command and fixed arguments, e.g. ['node', '/opt/playwright-mcp/node_modules/@playwright/mcp/cli.js']. */
   mcpCommand: string[];
+  /** Command of the API tool's MCP server (default: the compiled api-tool.js next to this file). */
+  apiToolCommand?: string[];
   /** Credentials of the model, tried in this order: the API key first, then the subscription token. */
   credentials: Record<string, string>[];
   /** The environment the login names are read from. */
@@ -43,7 +46,8 @@ Rules:
 - Work only with the test login: type the placeholders USERNAME and PASSWORD (the browser tool replaces them); never read, print or guess other credentials. Stay on the app's origin; other origins are blocked.
 - Never send, pay, approve ("freigeben"), publish or delete anything that is not clearly your own test data. If a criterion can only be checked with an irreversible action, mark it not_testable.
 - Tasks without visible effect in the app (backend only, documentation, factory-internal changes) are not_testable, with the reason in "observed". When in doubt: not_testable with a reason.
-- Take at least one screenshot per criterion (browser_take_screenshot with a filename) and name the files in "screenshots".
+- Browser or API: use the browser tools for everything a user sees or does in the app. When the API tool (http_get) is available, use it for backend criteria (endpoints, status codes, response data); it is read-only (GET and HEAD, only the test API) and stores every call as an evidence file api-<n>.json. You never see or need a token for it. Backend criteria that neither tool can check are not_testable.
+- Take at least one screenshot per browser-checked criterion (browser_take_screenshot with a filename) and name the files in "screenshots". For criteria checked with http_get name the api-<n>.json files in "evidenceFiles" (use [] when there are none).
 - Judge each criterion: passed, failed or not_testable, with one or two sentences of what you observed. outcome: failed if any criterion failed; passed if all passed; otherwise not_testable.
 - When you are done, call browser_close once so that the session video and trace are written completely.
 - On failed, fill followUp: kind, a short title, observation versus expectation, and acceptance criteria for the fix.
@@ -82,10 +86,10 @@ export function mcpArgs(origin: string, outputDir: string, secretsFile: string):
   return ['--headless', '--browser', 'chromium', '--isolated', '--no-sandbox', '--allowed-origins', origin, '--output-dir', outputDir, '--save-trace', '--save-video=1280x720',
     '--secrets', secretsFile, '--viewport-size', '1280x720'];
 }
-export function claudeArgs(a: { schema: string; systemFile: string; mcpConfig: string; budgetUsd: number }): string[] {
+export function claudeArgs(a: { schema: string; systemFile: string; mcpConfig: string; budgetUsd: number; api?: boolean }): string[] {
   return ['--print', '--model', acceptanceModel, '--effort', acceptanceEffort, '--output-format', 'json', '--json-schema', a.schema, '--system-prompt-file', a.systemFile,
     // No built-in tool (no shell, no file access); only the browser server's tools, without the one that reads local files.
-    '--tools', '', '--mcp-config', a.mcpConfig, '--strict-mcp-config', '--allowedTools', 'mcp__playwright', '--disallowedTools', 'mcp__playwright__browser_file_upload',
+    '--tools', '', '--mcp-config', a.mcpConfig, '--strict-mcp-config', '--allowedTools', ...(a.api ? ['mcp__playwright', 'mcp__api'] : ['mcp__playwright']), '--disallowedTools', 'mcp__playwright__browser_file_upload',
     '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence', '--max-budget-usd', String(a.budgetUsd)];
 }
 
@@ -149,7 +153,16 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     const origin = new URL(request.url).origin;
     const [command, ...fixed] = settings.mcpCommand;
     const mcpConfig = join(work, 'mcp.json');
-    await writeFile(mcpConfig, JSON.stringify({ mcpServers: { playwright: { command, args: [...fixed, ...mcpArgs(origin, outputDir, secretsFile)], env: { PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? '', HOME: work, TMPDIR: videoTmp } } } }));
+    const mcpServers: Record<string, unknown> = { playwright: { command, args: [...fixed, ...mcpArgs(origin, outputDir, secretsFile)], env: { PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? '', HOME: work, TMPDIR: videoTmp } } };
+    if (request.api) {
+      // The token is the repository's own and reaches only the API server's environment, never the agent.
+      if (!acceptanceApiBound(request.repositoryId, request.api.tokenEnv)) return { status: 'invalid', costUsd: 0 };
+      const token = request.api.tokenEnv ? settings.env[request.api.tokenEnv] : undefined;
+      if (request.api.tokenEnv && !token) return { status: 'invalid', costUsd: 0 };
+      const [apiCommand, ...apiFixed] = settings.apiToolCommand ?? [process.execPath, fileURLToPath(new URL('./api-tool.js', import.meta.url))];
+      mcpServers.api = { command: apiCommand, args: [...apiFixed, request.api.baseUrl, outputDir], env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', ...(token ? { SF_API_TOKEN: token } : {}) } };
+    }
+    await writeFile(mcpConfig, JSON.stringify({ mcpServers }));
     const systemFile = join(work, 'system.txt');
     await writeFile(systemFile, systemPrompt);
     const { $schema: _draft, ...jsonSchema } = z.toJSONSchema(agentAnswerSchema) as Record<string, unknown>; void _draft;
@@ -162,7 +175,7 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
       const left = budgetUsd - spent, timeLeft = deadline - (settings.clock ?? Date.now)();
       if (left < 0.01) return { status: 'limit', reason: 'cost', costUsd: spent };
       if (timeLeft < 10000) return { status: 'limit', reason: 'timeout', costUsd: Math.max(spent, budgetUsd) };
-      const args = claudeArgs({ schema, systemFile, mcpConfig, budgetUsd: Math.round(left * 100) / 100 });
+      const args = claudeArgs({ schema, systemFile, mcpConfig, budgetUsd: Math.round(left * 100) / 100, ...(request.api ? { api: true } : {}) });
       const result = await run(settings.claudeBin, args, { cwd: work, stdin: buildPrompt(request), timeoutMs: timeLeft, env: {
         PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', HOME: work, TMPDIR: work, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? '', ...credential,
         CLAUDE_CODE_MAX_RETRIES: '0', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',

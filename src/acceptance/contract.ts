@@ -21,6 +21,9 @@ export const acceptanceLoginBound = (repositoryId: number, usernameEnv: string, 
   const expected = acceptanceLoginNames(repositoryId);
   return usernameEnv === expected.usernameEnv && passwordEnv === expected.passwordEnv;
 };
+/** The only API-token name a repository may use: `SF_ACCEPTANCE_<repository id>_API_TOKEN`, bound to the repository like the login. */
+export const acceptanceApiTokenName = (repositoryId: number) => ['SF_ACCEPTANCE', String(repositoryId), 'API_TOKEN'].join('_');
+export const acceptanceApiBound = (repositoryId: number, tokenEnv: string | undefined) => tokenEnv === undefined || tokenEnv === acceptanceApiTokenName(repositoryId);
 const text = (max: number) => z.string().min(1).max(max);
 const fileName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/);
 
@@ -32,7 +35,7 @@ export type FollowUpKind = z.infer<typeof followUpKind>;
 export const agentAnswerSchema = z.strictObject({
   outcome: acceptanceResult,
   criteria: z.array(z.strictObject({
-    criterion: text(1000), result: acceptanceResult, observed: text(600), screenshots: z.array(fileName).max(10)
+    criterion: text(1000), result: acceptanceResult, observed: text(600), screenshots: z.array(fileName).max(10), evidenceFiles: z.array(fileName).max(20).default([])
   })).min(1).max(30),
   summary: text(3000),
   followUp: z.strictObject({ kind: followUpKind, title: text(200), observed: text(2000), expected: text(2000), acceptanceCriteria: z.array(text(500)).min(1).max(10) }).optional()
@@ -50,6 +53,8 @@ export const serviceRequestSchema = z.strictObject({
   url: z.url({ protocol: /^https?$/ }).max(500),
   usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName,
   notes: z.string().max(2000).optional(),
+  /** Test API of the repository (`acceptance.api`): the agent gets the read-only http_get tool for it. */
+  api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
   maxCostUsd: z.number().positive().max(10),
   timeoutMs: z.number().int().min(10000).max(15 * 60000),
