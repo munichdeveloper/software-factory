@@ -117,7 +117,9 @@ export class AcceptanceRunner {
     for (const task of selected) {
       if (taken >= quota) break;
       // One attempt per task and day; a task with a completed run that was not published yet is not run again.
-      if (records.some(r => r.issue === task.issue.number && (r.day === day || r.status === 'completed' || r.status === 'escalated'))) continue;
+      // A person's sf:abnahme-wiederholen lifts the earlier result (its label was removed); the attempt of today still counts.
+      const repeat = task.issue.labels.includes(repeatLabel);
+      if (records.some(r => r.issue === task.issue.number && (r.day === day || !repeat && (r.status === 'completed' || r.status === 'escalated')))) continue;
       const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;
       if (remaining <= 0.01) { this.log({ repository: port.repository, outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
       taken++;
