@@ -162,6 +162,17 @@ describe('results', () => {
     await later(new Date(now.getTime() + day + 3600000)).runDaily();
     expect(runs).toBe(1);
     expect(calls.labels.map(([, l]) => l)).toEqual(['sf:abnahme-nicht-pruefbar', 'sf:abgenommen']);
+    // The repeat label is removed once, after the new result label was set; without it no further run starts.
+    expect(calls.removed).toEqual([[1, 'sf:abnahme-wiederholen']]);
+    list[0] = { ...list[0]!, issue: { ...list[0]!.issue, labels: ['harness:done', 'sf:abgenommen'] } };
+    await later(new Date(now.getTime() + 2 * day)).runDaily();
+    expect(runs).toBe(1);
+  });
+  it('does not remove anything for a task without the repeat label', async () => {
+    const { port, calls } = fakePort([candidate(1, 1)]);
+    const { runner: r } = await runner(port, async () => okAnswer('passed'));
+    await r.runDaily();
+    expect(calls.removed).toEqual([]);
   });
   it('opens a precondition follow-up for a not_testable task with sf:needs-human and without harness:managed', async () => {
     const { port, calls } = fakePort([candidate(1, 1)]);
