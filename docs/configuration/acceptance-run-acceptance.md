@@ -17,7 +17,7 @@ acceptance:
 - `maxTasksPerDay`: the most tasks one daily run checks in this repository (required).
 - `notes`: hints for the agent (at most 2000 characters), handed over as untrusted data.
 
-## `acceptance.api` (optional): API-Aufrufe für Backend-Tickets
+**`acceptance.api` (optional): API-Aufrufe für Backend-Tickets**
 
 Ohne diesen Unterabschnitt ändert sich nichts. Mit ihm bekommt der Abnahme-Agent das lesende Werkzeug `http_get` gegen die Test-API.
 
