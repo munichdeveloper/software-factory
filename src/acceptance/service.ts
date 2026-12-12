@@ -46,7 +46,9 @@ Rules:
 - Take at least one screenshot per criterion (browser_take_screenshot with a filename) and name the files in "screenshots".
 - Judge each criterion: passed, failed or not_testable, with one or two sentences of what you observed. outcome: failed if any criterion failed; passed if all passed; otherwise not_testable.
 - When you are done, call browser_close once so that the session video and trace are written completely.
-- On failed, fill followUp: a short title, observation versus expectation, and acceptance criteria for the fix.
+- On failed, fill followUp: kind, a short title, observation versus expectation, and acceptance criteria for the fix.
+- On not_testable, fill followUp as well when a reason can be removed (kind precondition if a person must provide something, e.g. "test data is missing": a page, a record or a test user does not exist in the test environment; kind fix if the code must change). Leave followUp out when the task has no visible effect at all (backend, documentation, factory-internal).
+- followUp.kind: fix = the code must change and the Factory implements it; precondition = a person must provide something first.
 Answer only with the structured result.`;
 
 const untrusted = (label: string, value: string, max: number) => `<untrusted-data label="${label}">\n${value.replace(/<\/?untrusted-data[^>]*>/gi, '').slice(0, max)}\n</untrusted-data>`;

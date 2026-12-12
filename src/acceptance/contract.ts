@@ -24,6 +24,10 @@ export const acceptanceLoginBound = (repositoryId: number, usernameEnv: string, 
 const text = (max: number) => z.string().min(1).max(max);
 const fileName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/);
 
+/** `fix`: code must change, the Factory implements it. `precondition`: a person must provide something (test data, a page in the CMS, a test user). */
+export const followUpKind = z.enum(['fix', 'precondition']);
+export type FollowUpKind = z.infer<typeof followUpKind>;
+
 /** What the agent answers (also the --json-schema of the Claude Code call). */
 export const agentAnswerSchema = z.strictObject({
   outcome: acceptanceResult,
@@ -31,7 +35,7 @@ export const agentAnswerSchema = z.strictObject({
     criterion: text(1000), result: acceptanceResult, observed: text(600), screenshots: z.array(fileName).max(10)
   })).min(1).max(30),
   summary: text(3000),
-  followUp: z.strictObject({ title: text(200), observed: text(2000), expected: text(2000), acceptanceCriteria: z.array(text(500)).min(1).max(10) }).optional()
+  followUp: z.strictObject({ kind: followUpKind, title: text(200), observed: text(2000), expected: text(2000), acceptanceCriteria: z.array(text(500)).min(1).max(10) }).optional()
 }).superRefine((answer, context) => {
   if (answer.outcome === 'failed' && !answer.followUp) context.addIssue({ code: 'custom', path: ['followUp'], message: 'a failed acceptance needs followUp' });
   if (answer.outcome === 'passed' && answer.criteria.some(c => c.result !== 'passed')) context.addIssue({ code: 'custom', path: ['outcome'], message: 'passed needs every criterion passed' });
@@ -70,5 +74,7 @@ export const acceptanceLimits = { runMs: 15 * 60000, runUsd: 2, dayUsd: 10, rete
 export const acceptanceModel = 'claude-sonnet-5-5', acceptanceEffort = 'medium';
 export const acceptanceLabels = { passed: 'sf:abgenommen', failed: 'sf:abnahme-fehlgeschlagen', not_testable: 'sf:abnahme-nicht-pruefbar' } as const;
 export const followUpLabel = 'sf:abnahme';
+/** The longest chain of follow-up issues counted from the original task; after it an sf:ops issue is opened. */
+export const maxFollowUpChain = 5;
 /** Set by a person: check the task again although its merge is older than the 7-day window (still within the 30 days the GitHub port reads). Remove the result label as well. */
 export const repeatLabel = 'sf:abnahme-wiederholen';

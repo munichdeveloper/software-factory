@@ -23,7 +23,7 @@ export const runRecordSchema = z.strictObject({
   costUsd: z.number().min(0),
   criteria: z.array(z.strictObject({ criterion: z.string(), result: acceptanceResult, observed: z.string(), screenshots: z.array(z.string()) })),
   summary: z.string(),
-  followUp: z.strictObject({ title: z.string(), observed: z.string(), expected: z.string(), acceptanceCriteria: z.array(z.string()) }).nullable(),
+  followUp: z.strictObject({ kind: z.enum(['fix', 'precondition']).default('fix'), title: z.string(), observed: z.string(), expected: z.string(), acceptanceCriteria: z.array(z.string()) }).nullable(),
   files: z.array(fileEntry),
   followUpIssue: z.number().int().positive().nullable(),
   /** The GitHub steps already done, so a crash between them never repeats one. */
