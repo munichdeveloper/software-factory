@@ -48,6 +48,7 @@ Rules:
 - When you are done, call browser_close once so that the session video and trace are written completely.
 - On failed, fill followUp: kind, a short title, observation versus expectation, and acceptance criteria for the fix.
 - On not_testable, fill followUp as well when a reason can be removed (kind precondition if a person must provide something, e.g. "test data is missing": a page, a record or a test user does not exist in the test environment; kind fix if the code must change). Leave followUp out when the task has no visible effect at all (backend, documentation, factory-internal).
+- When an original ticket is given, the issue is a follow-up of it: judge the criteria of the follow-up issue and, in addition, the criteria of the original ticket that are still open (not fixed or shown by the follow-up issue alone); list them as criteria too.
 - followUp.kind: fix = the code must change and the Factory implements it; precondition = a person must provide something first.
 Answer only with the structured result.`;
 
@@ -55,6 +56,7 @@ const untrusted = (label: string, value: string, max: number) => `<untrusted-dat
 export function buildPrompt(request: ServiceRequest): string {
   const { issue, pullRequest } = request.task;
   return [`App URL: ${request.url}`, untrusted('issue title', issue.title, 300), untrusted('issue text with acceptance criteria', issue.body, 12000),
+    ...(request.origin ? [untrusted('original ticket title', request.origin.title, 300), untrusted('original ticket text with acceptance criteria', request.origin.body, 12000)] : []),
     untrusted('pull request title', pullRequest.title, 300), untrusted('pull request description', pullRequest.body, 6000),
     untrusted('changed files', pullRequest.files.slice(0, 100).join('\n'), 6000), ...(request.notes ? [untrusted('notes of the repository owner about the test environment', request.notes, 2000)] : [])].join('\n\n');
 }
