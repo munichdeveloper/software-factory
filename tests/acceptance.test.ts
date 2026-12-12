@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, symlink, readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, symlink, readdir, readFile } from 'node:fs/promises';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +11,7 @@ import type { Config } from '../src/config/index.js';
 import { AcceptanceStore } from '../src/runtime/acceptance-store.js';
 import { runtimeServer, type RuntimeBinding } from '../src/runtime/server.js';
 import type { RuntimeStore } from '../src/runtime/store.js';
-import { acceptanceServer, assertNoGithubToken, claudeArgs, dotenvValue, mcpArgs } from '../src/acceptance/service.js';
+import { acceptanceServer, assertNoGithubToken, claudeArgs, dotenvValue, mcpArgs, settleVideo } from '../src/acceptance/service.js';
 import type { ProcessRunner } from '../src/llm/claude-code.js';
 import type { ServiceResponse } from '../src/acceptance/contract.js';
 import { acceptanceLoginBound } from '../src/acceptance/contract.js';
@@ -352,6 +352,22 @@ describe('evidence files', () => {
   });
 });
 
+describe('session video', () => {
+  it('waits until the browser server moved the video into the run directory', async () => {
+    const out = await mkdtemp(join(tmpdir(), 'acc-out-')), tmp = await mkdtemp(join(tmpdir(), 'acc-tmp-'));
+    await mkdir(join(tmp, 'playwright-mcp-output')); await writeFile(join(tmp, 'playwright-mcp-output', 'raw.webm'), 'webm');
+    setTimeout(() => { void import('node:fs/promises').then(fs => fs.rename(join(tmp, 'playwright-mcp-output', 'raw.webm'), join(out, 'session.webm'))); }, 50);
+    await settleVideo(out, tmp, 2000, 20);
+    expect(await readdir(out)).toEqual(['session.webm']);
+  });
+  it('keeps a recording the browser server left in its temporary directory', async () => {
+    const out = await mkdtemp(join(tmpdir(), 'acc-out-')), tmp = await mkdtemp(join(tmpdir(), 'acc-tmp-'));
+    await mkdir(join(tmp, 'playwright-mcp-output')); await writeFile(join(tmp, 'playwright-mcp-output', 'raw.webm'), 'webm'); await writeFile(join(tmp, 'empty.webm'), '');
+    await settleVideo(out, tmp, 60, 20);
+    expect(await readdir(out)).toEqual(['video-unvollstaendig-1.webm']);
+  });
+});
+
 describe('acceptance service', () => {
   it('refuses to start with a GitHub credential in its environment', () => {
     expect(() => assertNoGithubToken({ GITHUB_TOKEN: 'test-token' })).toThrow('GITHUB_CREDENTIAL_IN_ENVIRONMENT');
@@ -395,7 +411,8 @@ describe('acceptance service', () => {
       const response = (await call(socket, '/v1/run', { method: 'POST', body: JSON.stringify(request) })).json() as ServiceResponse;
       expect(response.status).toBe('ok');
       if (response.status !== 'ok') return;
-      expect(response.files.sort()).toEqual(['session.webm', 'shot-1.png', 'traces/trace.zip']);
+      expect(response.files.sort()).toEqual(['anmeldung.txt', 'session.webm', 'shot-1.png', 'traces/trace.zip']);
+      expect(await readFile(join(dataDir, request.runId, 'anmeldung.txt'), 'utf8')).toBe('Benutzername: tester\nPasswort: nicht protokolliert (19 Zeichen)\n');
       expect(response.answer.criteria[0]!.observed).toBe('Greeting shown');
       expect(response.costUsd).toBe(0.4);
       const first = seen[0]!;
