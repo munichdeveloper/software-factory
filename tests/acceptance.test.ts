@@ -1263,11 +1263,11 @@ describe('bug hunt: source text', () => {
 describe('bug hunt: service', () => {
   const sha = 'c'.repeat(40);
   const answer = { summary: 'Lauf', findings: [{ title: 'F', security: false, severity: 'low', steps: ['s'], observed: 'o', expected: 'e', evidenceFiles: ['shot-1.png'], acceptanceCriteria: ['c'] }] };
-  // Placeholder values assembled at runtime (no literal that looks like a credential).
-  const basePw = ['not', 'a', 'real', 'password'].join('-'), adminPw = ['not', 'a', 'real', 'admin', 'password'].join('-');
+  // Placeholder values derived from the variable name at runtime (no credential-looking literals).
   const envName = (id: number, kind: string, name?: string) => ['SF_ACCEPTANCE', id, ...(name ? [name] : []), kind].join('_');
+  const placeholder = (kind: string, name = 'base') => `placeholder-${kind.toLowerCase()}-${name.toLowerCase()}`;
   const env: Record<string, string> = {};
-  env[envName(1, 'USERNAME')] = 'base'; env[envName(1, 'PASSWORD')] = basePw; env[envName(1, 'USERNAME', 'ADMIN')] = 'admin'; env[envName(1, 'PASSWORD', 'ADMIN')] = adminPw;
+  for (const name of [undefined, 'ADMIN']) for (const kind of ['USERNAME', 'PASSWORD']) env[envName(1, kind, name)] = placeholder(kind, name);
   const request = (over: Record<string, unknown> = {}) => ({ runId: '20261209-1-fehlersuche-abcd1234', repositoryId: 1, url: 'https://app.example.test', usernameEnv: 'SF_ACCEPTANCE_1_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_PASSWORD',
     role: 'bug-hunt', maxCostUsd: 5, timeoutMs: 30 * 60000, logins: [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_1_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_ADMIN_PASSWORD' }], known: ['Alter Fehler'], ...over });
   const tarGz = async () => {
@@ -1311,12 +1311,13 @@ describe('bug hunt: service', () => {
     expect(run.args[run.args.indexOf('--allowedTools') + 2]).toBe('mcp__source');
     expect(run.args[run.args.indexOf('--max-budget-usd') + 1]).toBe('5');
     expect(run.args).not.toContain('Bash');
-    expect(run.secrets).toBe(`USERNAME='base'\nPASSWORD='${basePw}'\nADMIN_USERNAME='admin'\nADMIN_PASSWORD='${adminPw}'\n`);
+    expect(run.secrets).toBe([['USERNAME', undefined], ['PASSWORD', undefined], ['ADMIN_USERNAME', 'ADMIN'], ['ADMIN_PASSWORD', 'ADMIN']]
+      .map(([key, who]) => `${key}='${placeholder(key.replace('ADMIN_', ''), who)}'\n`).join(''));
     expect(run.source).toEqual(['src/app.ts']);
     expect(Object.keys(run.mcp.mcpServers).sort()).toEqual(['playwright', 'source']);
     expect(run.stdin).toContain('ADMIN_USERNAME / ADMIN_PASSWORD');
     expect(run.stdin).toContain('<untrusted-data label="known findings (titles of open reports; do not report them again)">\nAlter Fehler\n</untrusted-data>');
-    expect(Object.values(run.env)).not.toContain(adminPw);
+    expect(Object.values(run.env)).not.toContain(placeholder('PASSWORD', 'ADMIN'));
     expect(JSON.stringify(run)).not.toContain('GITHUB');
     expect(await readFile(join(dataDir, parsed.runId, 'quelltext.txt'), 'utf8')).toContain('Quelltext geladen');
     expect(await readFile(join(dataDir, parsed.runId, 'anmeldung.txt'), 'utf8')).not.toContain('not-a-real');
@@ -1348,7 +1349,7 @@ describe('bug hunt: service', () => {
   });
   it('starts no run when an additional login is not bound to the repository or is missing', async () => {
     const foreign = [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_2_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_2_ADMIN_PASSWORD' }];
-    const { response, seen } = await play({ logins: foreign }, { env: { ...env, [envName(2, 'USERNAME', 'ADMIN')]: 'other', [envName(2, 'PASSWORD', 'ADMIN')]: basePw } });
+    const { response, seen } = await play({ logins: foreign }, { env: { ...env, [envName(2, 'USERNAME', 'ADMIN')]: placeholder('USERNAME', 'other'), [envName(2, 'PASSWORD', 'ADMIN')]: placeholder('PASSWORD') } });
     expect(response).toEqual({ status: 'invalid', costUsd: 0 }); expect(seen).toEqual([]);
     const crossed = [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_1_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_PASSWORD' }];
     expect((await play({ logins: crossed })).response).toEqual({ status: 'invalid', costUsd: 0 });
