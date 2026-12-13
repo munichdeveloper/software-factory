@@ -38,7 +38,7 @@ export type AcceptanceExtraLogin = z.infer<typeof acceptanceExtraLoginSchema>;
 export const acceptanceExtraLoginsSchema = z.array(acceptanceExtraLoginSchema).max(10).refine(list => new Set(list.map(l => l.name)).size === list.length, { message: 'login names must be unique' });
 
 /** Roles of the acceptance service (software-factory#716): a role is a briefing, tools, a trigger and a budget. `acceptance` is the original role. */
-export const acceptanceRoleName = z.enum(['acceptance', 'bug-hunt']);
+export const acceptanceRoleName = z.enum(['acceptance', 'bug-hunt', 'ui-review']);
 export type AcceptanceRoleName = z.infer<typeof acceptanceRoleName>;
 export const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'] as const;
 export const weekdayName = z.enum(weekdays);
@@ -52,8 +52,30 @@ export const bugHuntRoleSchema = z.strictObject({
   notes: z.string().max(2000).optional()
 });
 export type BugHuntRole = z.infer<typeof bugHuntRoleSchema>;
+/** Browser engines of the ui-review role (software-factory#717): the current version of each, no old versions. */
+export const browserEngines = ['chromium', 'firefox', 'webkit'] as const;
+export const browserEngine = z.enum(browserEngines);
+export type BrowserEngine = z.infer<typeof browserEngine>;
+/** Default widths in px: phone, tablet, desktop. */
+export const defaultViewports = [390, 768, 1280] as const;
+const browsersList = z.array(browserEngine).min(1).max(3).refine(list => new Set(list).size === list.length, { message: 'browsers must be unique' });
+const viewportsList = z.array(z.number().int().min(200).max(3840)).min(1).max(6).refine(list => new Set(list).size === list.length, { message: 'viewports must be unique' });
+export const uiReviewRoleSchema = z.strictObject({
+  kind: z.literal('ui-review'),
+  weekday: weekdayName,
+  maxMinutes: z.number().int().min(5).max(60),
+  maxCostUsd: z.number().positive().max(10),
+  model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
+  reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+  notes: z.string().max(2000).optional(),
+  /** Without it: all three engines. */
+  browsers: browsersList.optional(),
+  /** Widths in px; without it: 390, 768, 1280. */
+  viewports: viewportsList.optional()
+});
+export type UiReviewRole = z.infer<typeof uiReviewRoleSchema>;
 /** A list of roles; each kind at most once per repository. */
-export const acceptanceRolesSchema = z.array(z.discriminatedUnion('kind', [bugHuntRoleSchema])).max(5)
+export const acceptanceRolesSchema = z.array(z.discriminatedUnion('kind', [bugHuntRoleSchema, uiReviewRoleSchema])).max(5)
   .refine(list => new Set(list.map(r => r.kind)).size === list.length, { message: 'each role kind may appear once' });
 /** The default model and effort of the bug hunt (Opus, high). */
 export const bugHuntModel = 'claude-opus-5-5', bugHuntEffort = 'high';
@@ -121,13 +143,18 @@ const requestBase = z.strictObject({
   /** Role bug-hunt: the deployed commit of a public repository; the service loads its archive from codeload.github.com without a token. Absent: no source (private repository). */
   source: z.strictObject({ repository: z.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/), sha: z.string().regex(/^[0-9a-f]{40}$/) }).optional(),
   /** Role bug-hunt: titles of the open sf:fehlersuche issues and advisory drafts (untrusted data); the agent reports none of them again. */
-  known: z.array(z.string().max(300)).max(200).optional()
+  known: z.array(z.string().max(300)).max(200).optional(),
+  /** Role ui-review: the engines (one browser server each) and the widths in px the agent goes through. Absent: all engines, 390/768/1280. Model and effort default to Sonnet, medium. */
+  browsers: browsersList.optional(),
+  viewports: viewportsList.optional()
 });
 export const serviceRequestSchema = requestBase.superRefine((request, context) => {
-  const bugHunt = request.role === 'bug-hunt';
-  if (!bugHunt && !request.task) context.addIssue({ code: 'custom', path: ['task'], message: 'the acceptance role needs a task' });
-  if (bugHunt && (request.task || request.origin || request.database)) context.addIssue({ code: 'custom', path: ['role'], message: 'bug-hunt takes neither task, origin nor database' });
-  if (!bugHunt && (request.logins || request.source || request.known || request.model || request.reasoningEffort)) context.addIssue({ code: 'custom', path: ['role'], message: 'logins, source, known and model belong to the bug-hunt role' });
+  const bugHunt = request.role === 'bug-hunt', uiReview = request.role === 'ui-review';
+  if (!bugHunt && !uiReview && !request.task) context.addIssue({ code: 'custom', path: ['task'], message: 'the acceptance role needs a task' });
+  if ((bugHunt || uiReview) && (request.task || request.origin || request.database)) context.addIssue({ code: 'custom', path: ['role'], message: 'bug-hunt and ui-review take neither task, origin nor database' });
+  if (!bugHunt && !uiReview && (request.logins || request.source || request.known || request.model || request.reasoningEffort)) context.addIssue({ code: 'custom', path: ['role'], message: 'logins, source, known and model belong to the bug-hunt and ui-review roles' });
+  if (uiReview && (request.logins || request.source)) context.addIssue({ code: 'custom', path: ['role'], message: 'ui-review takes neither logins nor source' });
+  if (!uiReview && (request.browsers || request.viewports)) context.addIssue({ code: 'custom', path: ['role'], message: 'browsers and viewports belong to the ui-review role' });
 });
 export type ServiceRequest = z.infer<typeof serviceRequestSchema>;
 
@@ -150,10 +177,35 @@ export const bugHuntAnswerSchema = z.strictObject({
 });
 export type BugHuntAnswer = z.infer<typeof bugHuntAnswerSchema>;
 
+/** At most this many defects and this many suggestions per ui-review run. */
+export const maxUiDefects = 5, maxUiSuggestions = 5;
+/** What the ui-review agent answers (also the --json-schema of the Claude Code call). */
+export const uiReviewAnswerSchema = z.strictObject({
+  summary: text(3000),
+  defects: z.array(z.strictObject({
+    title: text(200),
+    browser: browserEngine,
+    /** The viewport width in px the defect was seen at. */
+    width: z.number().int().min(200).max(3840),
+    steps: z.array(text(500)).min(1).max(20),
+    observed: text(2000), expected: text(2000),
+    evidenceFiles: z.array(fileName).max(20).default([]),
+    acceptanceCriteria: z.array(text(500)).min(1).max(10)
+  })).max(maxUiDefects),
+  suggestions: z.array(z.strictObject({
+    title: text(200),
+    rationale: text(2000),
+    evidenceFiles: z.array(fileName).max(20).default([])
+  })).max(maxUiSuggestions)
+});
+export type UiReviewAnswer = z.infer<typeof uiReviewAnswerSchema>;
+
 export const serviceResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('ok'), answer: agentAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
   /** Role bug-hunt: a valid list of findings (possibly empty). */
   z.strictObject({ status: z.literal('findings'), answer: bugHuntAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
+  /** Role ui-review: valid lists of defects and suggestions (possibly empty). */
+  z.strictObject({ status: z.literal('ui-review'), answer: uiReviewAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
   /** A limit ended the run without a result: cost (budget), timeout, or the model account (usage). The task is chosen again the next day. */
   z.strictObject({ status: z.literal('limit'), reason: z.enum(['cost', 'timeout', 'usage']), costUsd: z.number().min(0) }),
   /** The agent's answer did not fit the schema. */
@@ -164,6 +216,8 @@ export type ServiceResponse = z.infer<typeof serviceResponseSchema>;
 /** The limits, enforced in code on both sides. */
 export const acceptanceLimits = { runMs: 15 * 60000, runUsd: 2, /** For all roles together. */ dayUsd: 15, bugHuntMaxMs: 60 * 60000, bugHuntMaxUsd: 10, retentionDays: 30, maxInvalidDays: 3, mergedWithinDays: 7 } as const;
 export const acceptanceModel = 'claude-sonnet-5-5', acceptanceEffort = 'medium';
+/** Labels of the ui-review role: defects (with harness:managed) and design suggestions (a person decides). */
+export const uiDefectLabel = 'sf:ui-pruefung', uiSuggestionLabel = 'sf:ui-vorschlag';
 export const acceptanceLabels = { passed: 'sf:abgenommen', failed: 'sf:abnahme-fehlgeschlagen', not_testable: 'sf:abnahme-nicht-pruefbar' } as const;
 export const followUpLabel = 'sf:abnahme';
 /** The longest chain of follow-up issues counted from the original task; after it an sf:ops issue is opened. */

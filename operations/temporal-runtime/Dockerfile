@@ -96,13 +96,13 @@ RUN npm install --prefix /opt/codex --no-audit --no-fund "@openai/codex@${CODEX_
   && HOME=/tmp /opt/codex/node_modules/.bin/codex --version
 
 # The acceptance service (software-factory#602): the Factory's compiled code plus Claude Code and the Playwright MCP server with
-# Chromium, all pinned. No GitHub credential belongs here; the entrypoint refuses to start with one.
+# Chromium, Firefox and WebKit (the ui-review role, software-factory#717), all pinned. No GitHub credential belongs here; the entrypoint refuses to start with one.
 FROM base-runtime AS acceptance
 USER root
 ARG PLAYWRIGHT_MCP_VERSION=0.0.41
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN npm install --prefix /opt/playwright-mcp --no-audit --no-fund "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
-  && /opt/playwright-mcp/node_modules/.bin/playwright install --with-deps chromium \
+  && /opt/playwright-mcp/node_modules/.bin/playwright install --with-deps chromium firefox webkit \
   && chmod -R a+rX /opt/ms-playwright /opt/playwright-mcp && rm -rf /var/lib/apt/lists/*
 COPY --from=claude-code /opt/claude-code /opt/claude-code
 ENV CLAUDE_CODE_BIN=/opt/claude-code/node_modules/@anthropic-ai/claude-code/bin/claude.exe

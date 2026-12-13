@@ -20,8 +20,16 @@ export const findingRecordSchema = z.strictObject({
   steps: z.array(z.string()), observed: z.string(), expected: z.string(),
   files: z.array(z.string()), acceptanceCriteria: z.array(z.string()),
   published: z.enum(['pending', 'issue', 'advisory', 'monitor', 'duplicate']),
-  reference: z.string().optional()
+  reference: z.string().optional(),
+  /** Role ui-review: engine and width (px) of a defect. */
+  browser: z.enum(['chromium', 'firefox', 'webkit']).optional(), width: z.number().int().optional()
 });
+/** A design suggestion of the ui-review role: pending, issue (sf:ui-vorschlag issue, `reference` = number) or duplicate. */
+export const suggestionRecordSchema = z.strictObject({
+  title: z.string(), rationale: z.string(), files: z.array(z.string()),
+  published: z.enum(['pending', 'issue', 'duplicate']), reference: z.string().optional()
+});
+export type SuggestionRecord = z.infer<typeof suggestionRecordSchema>;
 export type FindingRecord = z.infer<typeof findingRecordSchema>;
 export const runRecordSchema = z.strictObject({
   id: z.string().regex(runIdPattern),
@@ -46,6 +54,8 @@ export const runRecordSchema = z.strictObject({
   chain: z.array(z.number().int().positive()).max(20).optional(),
   /** Bug-hunt run: the findings and what became of each. */
   findings: z.array(findingRecordSchema).max(20).optional(),
+  /** Ui-review run: the design suggestions and what became of each (the defects are `findings`). */
+  suggestions: z.array(suggestionRecordSchema).max(20).optional(),
   /** The GitHub steps already done, so a crash between them never repeats one. */
   published: z.strictObject({ followUp: z.boolean(), comment: z.boolean(), label: z.boolean(), chain: z.boolean().optional() })
 });

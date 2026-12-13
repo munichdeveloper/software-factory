@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { AcceptanceConfig } from '../config/index.js';
-import { acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, weekdays, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
-import type { AcceptanceStore, FindingRecord, RunRecord } from './acceptance-store.js';
+import { acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, weekdays, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import type { AcceptanceStore, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
 /**
@@ -30,8 +30,15 @@ export interface BugHuntPort {
   /** A private draft of a repository security advisory; returns its id. A missing permission (403/404) is an error with `status`. */
   createAdvisory(draft: { summary: string; description: string; severity: 'low' | 'medium' | 'high' | 'critical' }): Promise<string>;
 }
+/** What the ui-review role (software-factory#717) needs from GitHub. */
+export interface UiReviewPort {
+  /** Titles of the open issues with the labels sf:ui-pruefung or sf:ui-vorschlag. */
+  openIssueTitles(): Promise<string[]>;
+}
 export interface AcceptancePort {
   repository: string; repositoryId: number;
+  /** Role ui-review; without it that role does not run. */
+  uiReview?: UiReviewPort;
   /** Role bug-hunt; without it that role does not run. */
   bugHunt?: BugHuntPort;
   /** A neutral notice to the channel of the attention_required messages (Slack); never with details of a finding. */
@@ -83,6 +90,8 @@ export function weekStart(day: string): string {
 }
 /** Words that mark a finding as security-relevant whatever the agent said: such a finding never becomes a public issue. */
 const securityHint = /\b(?:xss|csrf|ssrf|idor|injection|privilege|authori[sz]ation|bypass|credential|secret|password|passwort|token|vulnerab|sicherheit|schwachstelle|berechtigung|mandant|tenant|fremde[nrms]? (?:daten|konto|nutzer|benutzer)|leak)/i;
+/** The key of a UI report: the title without the prefix the broker puts before it. */
+const uiTitleKey = (title: string) => titleKey(title.replace(/^UI-(?:Prüfung|Vorschlag):\s*/i, ''));
 const titleKey = (title: string) => title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
 const cell = (s: string) => s.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim();
@@ -125,6 +134,11 @@ export class AcceptanceRunner {
       if (!stopped) for (const port of this.deps.ports()) {
         try { if (await this.runBugHunt(port) === 'stop') break; }
         catch (error) { this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
+      }
+      // The UI review comes last, for the same reasons.
+      if (!stopped) for (const port of this.deps.ports()) {
+        try { if (await this.runUiReview(port) === 'stop') break; }
+        catch (error) { this.log({ repository: port.repository, role: 'ui-review', outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
       }
     } finally { this.busy = false; }
   }
@@ -214,7 +228,7 @@ export class AcceptanceRunner {
     if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); return 'stop'; }
     // A cost that is not credible still counts against the day at the run's budget.
     const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
-    if (!response || response.status === 'invalid' || response.status === 'findings') {
+    if (!response || response.status === 'invalid' || response.status === 'findings' || response.status === 'ui-review') {
       const invalidDays = new Set(earlier.filter(r => r.issue === task.issue.number && (r.status === 'invalid' || r.status === 'escalated')).map(r => r.day)).size + 1;
       if (invalidDays >= acceptanceLimits.maxInvalidDays) {
         const number = await port.createIssue(`Abnahme nicht auswertbar: ${task.issue.title}`.slice(0, 250),
@@ -318,6 +332,111 @@ export class AcceptanceRunner {
     await this.publishFindings(port, completed).catch(error => this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
     this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'findings', findings: findings.length, costUsd: cost });
     return 'done';
+  }
+
+  /**
+   * The weekly UI review (software-factory#717) of one repository: like the bug hunt on the configured weekday, once per Berlin week, after the acceptance and the bug hunt.
+   * Defects become `harness:managed` issues (sf:ui-pruefung), suggestions issues without it (sf:ui-vorschlag): a person decides about those.
+   */
+  async runUiReview(port: AcceptancePort): Promise<'done' | 'stop'> {
+    const acceptance = (await port.config()).acceptance;
+    const role = acceptance?.roles?.find(r => r.kind === 'ui-review');
+    if (!acceptance || !role || role.kind !== 'ui-review') return 'done';
+    if (!this.bound(port, acceptance)) return 'done';
+    const review = port.uiReview;
+    if (!review) { this.log({ repository: port.repository, role: 'ui-review', outcome: 'not-supported' }); return 'done'; }
+    const now = this.now(), { day } = berlinTime(now);
+    const records = (await this.deps.store.list(8, now, port.repository)).filter(r => r.role === 'ui-review');
+    for (const r of records) if (r.status === 'completed') await this.publishUiReview(port, r).catch(() => undefined);
+    if (weekdayOf(day) !== role.weekday) return 'done';
+    if (records.some(r => weekStart(r.day) === weekStart(day))) { this.log({ repository: port.repository, role: 'ui-review', outcome: 'weekly-done' }); return 'done'; }
+    const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;
+    if (remaining <= 0.01) { this.log({ repository: port.repository, role: 'ui-review', outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
+    const budget = Math.min(role.maxCostUsd, remaining);
+    const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-ui-pruefung-${randomBytes(4).toString('hex')}`;
+    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: 'ui-review', issue: 0, issueTitle: 'UI-Prüfung', pullRequest: 0, status: 'running', outcome: null,
+      day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], suggestions: [], published: { followUp: true, comment: true, label: true } };
+    await this.deps.store.create(id);
+    await this.deps.store.write(record);
+    let response: ServiceResponse | null = null, unavailable = false;
+    try {
+      const known = (await review.openIssueTitles().catch(() => [])).map(t => t.slice(0, 300)).slice(0, 200);
+      const notes = [acceptance.notes, role.notes].filter((n): n is string => !!n).join('\n\n').slice(0, 2000);
+      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, role: 'ui-review',
+        ...(notes ? { notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
+        ...(role.model ? { model: role.model } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
+        ...(role.browsers ? { browsers: role.browsers } : {}), ...(role.viewports ? { viewports: role.viewports } : {}), known,
+        maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: role.maxMinutes * 60000 };
+      const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));
+      response = parsed.success ? parsed.data : null;
+    } catch { unavailable = true; }
+    const finished = { ...record, finishedAt: this.now().toISOString() };
+    if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); this.log({ repository: port.repository, role: 'ui-review', outcome: 'service-unavailable' }); return 'stop'; }
+    const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
+    if (!response || response.status !== 'ui-review') {
+      if (response?.status === 'limit') {
+        await this.deps.store.write({ ...finished, status: 'deferred', reason: response.reason, costUsd: cost });
+        this.log({ repository: port.repository, role: 'ui-review', outcome: 'limit', reason: response.reason });
+        return response.reason === 'usage' ? 'stop' : 'done';
+      }
+      await this.deps.store.write({ ...finished, status: 'invalid', reason: 'invalid-answer', costUsd: cost });
+      this.log({ repository: port.repository, role: 'ui-review', outcome: 'invalid' });
+      return 'done';
+    }
+    const known = new Set((await review.openIssueTitles().catch(() => [] as string[])).map(uiTitleKey));
+    const files = new Map(response.files.map(path => [path.replace(/\//g, '__'), path] as const));
+    const byBase = (name: string) => [...files].find(([key, path]) => key === name || path.split('/').pop() === name)?.[0];
+    const evidence = [...files].filter(([name]) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,299}$/.test(name)).map(([name, path]) => ({ name, path }));
+    const findings: FindingRecord[] = [], suggestions: SuggestionRecord[] = [];
+    for (const d of response.answer.defects.slice(0, maxUiDefects)) {
+      const key = uiTitleKey(d.title), duplicate = known.has(key);
+      known.add(key);
+      findings.push({ title: d.title, security: false, severity: 'medium', steps: d.steps, observed: d.observed, expected: d.expected, files: d.evidenceFiles.flatMap(n => byBase(n) ?? []),
+        acceptanceCriteria: d.acceptanceCriteria, browser: d.browser, width: d.width, published: duplicate ? 'duplicate' : 'pending' });
+    }
+    for (const s of response.answer.suggestions.slice(0, maxUiSuggestions)) {
+      const key = uiTitleKey(s.title), duplicate = known.has(key);
+      known.add(key);
+      suggestions.push({ title: s.title, rationale: s.rationale, files: s.evidenceFiles.flatMap(n => byBase(n) ?? []), published: duplicate ? 'duplicate' : 'pending' });
+    }
+    const completed: RunRecord = { ...finished, status: 'completed', costUsd: cost, summary: response.answer.summary, files: evidence, findings, suggestions };
+    await this.deps.store.write(completed);
+    await this.publishUiReview(port, completed).catch(error => this.log({ repository: port.repository, role: 'ui-review', outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
+    this.log({ repository: port.repository, role: 'ui-review', outcome: 'findings', defects: findings.length, suggestions: suggestions.length, costUsd: cost });
+    return 'done';
+  }
+
+  /** The GitHub side of a UI review run, one issue per defect and per suggestion, each once. Defects carry harness:managed (the Factory implements them), suggestions do not. */
+  async publishUiReview(port: AcceptancePort, record: RunRecord): Promise<void> {
+    if (record.role !== 'ui-review' || record.status !== 'completed') return;
+    let current = record, failure: unknown;
+    const monitor = this.link(record.id);
+    const saveFinding = async (index: number, patch: Partial<FindingRecord>) => {
+      current = { ...current, findings: (current.findings ?? []).map((f, i) => i === index ? { ...f, ...patch } : f) };
+      await this.deps.store.write(current);
+    };
+    const saveSuggestion = async (index: number, patch: Partial<SuggestionRecord>) => {
+      current = { ...current, suggestions: (current.suggestions ?? []).map((s, i) => i === index ? { ...s, ...patch } : s) };
+      await this.deps.store.write(current);
+    };
+    for (const [index, f] of (record.findings ?? []).entries()) {
+      if (f.published !== 'pending') continue;
+      try {
+        const body = `Die UI-Prüfung hat auf der Testinstanz einen Darstellungsfehler gefunden.\n\nGefunden von: UI-Prüfung ${record.id}\n\nBrowser: ${f.browser ?? 'unbekannt'}\n\nBreite: ${f.width ?? 'unbekannt'} px\n\n## Schritte\n\n${f.steps.map((s, i) => `${i + 1}. ${line(s, 500)}`).join('\n')}\n\n` +
+          `## Beobachtung und Erwartung\n\nBeobachtet: ${line(f.observed, 2000)}\n\nErwartet: ${line(f.expected, 2000)}\n\nNachweise (Screenshots, Video, Trace): ${monitor}\n\n## Acceptance criteria\n\n${f.acceptanceCriteria.map(c => `- ${line(c, 500)}`).join('\n')}\n`;
+        const number = await port.createIssue(`UI-Prüfung: ${line(f.title, 200)}`.slice(0, 250), body, ['harness:managed', uiDefectLabel]);
+        await saveFinding(index, { published: 'issue', reference: String(number) });
+      } catch (error) { failure ??= error; }
+    }
+    for (const [index, s] of (record.suggestions ?? []).entries()) {
+      if (s.published !== 'pending') continue;
+      try {
+        const body = `Die UI-Prüfung schlägt eine Design-Verbesserung der Testinstanz vor. Ob sie umgesetzt wird, entscheidet ein Mensch; die Factory startet sie nicht automatisch.\n\nGefunden von: UI-Prüfung ${record.id}\n\n## Begründung\n\n${line(s.rationale, 2000)}\n\nNachweise (Screenshots, Video, Trace): ${monitor}\n`;
+        const number = await port.createIssue(`UI-Vorschlag: ${line(s.title, 200)}`.slice(0, 250), body, [uiSuggestionLabel]);
+        await saveSuggestion(index, { published: 'issue', reference: String(number) });
+      } catch (error) { failure ??= error; }
+    }
+    if (failure) throw failure;
   }
 
   /**
@@ -434,6 +553,8 @@ export class AcceptanceRunner {
     return (await this.deps.store.list(days, this.now(), repository)).map(r => ({ id: r.id, role: r.role ?? 'acceptance', repository: r.repository, issue: r.issue, pullRequest: r.pullRequest, status: r.status,
       outcome: r.outcome, startedAt: r.startedAt, finishedAt: r.finishedAt, costUsd: r.costUsd, summary: r.summary,
       criteria: r.criteria.map(c => ({ criterion: c.criterion, result: c.result, observed: c.observed, files: c.screenshots })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue,
+      ...(r.role === 'ui-review' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, browser: f.browser, width: f.width, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })),
+        suggestions: (r.suggestions ?? []).map(s => ({ title: s.title, rationale: s.rationale, files: s.files, published: s.published, ...(s.reference ? { reference: s.reference } : {}) })) } : {}),
       ...(r.role === 'bug-hunt' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, security: f.security, severity: f.severity, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })) } : {}) }));
   }
 }

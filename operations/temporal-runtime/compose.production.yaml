@@ -225,8 +225,9 @@ services:
     tmpfs: [/tmp, '/run/claude-code:rw,exec,nosuid,nodev,mode=1777,size=1g']
     shm_size: 512m
     networks: [acceptance, egress]
-    mem_limit: 2g
-    pids_limit: 512
+    # 3g (was 2g): the ui-review role (software-factory#717) can have Chromium, Firefox and WebKit open at the same time, one server each, next to Claude Code and the 1g tmpfs.
+    mem_limit: 3g
+    pids_limit: 768
     healthcheck:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:8097/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 15s

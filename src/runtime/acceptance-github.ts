@@ -1,6 +1,6 @@
 import type { Octokit } from '@octokit/rest';
 import type { AcceptanceCandidate, AcceptanceIssue, AcceptancePort } from './acceptance.js';
-import { followUpLabel, maxFollowUpChain } from '../acceptance/contract.js';
+import { followUpLabel, maxFollowUpChain, uiDefectLabel, uiSuggestionLabel } from '../acceptance/contract.js';
 import type { Config } from '../config/index.js';
 
 /** The acceptance run's GitHub access for one repository (software-factory#602). Only the broker holds these credentials. */
@@ -13,6 +13,16 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
   return {
     repository: a.repository, repositoryId: a.repositoryId, config: a.config,
     ...(a.notice ? { notify: a.notice } : {}),
+    uiReview: {
+      async openIssueTitles() {
+        const titles: string[] = [];
+        for (const labels of [uiDefectLabel, uiSuggestionLabel]) {
+          const issues = await a.api.paginate(a.api.issues.listForRepo, { owner, repo, state: 'open', labels, per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; });
+          titles.push(...issues.filter(i => !i.pull_request).map(i => i.title));
+        }
+        return titles;
+      }
+    },
     bugHunt: {
       async isPublic() { return (await a.api.repos.get({ owner, repo })).data.private === false; },
       async deployedCommit() {
