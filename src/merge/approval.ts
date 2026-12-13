@@ -36,11 +36,11 @@ export async function checkApproval(this: MergeManager, click: { pullRequest: nu
   return { applied: true };
 }
 /** Tells the task, once per approval request, that its pull request waits for a person, why, and how to approve. */
-export async function approvalOnTask(this: MergeManager, task: Snapshot['issues'][number], snapshot: Snapshot, data: Extract<HarnessEvent['data'], { type: 'merge_approval_required' }>) {
+export async function approvalOnTask(this: MergeManager, task: Snapshot['issues'][number], snapshot: Snapshot, data: Extract<HarnessEvent['data'], { type: 'merge_approval_required' }>, sensitiveChange = false) {
   const key = `merge-approval-required:${data.approvalId}`;
   if ((snapshot.comments.get(task.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) return;
   const journal = encodeEvent({ version: 1, key, at: new Date().toISOString(), correlationId: this.correlationId, data });
-  const summary = Buffer.from(`\n\n### Software Factory – Freigabe nötig\n\n${safe(`PR #${data.prNumber} ist geprüft, wartet aber auf eine menschliche Freigabe: ${data.lapsed ? `Die Freigabe von @${data.lapsed.approver} gilt nicht mehr, weil ${data.lapsed.reason}. ` : ''}${riskRank(data.riskClass) > riskRank(data.autoMergeUpTo) ? `Risiko ${data.riskClass} liegt über der Schwelle ${data.autoMergeUpTo} für automatisches Mergen.` : `Risiko ${data.riskClass}: der PR berührt sensible Bereiche und mergt nie allein auf Grund der Klasse.`} Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}\n\n\`/harness approve ${data.approvalId}\``);
+  const summary = Buffer.from(`\n\n### Software Factory – Freigabe nötig\n\n${safe(`PR #${data.prNumber} ist geprüft, wartet aber auf eine menschliche Freigabe: ${data.lapsed ? `Die Freigabe von @${data.lapsed.approver} gilt nicht mehr, weil ${data.lapsed.reason}. ` : ''}${sensitiveChange ? 'Sensible Änderung im GitHub-Ordner (nie allein auf Grund der Klasse gemergt).' : riskRank(data.riskClass) > riskRank(data.autoMergeUpTo) ? `Risiko ${data.riskClass} liegt über der Schwelle ${data.autoMergeUpTo} für automatisches Mergen.` : `Risiko ${data.riskClass}: der PR berührt sensible Bereiche und mergt nie allein auf Grund der Klasse.`} Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}\n\n\`/harness approve ${data.approvalId}\``);
   await this.api.comment(task.number, journal + summary.subarray(0, Math.max(0, 60000 - Buffer.byteLength(journal) - 4)).toString('utf8'));
 }
 /**

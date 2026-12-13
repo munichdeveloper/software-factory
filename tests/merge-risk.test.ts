@@ -89,6 +89,26 @@ describe('classification', () => {
     r.objectionCheckFrom = undefined;
     expect(describeRisk(record, r)).toContain('keine Einwandprüfung ist konfiguriert: Eine Person muss freigeben');
   });
+  it('does not promise an objection check or approval for critical or failed assessments when the Factory does not merge (block)', () => {
+    const r = risk(); r.aboveThreshold = 'block'; r.objectionCheckFrom = 'high';
+    const critical = { class: 'critical' as const, source: 'ai' as const, aiClass: 'critical' as const, matchedAreas: [], builtinPaths: [], lines: 1, reason: 'Löscht Daten.', factors: [] };
+    const text = describeRisk(critical, r);
+    expect(text).toContain('Die Factory mergt diesen PR nicht selbst, bitte selbst prüfen und mergen.');
+    expect(text).not.toContain('Einwandprüfung bekommt');
+    expect(text).not.toContain('Freigabe einer Person');
+    const failed = describeRisk({ ...critical, source: 'error', aiClass: null, reason: 'Bewertung fehlgeschlagen, vorsorglich wie critical behandelt.' }, r);
+    expect(failed).toContain('Die Factory mergt diesen PR nicht selbst');
+    expect(failed).not.toContain('eine Person muss freigeben');
+  });
+  it('keeps sensitive hits within the schema limits however many workflow rules fire', async () => {
+    const r = risk(), jobs = Array.from({ length: 40 }, (_, i) => `check-job-number-${i}-with-a-long-name`);
+    const yaml = (cmd: string) => `name: T\non:\n  pull_request:\njobs:\n${jobs.map(j => `  ${j}:\n    name: ${j}\n    runs-on: ubuntu-latest\n    steps:\n      - run: ${cmd}\n`).join('')}`;
+    const record = await classifyRisk([{ ...change('.github/workflows/' + 'a'.repeat(600) + '.yml'), status: 'modified', content: yaml('echo b'), baseContent: yaml('npm test') }], r,
+      { assess: vi.fn(async () => ({ class: 'low' as const, reason: 'x', factors: [] })) }, undefined, { requiredChecks: jobs, validationWorkflow: null });
+    expect(record.sensitive?.length).toBeGreaterThan(0); expect(record.sensitive![0]!.reason.length).toBe(500);
+    expect(record.sensitive!.every(h => h.reason.length <= 500 && h.path.length <= 500)).toBe(true);
+    expect(() => riskRecordSchema.parse(record)).not.toThrow();
+  });
   it('gives no split hint any more: sensitive paths do not decide the class (#722)', async () => {
     const r = risk(), record = await classifyRisk([change('AGENTS.md'), change('docs/a.md'), change('db/migration/V2__x.sql')], r, { assess: vi.fn() });
     expect(record.split).toBeUndefined();

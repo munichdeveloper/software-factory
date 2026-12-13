@@ -199,7 +199,7 @@ export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promis
   const writtenByFactory = !!held || (/^sf\/stack-\d+$/.test(f.headBranch) && (await load().then(i => i.changes, () => [])).some(c => isGitHubFolderPath(c.path)));
   const riskRecord: RiskRecord | null = assessed && writtenByFactory && assessed.source !== 'error'
     ? { ...assessed, class: riskRank(assessed.class) < riskRank(ruleFloorClass) ? ruleFloorClass : assessed.class,
-      sensitive: [...(assessed.sensitive ?? []), { path: '.github/', reason: 'Änderung im GitHub-Ordner, von der Factory geschrieben' }].slice(0, 20) } : assessed;
+      sensitive: [...(assessed.sensitive ?? []).filter(h => h.path !== '.github/'), { path: '.github/', reason: 'Änderung im GitHub-Ordner, von der Factory geschrieben' }].slice(-20) } : assessed;
   const reviewedOwnKey = (review.decision === 'request_changes' || review.findings.some(x => x.severity === 'blocking')) && !cached ? await load().then(i => ownKeyOf(changeFingerprint(i.changes)), () => undefined) : undefined;
   await this.event(f, `merge-review:${reviewKey}`, { type: 'merge_review', head: f.head, base: f.base, reviewKey, review, verdictKey, ...(reviewedOwnKey ? { ownKey: reviewedOwnKey } : {}) },
     `**KI-Entscheidung: ${review.decision}**\n\n${review.reason}\n\n${review.findings.map(x => `- ${x.severity}: ${x.path} – ${x.explanation}`).join('\n')}\n\n${followUps(review, earlierRequest)}${reviewNote ? `${reviewNote}\n\n` : ''}Head: \`${f.head}\`; Basis: \`${f.base}\`.`);

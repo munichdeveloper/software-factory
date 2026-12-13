@@ -40,7 +40,7 @@ export async function holdBack(this: MergeManager, f: MergeFacts, held: { id: st
       autoMergeUpTo: this.config.merge.risk.autoMergeUpTo };
     await this.event(f, `merge-approval-required:${id}`, request);
     await this.needsHuman(f, true, task, 'approval');
-    if (task) await this.approvalOnTask(task, snapshot, request);
+    if (task) await this.approvalOnTask(task, snapshot, request, true);
     await this.explain(f, `Sensible Änderung im GitHub-Ordner, wartet auf Freigabe: ${data.files.map(x => `\`${x.path.replaceAll('`', '')}\``).join(', ')}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
     return false;
   }

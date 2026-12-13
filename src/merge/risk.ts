@@ -131,6 +131,7 @@ export function riskRules(changes: (Pick<ReviewInput['changes'][number], 'path' 
   const workflows: WorkflowVerdict = workflowVerdict(changes, merge);
   const sensitive: SensitiveHit[] = [...workflows.sensitive, ...changes.map(c => c.path).filter(p => matches(builtinCriticalPaths, p) && !workflows.sensitive.some(w => w.path === p))
     .map(path => ({ path, reason: 'steuert die Factory selbst (Konfiguration, Anweisungen, Code-Owner oder eigene Actions)' }))]
+    .map(h => ({ path: h.path.slice(0, 500), reason: h.reason.slice(0, 500) }))
     .filter((h, i, all) => all.findIndex(x => x.path === h.path) === i).slice(0, maxSensitive);
   const matchedAreas = new Set<string>(), classes: RiskClass[] = [];
   let covered = changes.length > 0;
@@ -286,14 +287,15 @@ export function describeRisk(record: RiskRecord, risk: Config['merge']['risk']):
   const sensitive = record.sensitive ?? [], from = risk.objectionCheckFrom;
   const objection = !!from && record.source !== 'error' && (isSensitive(record) || riskRank(record.class) >= riskRank(from));
   const gated = above || isSensitive(record);
-  const handling = record.source === 'error'
-    ? 'Bewertung fehlgeschlagen, vorsorglich wie critical behandelt: Die Factory mergt nicht selbst, eine Person muss freigeben.'
-    : record.class === 'critical'
-      ? `critical wird nie automatisch gemergt: ${objection ? 'Die Einwandprüfung bekommt die Begründung als zu prüfenden Befund; sie kann einen Einwand erheben, aber nicht freigeben. ' : ''}Mergen kann nur die Freigabe einer Person.`
-      : !gated ? `Liegt innerhalb der Grenze für automatisches Mergen (\`${risk.autoMergeUpTo}\`).`
-      : risk.aboveThreshold === 'block' ? 'Die Factory mergt diesen PR nicht selbst, bitte selbst prüfen und mergen.'
-      : objection ? `${above ? `Liegt über der Grenze für automatisches Mergen (\`${risk.autoMergeUpTo}\`)` : 'Berührt sensible Bereiche'}: Die Einwandprüfung läuft vor dem Merge. Findet sie keinen konkreten Einwand, mergt die Factory; sonst, oder wenn sie fehlschlägt, entscheidet eine Person.`
-      : `${above ? `Liegt über der Grenze für automatisches Mergen (\`${risk.autoMergeUpTo}\`)` : 'Berührt sensible Bereiche'} und keine Einwandprüfung ist konfiguriert: Eine Person muss freigeben.`;
+  const handling = risk.aboveThreshold === 'block' && gated
+    ? `${record.source === 'error' ? 'Bewertung fehlgeschlagen, vorsorglich wie critical behandelt. ' : ''}Die Factory mergt diesen PR nicht selbst, bitte selbst prüfen und mergen.`
+    : record.source === 'error'
+      ? 'Bewertung fehlgeschlagen, vorsorglich wie critical behandelt: Die Factory mergt nicht selbst, eine Person muss freigeben.'
+      : record.class === 'critical'
+        ? `critical wird nie automatisch gemergt: ${objection ? 'Die Einwandprüfung bekommt die Begründung als zu prüfenden Befund; sie kann einen Einwand erheben, aber nicht freigeben. ' : ''}Mergen kann nur die Freigabe einer Person.`
+        : !gated ? `Liegt innerhalb der Grenze für automatisches Mergen (\`${risk.autoMergeUpTo}\`).`
+        : objection ? `${above ? `Liegt über der Grenze für automatisches Mergen (\`${risk.autoMergeUpTo}\`)` : 'Berührt sensible Bereiche'}: Die Einwandprüfung läuft vor dem Merge. Findet sie keinen konkreten Einwand, mergt die Factory; sonst, oder wenn sie fehlschlägt, entscheidet eine Person.`
+        : `${above ? `Liegt über der Grenze für automatisches Mergen (\`${risk.autoMergeUpTo}\`)` : 'Berührt sensible Bereiche'} und keine Einwandprüfung ist konfiguriert: Eine Person muss freigeben.`;
   const verdict = risk.mode === 'observe'
     ? `${gated ? 'Würde nicht automatisch gemergt' : 'Liegt innerhalb der Grenze für automatisches Mergen'} (\`${risk.autoMergeUpTo}\`); nur beobachtet, ohne Wirkung auf den Merge.`
     : handling;
