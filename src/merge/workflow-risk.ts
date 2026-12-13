@@ -88,18 +88,20 @@ export function workflowContentReasons(change: WorkflowChange, merge: { required
   return reasons;
 }
 
-export interface WorkflowVerdict { critical: { path: string; reason: string }[]; neutral: string[] }
-/** Splits the changed workflow files into always/content-critical ones and ones that only count as ordinary code (floor medium). */
+/** One sensitive hit; path and reason are cut to the limit of the risk record schema. */
+const hit = (path: string, reason: string) => ({ path: path.slice(0, 500), reason: reason.slice(0, 500) });
+export interface WorkflowVerdict { sensitive: { path: string; reason: string }[]; neutral: string[] }
+/** Splits the changed workflow files into sensitive ones (always or by content) and ones that only count as ordinary code (floor medium). */
 export function workflowVerdict(changes: WorkflowChange[], merge: { requiredChecks: readonly string[]; validationWorkflow: string | null }): WorkflowVerdict {
-  const verdict: WorkflowVerdict = { critical: [], neutral: [] };
+  const verdict: WorkflowVerdict = { sensitive: [], neutral: [] };
   for (const c of changes) {
     if (!inWorkflowFolder(c.path)) continue;
     const name = c.path.split('/').pop()!;
-    if (!isWorkflowFile(c.path)) { verdict.critical.push({ path: c.path, reason: `${c.path} liegt im Workflow-Ordner, ist aber keine Workflow-Datei` }); continue; }
-    if (c.status !== undefined && c.status !== 'modified' && c.status !== 'changed') { verdict.critical.push({ path: c.path, reason: `Workflow-Datei ${name} neu angelegt, gelöscht oder umbenannt` }); continue; }
-    if (factoryWrapper.test(c.content ?? '') || factoryWrapper.test(c.baseContent ?? '')) { verdict.critical.push({ path: c.path, reason: `${name} bindet munichdeveloper/software-factory ein (Factory-Wrapper)` }); continue; }
+    if (!isWorkflowFile(c.path)) { verdict.sensitive.push(hit(c.path, `${c.path} liegt im Workflow-Ordner, ist aber keine Workflow-Datei`)); continue; }
+    if (c.status !== undefined && c.status !== 'modified' && c.status !== 'changed') { verdict.sensitive.push(hit(c.path, `Workflow-Datei ${name} neu angelegt, gelöscht oder umbenannt`)); continue; }
+    if (factoryWrapper.test(c.content ?? '') || factoryWrapper.test(c.baseContent ?? '')) { verdict.sensitive.push(hit(c.path, `${name} bindet munichdeveloper/software-factory ein (Factory-Wrapper)`)); continue; }
     const reasons = workflowContentReasons(c, merge);
-    if (reasons.length) verdict.critical.push({ path: c.path, reason: reasons.join('; ') }); else verdict.neutral.push(c.path);
+    if (reasons.length) verdict.sensitive.push(hit(c.path, reasons.join('; '))); else verdict.neutral.push(c.path);
   }
   return verdict;
 }

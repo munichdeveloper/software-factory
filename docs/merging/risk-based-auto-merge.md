@@ -5,15 +5,26 @@ With `merge.risk.enabled` every merge candidate also gets a risk class (`low`,
 required checks are green. The class only tightens `merge_pr: allow`: within
 `autoMergeUpTo` (default `medium`) the Factory merges on its own, above it a
 person approves with `/harness approve <id>` (the id also binds the assessment)
-or, with `aboveThreshold: block`, merges by hand. `critical` is never merged
-automatically, unless the objection check (below) is switched on. With
+or, with `aboveThreshold: block`, merges by hand. `critical` means a
+suspected bug or serious problem named by the assessment (the reason states the concrete
+mechanism); it is never merged automatically, not even by the objection check: a
+person approves (button or `/harness approve`). A failed assessment is treated
+like `critical` as a precaution and says so.
+
+Touching sensitive areas (the Factory configuration, `AGENTS.md`, code owners,
+own actions, workflow files with a sensitive change) is no risk class but a hint
+("Hinweis: berührt sensible Bereiche") with its own safeguard: the class is at
+least `high`, and such a pull request never merges on its class alone. The
+objection check always runs for it (when `objectionCheckFrom` is set); without
+it, or if it fails, a person approves. With
 `merge_pr: approval` the class is only shown.
 
 ### Objection check (merge by default)
 
 With `merge.risk.objectionCheckFrom: high | critical` (optional, off when absent)
 a pull request above `autoMergeUpTo` whose review decided `merge`, and whose
-class is at or above that value, is looked at once more by a model that asks one
+class is at or above that value (or which touches sensitive areas, whatever its
+class), is looked at once more by a model that asks one
 question: is there a concrete reason not to merge this? It gets the diff (same
 bounded context and parts as the review), the task text, the review result and
 the risk record. A valid objection names the affected change, the concrete
@@ -21,7 +32,7 @@ mechanism, the possible impact and the evidence; size, importance or touching a
 sensitive path alone are no reason, an intended widening of permissions with a
 large blast radius is.
 
-- **No objection:** the Factory merges as if a person had approved. It journals
+- **No objection:** the Factory merges as if a person had approved (not for a real `critical`: there the check gets the stated mechanism as a finding to verify and must raise an objection itself if it is plausible in the diff; without one, a person still decides and the comment names the contradiction). It journals
   `merge_objection_check` (head, base, class, model, result) and writes a
   Mergeprüfung comment saying so.
 - **Objection:** an objection is one more review finding, not a reason to ask a

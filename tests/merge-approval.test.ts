@@ -3,6 +3,7 @@ import { clock } from './helpers.js';
 import { MergeManager } from '../src/merge/manager.js';
 import type { MergeIntervention, MergeReview, ReviewInput } from '../src/merge/contract.js';
 import { decodeEvent, encodeEvent } from '../src/state/events.js';
+import { objectionPrompt } from '../src/merge/objection.js';
 import { fixture, temporal, reworking, afterEarlierReview } from './merge-helpers.js';
 
 it('requires exact current human approval in supervised mode and accepts only authorized approvers', async () => {
@@ -118,11 +119,66 @@ describe('objection check (issue #466)', () => {
     const input = JSON.parse(JSON.stringify(x.answer.mock.calls[0]![0]));
     expect(input.risk.class).toBe('high'); expect(input.mergeReview.decision).toBe('merge');
   });
-  it('checks only critical pull requests with objectionCheckFrom critical', async () => {
+  it('checks critical pull requests with objectionCheckFrom critical, but never merges them (#722)', async () => {
     const high = setup('high', 'critical'); await high.run();
     expect(high.answer).not.toHaveBeenCalled(); expect(high.api.merge).not.toHaveBeenCalled();
     expect(high.f.comments.at(-1)!.body).toMatch(/\/harness approve [a-f0-9]{64}/);
-    const critical = setup('critical', 'critical'); expect((await critical.run()).merged).toBe(1); expect(critical.answer).toHaveBeenCalledTimes(1);
+    const critical = setup('critical', 'critical'); expect((await critical.run()).merged).toBe(0); expect(critical.answer).toHaveBeenCalledTimes(1);
+    expect(critical.api.merge).not.toHaveBeenCalled();
+  });
+  it('gives the checker the critical mechanism; no objection still waits for a person, who can approve (#722)', async () => {
+    const x = setup('critical', 'high');
+    expect((await x.run()).merged).toBe(0); expect(x.api.merge).not.toHaveBeenCalled();
+    const input = JSON.parse(objectionPrompt(x.answer.mock.calls[0]![0] as never));
+    expect(input.riskRecord).toMatchObject({ class: 'critical', criticalFinding: 'Ändert die Autorisierung.' });
+    const body = x.f.comments.map(c => c.body).join('\n');
+    expect(body).toContain('Widerspruch zur Bewertung'); expect(body).toContain('critical wird nie automatisch gemergt');
+    const id = [...x.f.comments].reverse().find(c => c.body.includes('/harness approve'))!.body.match(/\/harness approve ([a-f0-9]{64})/)![1]!;
+    x.f.comments.push({ id: 901, author: 'maintainer', body: `/harness approve ${id}`, createdAt: clock.toISOString() });
+    expect((await x.run()).merged).toBe(1);
+  });
+  it('turns an objection to a critical assessment into the usual blocking finding (#722)', async () => {
+    const x = setup('critical', 'high'); x.answer.mockResolvedValue({ objection: true, reasons: [reason] });
+    await x.run(); expect(x.api.merge).not.toHaveBeenCalled();
+    expect(x.f.comments.some(c => c.body.includes('Einwandprüfung: Einwand'))).toBe(true);
+  });
+  describe('sensitive hits (#722)', () => {
+    const sensitive = (path = '.github/software-factory.yml', riskClass: 'low' | 'high' = 'low', from: 'high' | 'critical' | null = 'high') => {
+      const x = setup(riskClass as never, from);
+      x.api.context = vi.fn(async facts => ({ facts, trustedScope: 'Community', trustedInstructions: 'Keep API compatible', changes: [
+        { path, status: 'modified', patch: '+a', content: 'new' }] }));
+      x.cfg.merge.risk.autoMergeUpTo = 'high';
+      return x;
+    };
+    it('runs the objection check although the class is within the threshold, and merges without an objection', async () => {
+      const x = sensitive();
+      expect((await x.run()).merged).toBe(1);
+      expect(x.answer).toHaveBeenCalledTimes(1);
+      const input = JSON.parse(objectionPrompt(x.answer.mock.calls[0]![0] as never));
+      expect(input.riskRecord.class).toBe('high'); expect(input.riskRecord.sensitive).toMatchObject([{ path: '.github/software-factory.yml' }]);
+    });
+    it('checks sensitive hits even when objectionCheckFrom is critical', async () => {
+      const x = sensitive(undefined, 'low', 'critical'); expect((await x.run()).merged).toBe(1); expect(x.answer).toHaveBeenCalledTimes(1);
+    });
+    it('waits for a person without a configured objection check', async () => {
+      const x = sensitive(undefined, 'low', null);
+      expect((await x.run()).merged).toBe(0); expect(x.answer).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+      const body = x.f.comments.map(c => c.body).join('\n');
+      expect(body).toContain('berührt sensible Bereiche'); expect(body).toMatch(/\/harness approve [a-f0-9]{64}/);
+    });
+    it('waits for a person when the check fails', async () => {
+      const x = sensitive(); x.answer.mockRejectedValue(new Error('down'));
+      expect((await x.run()).merged).toBe(0); expect(x.api.merge).not.toHaveBeenCalled();
+    });
+    it('does not merge on an objection', async () => {
+      const x = sensitive(); x.answer.mockResolvedValue({ objection: true, reasons: [reason] });
+      await x.run(); expect(x.api.merge).not.toHaveBeenCalled();
+    });
+    it('gives a change only to the Factory configuration a high record, no critical one, without an AI finding', async () => {
+      const x = sensitive(); await x.run();
+      const record = x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).find(d => d?.type === 'merge_risk');
+      expect(record).toMatchObject({ risk: { class: 'high', source: 'ai' } });
+    });
   });
   it('does not check without the key', async () => {
     const x = setup('high', null); await x.run(); expect(x.answer).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();

@@ -3,7 +3,7 @@ import { config, clock, MemoryGitHub } from './helpers.js';
 import { configSchema } from '../src/config/index.js';
 import { MergeManager } from '../src/merge/manager.js';
 import type { MergeFacts, MergePort, MergeReview, ReviewInput } from '../src/merge/contract.js';
-import { classifyRisk, describeRisk, globToRegExp, OpenAIRiskAssessor, riskRules, type RiskAssessment, type RiskInput } from '../src/merge/risk.js';
+import { classifyRisk, describeRisk, globToRegExp, OpenAIRiskAssessor, riskRules, riskRecordSchema, type RiskAssessment, type RiskInput } from '../src/merge/risk.js';
 import { decodeEvent } from '../src/state/events.js';
 
 const change = (path: string, lines = 2) => ({ path, status: 'modified', content: 'x',
@@ -63,28 +63,62 @@ describe('glob patterns', () => {
 describe('classification', () => {
   const risk = () => { const r = config().merge.risk; r.areas = [
     { name: 'Docs', paths: ['docs/**', '**/*.md'], class: 'low' }, { name: 'Migrations', paths: ['db/migration/**'], class: 'high' }]; return r; };
-  it('treats built-in control paths as critical without asking the model, whatever the areas say', async () => {
+  it('treats built-in control paths as sensitive (floor high), never critical, whatever the areas say (#722)', async () => {
     const r = risk(); r.areas.push({ name: 'Workflows', paths: ['.github/**'], class: 'low' });
     const assessor = { assess: vi.fn() };
     const record = await classifyRisk([change('.github/workflows/test.yml'), change('docs/a.md')], r, assessor);
-    expect(record).toMatchObject({ class: 'critical', source: 'builtin', builtinPaths: ['.github/workflows/test.yml'] });
-    expect((await classifyRisk([change('AGENTS.md')], r, assessor)).class).toBe('critical');
-    expect(assessor.assess).not.toHaveBeenCalled();
+    expect(record).toMatchObject({ class: 'high', source: 'areas', sensitive: [{ path: '.github/workflows/test.yml' }] });
+    const only = await classifyRisk([change('AGENTS.md')], r, { assess: vi.fn(async () => ({ class: 'low' as const, reason: 'x', factors: [] })) });
+    expect(only).toMatchObject({ class: 'high', sensitive: [{ path: 'AGENTS.md' }] });
+    expect(only.class).not.toBe('critical');
   });
-  it('names the files to split off in a mixed critical pull request, with the class of the rest (#244)', async () => {
-    const r = risk(), assessor = { assess: vi.fn() };
-    const record = await classifyRisk([change('AGENTS.md'), change('docs/a.md'), change('db/migration/V2__x.sql')], r, assessor);
-    expect(record).toMatchObject({ class: 'critical', source: 'builtin', split: { paths: ['AGENTS.md'], restFiles: 2, restClass: 'high' } });
+  it('keeps a critical AI class next to a sensitive hint and reads old records without the field (#722)', async () => {
+    const r = risk();
+    const record = await classifyRisk([change('CODEOWNERS')], r, { assess: vi.fn(async () => ({ class: 'critical' as const, reason: 'Löscht Daten.', factors: [] })) });
+    expect(record).toMatchObject({ class: 'critical', source: 'ai', sensitive: [{ path: 'CODEOWNERS' }] });
     const text = describeRisk(record, r);
-    expect(text).toContain('Abspalten');
-    expect(text).toContain('`AGENTS.md`');
-    expect(text).toContain('Depends on: #<neuer PR>');
-    expect(text).toContain('Klasse `high`');
+    expect(text).toContain('Hinweis: berührt sensible Bereiche: `CODEOWNERS`');
+    expect(riskRecordSchema.parse({ class: 'critical', source: 'builtin', aiClass: null, matchedAreas: [], builtinPaths: ['CODEOWNERS'], lines: 1, reason: 'x', factors: [],
+      split: { paths: ['CODEOWNERS'], restFiles: 1, restClass: 'low' } }).sensitive).toBeUndefined();
   });
-  it('gives no split section when only critical files change (#244)', async () => {
-    const r = risk(), record = await classifyRisk([change('AGENTS.md'), change('CODEOWNERS')], r, { assess: vi.fn() });
+  it('says what applies to the merge for a sensitive hint, without contradicting the behavior (#722)', async () => {
+    const r = risk(); r.objectionCheckFrom = 'high';
+    const record = await classifyRisk([change('CODEOWNERS')], r, { assess: vi.fn(async () => ({ class: 'low' as const, reason: 'x', factors: [] })) });
+    expect(describeRisk(record, r)).toContain('Die Einwandprüfung läuft vor dem Merge');
+    expect(describeRisk(record, r)).not.toContain('critical wird nie');
+    r.objectionCheckFrom = undefined;
+    expect(describeRisk(record, r)).toContain('keine Einwandprüfung ist konfiguriert: Eine Person muss freigeben');
+  });
+  it('does not promise an objection check or approval for critical or failed assessments when the Factory does not merge (block)', () => {
+    const r = risk(); r.aboveThreshold = 'block'; r.objectionCheckFrom = 'high';
+    const critical = { class: 'critical' as const, source: 'ai' as const, aiClass: 'critical' as const, matchedAreas: [], builtinPaths: [], lines: 1, reason: 'Löscht Daten.', factors: [] };
+    const text = describeRisk(critical, r);
+    expect(text).toContain('Die Factory mergt diesen PR nicht selbst, bitte selbst prüfen und mergen.');
+    expect(text).not.toContain('Einwandprüfung bekommt');
+    expect(text).not.toContain('Freigabe einer Person');
+    const failed = describeRisk({ ...critical, source: 'error', aiClass: null, reason: 'Bewertung fehlgeschlagen, vorsorglich wie critical behandelt.' }, r);
+    expect(failed).toContain('Die Factory mergt diesen PR nicht selbst');
+    expect(failed).not.toContain('eine Person muss freigeben');
+  });
+  it('keeps sensitive hits within the schema limits however many workflow rules fire', async () => {
+    const r = risk(), jobs = Array.from({ length: 40 }, (_, i) => `check-job-number-${i}-with-a-long-name`);
+    const yaml = (cmd: string) => `name: T\non:\n  pull_request:\njobs:\n${jobs.map(j => `  ${j}:\n    name: ${j}\n    runs-on: ubuntu-latest\n    steps:\n      - run: ${cmd}\n`).join('')}`;
+    const record = await classifyRisk([{ ...change('.github/workflows/' + 'a'.repeat(600) + '.yml'), status: 'modified', content: yaml('echo b'), baseContent: yaml('npm test') }], r,
+      { assess: vi.fn(async () => ({ class: 'low' as const, reason: 'x', factors: [] })) }, undefined, { requiredChecks: jobs, validationWorkflow: null });
+    expect(record.sensitive?.length).toBeGreaterThan(0); expect(record.sensitive![0]!.reason.length).toBe(500);
+    expect(record.sensitive!.every(h => h.reason.length <= 500 && h.path.length <= 500)).toBe(true);
+    expect(() => riskRecordSchema.parse(record)).not.toThrow();
+  });
+  it('gives no split hint any more: sensitive paths do not decide the class (#722)', async () => {
+    const r = risk(), record = await classifyRisk([change('AGENTS.md'), change('docs/a.md'), change('db/migration/V2__x.sql')], r, { assess: vi.fn() });
     expect(record.split).toBeUndefined();
+    expect(record).toMatchObject({ class: 'high', sensitive: [{ path: 'AGENTS.md' }] });
     expect(describeRisk(record, r)).not.toContain('Abspalten');
+  });
+  it('still shows the split hint of an old record', () => {
+    const text = describeRisk({ class: 'critical', source: 'builtin', aiClass: null, matchedAreas: [], builtinPaths: ['AGENTS.md'], lines: 1, reason: 'alt', factors: [],
+      split: { paths: ['AGENTS.md'], restFiles: 2, restClass: 'high' } }, risk());
+    expect(text).toContain('Abspalten');
   });
   it('lowers the class only for a change covered completely by areas, without a model call', async () => {
     const assessor = { assess: vi.fn(async () => ({ class: 'high' as const, reason: 'x', factors: [] })) };
@@ -192,10 +226,11 @@ describe('risk gate in the merge pass', () => {
     // The code review itself does not depend on the risk settings.
     expect(x.reviewer.review).toHaveBeenCalledTimes(1);
   });
-  it('never merges critical changes on its own, even with the highest threshold', async () => {
+  it('never merges sensitive changes on their class alone, even with the highest threshold (#722)', async () => {
     const x = fixture([change('.github/workflows/test.yml')]); x.cfg.merge.risk.autoMergeUpTo = 'high';
-    await x.run(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.assessor.assess).not.toHaveBeenCalled();
-    expect(x.risks()).toMatchObject([{ risk: { class: 'critical', source: 'builtin' } }]);
+    await x.run(); expect(x.api.merge).not.toHaveBeenCalled();
+    expect(x.risks()).toMatchObject([{ risk: { class: 'high', source: 'ai', sensitive: [{ path: '.github/workflows/test.yml' }] } }]);
+    expect(x.f.comments.at(-1)!.body).toMatch(/\/harness approve [a-f0-9]{64}/);
   });
   it('blocks without an approval path when configured to', async () => {
     const x = fixture(undefined, 'high'); x.cfg.merge.risk.aboveThreshold = 'block';
@@ -247,6 +282,16 @@ describe('OpenAI risk assessor', () => {
     expect(JSON.parse(body.input)).toMatchObject({ trustedGuidance: 'Billing ist Geld.', untrustedChanges: [{ path: 'src/a.ts' }] });
     expect(body.model).toBe('gpt-6.1-sol'); expect(body.reasoning.effort).toBe('medium');
   });
+  it('defines critical by a probable defect with a named mechanism, not by area (#722)', async () => {
+    const cfg = config(); cfg.llm.provider = 'openai';
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(answer) }] }] })));
+    await new OpenAIRiskAssessor('key', cfg, fetcher as unknown as typeof fetch).assess(input);
+    const { instructions } = JSON.parse((fetcher.mock.calls[0] as unknown as [string, RequestInit])[1].body as string) as { instructions: string };
+    expect(instructions).toContain('only when the change itself shows a probable defect or a serious problem');
+    expect(instructions).toContain('Touching CI, deployment or infrastructure alone is at most high');
+    expect(instructions).toContain('the reason must name the concrete mechanism');
+    expect(instructions).not.toContain('changes control mechanisms or have irreversible effects');
+  });
   it('refuses to assess with a mock configuration or without a key', async () => {
     const cfg = config(); const fetcher = vi.fn();
     await expect(new OpenAIRiskAssessor('key', cfg, fetcher as unknown as typeof fetch).assess(input)).rejects.toThrow('real OpenAI');
@@ -261,8 +306,9 @@ describe('readable verdict', () => {
   it('names a failed assessment as the cause and keeps the size apart from it', async () => {
     const record = await classifyRisk([change('src/a.ts', 416)], r(), { assess: async () => { throw Object.assign(new Error('rate limited'), { status: 429 }); } });
     const text = describeRisk(record, r());
-    expect(text).toContain('**Risikoklasse: critical.** Liegt über der Grenze für automatisches Mergen (`medium`); critical wird nie automatisch gemergt.');
-    expect(text).toContain('Grund: Die Risikobewertung ist fehlgeschlagen. Ohne Bewertung gilt jeder PR als critical, unabhängig von seiner Größe.');
+    expect(text).toContain('**Risikoklasse: critical.**');
+    expect(text).toContain('Bewertung fehlgeschlagen, vorsorglich wie critical behandelt');
+    expect(text).toContain('Grund: Die Risikobewertung ist fehlgeschlagen (kein gefundenes Problem).');
     expect(text).toContain('Umfang: 416 geänderte Zeilen in 1 Datei. Allein nach Größe wäre das `medium` (Grenzen: bis 300 Zeilen low, bis 5000 Zeilen und 100 Dateien medium, darüber high); die Größe hat die Klasse nicht bestimmt.');
     expect(text).toContain('Ursache: HTTP 429 des Bewertungsanbieters.');
     expect(text).not.toContain('rate limited');

@@ -26,7 +26,7 @@ const classify = (head: string, extra: Partial<ReturnType<typeof wf>> = {}) =>
   classifyRisk([{ ...wf(head), ...extra }], config().merge.risk, assessor(), undefined, { requiredChecks: ['test-backend'], validationWorkflow: 'test.yml' });
 
 describe('workflow risk by content', () => {
-  it('no longer lists the workflow folder as a built-in critical path', () => {
+  it('no longer lists the workflow folder as a built-in sensitive path', () => {
     expect(builtinCriticalPaths.some(p => p.includes('workflows'))).toBe(false);
   });
   it('rates four neutral env lines (letterflow #46) medium', async () => {
@@ -53,34 +53,43 @@ describe('workflow risk by content', () => {
     ['required run changed', base.replace('npm test', 'npm test || true'), 'run-Befehl'],
     ['required run removed', base.replace('      - run: npm run lint\n', ''), 'run-Befehl'],
     ['run in validation workflow job', base.replace('echo docs', 'echo changed'), 'run-Befehl']
-  ])('is critical: %s', async (_name, head, reason) => {
+  ])('is sensitive, never critical: %s', async (_name, head, reason) => {
     const a = assessor();
     const record = await classifyRisk([wf(head)], config().merge.risk, a, undefined, { requiredChecks: ['test-backend'], validationWorkflow: 'test.yml' });
-    expect(record).toMatchObject({ class: 'critical', source: 'builtin' });
-    expect(record.reason).toContain(reason);
-    expect(a.assess).not.toHaveBeenCalled();
+    expect(record).toMatchObject({ class: 'high', source: 'ai', aiClass: 'low' });
+    expect(record.sensitive).toHaveLength(1);
+    expect(record.sensitive![0]!.reason).toContain(reason);
   });
   it('does not guard a run change in a job outside the required checks of another workflow', async () => {
     const record = await classifyRisk([wf(base.replace('echo docs', 'echo changed'), '.github/workflows/other.yml')], config().merge.risk, assessor(), undefined,
       { requiredChecks: ['test-backend'], validationWorkflow: 'test.yml' });
     expect(record.class).toBe('medium');
   });
-  it('is critical for a Factory wrapper, even for a neutral change', async () => {
+  it('is sensitive for a Factory wrapper, even for a neutral change, but not critical (#722)', async () => {
     const wrapper = 'name: m\non: workflow_dispatch\njobs:\n  m:\n    uses: munichdeveloper/software-factory/.github/workflows/manager.yml@v1\n';
     const record = await classify(wrapper + '    with:\n      a: 1\n', { path: '.github/workflows/factory-manager.yml', baseContent: wrapper });
-    expect(record).toMatchObject({ class: 'critical', source: 'builtin' });
-    expect(record.reason).toContain('factory-manager.yml');
+    expect(record).toMatchObject({ class: 'high', source: 'ai' });
+    expect(record.sensitive![0]).toMatchObject({ path: '.github/workflows/factory-manager.yml' });
+    expect(record.sensitive![0]!.reason).toContain('factory-manager.yml');
   });
-  it.each(['added', 'removed', 'renamed'])('is critical for a %s workflow file', async status => {
-    expect((await classify(base, { status })).class).toBe('critical');
+  it.each(['added', 'removed', 'renamed'])('is sensitive for a %s workflow file', async status => {
+    const record = await classify(base, { status });
+    expect(record.class).toBe('high'); expect(record.sensitive).toHaveLength(1);
   });
-  it('is critical for unreadable YAML or a missing base', async () => {
-    expect((await classify('jobs: [unclosed')).class).toBe('critical');
-    expect((await classify(base, { baseContent: 'a: b: c: [' })).class).toBe('critical');
-    expect((await classify(base, { baseContent: null })).class).toBe('critical');
+  it('is sensitive for unreadable YAML or a missing base', async () => {
+    for (const record of [await classify('jobs: [unclosed'), await classify(base, { baseContent: 'a: b: c: [' }), await classify(base, { baseContent: null })])
+      expect(record).toMatchObject({ class: 'high', sensitive: [{ path: '.github/workflows/test.yml' }] });
   });
-  it('keeps the other control files always critical', async () => {
-    for (const path of ['.github/actions/x/action.yml', '.github/software-factory.yml', '.github/software-factory.validation.json', 'AGENTS.md', 'CODEOWNERS'])
-      expect((await classifyRisk([{ path, status: 'modified', patch: '+a', content: 'x' }], config().merge.risk, assessor())).class).toBe('critical');
+  it('keeps the other control files sensitive (at least high), never critical without an AI finding', async () => {
+    for (const path of ['.github/actions/x/action.yml', '.github/software-factory.yml', '.github/software-factory.validation.json', 'AGENTS.md', 'CODEOWNERS']) {
+      const record = await classifyRisk([{ path, status: 'modified', patch: '+a', content: 'x' }], config().merge.risk, assessor());
+      expect(record).toMatchObject({ class: 'high', source: 'ai', sensitive: [{ path }] });
+    }
+  });
+  it('is a case like #714: one new line in a wrapper workflow, AI says low, class at most high with the hint set', async () => {
+    const wrapper = 'name: m\non: workflow_dispatch\njobs:\n  m:\n    uses: munichdeveloper/software-factory/.github/workflows/deploy.yml@v1\n';
+    const record = await classify(wrapper + '    with:\n      acceptance-db-url: x\n', { path: '.github/workflows/factory-deploy.yml', baseContent: wrapper });
+    expect(record.class).not.toBe('critical');
+    expect(record.sensitive).toHaveLength(1);
   });
 });

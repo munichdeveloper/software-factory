@@ -51,29 +51,31 @@ Vier Klassen, absichtlich grob, damit Regeln und KI dieselbe Sprache sprechen:
 | `low` | Fehler wären sofort sichtbar und folgenlos rückgängig zu machen | Doku, Texte, Tests, isolierte UI-Anpassung, Refactoring ohne Verhaltensänderung |
 | `medium` | Verhalten ändert sich in einem abgegrenzten Bereich, gut durch Tests abgedeckt | neues Feature hinter vorhandener Struktur, Bugfix in Fachlogik, Abhängigkeits-Patch |
 | `high` | Fehler hätten Wirkung auf Daten, Sicherheit, Geld oder viele Nutzer | Datenbankmigration, Auth/Rechte, Zahlungslogik, öffentliche API, Konfiguration der Laufzeit |
-| `critical` | Änderung an der Kontrolle selbst oder irreversible Wirkung | CI-Workflows, Factory-Konfiguration, `AGENTS.md`, Deploy-/Infrastruktur, Löschen von Daten |
+| `critical` | Die Änderung selbst lässt einen wahrscheinlichen Fehler oder ein schwerwiegendes Problem erkennen; die Begründung nennt den konkreten Mechanismus | Datenverlust, Sicherheitslücke, kaputter Deploy/CI, irreversible oder inkompatible Änderung |
+
+`critical` wird nicht mehr nach Bereich vergeben (seit #722): „berührt CI, Deployment oder Infrastruktur“ ist allein höchstens `high`.
 
 Die Schwelle `merge.risk.autoMergeUpTo` legt fest, bis zu welcher Klasse der Broker selbst merged (Default `medium`,
-erlaubt `low`, `medium`, `high`). `critical` wird **nie** automatisch gemergt, unabhängig von der Schwelle.
+erlaubt `low`, `medium`, `high`). `critical` wird **nie** automatisch gemergt, unabhängig von der Schwelle und auch dann nicht, wenn die Einwandprüfung keinen Einwand findet: Es wartet immer auf die Freigabe einer Person. Eine fehlgeschlagene Bewertung (`source: error`) wird vorsorglich wie `critical` behandelt („Bewertung fehlgeschlagen, vorsorglich wie critical behandelt“).
 
 ## 4. Wie die Klasse entsteht
 
 ```mermaid
 flowchart TD
-  A[Geänderte Dateien des Heads] --> B{Eingebaute kritische Pfade berührt?}
-  B -- ja --> C[critical]
+  A[Geänderte Dateien des Heads] --> B{Sensible Pfade berührt?}
+  B -- ja --> H[Hinweis sensible Bereiche, Mindestklasse high]
   B -- nein --> D{Alle Dateien von konfigurierten Bereichen abgedeckt?}
   D -- ja --> E[Klasse = höchste Bereichsklasse, keine KI]
   D -- nein --> F[KI-Bewertung]
   F --> G[Klasse = max aus KI-Klasse, Bereichsklassen der berührten Bereiche, Größenregel]
-  F -- Fehler/Timeout --> C
+  H --> D
+  F -- Fehler/Timeout --> C[critical, source error]
 ```
 
-**Schritt 1: Eingebaute kritische Pfade.** Unabhängig von der Konfiguration gelten als `critical`:
+**Schritt 1: Sensible Pfade (Hinweis, keine Klasse).** Unabhängig von der Konfiguration gelten als sensibel (Feld `sensitive: [{ path, reason }]` im Risiko-Datensatz, höchstens 20 Einträge; ältere Datensätze ohne das Feld bleiben lesbar):
 `.github/workflows/**`, `.github/actions/**`, `.github/software-factory.yml`, `.github/software-factory.validation.json`,
 `AGENTS.md`, `CODEOWNERS`, `.github/CODEOWNERS`, `docs/CODEOWNERS`; die vom Installationsvertrag verwalteten Dateien liegen
-alle darunter. Ein PR, der das Regelwerk der
-Factory selbst ändert, darf sich nicht selbst freigeben. Diese Liste ist im Code fest und nicht absenkbar.
+alle darunter (Workflow-Dateien nach Inhalt: Factory-Wrapper, neue oder gelöschte Dateien, geänderte Trigger, Berechtigungen, neue Secrets-Verweise, `uses`, Pflicht-Check-Jobs). Ein Treffer setzt höchstens die Mindestklasse `high`, nie `critical`; die Klasse kommt aus den übrigen Regeln. Dafür gilt eine eigene Sicherung: Ein PR mit sensiblen Treffern mergt nie allein auf Grund der Klasse. Es läuft immer die Einwandprüfung (auch unter `autoMergeUpTo`), sofern `objectionCheckFrom` gesetzt ist; ohne sie oder bei ihrem Fehler braucht es die Freigabe einer Person. So gibt sich ein PR, der die Factory selbst steuert, nicht selbst frei. Diese Liste ist im Code fest und nicht absenkbar. Den früheren Mischfall-Split (#244, Feld `split`) gibt es nicht mehr; ältere Datensätze mit `split` bleiben lesbar.
 
 **Schritt 2: Konfigurierte Bereiche.** Jeder Bereich ist eine Liste von Glob-Mustern mit einer Klasse. Zwei Fälle:
 
@@ -129,8 +131,8 @@ geänderte Zeilen (Default 300), ist die Klasse mindestens `medium`. `high` alle
 `merge.risk.maxMediumRiskFiles` geänderten Dateien (Default 100). Eine harmlose Änderung von 4900 Zeilen ist also
 `medium` wegen ihrer Größe.
 
-**Ergebnis.** `class = max(KI, Inhaltsregel, Mindestklassen der Bereiche, Größenregel)`, bzw. `critical`, wenn eingebaute Pfade
-berührt sind. Die Herkunft wird mitgespeichert (`source: builtin | areas | ai`), damit im PR sichtbar ist, warum eine
+**Ergebnis.** `class = max(KI, Inhaltsregel, Mindestklassen der Bereiche, Größenregel)`, Sensible Pfade heben nur auf
+mindestens `high` und stehen als Hinweis im PR. Die Herkunft wird mitgespeichert (`source: areas | ai | error`; `builtin` nur in älteren Datensätzen), damit im PR sichtbar ist, warum eine
 Klasse gilt.
 
 ### 4.x Risiko isolieren durch Aufteilen (SF #210)
@@ -179,11 +181,12 @@ merge_pr == deny                         -> wie heute: nichts
 merge_pr == approval                     -> wie heute: Freigabe nötig (Risiko nur angezeigt)
 merge_pr == allow, risk.enabled == false -> wie heute: autonomer Merge
 merge_pr == allow, risk.enabled == true:
-   class <= autoMergeUpTo und != critical -> autonomer Merge (alle Gates wie bisher)
+   class <= autoMergeUpTo, != critical, keine sensiblen Treffer -> autonomer Merge (alle Gates wie bisher)
    sonst, aboveThreshold == approval       -> /harness approve <id>, id bindet zusätzlich riskKey und class
    sonst, aboveThreshold == block          -> kein Merge, Grund im PR, Mensch merged selbst
-   objectionCheckFrom gesetzt, Review merge, class >= objectionCheckFrom, aboveThreshold == approval:
-      Einwandprüfung -> kein Einwand: Merge ohne Mensch; Einwand oder Fehler: /harness approve <id> mit den Einwänden
+   objectionCheckFrom gesetzt, Review merge, aboveThreshold == approval, class >= objectionCheckFrom oder sensible Treffer:
+      Einwandprüfung -> kein Einwand: Merge ohne Mensch (nie bei critical); Einwand oder Fehler: /harness approve <id> mit den Einwänden
+   critical: Einwandprüfung läuft mit der Begründung als Befund; ein Einwand geht in die Nacharbeit, kein Einwand ändert nichts: Person gibt frei
 ```
 
 **Einwandprüfung (Merge by Default, #466).** Mit `merge.risk.objectionCheckFrom: high | critical` (optional, kein
@@ -196,7 +199,7 @@ schon. Antwort: `{ objection, reasons: [{ change, mechanism, impact, evidence }]
 unlesbare Antwort sowie ein Einwand ohne vollständigen Grund zählen als Einwand (fail closed). Ohne Einwand merged die
 Factory wie nach einer Freigabe und schreibt das Ereignis `merge_objection_check` samt Kommentar; mit Einwand gilt der
 Freigabe-Ablauf, die Gründe stehen im Kommentar und in der Benachrichtigung. Das Ergebnis gilt je Head, Basis, Review und
-Risiko-Schlüssel einmal. `aboveThreshold: block`, `request_changes`, `defer` und Stack-Teil-PRs erreichen die Prüfung
+Risiko-Schlüssel einmal. Sie läuft für `high` und höher gemäß `objectionCheckFrom` sowie immer für PRs mit sensiblen Treffern; der Prompt nennt Pfad und Grund der Treffer, betont, dass das Berühren allein kein Einwand ist, und verlangt die Prüfung, ob die konkrete Änderung Schutzmechanismen abschwächt (Trigger, Berechtigungen, Pflicht-Checks, Merge-Grenzen, Secrets an neue Empfänger). Bei einem `critical` aus der KI-Bewertung bekommt sie die Begründung (Mechanismus) als zu prüfenden Befund; ist der Mechanismus im Diff plausibel, muss sie selbst einen Einwand erheben. Findet sie ihn nicht bestätigt, mergt trotzdem niemand automatisch: Eine Person entscheidet, der Kommentar nennt den Widerspruch. Der Risiko-Kommentar trennt Risikoklasse mit Grund, die Zeile „Hinweis: berührt sensible Bereiche: …“ und was für den Merge gilt (automatisch, Einwandprüfung, Person). `aboveThreshold: block`, `request_changes`, `defer` und Stack-Teil-PRs erreichen die Prüfung
 nie; eine Freigabe einer Person gilt weiter und ersetzt die Prüfung.
 
 **Zurückgehaltene Änderungen im GitHub-Ordner (#320, #538).** Ändert ein Coding-Lauf Dateien unter `.github/`, pusht der
@@ -206,7 +209,7 @@ zuerst der normale Weg bis zum Review; Review, Risikobewertung und Einwandprüfu
 Kontext. Ohne Prüfergebnis (Risikobewertung fehlgeschlagen, Klasse unter `objectionCheckFrom`, Review ohne `merge`) bleibt
 nur der Freigabe-Kommentar für die zurückgehaltenen Dateien. Ein bestehender Einwand bleibt wie bei jedem PR (#595)
 bestehen, bis eine Änderung ihn behebt. Entscheidet das Review `merge` und
-die Klasse (immer `critical`) erreicht `objectionCheckFrom`, bekommt der PR die Einwandprüfung über die zurückgehaltenen
+die Klasse (mindestens `high`, mit sensiblem Hinweis) erreicht `objectionCheckFrom` oder der Hinweis gilt, bekommt der PR die Einwandprüfung über die zurückgehaltenen
 Dateien und den übrigen Diff, bevor etwas gepusht wird. Der Prompt nennt die zusätzlichen Workflow-Risiken: neue oder
 erweiterte `permissions`, neue Secrets, neue Trigger wie `pull_request_target` oder `workflow_run`, neue oder nicht
 gepinnte Actions, entfernte oder abgeschwächte Pflichtprüfungen; jedes ohne Grund im Aufgabentext ist ein Einwand.
@@ -243,7 +246,7 @@ funktioniert in beiden, der Modellschlüssel ist dort jeweils schon für das Rev
 Neuer Unterabschnitt `merge.risk` in `.github/software-factory.yml`, weil die Bewertung ausschließlich den Merge
 steuert. Schema aus der Zod-Quelle (`src/config/index.ts`), generiert in `schemas/config.schema.json`, dokumentiert in
 `docs/configuration.md`. Die Konfiguration wird wie heute vom Default-Branch gelesen, nie vom PR-Head. Ein PR kann seine
-eigenen Bereiche also nicht umdefinieren; Änderungen an der Datei sind ohnehin `critical`.
+eigenen Bereiche also nicht umdefinieren; Änderungen an der Datei sind ohnehin sensibel (Hinweis, Einwandprüfung oder Person).
 
 ```yaml
 merge:
@@ -312,7 +315,7 @@ etwa „Alles unter `billing/` betrifft Geld“. Es gilt als vertrauenswürdige 
 
 | Fall | Verhalten |
 |---|---|
-| Modell nicht erreichbar, Timeout, Ablehnung | Klasse `critical` (`source: error`), Freigabe nötig, Grund im PR |
+| Modell nicht erreichbar, Timeout, Ablehnung | Klasse `critical` (`source: error`, „Bewertung fehlgeschlagen, vorsorglich wie critical behandelt“), Freigabe nötig, Grund im PR |
 | Diff zu groß oder binär für vollständige Bewertung | `critical`, wie beim Review keine Bewertung auf gekürzter Basis |
 | Ungültige Ausgabe der KI | `critical` |
 | Ungültiges Glob-Muster in `areas` | Konfiguration ungültig, Merge-Pass meldet „nicht eingerichtet“, kein stiller Durchlauf |
