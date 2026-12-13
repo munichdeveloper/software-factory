@@ -399,7 +399,12 @@ export async function main(args = process.argv.slice(2)) {
       // The ops agent reads the repository from the queue view, which exists once the schedule runs: built on demand.
       const ops = (queue: QueueBoard) => githubOpsRepository({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config, queue, merge, store, mergePort });
       const acceptance = () => githubAcceptancePort({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config,
-        factoryLogin: async () => (await appCommitIdentity(z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID), z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY), api)).name });
+        factoryLogin: async () => (await appCommitIdentity(z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID), z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY), api)).name,
+        // The neutral notice of a security finding that could not become an advisory: the channel of the attention_required messages, never with details.
+        notice: async text => {
+          const slack = (await repository.config()).notifications.slack, rule = slack.events.attention_required, channel = rule?.channel ?? slack.channel;
+          if (holdAlerts && slack.enabled && rule?.enabled && channel) await holdAlerts.post(channel, text);
+        } });
       return { repository, controller, ops, acceptance, planner: config => config.llm.provider === 'static' ? deterministic : config.llm.provider === 'jev' ? jev : planner, merge,
         outcomes: new GitHubOutcomeReader(api, owner, repo) };
     };
@@ -458,7 +463,7 @@ export async function main(args = process.argv.slice(2)) {
     const acceptance = new AcceptanceRunner({ store: acceptanceStore, ports: () => bindings.flatMap(b => b.acceptance ? [b.acceptance()] : []),
       ...(process.env.FACTORY_ACCEPTANCE_MONITOR_URL ? { monitorUrl: process.env.FACTORY_ACCEPTANCE_MONITOR_URL } : {}),
       service: async request => {
-        const response = await postJson(new URL('/v1/run', acceptanceService).toString(), request, acceptanceLimits.runMs + 60000);
+        const response = await postJson(new URL('/v1/run', acceptanceService).toString(), request, Math.max(acceptanceLimits.runMs, request.timeoutMs) + 60000);
         if (response.status !== 200) throw new Error('ACCEPTANCE_SERVICE_UNAVAILABLE');
         return serviceResponseSchema.safeParse(response.json()).data ?? { status: 'invalid', costUsd: 0 };
       } });

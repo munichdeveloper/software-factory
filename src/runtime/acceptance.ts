@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { AcceptanceConfig } from '../config/index.js';
-import { acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, followUpLabel, maxFollowUpChain, repeatLabel, serviceResponseSchema, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
-import type { AcceptanceStore, RunRecord } from './acceptance-store.js';
+import { acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, weekdays, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import type { AcceptanceStore, FindingRecord, RunRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
 /**
@@ -17,8 +17,25 @@ export interface AcceptanceIssue { number: number; title: string; body: string; 
  */
 export interface AcceptanceCandidate { issue: AcceptanceIssue; pullRequest: { number: number; title: string; body: string; mergedAt: string; mergeSha: string }; chain?: { origin: AcceptanceIssue; issues: number[] } }
 /** The repository as the acceptance run sees it. */
+/** What the bug-hunt role (software-factory#716) needs from GitHub, beyond the acceptance port. */
+export interface BugHuntPort {
+  /** The repository is public: only then is the source text loaded (without a token). */
+  isPublic(): Promise<boolean>;
+  /** The commit of the latest successful production deployment that is on the default branch; null without one. */
+  deployedCommit(): Promise<string | null>;
+  /** Titles of the open issues with the label sf:fehlersuche. */
+  openIssueTitles(): Promise<string[]>;
+  /** Titles of the open drafts of repository security advisories; empty when the App may not read them. */
+  openAdvisoryTitles(): Promise<string[]>;
+  /** A private draft of a repository security advisory; returns its id. A missing permission (403/404) is an error with `status`. */
+  createAdvisory(draft: { summary: string; description: string; severity: 'low' | 'medium' | 'high' | 'critical' }): Promise<string>;
+}
 export interface AcceptancePort {
   repository: string; repositoryId: number;
+  /** Role bug-hunt; without it that role does not run. */
+  bugHunt?: BugHuntPort;
+  /** A neutral notice to the channel of the attention_required messages (Slack); never with details of a finding. */
+  notify?(text: string): Promise<void>;
   config(): Promise<{ acceptance?: AcceptanceConfig | undefined }>;
   /** Closed `harness:done` tasks whose factory pull request was merged, and closed `sf:abnahme` follow-up issues (with or without pull request); selection filters age, labels and deploy. */
   candidates(now: Date): Promise<AcceptanceCandidate[]>;
@@ -56,6 +73,18 @@ export function berlinTime(now: Date): { day: string; time: string } {
   return { day: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}` };
 }
 
+/** The weekday name of a Berlin calendar day (YYYY-MM-DD). */
+export function weekdayOf(day: string): (typeof weekdays)[number] { return weekdays[new Date(`${day}T12:00:00Z`).getUTCDay()]!; }
+/** The Monday (YYYY-MM-DD) of the week a calendar day belongs to. */
+export function weekStart(day: string): string {
+  const date = new Date(`${day}T12:00:00Z`);
+  date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+  return date.toISOString().slice(0, 10);
+}
+/** Words that mark a finding as security-relevant whatever the agent said: such a finding never becomes a public issue. */
+const securityHint = /\b(?:xss|csrf|ssrf|idor|injection|privilege|authori[sz]ation|bypass|credential|secret|password|passwort|token|vulnerab|sicherheit|schwachstelle|berechtigung|mandant|tenant|fremde[nrms]? (?:daten|konto|nutzer|benutzer)|leak)/i;
+const titleKey = (title: string) => title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
 const cell = (s: string) => s.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim();
 const line = (s: string, max: number) => s.replace(/\s+/g, ' ').trim().slice(0, max);
 const verdict: Record<AcceptanceResult, string> = { passed: 'bestanden', failed: 'fehlgeschlagen', not_testable: 'nicht prüfbar' };
@@ -87,11 +116,39 @@ export class AcceptanceRunner {
     this.busy = true;
     try {
       await this.deps.store.prune(this.now()).catch(() => []);
+      let stopped = false;
       for (const port of this.deps.ports()) {
-        try { if (await this.runRepository(port) === 'stop') break; }
+        try { if (await this.runRepository(port) === 'stop') { stopped = true; break; } }
         catch (error) { this.log({ repository: port.repository, outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
       }
+      // The bug hunt comes after the acceptance and not when the acceptance stopped for a limit (account, cost, service): it shares the day's budget and the account.
+      if (!stopped) for (const port of this.deps.ports()) {
+        try { if (await this.runBugHunt(port) === 'stop') break; }
+        catch (error) { this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
+      }
     } finally { this.busy = false; }
+  }
+
+  /** The names of logins, API token and database URL must be this repository's own (the Factory's names); otherwise no run starts and nothing is spent. */
+  private bound(port: AcceptancePort, acceptance: AcceptanceConfig): boolean {
+    if (!acceptanceLoginBound(port.repositoryId, acceptance.login.usernameEnv, acceptance.login.passwordEnv)) {
+      this.log({ repository: port.repository, outcome: 'login-not-bound', expected: acceptanceLoginNames(port.repositoryId) });
+      return false;
+    }
+    const unbound = (acceptance.logins ?? []).find(l => !extraLoginBound(port.repositoryId, l));
+    if (unbound) {
+      this.log({ repository: port.repository, outcome: 'login-not-bound', login: unbound.name, expected: extraLoginNames(port.repositoryId, unbound.name) });
+      return false;
+    }
+    if (!acceptanceApiBound(port.repositoryId, acceptance.api?.tokenEnv)) {
+      this.log({ repository: port.repository, outcome: 'api-token-not-bound', expected: acceptanceApiTokenName(port.repositoryId) });
+      return false;
+    }
+    if (!acceptanceDatabaseBound(port.repositoryId, acceptance.database?.urlEnv)) {
+      this.log({ repository: port.repository, outcome: 'database-url-not-bound', expected: acceptanceDatabaseUrlName(port.repositoryId) });
+      return false;
+    }
+    return true;
   }
 
   private async spentToday(day: string) {
@@ -101,22 +158,10 @@ export class AcceptanceRunner {
   async runRepository(port: AcceptancePort): Promise<'done' | 'stop'> {
     const acceptance = (await port.config()).acceptance;
     if (!acceptance) return 'done';
-    // The login names must be this repository's own (acceptanceLoginNames); otherwise no run starts and nothing is spent.
-    if (!acceptanceLoginBound(port.repositoryId, acceptance.login.usernameEnv, acceptance.login.passwordEnv)) {
-      this.log({ repository: port.repository, outcome: 'login-not-bound', expected: acceptanceLoginNames(port.repositoryId) });
-      return 'done';
-    }
-    if (!acceptanceApiBound(port.repositoryId, acceptance.api?.tokenEnv)) {
-      this.log({ repository: port.repository, outcome: 'api-token-not-bound', expected: acceptanceApiTokenName(port.repositoryId) });
-      return 'done';
-    }
-    if (!acceptanceDatabaseBound(port.repositoryId, acceptance.database?.urlEnv)) {
-      this.log({ repository: port.repository, outcome: 'database-url-not-bound', expected: acceptanceDatabaseUrlName(port.repositoryId) });
-      return 'done';
-    }
+    if (!this.bound(port, acceptance)) return 'done';
     const now = this.now(), { day } = berlinTime(now);
     // Runs that a crash left half published are finished first, without a new browser run.
-    const records = (await this.deps.store.list(acceptanceLimits.maxInvalidDays + 8, now, port.repository));
+    const records = (await this.deps.store.list(acceptanceLimits.maxInvalidDays + 8, now, port.repository)).filter(r => (r.role ?? 'acceptance') === 'acceptance');
     for (const r of records) {
       if (r.status === 'completed' && !(r.published.comment && r.published.label && (r.outcome !== 'passed' || !r.chain?.length || r.published.chain))) await this.publish(port, r).catch(() => undefined);
       // An escalation whose label failed after the ops issue was opened: only the label is retried, never a second issue.
@@ -169,7 +214,7 @@ export class AcceptanceRunner {
     if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); return 'stop'; }
     // A cost that is not credible still counts against the day at the run's budget.
     const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
-    if (!response || response.status === 'invalid') {
+    if (!response || response.status === 'invalid' || response.status === 'findings') {
       const invalidDays = new Set(earlier.filter(r => r.issue === task.issue.number && (r.status === 'invalid' || r.status === 'escalated')).map(r => r.day)).size + 1;
       if (invalidDays >= acceptanceLimits.maxInvalidDays) {
         const number = await port.createIssue(`Abnahme nicht auswertbar: ${task.issue.title}`.slice(0, 250),
@@ -201,6 +246,122 @@ export class AcceptanceRunner {
     await this.publish(port, completed, task).catch(error => this.log({ repository: port.repository, issue: task.issue.number, outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
     this.log({ repository: port.repository, issue: task.issue.number, outcome: answer.outcome, costUsd: cost });
     return 'ok';
+  }
+
+  /**
+   * The weekly bug hunt (software-factory#716) of one repository: on the configured weekday, once per Berlin week, after the acceptance. The attempt is
+   * recorded on the evidence volume before the service is called, so neither a restart of the broker nor a limit gives a second run in the same week.
+   */
+  async runBugHunt(port: AcceptancePort): Promise<'done' | 'stop'> {
+    const acceptance = (await port.config()).acceptance;
+    const role = acceptance?.roles?.find(r => r.kind === 'bug-hunt');
+    if (!acceptance || !role) return 'done';
+    if (!this.bound(port, acceptance)) return 'done';
+    const hunt = port.bugHunt;
+    if (!hunt) { this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'not-supported' }); return 'done'; }
+    const now = this.now(), { day } = berlinTime(now);
+    const records = (await this.deps.store.list(8, now, port.repository)).filter(r => r.role === 'bug-hunt');
+    // Findings that a crash left unpublished are finished first, without a new run.
+    for (const r of records) if (r.status === 'completed') await this.publishFindings(port, r).catch(() => undefined);
+    if (weekdayOf(day) !== role.weekday) return 'done';
+    if (records.some(r => weekStart(r.day) === weekStart(day))) { this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'weekly-done' }); return 'done'; }
+    const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;
+    if (remaining <= 0.01) { this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
+    const budget = Math.min(role.maxCostUsd, remaining);
+    const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-fehlersuche-${randomBytes(4).toString('hex')}`;
+    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: 'bug-hunt', issue: 0, issueTitle: 'Fehlersuche', pullRequest: 0, status: 'running', outcome: null,
+      day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], published: { followUp: true, comment: true, label: true } };
+    await this.deps.store.create(id);
+    await this.deps.store.write(record);
+    let response: ServiceResponse | null = null, unavailable = false;
+    try {
+      // The source text only of a public repository, and only of the commit that is deployed on the test instance.
+      const isPublic = await hunt.isPublic().catch(() => false), sha = isPublic ? await hunt.deployedCommit().catch(() => null) : null;
+      if (!sha) this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'no-source', reason: isPublic ? 'no-deployed-commit' : 'private-repository' });
+      const known = [...await hunt.openIssueTitles().catch(() => []), ...await hunt.openAdvisoryTitles().catch(() => [])].map(t => t.slice(0, 300)).slice(0, 200);
+      const notes = [acceptance.notes, role.notes].filter((n): n is string => !!n).join('\n\n').slice(0, 2000);
+      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, role: 'bug-hunt',
+        ...(acceptance.logins?.length ? { logins: acceptance.logins } : {}), ...(notes ? { notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
+        ...(role.model ? { model: role.model } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
+        ...(sha ? { source: { repository: port.repository, sha } } : {}), known,
+        maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: role.maxMinutes * 60000 };
+      const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));
+      response = parsed.success ? parsed.data : null;
+    } catch { unavailable = true; }
+    const finished = { ...record, finishedAt: this.now().toISOString() };
+    // The service may have used its budget before the connection broke, so the run's budget counts against the day.
+    if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'service-unavailable' }); return 'stop'; }
+    const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
+    if (!response || response.status !== 'findings') {
+      if (response?.status === 'limit') {
+        await this.deps.store.write({ ...finished, status: 'deferred', reason: response.reason, costUsd: cost });
+        this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'limit', reason: response.reason });
+        return response.reason === 'usage' ? 'stop' : 'done';
+      }
+      await this.deps.store.write({ ...finished, status: 'invalid', reason: 'invalid-answer', costUsd: cost });
+      this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'invalid' });
+      return 'done';
+    }
+    const known = new Set((await Promise.all([hunt.openIssueTitles(), hunt.openAdvisoryTitles()].map(p => p.catch(() => [] as string[])))).flat().map(titleKey));
+    const files = new Map(response.files.map(path => [path.replace(/\//g, '__'), path] as const));
+    const byBase = (name: string) => [...files].find(([key, path]) => key === name || path.split('/').pop() === name)?.[0];
+    const evidence = [...files].filter(([name]) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,299}$/.test(name)).map(([name, path]) => ({ name, path }));
+    const findings: FindingRecord[] = [];
+    for (const f of response.answer.findings.slice(0, maxFindings)) {
+      const key = titleKey(f.title), duplicate = known.has(key);
+      known.add(key);
+      findings.push({ title: f.title, security: f.security || securityHint.test(`${f.title} ${f.observed} ${f.expected}`), severity: f.severity, steps: f.steps, observed: f.observed, expected: f.expected,
+        files: f.evidenceFiles.flatMap(n => byBase(n) ?? []), acceptanceCriteria: f.acceptanceCriteria, published: duplicate ? 'duplicate' : 'pending' });
+    }
+    const completed: RunRecord = { ...finished, status: 'completed', costUsd: cost, summary: response.answer.summary, files: evidence, findings };
+    await this.deps.store.write(completed);
+    await this.publishFindings(port, completed).catch(error => this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
+    this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'findings', findings: findings.length, costUsd: cost });
+    return 'done';
+  }
+
+  /**
+   * The GitHub side of a bug-hunt run, one step per finding and each once: an ordinary finding becomes an issue (labels harness:managed and sf:fehlersuche); a security
+   * finding becomes a private draft of a repository security advisory. Without the App's permission (403/404) nothing public is written: the finding stays in the monitor
+   * and Slack gets a neutral notice with the monitor link only. No public text names details of a security finding.
+   */
+  async publishFindings(port: AcceptancePort, record: RunRecord): Promise<void> {
+    if (record.role !== 'bug-hunt' || record.status !== 'completed' || !record.findings) return;
+    let current = record;
+    const save = async (index: number, patch: Partial<FindingRecord>) => {
+      current = { ...current, findings: current.findings!.map((f, i) => i === index ? { ...f, ...patch } : f) };
+      await this.deps.store.write(current);
+    };
+    const monitor = this.link(record.id);
+    let failure: unknown, withheld = false;
+    for (const [index, f] of record.findings.entries()) {
+      if (f.published !== 'pending') continue;
+      try {
+        if (!f.security) {
+          const body = `Die Fehlersuche hat auf der Testinstanz einen Fehler gefunden.\n\nGefunden von: Fehlersuche ${record.id}\n\nSchwere: ${f.severity}\n\n## Schritte\n\n${f.steps.map((s, i) => `${i + 1}. ${line(s, 500)}`).join('\n')}\n\n` +
+            `## Beobachtung und Erwartung\n\nBeobachtet: ${line(f.observed, 2000)}\n\nErwartet: ${line(f.expected, 2000)}\n\nNachweise (Screenshots, Video, Trace, Antworten): ${monitor}\n\n## Acceptance criteria\n\n${f.acceptanceCriteria.map(c => `- ${line(c, 500)}`).join('\n')}\n`;
+          const number = await port.createIssue(`Fehlersuche: ${line(f.title, 200)}`.slice(0, 250), body, ['harness:managed', 'sf:fehlersuche']);
+          await save(index, { published: 'issue', reference: String(number) });
+          continue;
+        }
+        const hunt = port.bugHunt;
+        const description = `Gefunden von: Fehlersuche ${record.id}\n\nSchwere: ${f.severity}\n\n## Schritte\n\n${f.steps.map((s, i) => `${i + 1}. ${line(s, 500)}`).join('\n')}\n\n## Beobachtung und Erwartung\n\nBeobachtet: ${line(f.observed, 2000)}\n\nErwartet: ${line(f.expected, 2000)}\n\n` +
+          `Nachweise im Monitor: ${monitor}\n\n## Acceptance criteria\n\n${f.acceptanceCriteria.map(c => `- ${line(c, 500)}`).join('\n')}\n`;
+        try {
+          if (!hunt) throw Object.assign(new Error('no advisory port'), { status: 404 });
+          const id = await hunt.createAdvisory({ summary: line(f.title, 1024), description, severity: f.severity });
+          await save(index, { published: 'advisory', reference: id });
+        } catch (error) {
+          const status = (error as { status?: number }).status;
+          if (status !== 403 && status !== 404) throw error;
+          // The App may not write advisories: no public issue. The finding stays in the monitor.
+          await save(index, { published: 'monitor' });
+          withheld = true;
+        }
+      } catch (error) { failure ??= error; }
+    }
+    if (withheld) await port.notify?.(`Fehlersuche ${record.repository}: Ein Befund liegt nur im Monitor vor (keine private Security Advisory möglich). Bitte dort prüfen: ${monitor}`).catch(() => undefined);
+    if (failure) throw failure;
   }
 
   /** The GitHub side of a completed run: the follow-up (at most one per run), the comment, the label. Each step once. */
@@ -270,9 +431,10 @@ export class AcceptanceRunner {
 
   /** The list the monitor reads (GET /v1/acceptance). */
   async list(days: number, repository?: string) {
-    return (await this.deps.store.list(days, this.now(), repository)).map(r => ({ id: r.id, repository: r.repository, issue: r.issue, pullRequest: r.pullRequest, status: r.status,
+    return (await this.deps.store.list(days, this.now(), repository)).map(r => ({ id: r.id, role: r.role ?? 'acceptance', repository: r.repository, issue: r.issue, pullRequest: r.pullRequest, status: r.status,
       outcome: r.outcome, startedAt: r.startedAt, finishedAt: r.finishedAt, costUsd: r.costUsd, summary: r.summary,
-      criteria: r.criteria.map(c => ({ criterion: c.criterion, result: c.result, observed: c.observed, files: c.screenshots })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue }));
+      criteria: r.criteria.map(c => ({ criterion: c.criterion, result: c.result, observed: c.observed, files: c.screenshots })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue,
+      ...(r.role === 'bug-hunt' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, security: f.security, severity: f.severity, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })) } : {}) }));
   }
 }
 
