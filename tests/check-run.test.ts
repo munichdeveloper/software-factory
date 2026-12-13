@@ -173,10 +173,10 @@ it('applies the same delivery only once', async () => {
   expect(await x.click({ identifier })).toEqual({ applied: false });
   expect(x.f.comments.length).toBe(comments);
 });
-it('offers no button for critical risk', async () => {
+it('offers the approval button for critical risk, which only a person can use (#722)', async () => {
   const x = fixture(); x.cfg.merge.risk.enabled = true;
   await x.run({ assess: vi.fn(async () => ({ class: 'critical' as const, reason: 'Ändert die Pipeline.', factors: [] })) });
-  expect(x.shown.some(s => s.view.actions)).toBe(false);
+  expect(x.shown.some(s => s.view.actions)).toBe(true);
   await expect(x.click({ identifier: approvalIdentifier('a'.repeat(64)) })).rejects.toThrow('STALE_APPROVAL');
 });
 it('offers Zurückstellung überstimmen for a defer without blocking finding, and approves it', async () => {

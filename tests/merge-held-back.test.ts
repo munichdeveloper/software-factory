@@ -34,7 +34,7 @@ describe('held-back GitHub folder files (software-factory#320)', () => {
     expect(x.f.labels).not.toContain('sf:needs-human');
     expect((await x.run()).merged).toBe(1);
     expect(x.api.merge).toHaveBeenCalledWith(52, '9'.repeat(40), 'squash'); expect(x.pushHeldBack).toHaveBeenCalledTimes(1);
-    expect(x.f.comments.some(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type === 'merge_risk' && c.body.includes('critical'))).toBe(true);
+    expect(x.f.comments.some(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type === 'merge_risk' && c.body.includes('sensible Bereiche'))).toBe(true);
   });
   it('asks again with a new id for any commit after the push', async () => {
     const x = held(); x.approve(); await x.run();

@@ -44,3 +44,13 @@ it('keeps only follow-up warnings', () => {
   expect(followUpWarnings(['Folgeaufgabe: a', ' Folgeaufgabe: b ', 'c'])).toEqual(['Folgeaufgabe: a', 'Folgeaufgabe: b']);
   expect(normalizeAnswer({ objection: false, reasons: [] }).warnings).toEqual([]);
 });
+it('gives the checker the sensitive hits and the critical mechanism, and states that touching alone is no objection (#722)', () => {
+  const risk = { class: 'critical' as const, source: 'ai' as const, aiClass: 'critical' as const, matchedAreas: [], builtinPaths: [], lines: 1, reason: 'Löscht die Tabelle orders ohne Sicherung.', factors: [],
+    sensitive: [{ path: '.github/workflows/factory.yml', reason: 'bindet den Factory-Wrapper ein' }] };
+  const input = JSON.parse(objectionPrompt({ review: { facts: { comments: [] } as never, trustedScope: 's', trustedInstructions: 'i', changes: [] },
+    mergeReview: { decision: 'merge', reason: 'ok', findings: [] }, risk }));
+  expect(input.riskRecord.sensitive).toEqual(risk.sensitive);
+  expect(input.riskRecord.criticalFinding).toBe('Löscht die Tabelle orders ohne Sicherung.');
+  for (const text of ['merely touches a sensitive path', 'weakens a protection', 'required checks', 'secrets reaching new recipients', 'criticalFinding', 'MUST raise an objection yourself', 'never merged automatically'])
+    expect(objectionInstructions).toContain(text);
+});

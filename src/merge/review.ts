@@ -3,7 +3,7 @@ import { hash } from '../state/identity.js';
 import { policyVersion } from '../policies/engine.js';
 import { locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, plainReview, type LocatedReview, type MergeReview, type ReviewInput } from './contract.js';
 import { pullRequestReview } from './review-comments.js';
-import { builtinCriticalPaths, classifyRisk, describeRisk, type RiskAssessor, type RiskRecord } from './risk.js';
+import { builtinCriticalPaths, classifyRisk, describeRisk, riskRank, ruleFloorClass, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
 import { safeRepoPath } from './base-files.js';
 import { combineReviews, defaultMaxParts, reviewParts } from './parts.js';
@@ -97,7 +97,7 @@ export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promis
   const risk = this.config.merge.risk;
   // One assessment per head, base and risk configuration; the built-in list is part of the protocol. v3 (0.26.0):
   // fixed Haiku assessor and hard rules, so heads assessed by Jev are assessed again.
-  const riskKey = risk.enabled ? hash({ protocol: 'sf-merge-risk-v4', repository: this.api.repository.toLowerCase(), head: f.head, base: f.base,
+  const riskKey = risk.enabled ? hash({ protocol: 'sf-merge-risk-v5', repository: this.api.repository.toLowerCase(), head: f.head, base: f.base,
     risk: { ...risk, objectionCheckFrom: undefined }, builtin: builtinCriticalPaths, requiredChecks: this.config.merge.requiredChecks, validationWorkflow: this.config.merge.validationWorkflow }) : null;
   const cachedRisk = riskKey ? this.events(f).find(e => e.data.type === 'merge_risk' && e.data.riskKey === riskKey) : undefined;
   let context: Promise<ReviewInput> | undefined;
@@ -195,9 +195,11 @@ export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promis
       .then(parts => classifyRisk(input.changes, risk, assessor, parts, this.config.merge)),
       () => classifyRisk([], risk, { assess: () => Promise.reject(new Error('No context')) }));
   const [review, assessed] = await Promise.all([reviewing, assessing]);
-  // GitHub folder changes a coding run wrote, and a stack bringing them to the default branch, are always critical (#320).
+  // GitHub folder changes a coding run wrote, and a stack bringing them to the default branch, are sensitive (#320, #722): at least high, never merged on the class alone.
   const writtenByFactory = !!held || (/^sf\/stack-\d+$/.test(f.headBranch) && (await load().then(i => i.changes, () => [])).some(c => isGitHubFolderPath(c.path)));
-  const riskRecord: RiskRecord | null = assessed && writtenByFactory && assessed.class !== 'critical' ? { ...assessed, class: 'critical' } : assessed;
+  const riskRecord: RiskRecord | null = assessed && writtenByFactory && assessed.source !== 'error'
+    ? { ...assessed, class: riskRank(assessed.class) < riskRank(ruleFloorClass) ? ruleFloorClass : assessed.class,
+      sensitive: [...(assessed.sensitive ?? []), { path: '.github/', reason: 'Änderung im GitHub-Ordner, von der Factory geschrieben' }].slice(0, 20) } : assessed;
   const reviewedOwnKey = (review.decision === 'request_changes' || review.findings.some(x => x.severity === 'blocking')) && !cached ? await load().then(i => ownKeyOf(changeFingerprint(i.changes)), () => undefined) : undefined;
   await this.event(f, `merge-review:${reviewKey}`, { type: 'merge_review', head: f.head, base: f.base, reviewKey, review, verdictKey, ...(reviewedOwnKey ? { ownKey: reviewedOwnKey } : {}) },
     `**KI-Entscheidung: ${review.decision}**\n\n${review.reason}\n\n${review.findings.map(x => `- ${x.severity}: ${x.path} – ${x.explanation}`).join('\n')}\n\n${followUps(review, earlierRequest)}${reviewNote ? `${reviewNote}\n\n` : ''}Head: \`${f.head}\`; Basis: \`${f.base}\`.`);

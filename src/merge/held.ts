@@ -35,13 +35,13 @@ export async function holdBack(this: MergeManager, f: MergeFacts, held: { id: st
   const approver = await this.approverOf(f.comments, id, f.number);
   if (!approver) {
     const line = `/harness approve ${id}`;
-    this.note(f.number, 'approval-required', `Änderungen im GitHub-Ordner warten auf Freigabe (critical). Freigeben mit diesem Kommentar am PR: ${line}`, 'critical', { id, overrule: false });
+    this.note(f.number, 'approval-required', `Sensible Änderung im GitHub-Ordner, wartet auf Freigabe. Freigeben mit diesem Kommentar am PR: ${line}`, 'critical', { id, overrule: false });
     const request = { type: 'merge_approval_required' as const, prNumber: f.number, head: f.head, base: f.base, approvalId: id, riskClass: 'critical' as const,
       autoMergeUpTo: this.config.merge.risk.autoMergeUpTo };
     await this.event(f, `merge-approval-required:${id}`, request);
     await this.needsHuman(f, true, task, 'approval');
     if (task) await this.approvalOnTask(task, snapshot, request);
-    await this.explain(f, `Änderungen im GitHub-Ordner warten auf Freigabe (critical): ${data.files.map(x => `\`${x.path.replaceAll('`', '')}\``).join(', ')}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
+    await this.explain(f, `Sensible Änderung im GitHub-Ordner, wartet auf Freigabe: ${data.files.map(x => `\`${x.path.replaceAll('`', '')}\``).join(', ')}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
     return false;
   }
   return this.pushHeld(f, id, data, approver, task);

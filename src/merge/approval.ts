@@ -4,7 +4,7 @@ import { untrustedEdit } from '../state/content-trust.js';
 import { hash, taskVersion } from '../state/identity.js';
 import { permission } from '../policies/engine.js';
 import type { MergeFacts, MergeReview, ReviewInput } from './contract.js';
-import { aboveThreshold, riskRank, type RiskRecord } from './risk.js';
+import { aboveThreshold, isSensitive, riskRank, type RiskRecord } from './risk.js';
 import { reconstruct } from '../state/reconstruct.js';
 import { describeReason, followUpWarnings, normalizeAnswer, maxObjectionReasons, type ObjectionReason, type ObjectionResult } from './objection.js';
 import { approvalIdentifier } from './check-run.js';
@@ -40,7 +40,7 @@ export async function approvalOnTask(this: MergeManager, task: Snapshot['issues'
   const key = `merge-approval-required:${data.approvalId}`;
   if ((snapshot.comments.get(task.number) ?? []).some(c => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) return;
   const journal = encodeEvent({ version: 1, key, at: new Date().toISOString(), correlationId: this.correlationId, data });
-  const summary = Buffer.from(`\n\n### Software Factory – Freigabe nötig\n\n${safe(`PR #${data.prNumber} ist geprüft, wartet aber auf eine menschliche Freigabe: ${data.lapsed ? `Die Freigabe von @${data.lapsed.approver} gilt nicht mehr, weil ${data.lapsed.reason}. ` : ''}Risiko ${data.riskClass} liegt über der Schwelle ${data.autoMergeUpTo} für automatisches Mergen. Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}\n\n\`/harness approve ${data.approvalId}\``);
+  const summary = Buffer.from(`\n\n### Software Factory – Freigabe nötig\n\n${safe(`PR #${data.prNumber} ist geprüft, wartet aber auf eine menschliche Freigabe: ${data.lapsed ? `Die Freigabe von @${data.lapsed.approver} gilt nicht mehr, weil ${data.lapsed.reason}. ` : ''}${riskRank(data.riskClass) > riskRank(data.autoMergeUpTo) ? `Risiko ${data.riskClass} liegt über der Schwelle ${data.autoMergeUpTo} für automatisches Mergen.` : `Risiko ${data.riskClass}: der PR berührt sensible Bereiche und mergt nie allein auf Grund der Klasse.`} Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}\n\n\`/harness approve ${data.approvalId}\``);
   await this.api.comment(task.number, journal + summary.subarray(0, Math.max(0, 60000 - Buffer.byteLength(journal) - 4)).toString('utf8'));
 }
 /**
@@ -89,7 +89,7 @@ export async function verdictStep(this: MergeManager, c: Judged): Promise<Verdic
   // A part merged into its stack branch reaches nobody: the stack's pull request to the default branch carries the
   // risk gate for the whole change (Johannes, 2026-11-29). Its risk is still assessed and shown.
   const riskGate = stackOrigin === null && !!riskKey && !!riskRecord && risk.mode === 'enforce' && (review.decision === 'merge' || deferred) &&
-    permission(this.config, 'merge_pr') === 'allow' && aboveThreshold(riskRecord.class, risk);
+    permission(this.config, 'merge_pr') === 'allow' && (aboveThreshold(riskRecord.class, risk) || isSensitive(riskRecord));
   // A person may overrule a deferral, never a request for changes or a blocking finding, and never where the Factory
   // does not merge at all (critical or aboveThreshold: block).
   const overridable = deferred && !(riskGate && risk.aboveThreshold === 'block');
@@ -158,11 +158,14 @@ export async function recheckStep(this: MergeManager, c: Verdicted): Promise<Liv
   if (riskGate && risk.aboveThreshold === 'block') {
     await this.event(live, `merge-risk-handover:${hash({ head: f.head, base: f.base, riskKey })}`, { type: 'merge_risk_handover', prNumber: number,
       head: f.head, base: f.base, riskKey: riskKey!, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo });
-    this.note(number, 'handover', `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}; bitte selbst mergen.`);
-    await this.explain(live, `Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}; die Factory mergt diesen PR nicht. Bitte selbst prüfen und mergen.`); return null;
+    this.note(number, 'handover', `${gateReason(riskRecord!, risk)}; bitte selbst mergen.`);
+    await this.explain(live, `${gateReason(riskRecord!, risk, true)}; die Factory mergt diesen PR nicht. Bitte selbst prüfen und mergen.`); return null;
   }
   return { live, liveOwner };
 }
+/** Why the risk gate holds a pull request: the class above the threshold, or sensitive areas under it. */
+const gateReason = (record: RiskRecord, risk: Parameters<typeof aboveThreshold>[1], is = false) => aboveThreshold(record.class, risk)
+  ? `Risiko ${record.class} ${is ? 'liegt ' : ''}über der Schwelle ${risk.autoMergeUpTo}` : `Der PR berührt sensible Bereiche (Risiko ${record.class})`;
 /** The risk gate and the approval: a person's approval, the objection check, or the request for one. */
 export async function approvalStep(this: MergeManager, c: Rechecked): Promise<{ objectionWarnings: string[] } | null> {
   const { f, number, snapshot, at, owner, adopted, stackOrigin, held, heldPushed, heldGate, heldCheck, earlierRequest, reviewKey, review, riskRecord, riskKey, risk, load, plan, riskGate, approvalFor, approverIn, live, liveOwner } = c;
@@ -218,8 +221,8 @@ export async function approvalStep(this: MergeManager, c: Rechecked): Promise<{ 
     // Objection check (#466): merge by default unless a model names a concrete reason against it. Never for a deferral or a
     // failed risk assessment, and for held-back files (#538) only where objectionCheckFrom is set; the result is journaled once per head, base, review and risk key.
     if (!approved && !held_ && (!heldGate || heldCheck) && review.decision === 'merge' && this.options.objection && (standing || (heldCheck && riskRecord?.source !== 'error' && !!riskRecord &&
-      riskRank(riskRecord.class) >= riskRank(risk.objectionCheckFrom!)) || (!heldGate && riskGate && risk.aboveThreshold === 'approval' && risk.objectionCheckFrom &&
-      riskRecord!.source !== 'error' && riskRank(riskRecord!.class) >= riskRank(risk.objectionCheckFrom)))) {
+      (isSensitive(riskRecord) || riskRank(riskRecord.class) >= riskRank(risk.objectionCheckFrom!))) || (!heldGate && riskGate && risk.aboveThreshold === 'approval' && risk.objectionCheckFrom &&
+      riskRecord!.source !== 'error' && (isSensitive(riskRecord) || riskRank(riskRecord!.class) >= riskRank(risk.objectionCheckFrom))))) {
       const checkKey = hash({ head: f.head, base: f.base, reviewKey, riskKey });
       const prefix = `merge-objection-check:${checkKey}`;
       // A failed check is no result: it is journaled per try and the check runs again in the next pass.
@@ -247,7 +250,8 @@ export async function approvalStep(this: MergeManager, c: Rechecked): Promise<{ 
         const text = carried ? `**Einwandprüfung: Einwand bleibt.** Der Einwand gegen einen früheren Head gilt weiter, bis eine Änderung des PR selbst ihn behebt und die Einwandprüfung das ausdrücklich bestätigt; ein erneutes Nichtfinden genügt nicht. Er wird wie ein Befund des Reviews behandelt (Nacharbeit):${reasons.length ? `\n\n${reasons.map(r => `- ${describeReason(r)}`).join('\n')}` : ''}`
           : result === 'no_objection'
           ? standing ? `**Einwandprüfung: früherer Einwand behoben, kein Einwand.** Die Einwandprüfung (${this.options.objection.model}) hat mit dem Nacharbeits-Kontext (frühere Befunde und Einwand, Diff seit dem beanstandeten Head) bestätigt, dass die Änderung des PR den Einwand behebt, und keinen neuen Grund gegen den Merge gefunden. Die Factory merged ohne menschliche Freigabe.${warnings.length ? `\n\n${warnings.map(w => `- ${w}`).join('\n')}` : ''}\n\nHead: \`${f.head}\`; Basis: \`${f.base}\`.`
-          : `**Einwandprüfung: kein Einwand.** Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}, die Einwandprüfung (${this.options.objection.model}) hat aber keinen konkreten Grund gegen den Merge gefunden. Die Factory merged ohne menschliche Freigabe.${warnings.length ? `\n\n${warnings.map(w => `- ${w}`).join('\n')}` : ''}\n\nHead: \`${f.head}\`; Basis: \`${f.base}\`.`
+          : riskRecord!.class === 'critical' ? `**Einwandprüfung: kein Einwand, aber Widerspruch zur Bewertung.** Die Risikobewertung hat \`critical\` vergeben, die Einwandprüfung (${this.options.objection.model}) hat den genannten Mechanismus nicht bestätigt und keinen Einwand erhoben. critical wird nie automatisch gemergt: Die Factory merged nicht, eine Person entscheidet.${warnings.length ? `\n\n${warnings.map(w => `- ${w}`).join('\n')}` : ''}\n\nHead: \`${f.head}\`; Basis: \`${f.base}\`.`
+          : `**Einwandprüfung: kein Einwand.** ${gateReason(riskRecord!, risk)}, die Einwandprüfung (${this.options.objection.model}) hat aber keinen konkreten Grund gegen den Merge gefunden. Die Factory merged ohne menschliche Freigabe.${warnings.length ? `\n\n${warnings.map(w => `- ${w}`).join('\n')}` : ''}\n\nHead: \`${f.head}\`; Basis: \`${f.base}\`.`
           : result === 'error' ? '**Einwandprüfung: fehlgeschlagen.** Die Prüfung ist fehlgeschlagen oder lieferte keine brauchbare Antwort. Das ist kein Einwand; die Prüfung läuft im nächsten Durchlauf erneut.'
           : `**Einwandprüfung: Einwand.** Es gibt einen konkreten Grund gegen den Merge. Er wird wie ein Befund des Reviews behandelt (Nacharbeit):${reasons.length ? `\n\n${reasons.map(r => `- ${describeReason(r)}`).join('\n')}` : ''}`;
         await this.event(live, result === 'error' ? `${prefix}:error:${checks.length}` : `${prefix}:${result}`, { type: 'merge_objection_check', head: f.head, base: f.base, reviewKey, riskKey: riskKey!,
@@ -266,7 +270,8 @@ export async function approvalStep(this: MergeManager, c: Rechecked): Promise<{ 
         if (await this.pushHeld(live, held.id, held.data, '', liveOwner, `objection-check:${checkKey}`)) report.updated++;
         return null;
       }
-      if (result === 'no_objection') { approved = true; objectionWarnings = warnings; }
+      // A real critical is never merged by the check: a person approves, also without an objection.
+      if (result === 'no_objection') { approved = riskRecord!.class !== 'critical'; objectionWarnings = warnings; }
       else {
         // An objection is one more review finding (Johannes, 2026-12-07): the same rework as a rejected review, and the
         // same review_rejected state once no rework is left. A person is asked only when a run reports blocked.
@@ -293,8 +298,8 @@ export async function approvalStep(this: MergeManager, c: Rechecked): Promise<{ 
     if (!approved && heldCheck && !heldPushed && held) { await this.holdBack(live, held, liveOwner, snapshot); return null; }
     if (!approved) {
       const lapseText = lapsed ? `Die Freigabe von @${lapsed.approver} gilt nicht mehr, weil ${lapsed.reason}. ` : '';
-      this.note(number, 'approval-required', `${lapseText}${riskGate ? `Risiko ${riskRecord!.class} über der Schwelle ${risk.autoMergeUpTo}: menschliche Freigabe nötig.` : 'Menschliche Freigabe nötig.'} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`, null,
-        riskRecord?.class !== 'critical' ? { id: approvalId, overrule: false } : undefined);
+      this.note(number, 'approval-required', `${lapseText}${riskGate ? `${gateReason(riskRecord!, risk)}: menschliche Freigabe nötig.` : 'Menschliche Freigabe nötig.'} Freigeben mit diesem Kommentar am PR: /harness approve ${approvalId}`, null,
+        { id: approvalId, overrule: false });
       if (riskGate) await this.event(live, `merge-approval-required:${approvalId}`, { type: 'merge_approval_required', prNumber: number,
         head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo, ...(lapsed ? { lapsed } : {}) });
       // Visible where people look: on the pull request and on its task, with the reason and the command (issue #204).
@@ -302,7 +307,7 @@ export async function approvalStep(this: MergeManager, c: Rechecked): Promise<{ 
       await this.needsHuman(live, true, liveOwner, 'approval');
       if (liveOwner && riskGate) await this.approvalOnTask(liveOwner, snapshot, { type: 'merge_approval_required', prNumber: number,
         head: f.head, base: f.base, approvalId, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo, ...(lapsed ? { lapsed } : {}) });
-      await this.explain(live, `${lapseText}${riskGate ? `Risiko ${riskRecord!.class} liegt über der Schwelle ${risk.autoMergeUpTo}. ` : ''}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`); return null;
+      await this.explain(live, `${lapseText}${riskGate ? `${gateReason(riskRecord!, risk, true)}. ` : ''}Menschliche Freigabe erforderlich: /harness approve ${approvalId}`); return null;
     }
   }
   return { objectionWarnings };
