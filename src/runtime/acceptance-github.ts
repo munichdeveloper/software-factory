@@ -6,10 +6,47 @@ import type { Config } from '../config/index.js';
 /** The acceptance run's GitHub access for one repository (software-factory#602). Only the broker holds these credentials. */
 export function githubAcceptancePort(a: { repositoryId: number; repository: string; api: Octokit; config(): Promise<Config>;
   /** Login of the Factory's GitHub App bot; only issues it created count as chain members. Without it, no chain is read. */
-  factoryLogin?: () => Promise<string> }): AcceptancePort {
+  factoryLogin?: () => Promise<string>;
+  /** Posts a neutral notice to the repository's attention channel (Slack); absent where no channel is configured. */
+  notice?: (text: string) => Promise<void> }): AcceptancePort {
   const [owner, repo] = a.repository.split('/') as [string, string];
   return {
     repository: a.repository, repositoryId: a.repositoryId, config: a.config,
+    ...(a.notice ? { notify: a.notice } : {}),
+    bugHunt: {
+      async isPublic() { return (await a.api.repos.get({ owner, repo })).data.private === false; },
+      async deployedCommit() {
+        // The same rule as `deployed`: the newest successful production deployment whose commit is on the default branch.
+        const { data: info } = await a.api.repos.get({ owner, repo });
+        const deployments = await a.api.repos.listDeployments({ owner, repo, environment: 'production', per_page: 30 });
+        let checked = 0;
+        for (const d of deployments.data) {
+          if (checked >= 10) break;
+          const { data: statuses } = await a.api.repos.listDeploymentStatuses({ owner, repo, deployment_id: d.id, per_page: 1 });
+          if (statuses[0]?.state !== 'success') continue;
+          checked++;
+          try {
+            const { data } = await a.api.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${d.sha}...${info.default_branch}` });
+            if (data.status === 'ahead' || data.status === 'identical') return d.sha;
+          } catch { /* a deployed commit that cannot be compared is not used */ }
+        }
+        return null;
+      },
+      async openIssueTitles() {
+        const issues = await a.api.paginate(a.api.issues.listForRepo, { owner, repo, state: 'open', labels: 'sf:fehlersuche', per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; });
+        return issues.filter(i => !i.pull_request).map(i => i.title);
+      },
+      async openAdvisoryTitles() {
+        try { return (await a.api.securityAdvisories.listRepositoryAdvisories({ owner, repo, state: 'draft', per_page: 100 })).data.map(x => x.summary); }
+        catch { return []; }
+      },
+      async createAdvisory(draft) {
+        // Created as a draft: visible to the repository's maintainers only. Without the App's permission GitHub answers 403 or 404 (the caller falls back).
+        const { data } = await a.api.securityAdvisories.createRepositoryAdvisory({ owner, repo, summary: draft.summary, description: draft.description, severity: draft.severity,
+          vulnerabilities: [{ package: { ecosystem: 'other', name: repo }, vulnerable_version_range: null, patched_versions: null }] });
+        return data.ghsa_id;
+      }
+    },
     async candidates(now) {
       const closed = (labels: string) => a.api.paginate(a.api.issues.listForRepo, { owner, repo, state: 'closed', labels, sort: 'updated', direction: 'desc',
         since: new Date(now.getTime() - 30 * 86400000).toISOString(), per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; });
