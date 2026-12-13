@@ -47,3 +47,43 @@ acceptance:
 - `schemas`: erlaubte Schemas; sie bilden den `search_path`, Verweise auf andere Schemas werden abgelehnt.
 - Unbekannte Felder werden abgelehnt.
 - Die DB-Rolle muss eine eigene Rolle nur mit SELECT auf die erlaubten Schemas sein (kein Zugriff auf andere Schemas, `pg_catalog`-Funktionen mit Schreibwirkung usw.). Die Prüfungen des Werkzeugs (Textprüfung, `BEGIN READ ONLY`, ein Statement pro Aufruf im Extended-Query-Protokoll) sind nur eine zusätzliche Absicherung, keine alleinige: Die Schemaprüfung ist eine Textprüfung und erkennt z. B. Funktionen nicht, die SQL aus einem String-Literal ausführen.
+
+**`acceptance.logins` (optional): zusätzliche Testkonten für die Rollen**
+
+Ohne diesen Unterabschnitt ändert sich nichts. Die Konten verwendet die Rolle `bug-hunt` (Berechtigungsfehler zwischen Konten oder Mandanten); die Abnahme nutzt weiter nur `login`.
+
+```yaml
+acceptance:
+  logins:
+    - name: ADMIN
+      usernameEnv: SF_ACCEPTANCE_<repository id>_ADMIN_USERNAME
+      passwordEnv: SF_ACCEPTANCE_<repository id>_ADMIN_PASSWORD
+    - name: MANDANT2
+      usernameEnv: SF_ACCEPTANCE_<repository id>_MANDANT2_USERNAME
+      passwordEnv: SF_ACCEPTANCE_<repository id>_MANDANT2_PASSWORD
+```
+
+- `name`: 1 bis 20 Zeichen aus `A–Z` und `0–9`, je Repository eindeutig (höchstens 10 Konten). Der Browser bekommt die Platzhalter `<NAME>_USERNAME` und `<NAME>_PASSWORD` (z. B. `ADMIN_USERNAME`); der Agent sieht die Werte nie.
+- `usernameEnv`, `passwordEnv`: müssen exakt `SF_ACCEPTANCE_<GitHub-Repository-ID>_<NAME>_USERNAME` bzw. `…_PASSWORD` heißen (gleiche Bindung ans Repo wie beim Login). Broker und Dienst prüfen das; bei Abweichung startet kein Lauf (Log `login-not-bound` mit den erwarteten Namen). Die Werte stehen im GitHub-Environment `production` von software-factory und kommen über `acceptance-env` in `.sf-acceptance.env`.
+- Unbekannte Felder werden abgelehnt.
+
+**`acceptance.roles` (optional): weitere Rollen des Abnahme-Dienstes**
+
+Eine Liste, **ohne Default**; ohne sie läuft nur die Abnahme, bestehende Konfigurationen bleiben unverändert. Jede Rollenart höchstens einmal, unbekannte Felder und Arten werden abgelehnt. Siehe [Rollen im Betrieb](../operations/acceptance-run-abnahmelauf.md#rollen-roles-des-abnahme-dienstes).
+
+```yaml
+acceptance:
+  roles:
+    - kind: bug-hunt          # fest: die Fehlersuche
+      weekday: wednesday      # monday … sunday (Berliner Tag); einmal je Repository und Woche
+      maxMinutes: 30          # 5 bis 60
+      maxCostUsd: 5           # bis 10; zusätzlich gilt der gemeinsame Tagesdeckel von 15 USD
+      model: claude-opus-5-5  # optional, Standard Opus
+      reasoningEffort: high   # optional (low, medium, high, xhigh, max), Standard high
+      notes: "Konto ADMIN ist Admin, USER ein normaler Nutzer."   # optional, bis 2000 Zeichen, nicht vertrauenswürdige Hinweise
+```
+
+- `kind: bug-hunt`: die wöchentliche Fehlersuche mit Quelltext (öffentliche Repositories) und den Konten aus `acceptance.logins`. Sie braucht `acceptance.url`, `login` und `maxTasksPerDay` wie die Abnahme; `acceptance.api` (Test-API) wird mitgenutzt, `acceptance.database` nicht.
+- `weekday`: der Wochentag, an dem der Broker ab `FACTORY_ACCEPTANCE_AT` nach der Abnahme startet.
+- `maxMinutes`, `maxCostUsd`: Laufzeit- und Kostengrenze des Laufs; der Broker kürzt das Budget auf den Rest des Tagesdeckels.
+- `notes` der Rolle werden an `acceptance.notes` angehängt und wie diese als nicht vertrauenswürdige Daten übergeben.

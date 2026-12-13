@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { parseDocument } from 'yaml';
 import { globPattern, riskClassSchema } from '../merge/risk.js';
-import { acceptanceDatabaseSchema, acceptanceEnvName } from '../acceptance/contract.js';
+import { acceptanceDatabaseSchema, acceptanceEnvName, acceptanceExtraLoginsSchema, acceptanceRolesSchema } from '../acceptance/contract.js';
 
 export const actionKinds = ['transition', 'close_issue', 'create_followup', 'prioritize', 'approve_task',
   'start_worker', 'retry_worker', 'cancel_worker', 'expand_scope', 'merge_pr'] as const;
@@ -121,7 +121,11 @@ export const acceptanceSchema = z.strictObject({
   /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding). */
   api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
   /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */
-  database: acceptanceDatabaseSchema.optional()
+  database: acceptanceDatabaseSchema.optional(),
+  /** Additional test accounts for the roles (software-factory#716); the names are bound to the repository (acceptanceLogins). */
+  logins: acceptanceExtraLoginsSchema.optional(),
+  /** Further roles of the acceptance service (the first: bug-hunt, weekly). Without it only the acceptance runs. */
+  roles: acceptanceRolesSchema.optional()
 });
 export type AcceptanceConfig = z.infer<typeof acceptanceSchema>;
 export const configSchema = z.strictObject({

@@ -373,14 +373,14 @@ describe('github port', () => {
 });
 
 describe('cost limits', () => {
-  it('passes each run at most 2 dollars and stops the day at 10 dollars', async () => {
+  it('passes each run at most 2 dollars and stops the day at 15 dollars for all roles together', async () => {
     const list = [1, 2, 3, 4, 5, 6, 7].map(n => candidate(n, 2));
     const { port, calls } = fakePort(list);
     const budgets: number[] = [];
     const { runner: r } = await runner({ ...port, config: async () => ({ acceptance: { ...acceptance, maxTasksPerDay: 10 } }) }, async q => { budgets.push((q as { maxCostUsd: number }).maxCostUsd); return okAnswer('passed', 2); });
     await r.runDaily();
-    expect(budgets).toEqual([2, 2, 2, 2, 2]);
-    expect(calls.labels).toHaveLength(5);
+    expect(budgets).toEqual([2, 2, 2, 2, 2, 2, 2]);
+    expect(calls.labels).toHaveLength(7);
   });
   it('shrinks the budget of a run to what is left of the day', async () => {
     const { port } = fakePort([candidate(1, 2), candidate(2, 2)]);
@@ -388,7 +388,7 @@ describe('cost limits', () => {
     const { runner: r, store } = await runner(port, async q => { budgets.push((q as { maxCostUsd: number }).maxCostUsd); return okAnswer('passed', 1.9); });
     await store.create('20261209-9-9-aaaaaaaa');
     await store.write({ id: '20261209-9-9-aaaaaaaa', repository: 'o/other', repositoryId: 9, issue: 9, issueTitle: 't', pullRequest: 9, status: 'completed', outcome: 'passed', day: '2026-12-09',
-      startedAt: now.toISOString(), finishedAt: now.toISOString(), costUsd: 8.5, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, published: { followUp: true, comment: true, label: true } });
+      startedAt: now.toISOString(), finishedAt: now.toISOString(), costUsd: 13.5, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, published: { followUp: true, comment: true, label: true } });
     await r.runDaily();
     expect(budgets).toEqual([1.5]);
   });
@@ -824,5 +824,557 @@ describe('acceptance database tool (#709)', () => {
     expect(text).toContain('Only read');
     expect(claudeArgs({ schema: '{}', systemFile: 's', mcpConfig: 'm', budgetUsd: 1, database: true })).toContain('mcp__db');
     expect(claudeArgs({ schema: '{}', systemFile: 's', mcpConfig: 'm', budgetUsd: 1 })).not.toContain('mcp__db');
+  });
+});
+
+// ---- Roles and the bug hunt (software-factory#716) ----
+const huntConfig = (extra: Record<string, unknown> = {}) => ({ ...acceptance, logins: [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_1_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_ADMIN_PASSWORD' }],
+  roles: [{ kind: 'bug-hunt' as const, weekday: 'wednesday' as const, maxMinutes: 30, maxCostUsd: 5 }], ...extra });
+const huntFinding = (over: Record<string, unknown> = {}) => ({ title: 'Speichern ohne Titel möglich', security: false, severity: 'medium' as const, steps: ['Formular öffnen', 'Speichern klicken'], observed: 'Leerer Eintrag gespeichert',
+  expected: 'Fehlermeldung', evidenceFiles: ['shot-1.png'], acceptanceCriteria: ['Leerer Titel wird abgelehnt'], ...over });
+const huntAnswer = (findings: ReturnType<typeof huntFinding>[], costUsd = 1.5): ServiceResponse => ({ status: 'findings', costUsd, files: ['shot-1.png', 'quelltext.txt'], answer: { summary: 'Lauf', findings } });
+function huntPort(over: Partial<AcceptancePort> = {}, hunt: Partial<NonNullable<AcceptancePort['bugHunt']>> = {}, config: unknown = huntConfig()) {
+  const { port, calls } = fakePort([]);
+  const advisories: { summary: string; description: string; severity: string }[] = [], notices: string[] = [];
+  const full: AcceptancePort = { ...port, config: async () => ({ acceptance: config as never }), notify: async text => { notices.push(text); },
+    bugHunt: { isPublic: async () => true, deployedCommit: async () => 'a'.repeat(40), openIssueTitles: async () => [], openAdvisoryTitles: async () => [],
+      createAdvisory: async draft => { advisories.push(draft); return 'GHSA-test-test-test'; }, ...hunt }, ...over };
+  return { port: full, calls, advisories, notices };
+}
+
+describe('roles: configuration', () => {
+  const base = 'version: 1\nfactory:\n  scope: test\n';
+  const yaml = (extra: string) => `${base}acceptance:\n  url: https://app.example.test\n  login: { usernameEnv: SF_ACCEPTANCE_1_USERNAME, passwordEnv: SF_ACCEPTANCE_1_PASSWORD }\n  maxTasksPerDay: 5\n${extra}`;
+  const role = (fields: string) => yaml(`  roles:\n    - { kind: bug-hunt, ${fields} }\n`);
+  it('has no roles and no additional logins by default, so existing configurations stay as they are', () => {
+    const config = loadConfig(yaml('')).acceptance!;
+    expect(config.roles).toBeUndefined(); expect(config.logins).toBeUndefined();
+  });
+  it('accepts a bug-hunt role with optional model, effort and notes', () => {
+    expect(loadConfig(role('weekday: wednesday, maxMinutes: 30, maxCostUsd: 5')).acceptance!.roles).toEqual([{ kind: 'bug-hunt', weekday: 'wednesday', maxMinutes: 30, maxCostUsd: 5 }]);
+    expect(loadConfig(role('weekday: sunday, maxMinutes: 5, maxCostUsd: 10, model: claude-opus-5-5, reasoningEffort: high, notes: "Konto ADMIN ist Admin"')).acceptance!.roles).toHaveLength(1);
+  });
+  it('rejects unknown weekdays, kinds and fields, and values outside the limits', () => {
+    for (const fields of ['weekday: mittwoch, maxMinutes: 30, maxCostUsd: 5', 'weekday: monday, maxMinutes: 4, maxCostUsd: 5', 'weekday: monday, maxMinutes: 61, maxCostUsd: 5',
+      'weekday: monday, maxMinutes: 30, maxCostUsd: 10.5', 'weekday: monday, maxMinutes: 30, maxCostUsd: 0', 'weekday: monday, maxMinutes: 30', 'maxMinutes: 30, maxCostUsd: 5',
+      'weekday: monday, maxMinutes: 30, maxCostUsd: 5, extra: 1', 'weekday: monday, maxMinutes: 30, maxCostUsd: 5, reasoningEffort: huge']) expect(() => loadConfig(role(fields)), fields).toThrow();
+    expect(() => loadConfig(yaml('  roles:\n    - { kind: ui, weekday: monday, maxMinutes: 30, maxCostUsd: 5 }\n'))).toThrow();
+    expect(() => loadConfig(yaml('  roles:\n    - { kind: bug-hunt, weekday: monday, maxMinutes: 30, maxCostUsd: 5 }\n    - { kind: bug-hunt, weekday: friday, maxMinutes: 30, maxCostUsd: 5 }\n'))).toThrow();
+  });
+  it('accepts additional logins with unique names of 1 to 20 characters A-Z and 0-9', () => {
+    const login = (name: string) => `  logins:\n    - { name: ${name}, usernameEnv: ${['SF_ACCEPTANCE', 1, name, 'USERNAME'].join('_')}, passwordEnv: ${['SF_ACCEPTANCE', 1, name, 'PASSWORD'].join('_')} }\n`;
+    expect(loadConfig(yaml(login('ADMIN'))).acceptance!.logins).toEqual([{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_1_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_ADMIN_PASSWORD' }]);
+    expect(loadConfig(yaml(login('A'.repeat(20)))).acceptance!.logins).toHaveLength(1);
+    for (const name of ['A'.repeat(21), 'admin', 'AD_MIN', 'AD-MIN']) expect(() => loadConfig(yaml(login(name))), name).toThrow();
+    expect(() => loadConfig(yaml('  logins:\n    - { name: ADMIN, usernameEnv: SF_ACCEPTANCE_1_A_USERNAME, passwordEnv: SF_ACCEPTANCE_1_A_PASSWORD }\n    - { name: ADMIN, usernameEnv: SF_ACCEPTANCE_1_B_USERNAME, passwordEnv: SF_ACCEPTANCE_1_B_PASSWORD }\n'))).toThrow();
+    expect(() => loadConfig(yaml('  logins:\n    - { name: ADMIN, usernameEnv: ANTHROPIC_API_KEY, passwordEnv: SF_ACCEPTANCE_1_ADMIN_PASSWORD }\n'))).toThrow();
+    expect(() => loadConfig(yaml('  logins:\n    - { name: ADMIN, usernameEnv: SF_ACCEPTANCE_1_ADMIN_USERNAME, passwordEnv: SF_ACCEPTANCE_1_ADMIN_PASSWORD, password: x }\n'))).toThrow();
+  });
+  it('binds the names of additional logins to the repository', async () => {
+    const { extraLoginBound, extraLoginNames } = await import('../src/acceptance/contract.js');
+    expect(extraLoginNames(1120548532, 'ADMIN')).toEqual({ usernameEnv: 'SF_ACCEPTANCE_1120548532_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1120548532_ADMIN_PASSWORD' });
+    const own = { name: 'ADMIN', ...extraLoginNames(1, 'ADMIN') };
+    expect(extraLoginBound(1, own)).toBe(true);
+    expect(extraLoginBound(2, own)).toBe(false);
+    expect(extraLoginBound(1, { ...own, name: 'USER' })).toBe(false);
+    expect(extraLoginBound(1, { ...own, passwordEnv: 'SF_ACCEPTANCE_1_USERNAME' })).toBe(false);
+    expect(extraLoginBound(1, { name: 'ad', usernameEnv: 'SF_ACCEPTANCE_1_ad_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_ad_PASSWORD' })).toBe(false);
+  });
+  it('is part of the published JSON schema', async () => {
+    const schema = JSON.parse(await readFile(join(import.meta.dirname, '..', 'schemas', 'config.schema.json'), 'utf8')) as { properties: { acceptance: { properties: Record<string, unknown> } } };
+    expect(Object.keys(schema.properties.acceptance.properties)).toEqual(expect.arrayContaining(['roles', 'logins']));
+  });
+});
+
+describe('bug hunt: trigger', () => {
+  const wednesday = new Date('2026-12-09T05:00:00Z'); // 06:00 Berlin
+  const at = (offsetMs: number) => new Date(wednesday.getTime() + offsetMs);
+  const setup = async (service: (r: unknown) => Promise<unknown>, over: Partial<AcceptancePort> = {}) => {
+    const h = huntPort(over);
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    const make = (time: Date, port: AcceptancePort = h.port) => new AcceptanceRunner({ ports: () => [port], store, service, now: () => time, log: () => {} });
+    return { ...h, store, make };
+  };
+  it('starts once on the configured weekday after the acceptance, and not on other days', async () => {
+    const order: string[] = [];
+    const task = candidate(1, 2);
+    const { make, calls } = await setup(async q => { order.push((q as { role?: string }).role ?? 'acceptance'); return (q as { role?: string }).role === 'bug-hunt' ? huntAnswer([]) : okAnswer('passed', 0.2); },
+      { candidates: async () => [task] });
+    await make(at(0)).runDaily();
+    expect(order).toEqual(['acceptance', 'bug-hunt']);
+    expect(calls.labels).toEqual([[1, 'sf:abgenommen']]);
+    for (const offset of [86400000, 2 * 86400000, 3 * 86400000, 5 * 86400000]) await make(at(offset)).runDaily(); // Thursday to Monday
+    expect(order.filter(r => r === 'bug-hunt')).toHaveLength(1);
+    await make(at(7 * 86400000)).runDaily(); // next Wednesday
+    expect(order.filter(r => r === 'bug-hunt')).toHaveLength(2);
+  });
+  it('runs only once per repository and week, also after a restart of the broker', async () => {
+    let calls = 0;
+    const { make } = await setup(async () => { calls++; return huntAnswer([]); });
+    await make(at(0)).runDaily();
+    expect(calls).toBe(1);
+    await make(at(3600000)).runDaily(); // the restarted broker (new runner, same volume), later the same Wednesday
+    await make(at(10 * 3600000)).runDaily();
+    expect(calls).toBe(1);
+  });
+  it('counts an interrupted or failed attempt as the week\'s run', async () => {
+    let calls = 0;
+    const { make } = await setup(async () => { calls++; throw new Error('down'); });
+    await make(at(0)).runDaily();
+    await make(at(3600000)).runDaily();
+    expect(calls).toBe(1);
+  });
+  it('does nothing without a roles entry, without the port support or with logins of another repository', async () => {
+    let calls = 0;
+    const service = async () => { calls++; return huntAnswer([]); };
+    for (const port of [huntPort({}, {}, { ...acceptance }).port, huntPort({ bugHunt: undefined as never }).port,
+      huntPort({}, {}, huntConfig({ logins: [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_2_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_2_ADMIN_PASSWORD' }] })).port,
+      huntPort({}, {}, huntConfig({ logins: [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_1_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_USERNAME' }] })).port]) {
+      const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+      await new AcceptanceRunner({ ports: () => [port], store, service, now: () => wednesday, log: () => {} }).runDaily();
+    }
+    expect(calls).toBe(0);
+  });
+  it('starts no acceptance run either when an additional login is not bound to the repository', async () => {
+    let calls = 0;
+    const { port } = huntPort({ candidates: async () => [candidate(1, 2)] }, {}, huntConfig({ logins: [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_2_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_2_ADMIN_PASSWORD' }] }));
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    await new AcceptanceRunner({ ports: () => [port], store, service: async () => { calls++; return okAnswer('passed'); }, now: () => wednesday, log: () => {} }).runDaily();
+    expect(calls).toBe(0);
+  });
+  it('does not touch the daily task quota of the acceptance and does not select its record as a task', async () => {
+    const task = candidate(1, 2);
+    const requests: { role?: string }[] = [];
+    const { make, store } = await setup(async q => { requests.push(q as { role?: string }); return (q as { role?: string }).role === 'bug-hunt' ? huntAnswer([]) : okAnswer('passed', 0.2); }, { candidates: async () => [task, candidate(2, 2)] });
+    await store.create('20261209-1-0-aaaaaaaa');
+    await make(at(0), { ...huntPort({ candidates: async () => [task, candidate(2, 2)] }, {}, huntConfig({ maxTasksPerDay: 2 })).port }).runDaily();
+    expect(requests.map(r => r.role ?? 'acceptance')).toEqual(['acceptance', 'acceptance', 'bug-hunt']);
+  });
+  it('stays out of the hunt when the acceptance stopped because the model account is used up', async () => {
+    const roles: string[] = [];
+    const { make } = await setup(async q => { roles.push((q as { role?: string }).role ?? 'acceptance'); return { status: 'limit', reason: 'usage', costUsd: 0 }; }, { candidates: async () => [candidate(1, 2)] });
+    await make(at(0)).runDaily();
+    expect(roles).toEqual(['acceptance']);
+  });
+});
+
+describe('bug hunt: budget', () => {
+  const wednesday = new Date('2026-12-09T05:00:00Z');
+  const spend = async (store: AcceptanceStore, costUsd: number) => {
+    const id = '20261209-9-9-aaaaaaaa';
+    await store.create(id);
+    await store.write({ id, repository: 'o/other', repositoryId: 9, issue: 9, issueTitle: 't', pullRequest: 9, status: 'completed', outcome: 'passed', day: '2026-12-09', startedAt: wednesday.toISOString(), finishedAt: wednesday.toISOString(),
+      costUsd, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, published: { followUp: true, comment: true, label: true } });
+  };
+  it('passes the role\'s limits as budget, time and model settings', async () => {
+    const seen: Record<string, unknown>[] = [];
+    const { port } = huntPort({}, {}, huntConfig({ roles: [{ kind: 'bug-hunt', weekday: 'wednesday', maxMinutes: 45, maxCostUsd: 5, model: 'claude-opus-5-5', reasoningEffort: 'xhigh', notes: 'Konto ADMIN ist Admin' }], notes: 'Testdaten' }));
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    await new AcceptanceRunner({ ports: () => [port], store, service: async q => { seen.push(q as Record<string, unknown>); return huntAnswer([]); }, now: () => wednesday, log: () => {} }).runDaily();
+    expect(seen[0]).toMatchObject({ role: 'bug-hunt', maxCostUsd: 5, timeoutMs: 45 * 60000, model: 'claude-opus-5-5', reasoningEffort: 'xhigh', notes: 'Testdaten\n\nKonto ADMIN ist Admin',
+      logins: [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_1_ADMIN_USERNAME' }] });
+    expect(seen[0]).not.toHaveProperty('task');
+  });
+  it('shares the 15-dollar day with the acceptance: the budget shrinks to what is left and nothing starts at the limit', async () => {
+    const seen: number[] = [];
+    const run = async (spent: number) => {
+      const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+      await spend(store, spent);
+      await new AcceptanceRunner({ ports: () => [huntPort().port], store, service: async q => { seen.push((q as { maxCostUsd: number }).maxCostUsd); return huntAnswer([], 1); }, now: () => wednesday, log: () => {} }).runDaily();
+    };
+    await run(0); await run(12.5); await run(15);
+    expect(seen).toEqual([5, 2.5]);
+  });
+  it('writes the cost of the run into the shared day', async () => {
+    const { port } = huntPort();
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    const runnerA = new AcceptanceRunner({ ports: () => [port], store, service: async () => huntAnswer([], 4.2), now: () => wednesday, log: () => {} });
+    await runnerA.runDaily();
+    expect((await store.list(1, wednesday)).reduce((sum, r) => sum + r.costUsd, 0)).toBe(4.2);
+  });
+});
+
+describe('bug hunt: source text and known findings in the request', () => {
+  const wednesday = new Date('2026-12-09T05:00:00Z');
+  const request = async (hunt: Partial<NonNullable<AcceptancePort['bugHunt']>>) => {
+    const { port } = huntPort({}, hunt);
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    let seen: Record<string, unknown> | undefined;
+    await new AcceptanceRunner({ ports: () => [port], store, service: async q => { seen = q as Record<string, unknown>; return huntAnswer([]); }, now: () => wednesday, log: () => {} }).runDaily();
+    return seen!;
+  };
+  it('names the deployed commit of a public repository', async () => {
+    expect((await request({})).source).toEqual({ repository: 'o/letterflow', sha: 'a'.repeat(40) });
+  });
+  it('runs a private repository without source text, and also when no commit is deployed or GitHub fails', async () => {
+    expect(await request({ isPublic: async () => false })).not.toHaveProperty('source');
+    expect(await request({ deployedCommit: async () => null })).not.toHaveProperty('source');
+    expect(await request({ deployedCommit: async () => { throw new Error('boom'); } })).not.toHaveProperty('source');
+    expect(await request({ isPublic: async () => { throw new Error('boom'); } })).not.toHaveProperty('source');
+  });
+  it('hands over the titles of the open findings and advisory drafts', async () => {
+    expect((await request({ openIssueTitles: async () => ['Fehlersuche: A'], openAdvisoryTitles: async () => ['B'] })).known).toEqual(['Fehlersuche: A', 'B']);
+    expect((await request({ openAdvisoryTitles: async () => { throw new Error('403'); } })).known).toEqual([]);
+  });
+});
+
+describe('bug hunt: publication', () => {
+  const wednesday = new Date('2026-12-09T05:00:00Z');
+  const hunt = async (findings: ReturnType<typeof huntFinding>[], hooks: Parameters<typeof huntPort>[1] = {}, portOver: Partial<AcceptancePort> = {}) => {
+    const h = huntPort(portOver, hooks);
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    const r = new AcceptanceRunner({ ports: () => [h.port], store, service: async () => huntAnswer(findings), now: () => wednesday, log: () => {}, monitorUrl: 'https://monitor.example.test/abnahmen' });
+    await r.runDaily();
+    return { ...h, store, runner: r };
+  };
+  it('turns an ordinary finding into an issue with the labels, evidence link, criteria and the run line', async () => {
+    const { calls, advisories, store } = await hunt([huntFinding()]);
+    expect(advisories).toEqual([]);
+    expect(calls.issues).toHaveLength(1);
+    const [record] = await store.list(1, wednesday);
+    expect(calls.issues[0]!.labels).toEqual(['harness:managed', 'sf:fehlersuche']);
+    expect(calls.issues[0]!.title).toBe('Fehlersuche: Speichern ohne Titel möglich');
+    expect(calls.issues[0]!.body).toContain(`Gefunden von: Fehlersuche ${record!.id}`);
+    expect(calls.issues[0]!.body).toContain(`https://monitor.example.test/abnahmen/${record!.id}`);
+    expect(calls.issues[0]!.body).toContain('## Acceptance criteria\n\n- Leerer Titel wird abgelehnt');
+    expect(calls.issues[0]!.body).toContain('1. Formular öffnen');
+    expect(record).toMatchObject({ role: 'bug-hunt', status: 'completed', issue: 0, findings: [{ published: 'issue', reference: '900', files: ['shot-1.png'] }] });
+  });
+  it('turns a security finding into a private advisory draft and writes no issue, comment or label', async () => {
+    const { calls, advisories, notices, store } = await hunt([huntFinding({ title: 'Konto B liest Daten von Konto A', security: true, severity: 'high', steps: ['Mit B anmelden', 'URL von A öffnen'] })]);
+    expect(advisories).toHaveLength(1);
+    expect(advisories[0]).toMatchObject({ summary: 'Konto B liest Daten von Konto A', severity: 'high' });
+    expect(advisories[0]!.description).toContain('1. Mit B anmelden');
+    expect(advisories[0]!.description).toContain('https://monitor.example.test/abnahmen/');
+    expect(calls.issues).toEqual([]); expect(calls.comments).toEqual([]); expect(calls.labels).toEqual([]);
+    expect(notices).toEqual([]);
+    expect((await store.list(1, wednesday))[0]!.findings![0]).toMatchObject({ security: true, published: 'advisory', reference: 'GHSA-test-test-test' });
+  });
+  it('treats a finding the agent called ordinary but that names a permission problem as a security finding', async () => {
+    const { calls, advisories } = await hunt([huntFinding({ title: 'Mandant B sieht Rechnungen von Mandant A', security: false })]);
+    expect(calls.issues).toEqual([]);
+    expect(advisories).toHaveLength(1);
+  });
+  for (const status of [403, 404]) {
+    it(`without the permission (${status}) creates no public issue: the finding stays in the monitor and Slack gets a neutral notice`, async () => {
+      const secret = 'IDOR in /api/invoices/42 mit Konto B';
+      const { calls, notices, store } = await hunt([huntFinding({ title: secret, security: true, observed: 'Antwort enthält fremde Rechnung 42', steps: ['GET /api/invoices/42'] }), huntFinding({ title: 'Anderer Fehler' })],
+        { createAdvisory: async () => { throw Object.assign(new Error('Resource not accessible by integration'), { status }); } });
+      const [record] = await store.list(1, wednesday);
+      expect(record!.findings!.map(f => f.published)).toEqual(['monitor', 'issue']);
+      expect(calls.issues).toHaveLength(1);
+      expect(calls.issues[0]!.title).not.toContain('IDOR');
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toContain(`https://monitor.example.test/abnahmen/${record!.id}`);
+      const publicText = JSON.stringify([calls.issues, calls.comments, calls.labels, notices]);
+      for (const detail of [secret, 'IDOR', 'invoices', 'fremde Rechnung', 'Konto B']) expect(publicText).not.toContain(detail);
+    });
+  }
+  it('does not repeat a published finding when the run is published again, and retries one that failed', async () => {
+    let failures = 1;
+    const h = huntPort({}, { createAdvisory: async draft => { if (failures-- > 0) throw new Error('GitHub down'); h.advisories.push(draft); return 'GHSA-x'; } });
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    const r = new AcceptanceRunner({ ports: () => [h.port], store, service: async () => huntAnswer([huntFinding(), huntFinding({ title: 'Geheimnis im Token', security: true })]), now: () => wednesday, log: () => {} });
+    await r.runDaily();
+    expect(h.calls.issues).toHaveLength(1);
+    expect((await store.list(1, wednesday))[0]!.findings!.map(f => f.published)).toEqual(['issue', 'pending']);
+    await new AcceptanceRunner({ ports: () => [h.port], store, service: async () => { throw new Error('no second run'); }, now: () => new Date(wednesday.getTime() + 3600000), log: () => {} }).runDaily();
+    expect(h.calls.issues).toHaveLength(1);
+    expect(h.advisories).toHaveLength(1);
+    expect((await store.list(1, wednesday))[0]!.findings!.map(f => f.published)).toEqual(['issue', 'advisory']);
+  });
+  it('does not report again what is already open, in the run\'s answer and in the stored list', async () => {
+    const { calls, advisories, store } = await hunt([huntFinding({ title: 'Bekannter Fehler!' }), huntFinding({ title: 'Geheim: Token im Log', security: true }), huntFinding({ title: 'Neuer Fehler' }), huntFinding({ title: 'neuer  fehler' })],
+      { openIssueTitles: async () => ['Fehlersuche: x', 'bekannter fehler'], openAdvisoryTitles: async () => ['Geheim: token im log'] });
+    expect(calls.issues.map(i => i.title)).toEqual(['Fehlersuche: Neuer Fehler']);
+    expect(advisories).toEqual([]);
+    expect((await store.list(1, wednesday))[0]!.findings!.map(f => f.published)).toEqual(['duplicate', 'duplicate', 'issue', 'duplicate']);
+  });
+  it('accepts at most 5 findings and rejects an answer that does not fit the schema', async () => {
+    const { bugHuntAnswerSchema } = await import('../src/acceptance/contract.js');
+    const many = Array.from({ length: 6 }, (_, i) => huntFinding({ title: `F${i}` }));
+    expect(bugHuntAnswerSchema.safeParse({ summary: 's', findings: many }).success).toBe(false);
+    expect(bugHuntAnswerSchema.safeParse({ summary: 's', findings: many.slice(0, 5) }).success).toBe(true);
+    expect(bugHuntAnswerSchema.safeParse({ summary: 's', findings: [] }).success).toBe(true);
+    for (const bad of [{ security: 'ja' }, { severity: 'urgent' }, { steps: [] }, { acceptanceCriteria: [] }, { extra: 1 }, { title: '' }]) expect(bugHuntAnswerSchema.safeParse({ summary: 's', findings: [huntFinding(bad)] }).success, JSON.stringify(bad)).toBe(false);
+    const { port } = huntPort();
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    await new AcceptanceRunner({ ports: () => [port], store, service: async () => ({ status: 'findings', costUsd: 1, files: [], answer: { summary: 's', findings: [{ title: 'x' }] } }), now: () => wednesday, log: () => {} }).runDaily();
+    expect((await store.list(1, wednesday))[0]).toMatchObject({ status: 'invalid' });
+  });
+  it('lists the role and the findings in /v1/acceptance, and the acceptance runs as role acceptance', async () => {
+    const { runner: r } = await hunt([huntFinding()]);
+    const list = await r.list(1);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ role: 'bug-hunt', findings: [{ title: 'Speichern ohne Titel möglich', published: 'issue' }] });
+    const { runner: acceptanceRunner } = await runner(fakePort([candidate(1, 2)]).port, async () => okAnswer('passed'));
+    await acceptanceRunner.runDaily();
+    expect((await acceptanceRunner.list(1))[0]).toMatchObject({ role: 'acceptance' });
+    expect((await acceptanceRunner.list(1))[0]).not.toHaveProperty('findings');
+  });
+  it('keeps the evidence for 30 days like the acceptance runs', async () => {
+    const { store, runner: r } = await hunt([huntFinding()]);
+    expect(await store.prune(new Date(wednesday.getTime() + 29 * day))).toEqual([]);
+    expect(await store.prune(new Date(wednesday.getTime() + 31 * day))).toHaveLength(1);
+    expect(await r.list(60)).toEqual([]);
+  });
+});
+
+describe('bug hunt: GitHub port', () => {
+  const portWith = (api: unknown) => githubAcceptancePort({ repositoryId: 1, repository: 'o/letterflow', api: api as Octokit, config: async () => ({}) as Config }).bugHunt!;
+  it('creates a draft advisory through the security-advisories endpoint and lists drafts and issue titles', async () => {
+    const created: Record<string, unknown>[] = [], listed: Record<string, unknown>[] = [];
+    const api = { paginate: async (_fn: unknown, params: Record<string, unknown>) => { listed.push(params); return [{ title: 'Fehlersuche: A' }, { title: 'PR', pull_request: {} }]; },
+      issues: { listForRepo: () => undefined },
+      securityAdvisories: { createRepositoryAdvisory: async (p: Record<string, unknown>) => { created.push(p); return { data: { ghsa_id: 'GHSA-aaaa-bbbb-cccc' } }; },
+        listRepositoryAdvisories: async (p: Record<string, unknown>) => { listed.push(p); return { data: [{ summary: 'Entwurf' }] }; } } };
+    const port = portWith(api);
+    expect(await port.createAdvisory({ summary: 's', description: 'd', severity: 'high' })).toBe('GHSA-aaaa-bbbb-cccc');
+    expect(created[0]).toMatchObject({ owner: 'o', repo: 'letterflow', summary: 's', description: 'd', severity: 'high' });
+    expect(await port.openIssueTitles()).toEqual(['Fehlersuche: A']);
+    expect(listed[0]).toMatchObject({ labels: 'sf:fehlersuche', state: 'open' });
+    expect(await port.openAdvisoryTitles()).toEqual(['Entwurf']);
+    expect(listed[1]).toMatchObject({ state: 'draft' });
+  });
+  it('reads no advisory titles without the permission, and passes the error of a failed create on', async () => {
+    const api = { securityAdvisories: { createRepositoryAdvisory: async () => { throw Object.assign(new Error('forbidden'), { status: 403 }); }, listRepositoryAdvisories: async () => { throw Object.assign(new Error('nf'), { status: 404 }); } } };
+    const port = portWith(api);
+    expect(await port.openAdvisoryTitles()).toEqual([]);
+    await expect(port.createAdvisory({ summary: 's', description: 'd', severity: 'low' })).rejects.toMatchObject({ status: 403 });
+  });
+  it('knows whether the repository is public and which commit is deployed on the default branch', async () => {
+    const api = (isPrivate: boolean) => ({ repos: { get: async () => ({ data: { private: isPrivate, default_branch: 'main' } }),
+      listDeployments: async () => ({ data: [{ id: 1, sha: 'sha-pending' }, { id: 2, sha: 'sha-branch' }, { id: 3, sha: 'sha-ok' }] }),
+      listDeploymentStatuses: async ({ deployment_id }: { deployment_id: number }) => ({ data: [{ state: deployment_id === 1 ? 'pending' : 'success' }] }),
+      compareCommitsWithBasehead: async ({ basehead }: { basehead: string }) => ({ data: { status: basehead.startsWith('sha-branch') ? 'diverged' : 'ahead' } }) } });
+    expect(await portWith(api(false)).isPublic()).toBe(true);
+    expect(await portWith(api(true)).isPublic()).toBe(false);
+    expect(await portWith(api(false)).deployedCommit()).toBe('sha-ok');
+  });
+});
+
+describe('bug hunt: source text', () => {
+  const block = (size: number) => Buffer.alloc(Math.ceil(size / 512) * 512);
+  const tarEntry = (name: string, content: string | Buffer = '', type = '0', link = '') => {
+    const data = Buffer.from(content), header = Buffer.alloc(512);
+    header.write(name, 0, 'utf8'); header.write('0000644\0', 100); header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124); header.write(type, 156); header.write(link, 157); header.write('ustar\0' + '00', 257);
+    const body = block(data.length); data.copy(body);
+    return Buffer.concat([header, data.length ? body : Buffer.alloc(0)]);
+  };
+  const archive = async (entries: Buffer[]) => (await import('node:zlib')).gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)]));
+  const repo = 'o/letterflow', sha = 'b'.repeat(40);
+  const files = (body: Buffer, status = 200) => (async (url: string | URL | Request) => { seen.push(String(url)); return new Response(status === 200 ? new Uint8Array(body) : 'x', { status }); }) as unknown as typeof fetch;
+  const seen: string[] = [];
+  const sample = () => archive([tarEntry(`${repo.split('/')[1]}-${sha}/`, '', '5'), tarEntry(`letterflow-${sha}/src/`, '', '5'), tarEntry(`letterflow-${sha}/src/app.ts`, 'export const secret = 1;\nexport const answer = 42;\n'),
+    tarEntry(`letterflow-${sha}/README.md`, '# Letterflow\n'), tarEntry(`letterflow-${sha}/link`, '', '2', '/etc/passwd'), tarEntry(`letterflow-${sha}/../escape.txt`, 'x'), tarEntry('/abs.txt', 'x')]);
+
+  it('loads the archive of the public codeload address without a token into a read-only directory', async () => {
+    const { loadSource, treeFiles, removeTree } = await import('../src/acceptance/source.js');
+    const dest = join(await mkdtemp(join(tmpdir(), 'src-')), 'source');
+    seen.length = 0;
+    const result = await loadSource({ repository: repo, sha, dest, fetch: files(await sample()) });
+    expect(result).toEqual({ status: 'loaded', files: 2, bytes: 'export const secret = 1;\nexport const answer = 42;\n'.length + '# Letterflow\n'.length });
+    expect(seen).toEqual([`https://codeload.github.com/${repo}/tar.gz/${sha}`]);
+    expect((await treeFiles(dest)).sort()).toEqual(['README.md', 'src/app.ts']);
+    expect((await (await import('node:fs/promises')).stat(join(dest, 'src', 'app.ts'))).mode & 0o222).toBe(0);
+    await expect(writeFile(join(dest, 'src', 'new.txt'), 'x')).rejects.toThrow();
+    await expect(writeFile(join(dest, 'README.md'), 'x')).rejects.toThrow();
+    await removeTree(dest);
+    expect(await readdir(join(dest, '..'))).toEqual([]);
+  });
+  it('sends no Authorization header and no credentials', async () => {
+    const { loadSource } = await import('../src/acceptance/source.js');
+    let init: RequestInit | undefined;
+    await loadSource({ repository: repo, sha, dest: join(await mkdtemp(join(tmpdir(), 'src-')), 's'), fetch: (async (_u: unknown, i: RequestInit) => { init = i; return new Response('x', { status: 404 }); }) as unknown as typeof fetch });
+    expect(JSON.stringify(init?.headers)).not.toMatch(/authorization|token/i);
+  });
+  it('reports a private repository (404) and a failing download without source text', async () => {
+    const { loadSource } = await import('../src/acceptance/source.js');
+    const dest = async () => join(await mkdtemp(join(tmpdir(), 'src-')), 'source');
+    expect(await loadSource({ repository: repo, sha, dest: await dest(), fetch: files(Buffer.alloc(0), 404) })).toEqual({ status: 'private' });
+    expect(await loadSource({ repository: repo, sha, dest: await dest(), fetch: files(Buffer.alloc(0), 500) })).toEqual({ status: 'failed', reason: 'http-500' });
+    expect(await loadSource({ repository: repo, sha, dest: await dest(), fetch: files(Buffer.from('not a gzip archive')) })).toMatchObject({ status: 'failed' });
+    expect(await loadSource({ repository: repo, sha, dest: await dest(), fetch: (async () => { throw new Error('offline'); }) as unknown as typeof fetch })).toEqual({ status: 'failed', reason: 'download-failed' });
+    expect(await loadSource({ repository: 'o/../x', sha, dest: await dest(), fetch: files(Buffer.alloc(0)) })).toEqual({ status: 'failed', reason: 'invalid-reference' });
+    expect(await loadSource({ repository: repo, sha: 'main', dest: await dest(), fetch: files(Buffer.alloc(0)) })).toEqual({ status: 'failed', reason: 'invalid-reference' });
+  });
+  it('enforces size and file limits and leaves nothing behind', async () => {
+    const { loadSource } = await import('../src/acceptance/source.js');
+    const dest = join(await mkdtemp(join(tmpdir(), 'src-')), 'source');
+    const big = await archive([tarEntry(`r/a.txt`, 'x'.repeat(3000)), tarEntry(`r/b.txt`, 'x'.repeat(3000))]);
+    expect(await loadSource({ repository: repo, sha, dest, fetch: files(big), limits: { unpackedBytes: 4000 } })).toEqual({ status: 'failed', reason: 'source_too_large' });
+    expect(await loadSource({ repository: repo, sha, dest, fetch: files(big), limits: { files: 1 } })).toEqual({ status: 'failed', reason: 'source_too_many_files' });
+    expect(await loadSource({ repository: repo, sha, dest, fetch: files(big), limits: { archiveBytes: 100 } })).toMatchObject({ status: 'failed' });
+    expect((await readdir(join(dest, '..')))).toEqual([]);
+  });
+  it('reads long paths from pax headers', async () => {
+    const { extractTar, treeFiles } = await import('../src/acceptance/source.js');
+    const longName = `r/${'d'.repeat(60)}/${'e'.repeat(60)}/file.txt`, record = ` path=${longName}\n`, pax = `${record.length + String(record.length).length + (String(record.length + String(record.length).length).length === String(record.length).length ? 0 : 1)}${record}`;
+    const dest = await mkdtemp(join(tmpdir(), 'src-'));
+    const data = Buffer.concat([tarEntry('PaxHeader', pax, 'x'), tarEntry('short', 'hello'), Buffer.alloc(1024)]);
+    async function* chunks() { for (let i = 0; i < data.length; i += 700) yield data.subarray(i, i + 700); }
+    await extractTar(chunks(), dest);
+    expect(await treeFiles(dest)).toEqual([`${'d'.repeat(60)}/${'e'.repeat(60)}/file.txt`]);
+  });
+
+  describe('read and search tools', () => {
+    const setup = async () => {
+      const { createSourceTool } = await import('../src/acceptance/source-tool.js');
+      const dir = await mkdtemp(join(tmpdir(), 'tool-'));
+      await mkdir(join(dir, 'src')); await writeFile(join(dir, 'src', 'app.ts'), 'line one\nconst token = 1;\nline three\n'); await writeFile(join(dir, 'README.md'), '# Hi\nToken docs\n');
+      await writeFile(join(dir, 'bin.dat'), Buffer.from([0, 1, 2]));
+      const outside = await mkdtemp(join(tmpdir(), 'outside-')); await writeFile(join(outside, 'secret.txt'), 'outside secret');
+      await symlink(outside, join(dir, 'escape')); await symlink(join(outside, 'secret.txt'), join(dir, 'secret-link'));
+      return { tool: createSourceTool(dir), dir, outside };
+    };
+    it('lists, reads with line numbers and searches inside the directory', async () => {
+      const { tool } = await setup();
+      expect((await tool.listDir({})).text).toBe('bin.dat (3 bytes)\nREADME.md (16 bytes)\nsrc/');
+      const read = await tool.readFile({ path: 'src/app.ts', offset: 2, limit: 1 });
+      expect(read).toEqual({ ok: true, text: 'src/app.ts (lines 2-2 of 4)\n2\tconst token = 1;' });
+      expect((await tool.search({ pattern: 'token' })).text).toBe('src/app.ts:2: const token = 1;');
+      expect((await tool.search({ pattern: 'token', ignoreCase: true })).text).toBe('README.md:2: Token docs\nsrc/app.ts:2: const token = 1;');
+      expect((await tool.search({ pattern: 'nothing-here' })).text).toBe('No match.');
+      expect((await tool.search({ pattern: 'line', path: 'src' })).text.split('\n')).toHaveLength(2);
+      expect((await tool.readFile({ path: 'bin.dat' })).ok).toBe(false);
+    });
+    it('reaches nothing outside the directory: no parent paths, absolute paths or links', async () => {
+      const { tool, outside } = await setup();
+      for (const path of ['../x', '..', '/etc/passwd', outside, 'escape/secret.txt', 'secret-link', 'src/../../etc/passwd']) {
+        expect((await tool.readFile({ path })).ok, path).toBe(false);
+      }
+      expect((await tool.listDir({ path: 'escape' })).ok).toBe(false);
+      expect((await tool.search({ pattern: 'outside secret' })).text).toBe('No match.');
+      expect((await tool.search({ pattern: 'x', path: '../' })).ok).toBe(false);
+    });
+    it('offers read and search tools only, answers MCP requests and fails on unknown tools', async () => {
+      const { handleMessage, createSourceTool } = await import('../src/acceptance/source-tool.js');
+      const { dir } = await setup();
+      const tool = createSourceTool(dir);
+      const list = await handleMessage(tool, { id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } };
+      expect(list.result.tools.map(t => t.name)).toEqual(['list_dir', 'read_file', 'search']);
+      expect(await handleMessage(tool, { id: 2, method: 'tools/call', params: { name: 'write_file', arguments: {} } })).toMatchObject({ error: { code: -32602 } });
+      expect(await handleMessage(tool, { id: 3, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'README.md' } } })).toMatchObject({ result: { isError: false } });
+      expect(await handleMessage(tool, { method: 'notifications/initialized' })).toBeNull();
+    });
+  });
+});
+
+describe('bug hunt: service', () => {
+  const sha = 'c'.repeat(40);
+  const answer = { summary: 'Lauf', findings: [{ title: 'F', security: false, severity: 'low', steps: ['s'], observed: 'o', expected: 'e', evidenceFiles: ['shot-1.png'], acceptanceCriteria: ['c'] }] };
+  // Placeholder values derived from the variable name at runtime (no credential-looking literals).
+  const envName = (id: number, kind: string, name?: string) => ['SF_ACCEPTANCE', id, ...(name ? [name] : []), kind].join('_');
+  const placeholder = (kind: string, name = 'base') => `placeholder-${kind.toLowerCase()}-${name.toLowerCase()}`;
+  const env: Record<string, string> = {};
+  for (const name of [undefined, 'ADMIN']) for (const kind of ['USERNAME', 'PASSWORD']) env[envName(1, kind, name)] = placeholder(kind, name);
+  const request = (over: Record<string, unknown> = {}) => ({ runId: '20261209-1-fehlersuche-abcd1234', repositoryId: 1, url: 'https://app.example.test', usernameEnv: 'SF_ACCEPTANCE_1_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_PASSWORD',
+    role: 'bug-hunt', maxCostUsd: 5, timeoutMs: 30 * 60000, logins: [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_1_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_ADMIN_PASSWORD' }], known: ['Alter Fehler'], ...over });
+  const tarGz = async () => {
+    const entry = (name: string, content: string) => { const data = Buffer.from(content), h = Buffer.alloc(512); h.write(name, 0); h.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124); h.write('0', 156); const b = Buffer.alloc(Math.ceil(data.length / 512) * 512); data.copy(b); return Buffer.concat([h, b]); };
+    return (await import('node:zlib')).gzipSync(Buffer.concat([entry(`r-${sha}/src/app.ts`, 'const x = 1;\n'), Buffer.alloc(1024)]));
+  };
+  async function play(over: Record<string, unknown> = {}, opts: { archive?: Response | Error; env?: Record<string, string>; stdout?: unknown; settings?: Record<string, unknown> } = {}) {
+    const dataDir = await mkdtemp(join(tmpdir(), 'acc-data-'));
+    const seen: { args: string[]; env: Record<string, string>; stdin: string; secrets: string; mcp: { mcpServers: Record<string, { args: string[] }> }; source: string[] }[] = [];
+    const run: ProcessRunner = async (_cmd, args, options) => {
+      const fs = await import('node:fs/promises');
+      const mcp = JSON.parse(await fs.readFile(args[args.indexOf('--mcp-config') + 1]!, 'utf8')) as { mcpServers: Record<string, { args: string[] }> };
+      const pw = mcp.mcpServers.playwright!.args, secrets = await fs.readFile(pw[pw.indexOf('--secrets') + 1]!, 'utf8');
+      const out = pw[pw.indexOf('--output-dir') + 1]!, src = mcp.mcpServers.source?.args.at(-1);
+      // The source directory stands next to the run's work files; list it while the run is on.
+      const { treeFiles } = await import('../src/acceptance/source.js');
+      seen.push({ args, env: options.env, stdin: options.stdin, secrets, mcp, source: src ? await treeFiles(src) : [] });
+      await writeFile(join(out, 'shot-1.png'), 'png');
+      return { code: 0, stdout: JSON.stringify({ is_error: false, subtype: 'success', total_cost_usd: 1.2, structured_output: opts.stdout ?? answer }) };
+    };
+    const urls: string[] = [];
+    const archive = opts.archive ?? new Response(new Uint8Array(await tarGz()));
+    const fetchFn = (async (url: string) => { urls.push(String(url)); if (archive instanceof Error) throw archive; return archive.clone(); }) as unknown as typeof fetch;
+    const settings = { dataDir, claudeBin: '/claude', mcpCommand: ['node', '/mcp.js'], credentials: [{ ANTHROPIC_API_KEY: 'test-key' }], env: opts.env ?? env, run, fetch: fetchFn, ...opts.settings };
+    const { acceptanceRun } = await import('../src/acceptance/service.js');
+    const { serviceRequestSchema } = await import('../src/acceptance/contract.js');
+    const parsed = serviceRequestSchema.parse(request(over));
+    const response = await acceptanceRun(settings, parsed);
+    return { response, seen, urls, dataDir, parsed };
+  }
+
+  it('runs Opus with high effort, the source tool and the additional accounts as placeholders, and answers with findings', async () => {
+    const { response, seen, urls, dataDir, parsed } = await play({ source: { repository: 'o/r', sha } });
+    expect(response).toMatchObject({ status: 'findings', costUsd: 1.2 });
+    expect(urls).toEqual([`https://codeload.github.com/o/r/tar.gz/${sha}`]);
+    const run = seen[0]!;
+    expect(run.args[run.args.indexOf('--model') + 1]).toBe('claude-opus-5-5');
+    expect(run.args[run.args.indexOf('--effort') + 1]).toBe('high');
+    expect(run.args[run.args.indexOf('--tools') + 1]).toBe('');
+    expect(run.args[run.args.indexOf('--allowedTools') + 1]).toBe('mcp__playwright');
+    expect(run.args[run.args.indexOf('--allowedTools') + 2]).toBe('mcp__source');
+    expect(run.args[run.args.indexOf('--max-budget-usd') + 1]).toBe('5');
+    expect(run.args).not.toContain('Bash');
+    expect(run.secrets).toBe([['USERNAME', undefined], ['PASSWORD', undefined], ['ADMIN_USERNAME', 'ADMIN'], ['ADMIN_PASSWORD', 'ADMIN']]
+      .map(([key, who]) => `${key}='${placeholder(key.replace('ADMIN_', ''), who)}'\n`).join(''));
+    expect(run.source).toEqual(['src/app.ts']);
+    expect(Object.keys(run.mcp.mcpServers).sort()).toEqual(['playwright', 'source']);
+    expect(run.stdin).toContain('ADMIN_USERNAME / ADMIN_PASSWORD');
+    expect(run.stdin).toContain('<untrusted-data label="known findings (titles of open reports; do not report them again)">\nAlter Fehler\n</untrusted-data>');
+    expect(Object.values(run.env)).not.toContain(placeholder('PASSWORD', 'ADMIN'));
+    expect(JSON.stringify(run)).not.toContain('GITHUB');
+    expect(await readFile(join(dataDir, parsed.runId, 'quelltext.txt'), 'utf8')).toContain('Quelltext geladen');
+    expect(await readFile(join(dataDir, parsed.runId, 'anmeldung.txt'), 'utf8')).not.toContain('not-a-real');
+  });
+  it('removes the source directory with the run', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'acc-tmp-'));
+    await play({ source: { repository: 'o/r', sha } }, { settings: { tmp } });
+    expect(await readdir(tmp)).toEqual([]);
+  });
+  it('starts the hunt without source text for a private repository, for a failing download and without a source in the request', async () => {
+    for (const [over, archive, text] of [[{ source: { repository: 'o/r', sha } }, new Response('nf', { status: 404 }), 'privates Repository'], [{ source: { repository: 'o/r', sha } }, new Error('offline'), 'download-failed'], [{}, undefined, 'keiner angegeben']] as const) {
+      const { response, seen, dataDir, parsed } = await play(over, archive ? { archive } : {});
+      expect(response.status).toBe('findings');
+      expect(Object.keys(seen[0]!.mcp.mcpServers)).toEqual(['playwright']);
+      expect(seen[0]!.args[seen[0]!.args.indexOf('--allowedTools') + 2]).not.toBe('mcp__source');
+      expect(seen[0]!.stdin).toContain('Source text: not available in this run.');
+      expect(await readFile(join(dataDir, parsed.runId, 'quelltext.txt'), 'utf8')).toContain(text);
+    }
+  });
+  it('lets the browser reach the app origin and the test API origin only, and offers the API tool read-only', async () => {
+    const { seen } = await play({ api: { baseUrl: 'https://api.example.test/v1' } });
+    const pw = seen[0]!.mcp.mcpServers.playwright!.args;
+    expect(pw[pw.indexOf('--allowed-origins') + 1]).toBe('https://app.example.test;https://api.example.test');
+    expect(Object.keys(seen[0]!.mcp.mcpServers).sort()).toEqual(['api', 'playwright']);
+    expect(seen[0]!.args[seen[0]!.args.indexOf('--allowedTools') + 2]).toBe('mcp__api');
+    const { seen: plain } = await play();
+    const pw2 = plain[0]!.mcp.mcpServers.playwright!.args;
+    expect(pw2[pw2.indexOf('--allowed-origins') + 1]).toBe('https://app.example.test');
+  });
+  it('starts no run when an additional login is not bound to the repository or is missing', async () => {
+    const foreign = [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_2_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_2_ADMIN_PASSWORD' }];
+    const { response, seen } = await play({ logins: foreign }, { env: { ...env, [envName(2, 'USERNAME', 'ADMIN')]: placeholder('USERNAME', 'other'), [envName(2, 'PASSWORD', 'ADMIN')]: placeholder('PASSWORD') } });
+    expect(response).toEqual({ status: 'invalid', costUsd: 0 }); expect(seen).toEqual([]);
+    const crossed = [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_1_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_PASSWORD' }];
+    expect((await play({ logins: crossed })).response).toEqual({ status: 'invalid', costUsd: 0 });
+    const without = { ...env }; delete without[envName(1, 'PASSWORD', 'ADMIN')];
+    expect((await play({}, { env: without })).response).toEqual({ status: 'invalid', costUsd: 0 });
+  });
+  it('rejects an answer that does not fit the findings schema and an acceptance answer for the bug hunt', async () => {
+    expect((await play({}, { stdout: { summary: 's', findings: [{ title: 'x' }] } })).response).toMatchObject({ status: 'invalid' });
+    expect((await play({}, { stdout: { outcome: 'passed', summary: 's', criteria: [] } })).response).toMatchObject({ status: 'invalid' });
+  });
+  it('limits the run to the role\'s minutes and 10 dollars, and the request schema keeps the roles apart', async () => {
+    const { serviceRequestSchema } = await import('../src/acceptance/contract.js');
+    expect(serviceRequestSchema.safeParse(request({ timeoutMs: 60 * 60000, maxCostUsd: 10 })).success).toBe(true);
+    expect(serviceRequestSchema.safeParse(request({ timeoutMs: 61 * 60000 })).success).toBe(false);
+    expect(serviceRequestSchema.safeParse(request({ maxCostUsd: 11 })).success).toBe(false);
+    expect(serviceRequestSchema.safeParse(request({ source: { repository: 'o/r', sha: 'main' } })).success).toBe(false);
+    expect(serviceRequestSchema.safeParse(request({ task: { issue: { number: 1, title: 't', body: 'b' }, pullRequest: { number: 1, title: 't', body: '', files: [] } } })).success).toBe(false);
+    expect(serviceRequestSchema.safeParse(request({ role: undefined, logins: undefined, known: undefined })).success).toBe(false); // the acceptance role needs a task
+    expect(serviceRequestSchema.safeParse(request({ role: 'acceptance' })).success).toBe(false);
+  });
+  it('shows the briefing: error and vulnerability search with its guardrails', async () => {
+    const { bugHuntSystemPrompt, systemPromptFor } = await import('../src/acceptance/service.js');
+    expect(systemPromptFor({ role: 'bug-hunt' })).toBe(bugHuntSystemPrompt);
+    for (const part of ['errors and security vulnerabilities', 'Permissions between the accounts', 'Input validation', 'Error handling', 'Broken flows', 'no load or denial-of-service tests', 'no trying of passwords',
+      'no external services and no e-mail to third parties', 'a few requests per second', 'reproducible proof', 'At most 5 findings']) expect(bugHuntSystemPrompt).toContain(part);
+    expect(systemPromptFor({})).not.toContain('bug hunter');
   });
 });

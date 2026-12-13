@@ -2,7 +2,7 @@ import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 
 import { createReadStream } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { acceptanceResult, acceptanceLimits } from '../acceptance/contract.js';
+import { acceptanceResult, acceptanceLimits, acceptanceRoleName, findingSeverity } from '../acceptance/contract.js';
 
 /**
  * Acceptance runs on the evidence volume (software-factory#602): one directory per run with the service's files
@@ -10,10 +10,26 @@ import { acceptanceResult, acceptanceLimits } from '../acceptance/contract.js';
  */
 export const runIdPattern = /^[a-z0-9-]{8,80}$/;
 const fileEntry = z.strictObject({ name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,299}$/), path: z.string().min(1).max(300) });
+/**
+ * A finding of the bug-hunt role. published: pending (nothing written yet), issue (ordinary sf:fehlersuche issue, `reference` = number), advisory (private draft of a
+ * repository security advisory, `reference` = its id), monitor (a security finding that could not become an advisory: only in the monitor, Slack got a neutral notice),
+ * duplicate (the title is already reported). Security findings never become a public issue.
+ */
+export const findingRecordSchema = z.strictObject({
+  title: z.string(), security: z.boolean(), severity: findingSeverity,
+  steps: z.array(z.string()), observed: z.string(), expected: z.string(),
+  files: z.array(z.string()), acceptanceCriteria: z.array(z.string()),
+  published: z.enum(['pending', 'issue', 'advisory', 'monitor', 'duplicate']),
+  reference: z.string().optional()
+});
+export type FindingRecord = z.infer<typeof findingRecordSchema>;
 export const runRecordSchema = z.strictObject({
   id: z.string().regex(runIdPattern),
   repository: z.string(), repositoryId: z.number().int(),
-  issue: z.number().int().positive(), issueTitle: z.string(), pullRequest: z.number().int().positive(),
+  /** Role of the run; absent in records of the acceptance role written before the roles existed. */
+  role: acceptanceRoleName.optional(),
+  /** The task of an acceptance run; 0 for a bug-hunt run (it has no task). */
+  issue: z.number().int().min(0), issueTitle: z.string(), pullRequest: z.number().int().min(0),
   /** completed: a valid answer; deferred: a limit or an unreachable service, chosen again tomorrow; invalid: the answer did not fit; escalated: three invalid days, an sf:ops issue was opened. */
   status: z.enum(['running', 'completed', 'deferred', 'invalid', 'escalated']),
   reason: z.string().optional(),
@@ -28,6 +44,8 @@ export const runRecordSchema = z.strictObject({
   followUpIssue: z.number().int().positive().nullable(),
   /** Issues of the follow-up chain (predecessors and origin) that get the result label when the run passes. */
   chain: z.array(z.number().int().positive()).max(20).optional(),
+  /** Bug-hunt run: the findings and what became of each. */
+  findings: z.array(findingRecordSchema).max(20).optional(),
   /** The GitHub steps already done, so a crash between them never repeats one. */
   published: z.strictObject({ followUp: z.boolean(), comment: z.boolean(), label: z.boolean(), chain: z.boolean().optional() })
 });

@@ -21,6 +21,43 @@ export const acceptanceLoginBound = (repositoryId: number, usernameEnv: string, 
   const expected = acceptanceLoginNames(repositoryId);
   return usernameEnv === expected.usernameEnv && passwordEnv === expected.passwordEnv;
 };
+/**
+ * Additional test accounts (`acceptance.logins`, role bug-hunt): `SF_ACCEPTANCE_<repository id>_<NAME>_USERNAME` / `…_PASSWORD`, `<NAME>` 1 to 20 characters of A–Z and 0–9
+ * (no underscore, so such a name never collides with the base login or with the API token and database URL names). Bound to the repository like the base login.
+ */
+export const acceptanceLoginLabel = z.string().regex(/^[A-Z0-9]{1,20}$/);
+export const extraLoginNames = (repositoryId: number, name: string) => ({ usernameEnv: ['SF_ACCEPTANCE', String(repositoryId), name, 'USERNAME'].join('_'), passwordEnv: ['SF_ACCEPTANCE', String(repositoryId), name, 'PASSWORD'].join('_') });
+export const extraLoginBound = (repositoryId: number, login: { name: string; usernameEnv: string; passwordEnv: string }) => {
+  if (!acceptanceLoginLabel.safeParse(login.name).success) return false;
+  const expected = extraLoginNames(repositoryId, login.name);
+  return login.usernameEnv === expected.usernameEnv && login.passwordEnv === expected.passwordEnv;
+};
+export const acceptanceExtraLoginSchema = z.strictObject({ name: acceptanceLoginLabel, usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName });
+export type AcceptanceExtraLogin = z.infer<typeof acceptanceExtraLoginSchema>;
+/** The names must be unique, they become the browser placeholders `<NAME>_USERNAME` and `<NAME>_PASSWORD`. */
+export const acceptanceExtraLoginsSchema = z.array(acceptanceExtraLoginSchema).max(10).refine(list => new Set(list.map(l => l.name)).size === list.length, { message: 'login names must be unique' });
+
+/** Roles of the acceptance service (software-factory#716): a role is a briefing, tools, a trigger and a budget. `acceptance` is the original role. */
+export const acceptanceRoleName = z.enum(['acceptance', 'bug-hunt']);
+export type AcceptanceRoleName = z.infer<typeof acceptanceRoleName>;
+export const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'] as const;
+export const weekdayName = z.enum(weekdays);
+export const bugHuntRoleSchema = z.strictObject({
+  kind: z.literal('bug-hunt'),
+  weekday: weekdayName,
+  maxMinutes: z.number().int().min(5).max(60),
+  maxCostUsd: z.number().positive().max(10),
+  model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
+  reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+  notes: z.string().max(2000).optional()
+});
+export type BugHuntRole = z.infer<typeof bugHuntRoleSchema>;
+/** A list of roles; each kind at most once per repository. */
+export const acceptanceRolesSchema = z.array(z.discriminatedUnion('kind', [bugHuntRoleSchema])).max(5)
+  .refine(list => new Set(list.map(r => r.kind)).size === list.length, { message: 'each role kind may appear once' });
+/** The default model and effort of the bug hunt (Opus, high). */
+export const bugHuntModel = 'claude-opus-5-5', bugHuntEffort = 'high';
+
 /** The only API-token name a repository may use: `SF_ACCEPTANCE_<repository id>_API_TOKEN`, bound to the repository like the login. */
 export const acceptanceApiTokenName = (repositoryId: number) => ['SF_ACCEPTANCE', String(repositoryId), 'API_TOKEN'].join('_');
 export const acceptanceApiBound = (repositoryId: number, tokenEnv: string | undefined) => tokenEnv === undefined || tokenEnv === acceptanceApiTokenName(repositoryId);
@@ -54,7 +91,7 @@ export const agentAnswerSchema = z.strictObject({
 });
 export type AgentAnswer = z.infer<typeof agentAnswerSchema>;
 
-export const serviceRequestSchema = z.strictObject({
+const requestBase = z.strictObject({
   runId: z.string().regex(/^[a-z0-9-]{8,80}$/),
   /** GitHub id of the repository the run is for; the login names must be exactly its names (acceptanceLoginNames). */
   repositoryId: z.number().int().positive(),
@@ -66,18 +103,57 @@ export const serviceRequestSchema = z.strictObject({
   database: acceptanceDatabaseSchema.optional(),
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
   maxCostUsd: z.number().positive().max(10),
-  timeoutMs: z.number().int().min(10000).max(15 * 60000),
+  timeoutMs: z.number().int().min(10000).max(60 * 60000),
   /** The original ticket of a follow-up issue (untrusted data): the agent also judges the criteria of it that are still open. */
   origin: z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(20000) }).optional(),
+  /** Without a value: `acceptance`. */
+  role: acceptanceRoleName.optional(),
+  /** Role acceptance: the task to check. */
   task: z.strictObject({
     issue: z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(20000) }),
     pullRequest: z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(10000), files: z.array(z.string().max(300)).max(200) })
-  })
+  }).optional(),
+  /** Role bug-hunt: the additional test accounts (`acceptance.logins`), typed into the browser as `<NAME>_USERNAME` / `<NAME>_PASSWORD`. */
+  logins: acceptanceExtraLoginsSchema.optional(),
+  /** Role bug-hunt: model and effort of the role (default Opus, high). */
+  model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
+  reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+  /** Role bug-hunt: the deployed commit of a public repository; the service loads its archive from codeload.github.com without a token. Absent: no source (private repository). */
+  source: z.strictObject({ repository: z.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/), sha: z.string().regex(/^[0-9a-f]{40}$/) }).optional(),
+  /** Role bug-hunt: titles of the open sf:fehlersuche issues and advisory drafts (untrusted data); the agent reports none of them again. */
+  known: z.array(z.string().max(300)).max(200).optional()
+});
+export const serviceRequestSchema = requestBase.superRefine((request, context) => {
+  const bugHunt = request.role === 'bug-hunt';
+  if (!bugHunt && !request.task) context.addIssue({ code: 'custom', path: ['task'], message: 'the acceptance role needs a task' });
+  if (bugHunt && (request.task || request.origin || request.database)) context.addIssue({ code: 'custom', path: ['role'], message: 'bug-hunt takes neither task, origin nor database' });
+  if (!bugHunt && (request.logins || request.source || request.known || request.model || request.reasoningEffort)) context.addIssue({ code: 'custom', path: ['role'], message: 'logins, source, known and model belong to the bug-hunt role' });
 });
 export type ServiceRequest = z.infer<typeof serviceRequestSchema>;
 
+export const findingSeverity = z.enum(['low', 'medium', 'high', 'critical']);
+/** At most this many findings per bug-hunt run. */
+export const maxFindings = 5;
+/** What the bug-hunt agent answers (also the --json-schema of the Claude Code call). */
+export const bugHuntAnswerSchema = z.strictObject({
+  summary: text(3000),
+  findings: z.array(z.strictObject({
+    title: text(200),
+    /** yes: a vulnerability or anything that exposes data or permissions; such a finding never becomes a public issue. */
+    security: z.boolean(),
+    severity: findingSeverity,
+    steps: z.array(text(500)).min(1).max(20),
+    observed: text(2000), expected: text(2000),
+    evidenceFiles: z.array(fileName).max(20).default([]),
+    acceptanceCriteria: z.array(text(500)).min(1).max(10)
+  })).max(maxFindings)
+});
+export type BugHuntAnswer = z.infer<typeof bugHuntAnswerSchema>;
+
 export const serviceResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('ok'), answer: agentAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
+  /** Role bug-hunt: a valid list of findings (possibly empty). */
+  z.strictObject({ status: z.literal('findings'), answer: bugHuntAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
   /** A limit ended the run without a result: cost (budget), timeout, or the model account (usage). The task is chosen again the next day. */
   z.strictObject({ status: z.literal('limit'), reason: z.enum(['cost', 'timeout', 'usage']), costUsd: z.number().min(0) }),
   /** The agent's answer did not fit the schema. */
@@ -86,7 +162,7 @@ export const serviceResponseSchema = z.discriminatedUnion('status', [
 export type ServiceResponse = z.infer<typeof serviceResponseSchema>;
 
 /** The limits, enforced in code on both sides. */
-export const acceptanceLimits = { runMs: 15 * 60000, runUsd: 2, dayUsd: 10, retentionDays: 30, maxInvalidDays: 3, mergedWithinDays: 7 } as const;
+export const acceptanceLimits = { runMs: 15 * 60000, runUsd: 2, /** For all roles together. */ dayUsd: 15, bugHuntMaxMs: 60 * 60000, bugHuntMaxUsd: 10, retentionDays: 30, maxInvalidDays: 3, mergedWithinDays: 7 } as const;
 export const acceptanceModel = 'claude-sonnet-5-5', acceptanceEffort = 'medium';
 export const acceptanceLabels = { passed: 'sf:abgenommen', failed: 'sf:abnahme-fehlgeschlagen', not_testable: 'sf:abnahme-nicht-pruefbar' } as const;
 export const followUpLabel = 'sf:abnahme';
