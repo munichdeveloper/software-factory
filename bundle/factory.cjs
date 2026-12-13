@@ -65685,63 +65685,24 @@ ${record2.factors.map((f) => `- ${f.factor}: ${f.path} \u2013 ${f.explanation}`)
 // src/acceptance/contract.ts
 var acceptanceResult = external_exports.enum(["passed", "failed", "not_testable"]);
 var acceptanceEnvName = external_exports.string().regex(/^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$/);
-var acceptanceLoginLabel = external_exports.string().regex(/^[A-Z0-9]{1,20}$/);
-var acceptanceExtraLoginSchema = external_exports.strictObject({ name: acceptanceLoginLabel, usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName });
-var acceptanceExtraLoginsSchema = external_exports.array(acceptanceExtraLoginSchema).max(10).refine((list2) => new Set(list2.map((l) => l.name)).size === list2.length, { message: "login names must be unique" });
-var acceptanceRoleName = external_exports.enum(["acceptance", "bug-hunt", "ui-review"]);
-var weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
-var weekdayName = external_exports.enum(weekdays);
-var bugHuntRoleSchema = external_exports.strictObject({
-  kind: external_exports.literal("bug-hunt"),
-  weekday: weekdayName,
-  maxMinutes: external_exports.number().int().min(5).max(60),
-  maxCostUsd: external_exports.number().positive().max(10),
-  model: external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
-  reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
-  notes: external_exports.string().max(2e3).optional()
-});
-var browserEngines = ["chromium", "firefox", "webkit"];
-var browserEngine = external_exports.enum(browserEngines);
-var browsersList = external_exports.array(browserEngine).min(1).max(3).refine((list2) => new Set(list2).size === list2.length, { message: "browsers must be unique" });
-var viewportsList = external_exports.array(external_exports.number().int().min(200).max(3840)).min(1).max(6).refine((list2) => new Set(list2).size === list2.length, { message: "viewports must be unique" });
-var uiReviewRoleSchema = external_exports.strictObject({
-  kind: external_exports.literal("ui-review"),
-  weekday: weekdayName,
-  maxMinutes: external_exports.number().int().min(5).max(60),
-  maxCostUsd: external_exports.number().positive().max(10),
-  model: external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
-  reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
-  notes: external_exports.string().max(2e3).optional(),
-  /** Without it: all three engines. */
-  browsers: browsersList.optional(),
-  /** Widths in px; without it: 390, 768, 1280. */
-  viewports: viewportsList.optional()
-});
-var acceptanceRolesSchema = external_exports.array(external_exports.discriminatedUnion("kind", [bugHuntRoleSchema, uiReviewRoleSchema])).max(5).refine((list2) => new Set(list2.map((r) => r.kind)).size === list2.length, { message: "each role kind may appear once" });
-var acceptanceDatabaseSchema = external_exports.strictObject({
-  urlEnv: acceptanceEnvName,
-  schemas: external_exports.array(external_exports.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,62}$/)).min(1).max(20)
-});
 var text = (max) => external_exports.string().min(1).max(max);
 var fileName = external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/);
-var followUpKind = external_exports.enum(["fix", "precondition"]);
 var agentAnswerSchema = external_exports.strictObject({
   outcome: acceptanceResult,
   criteria: external_exports.array(external_exports.strictObject({
     criterion: text(1e3),
     result: acceptanceResult,
     observed: text(600),
-    screenshots: external_exports.array(fileName).max(10),
-    evidenceFiles: external_exports.array(fileName).max(20).default([])
+    screenshots: external_exports.array(fileName).max(10)
   })).min(1).max(30),
   summary: text(3e3),
-  followUp: external_exports.strictObject({ kind: followUpKind, title: text(200), observed: text(2e3), expected: text(2e3), acceptanceCriteria: external_exports.array(text(500)).min(1).max(10) }).optional()
+  followUp: external_exports.strictObject({ title: text(200), observed: text(2e3), expected: text(2e3), acceptanceCriteria: external_exports.array(text(500)).min(1).max(10) }).optional()
 }).superRefine((answer, context2) => {
   if (answer.outcome === "failed" && !answer.followUp) context2.addIssue({ code: "custom", path: ["followUp"], message: "a failed acceptance needs followUp" });
   if (answer.outcome === "passed" && answer.criteria.some((c) => c.result !== "passed")) context2.addIssue({ code: "custom", path: ["outcome"], message: "passed needs every criterion passed" });
   if (answer.outcome === "failed" && !answer.criteria.some((c) => c.result === "failed")) context2.addIssue({ code: "custom", path: ["outcome"], message: "failed needs a failed criterion" });
 });
-var requestBase = external_exports.strictObject({
+var serviceRequestSchema = external_exports.strictObject({
   runId: external_exports.string().regex(/^[a-z0-9-]{8,80}$/),
   /** GitHub id of the repository the run is for; the login names must be exactly its names (acceptanceLoginNames). */
   repositoryId: external_exports.number().int().positive(),
@@ -65749,101 +65710,22 @@ var requestBase = external_exports.strictObject({
   usernameEnv: acceptanceEnvName,
   passwordEnv: acceptanceEnvName,
   notes: external_exports.string().max(2e3).optional(),
-  /** Test API of the repository (`acceptance.api`): the agent gets the read-only http_get tool for it. */
-  api: external_exports.strictObject({ baseUrl: external_exports.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
-  database: acceptanceDatabaseSchema.optional(),
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
   maxCostUsd: external_exports.number().positive().max(10),
-  timeoutMs: external_exports.number().int().min(1e4).max(60 * 6e4),
-  /** The original ticket of a follow-up issue (untrusted data): the agent also judges the criteria of it that are still open. */
-  origin: external_exports.strictObject({ number: external_exports.number().int().positive(), title: external_exports.string().max(300), body: external_exports.string().max(2e4) }).optional(),
-  /** Without a value: `acceptance`. */
-  role: acceptanceRoleName.optional(),
-  /** Role acceptance: the task to check. */
+  timeoutMs: external_exports.number().int().min(1e4).max(15 * 6e4),
   task: external_exports.strictObject({
     issue: external_exports.strictObject({ number: external_exports.number().int().positive(), title: external_exports.string().max(300), body: external_exports.string().max(2e4) }),
     pullRequest: external_exports.strictObject({ number: external_exports.number().int().positive(), title: external_exports.string().max(300), body: external_exports.string().max(1e4), files: external_exports.array(external_exports.string().max(300)).max(200) })
-  }).optional(),
-  /** Role bug-hunt: the additional test accounts (`acceptance.logins`), typed into the browser as `<NAME>_USERNAME` / `<NAME>_PASSWORD`. */
-  logins: acceptanceExtraLoginsSchema.optional(),
-  /** Role bug-hunt: model and effort of the role (default Opus, high). */
-  model: external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
-  reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
-  /** Role bug-hunt: the deployed commit of a public repository; the service loads its archive from codeload.github.com without a token. Absent: no source (private repository). */
-  source: external_exports.strictObject({ repository: external_exports.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/), sha: external_exports.string().regex(/^[0-9a-f]{40}$/) }).optional(),
-  /** Role bug-hunt: titles of the open sf:fehlersuche issues and advisory drafts (untrusted data); the agent reports none of them again. */
-  known: external_exports.array(external_exports.string().max(300)).max(200).optional(),
-  /** Role ui-review: the engines (one browser server each) and the widths in px the agent goes through. Absent: all engines, 390/768/1280. Model and effort default to Sonnet, medium. */
-  browsers: browsersList.optional(),
-  viewports: viewportsList.optional()
-});
-var serviceRequestSchema = requestBase.superRefine((request2, context2) => {
-  const bugHunt = request2.role === "bug-hunt", uiReview = request2.role === "ui-review";
-  if (!bugHunt && !uiReview && !request2.task) context2.addIssue({ code: "custom", path: ["task"], message: "the acceptance role needs a task" });
-  if ((bugHunt || uiReview) && (request2.task || request2.origin || request2.database)) context2.addIssue({ code: "custom", path: ["role"], message: "bug-hunt and ui-review take neither task, origin nor database" });
-  if (!bugHunt && !uiReview && (request2.logins || request2.source || request2.known || request2.model || request2.reasoningEffort)) context2.addIssue({ code: "custom", path: ["role"], message: "logins, source, known and model belong to the bug-hunt and ui-review roles" });
-  if (uiReview && (request2.logins || request2.source)) context2.addIssue({ code: "custom", path: ["role"], message: "ui-review takes neither logins nor source" });
-  if (!uiReview && (request2.browsers || request2.viewports)) context2.addIssue({ code: "custom", path: ["role"], message: "browsers and viewports belong to the ui-review role" });
-});
-var findingSeverity = external_exports.enum(["low", "medium", "high", "critical"]);
-var maxFindings = 5;
-var bugHuntAnswerSchema = external_exports.strictObject({
-  summary: text(3e3),
-  findings: external_exports.array(external_exports.strictObject({
-    title: text(200),
-    /** yes: a vulnerability or anything that exposes data or permissions; such a finding never becomes a public issue. */
-    security: external_exports.boolean(),
-    severity: findingSeverity,
-    steps: external_exports.array(text(500)).min(1).max(20),
-    observed: text(2e3),
-    expected: text(2e3),
-    evidenceFiles: external_exports.array(fileName).max(20).default([]),
-    acceptanceCriteria: external_exports.array(text(500)).min(1).max(10)
-  })).max(maxFindings)
-});
-var maxUiDefects = 5;
-var maxUiSuggestions = 5;
-var uiReviewAnswerSchema = external_exports.strictObject({
-  summary: text(3e3),
-  defects: external_exports.array(external_exports.strictObject({
-    title: text(200),
-    browser: browserEngine,
-    /** The viewport width in px the defect was seen at. */
-    width: external_exports.number().int().min(200).max(3840),
-    steps: external_exports.array(text(500)).min(1).max(20),
-    observed: text(2e3),
-    expected: text(2e3),
-    evidenceFiles: external_exports.array(fileName).max(20).default([]),
-    acceptanceCriteria: external_exports.array(text(500)).min(1).max(10)
-  })).max(maxUiDefects),
-  suggestions: external_exports.array(external_exports.strictObject({
-    title: text(200),
-    rationale: text(2e3),
-    evidenceFiles: external_exports.array(fileName).max(20).default([])
-  })).max(maxUiSuggestions)
+  })
 });
 var serviceResponseSchema = external_exports.discriminatedUnion("status", [
   external_exports.strictObject({ status: external_exports.literal("ok"), answer: agentAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
-  /** Role bug-hunt: a valid list of findings (possibly empty). */
-  external_exports.strictObject({ status: external_exports.literal("findings"), answer: bugHuntAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
-  /** Role ui-review: valid lists of defects and suggestions (possibly empty). */
-  external_exports.strictObject({ status: external_exports.literal("ui-review"), answer: uiReviewAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
   /** A limit ended the run without a result: cost (budget), timeout, or the model account (usage). The task is chosen again the next day. */
   external_exports.strictObject({ status: external_exports.literal("limit"), reason: external_exports.enum(["cost", "timeout", "usage"]), costUsd: external_exports.number().min(0) }),
   /** The agent's answer did not fit the schema. */
   external_exports.strictObject({ status: external_exports.literal("invalid"), costUsd: external_exports.number().min(0) })
 ]);
-var acceptanceLimits = {
-  runMs: 15 * 6e4,
-  runUsd: 2,
-  /** For all roles together. */
-  dayUsd: 15,
-  bugHuntMaxMs: 60 * 6e4,
-  bugHuntMaxUsd: 10,
-  retentionDays: 30,
-  maxInvalidDays: 3,
-  mergedWithinDays: 7
-};
+var acceptanceLimits = { runMs: 15 * 6e4, runUsd: 2, dayUsd: 10, retentionDays: 30, maxInvalidDays: 3, mergedWithinDays: 7 };
 
 // src/config/index.ts
 var actionKinds = [
@@ -65950,15 +65832,7 @@ var acceptanceSchema = external_exports.strictObject({
   url: external_exports.url({ protocol: /^https?$/ }).max(500),
   login: external_exports.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
   maxTasksPerDay: external_exports.number().int().min(1).max(50),
-  notes: external_exports.string().min(1).max(2e3).optional(),
-  /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding). */
-  api: external_exports.strictObject({ baseUrl: external_exports.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
-  /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */
-  database: acceptanceDatabaseSchema.optional(),
-  /** Additional test accounts for the roles (software-factory#716); the names are bound to the repository (acceptanceLogins). */
-  logins: acceptanceExtraLoginsSchema.optional(),
-  /** Further roles of the acceptance service (the first: bug-hunt, weekly). Without it only the acceptance runs. */
-  roles: acceptanceRolesSchema.optional()
+  notes: external_exports.string().min(1).max(2e3).optional()
 });
 var configSchema = external_exports.strictObject({
   version: external_exports.literal(1),
@@ -70441,14 +70315,7 @@ var eventSchema = external_exports.strictObject({
   at: external_exports.iso.datetime(),
   correlationId: external_exports.string().max(100),
   data: external_exports.discriminatedUnion("type", [
-    external_exports.strictObject({
-      type: external_exports.literal("intent"),
-      input: workerInputSchema,
-      actionId: external_exports.string().length(64),
-      attempt: external_exports.number().int().nonnegative(),
-      /** Fingerprint of the run's inputs when it was started (see state/loop.ts); the loop check compares the current input with it. */
-      inputFingerprint: external_exports.string().length(64).optional()
-    }),
+    external_exports.strictObject({ type: external_exports.literal("intent"), input: workerInputSchema, actionId: external_exports.string().length(64), attempt: external_exports.number().int().nonnegative() }),
     external_exports.strictObject({ type: external_exports.literal("receipt"), executionId: external_exports.string().length(32), runId: external_exports.number().int().positive() }),
     external_exports.strictObject({ type: external_exports.literal("temporal_receipt"), executionId: external_exports.string().length(32), workflowId: external_exports.string().max(200), runId: external_exports.uuid(), binding: external_exports.string().length(64) }),
     external_exports.strictObject({ type: external_exports.literal("result"), result: workerResultSchema }),
@@ -70772,50 +70639,6 @@ function actionId(action, policyVersion2) {
 }
 var executionId = (repo, issue2, attempt) => hash2({ repo, issue: issue2.number, version: taskVersion(issue2), attempt }).slice(0, 32);
 
-// src/state/loop.ts
-var normalizeNull = (v) => v ?? null;
-function inputFingerprint(facts) {
-  const entries = facts.dependencies instanceof Map ? [...facts.dependencies.entries()] : Object.entries(facts.dependencies ?? {}).map(([k, v]) => [Number(k), v]);
-  return hash2({
-    baseCommit: normalizeNull(facts.baseCommit),
-    prHead: normalizeNull(facts.prHead),
-    taskVersion: facts.taskVersion,
-    factoryRelease: normalizeNull(facts.factoryRelease),
-    configHash: normalizeNull(facts.configHash),
-    dependencies: entries.sort(([a], [b]) => a - b),
-    approvals: [...facts.approvals ?? []].sort()
-  });
-}
-function errorSignature(text3) {
-  return (text3 ?? "").replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/g, "<time>").replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<id>").replace(/\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,}\b/gi, "<hash>").replace(/\b\d+(?:[.,]\d+)*\s*(?:ms|s|sec|secs|seconds?|min|mins|minutes?|h|hours?)\b/gi, "<n>").replace(/\d+(?:[.,]\d+)*/g, "<n>").replace(/\s+/g, " ").trim().toLowerCase();
-}
-function resultFingerprint(facts) {
-  const { result } = facts;
-  const signature = errorSignature(result.error ? `${result.error} ${result.status === "success" ? "" : result.summary}` : result.status === "success" ? "" : result.summary);
-  const base = { status: result.status, error: result.error ?? null, signature, diff: normalizeNull(facts.diffHash) };
-  return { ...base, fingerprint: hash2(base) };
-}
-var noResultPauseMinutes = (runs) => [15, 60, 360][Math.min(Math.max(runs, 1), 3) - 1];
-var loopDetectedCode = "loop_detected";
-function describeResult(r) {
-  return `${r.status}${r.error ? ` (${r.error})` : ""}${r.signature && r.signature !== r.error?.toLowerCase() ? `: ${r.signature.slice(0, 160)}` : ""}`;
-}
-function loopHold(runs, currentInput, now) {
-  const last = runs.at(-1);
-  if (!last) return void 0;
-  if (!last.resultFingerprint) {
-    let n = 0;
-    for (let i = runs.length - 1; i >= 0 && !runs[i].resultFingerprint; i--) n++;
-    if (n < 2) return void 0;
-    const until = new Date(new Date(last.endedAt).getTime() + noResultPauseMinutes(n - 1) * 6e4).toISOString();
-    return { kind: "pause", runs: n, until, waiting: now.toISOString() < until };
-  }
-  if (last.resultFingerprint.status === "success") return void 0;
-  const older = runs.at(-2);
-  if (!older?.resultFingerprint || older.resultFingerprint.fingerprint !== last.resultFingerprint.fingerprint || older.inputFingerprint !== currentInput) return void 0;
-  return { kind: "result", reason: loopDetectedCode, repeated: describeResult(last.resultFingerprint), waiting: true };
-}
-
 // src/state/protected-paths.ts
 var pathPatterns = [
   // `.gitmodules`; `.gitignore`/`.gitattributes` are ordinary files (controla#124), `.github/` is held back (#320).
@@ -71073,7 +70896,6 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     for (const event2 of events2) {
       if (event2.data.type !== "intent" || executions.some((e) => e.input.executionId === (event2.data.type === "intent" ? event2.data.input.executionId : ""))) continue;
       const { input: input2, attempt, actionId: actionId2 } = event2.data;
-      const recordedInput = event2.data.inputFingerprint;
       if (input2.issueNumber !== issue2.number) continue;
       const matching = snapshot2.runs.filter((r) => [`Factory worker ${input2.executionId}`, `Harness worker ${input2.executionId}`].includes(r.title));
       const run = matching.find((r) => r.status !== "completed") ?? matching[0];
@@ -71120,15 +70942,6 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       const active = runtime ? runtime.status === "running" : run ? run.status !== "completed" : !result;
       const rejection = events2.find((e) => e.data.type === "admission_rejected" && e.data.executionId === input2.executionId);
       const rejected = result?.status === "cancelled" && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? "UNKNOWN" : runtime?.dispatchRefused && runtime.status !== "running" ? runtime.dispatchRefused : void 0;
-      const intentIndex = events2.indexOf(event2);
-      const nextIntent = events2.findIndex((e, i) => i > intentIndex && e.data.type === "intent");
-      const during = events2.slice(intentIndex + 1, nextIntent < 0 ? void 0 : nextIntent);
-      const dispatched = during.find((e) => e.data.type === "workflow_dispatch");
-      const prHead = snapshot2.prs.find((p) => p.state === "open" && p.headRefName?.startsWith(`sf/issue-${issue2.number}/`))?.headSha;
-      const approvals = events2.slice(0, intentIndex).flatMap((e) => e.data.type === "subscription_approved" ? [e.data.approvalId] : []);
-      const dependencies2 = new Map(declaredDependencies(issue2).map((n) => [n, snapshot2.dependencyStates.get(n) === true]));
-      const hasOwnResult = result !== void 0 && !rejected && !infrastructureFailure(result.error);
-      const diffHash = result?.artifacts.length ? hash2(result.artifacts.filter((a) => /\/pull\/\d+$/.test(a) || /^[0-9a-f]{40}$/.test(a))) : null;
       executions.push({
         input: input2,
         attempt,
@@ -71138,16 +70951,6 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
         runtime,
         result,
         active,
-        inputFingerprint: recordedInput ?? inputFingerprint({
-          baseCommit: dispatched?.data.type === "workflow_dispatch" ? dispatched.data.sha : null,
-          prHead,
-          taskVersion: input2.taskVersion,
-          configHash: hash2(config2.execution),
-          dependencies: dependencies2,
-          approvals
-        }),
-        ...dispatched?.data.type === "workflow_dispatch" ? { baseCommit: dispatched.data.sha } : {},
-        ...hasOwnResult && result ? { resultFingerprint: resultFingerprint({ result, diffHash }) } : {},
         ...!rejected && result?.status === "failed" && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {},
         ...!rejected && result?.status === "failed" && result.error === providerExhaustedCode ? { exhausted: true } : {},
         ...rejected ? { rejected, ...rejection?.data.type === "admission_rejected" ? { rejectedPolicy: rejection.data.policyHash } : {} } : {},
@@ -71182,20 +70985,6 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       const changed2 = cleared || !!lastRefused.rejectedPolicy && lastRefused.rejectedPolicy !== policyVersion(config2) || !!issue2.readyAt && issue2.readyAt > at || !!issue2.managedAt && issue2.managedAt > at;
       refusal = { code: lastRefused.rejected, at, refusals: refused.length, until, waiting: !changed2 && now.toISOString() < until };
     }
-    const completed = currentExecutions.filter((e) => !e.active && !e.rejected && !e.subscriptionHeld && !e.exhausted && !!e.result);
-    const currentInput = inputFingerprint({
-      baseCommit: snapshot2.baseCommit ?? [...completed].reverse().find((e) => e.baseCommit)?.baseCommit ?? null,
-      prHead: snapshot2.prs.find((p) => p.state === "open" && p.headRefName?.startsWith(`sf/issue-${issue2.number}/`))?.headSha,
-      taskVersion: version2,
-      configHash: hash2(config2.execution),
-      dependencies: new Map(declaredDependencies(issue2).map((n) => [n, snapshot2.dependencyStates.get(n) === true])),
-      approvals: events2.flatMap((e) => e.data.type === "subscription_approved" ? [e.data.approvalId] : [])
-    });
-    const loop = issue2.state === "open" ? loopHold(completed.map((e) => ({
-      inputFingerprint: e.inputFingerprint,
-      resultFingerprint: e.resultFingerprint,
-      endedAt: (events2.find((ev) => ev.data.type === "result" && ev.data.result.executionId === e.input.executionId) ?? { at: e.at }).at
-    })), currentInput, now) : void 0;
     const heldLast = currentExecutions.at(-1)?.subscriptionHeld && issue2.state === "open" ? currentExecutions.at(-1) : void 0;
     const approvedEvent = heldLast ? events2.find((e) => e.data.type === "subscription_approved" && e.data.executionId === heldLast.input.executionId) : void 0;
     const usage = heldLast?.result ? subscriptionApprovalUsage(heldLast.result.summary) : null;
@@ -71280,9 +71069,6 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const opsRunAt = events2.findLastIndex((e) => e.data.type === "ops_run_requested");
     const opsRunData = events2[opsRunAt]?.data;
     const opsRunOrder = issue2.state === "open" && !hasOpenPR && !hasClosingMerge && opsUnblocked && !executions.some((e) => e.active) && opsRunAt >= 0 && opsRunAt > events2.findLastIndex((e) => e.data.type === "intent") && !refusal?.waiting && !(subscriptionApproval && !subscriptionApproval.approved) && config2.execution.engine === "temporal";
-    const opsOrdered = (!!opsRunOrder || !!reworkReview && requestedBy?.cause === "ops") && !(loop && completed.at(-1)?.opsRework);
-    const budgetSpent = !reworkable && !rescueAvailable && !!latest?.result && !infrastructureFailure(latest.result.error) && attemptsUsed >= attemptLimit;
-    const held = loop && !opsOrdered && !budgetSpent ? loop : void 0;
     let desiredStatus = issueStatus(issue2) ?? "backlog";
     if (issue2.state === "closed") desiredStatus = "done";
     else if (explicitBlock) desiredStatus = "blocked";
@@ -71325,8 +71111,6 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       ...reviews.length > 1 ? { progress: reviews.map((r) => r.blocking.length) } : {},
       ...progressExtra ? { progressExtra } : {},
       ...refusal ? { refusal } : {},
-      ...held ? { loop: held } : {},
-      inputNow: currentInput,
       ...subscriptionApproval ? { subscriptionApproval } : {},
       openFollowups,
       ...split ? { splitParts: split.parts.map((i) => i.number) } : ownParts.length ? { splitPending: ownParts } : {},
@@ -71953,28 +71737,8 @@ var GitHubClient = class {
     const issue2 = normalizeIssue(data);
     return issue2.labels.includes(managedLabel) ? this.withTimeline(issue2) : issue2;
   }
-  timelines = /* @__PURE__ */ new Map();
-  readTimeline(number5) {
-    return this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number5, per_page: 100 });
-  }
-  /**
-   * The timeline of an issue, shared by the reads of one check (the task, its ready grant and its managed grant each read it): a task with
-   * hundreds of Factory comments has seven pages, and the repeated reads made a dispatch slower than the worker's timeout (software-factory#663).
-   * Kept for a few seconds only, so a label change is seen by the next check.
-   */
-  timelineOf(number5) {
-    const now = Date.now(), hit = this.timelines.get(number5);
-    if (hit && now - hit.at < 5e3) return hit.rows;
-    for (const [n, e] of this.timelines) if (now - e.at >= 5e3) this.timelines.delete(n);
-    const rows = this.readTimeline(number5);
-    this.timelines.set(number5, { at: now, rows });
-    rows.catch(() => {
-      if (this.timelines.get(number5)?.rows === rows) this.timelines.delete(number5);
-    });
-    return rows;
-  }
   async withTimeline(issue2) {
-    const timeline = await this.timelineOf(issue2.number);
+    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: issue2.number, per_page: 100 });
     const reopenings = timeline.flatMap((e) => e.event === "reopened" && "created_at" in e && typeof e.created_at === "string" ? [e.created_at] : []);
     issue2.reopenedAt = reopenings.sort().at(-1);
     issue2.blockedLabelEvents = timeline.flatMap((e) => {
@@ -72032,7 +71796,7 @@ var GitHubClient = class {
     );
   }
   async readyEvents(number5) {
-    const timeline = await this.timelineOf(number5);
+    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number5, per_page: 100 });
     return timeline.flatMap((e) => {
       if (e.event !== "labeled" && e.event !== "unlabeled" || !("label" in e) || e.label?.name !== "harness:ready" || !("id" in e) || typeof e.id !== "number" || !("created_at" in e) || typeof e.created_at !== "string") return [];
       return [{ id: e.id, event: e.event, actor: "actor" in e ? e.actor?.login ?? "" : "", createdAt: e.created_at }];
@@ -72041,7 +71805,7 @@ var GitHubClient = class {
   /** The `managed-label` grant: who applied `harness:managed`; Factory follow-ups inherit their origin's, at most three levels deep. */
   async managedApproval(number5, trustedActors, depth = 0) {
     const issue2 = await this.getIssue(number5);
-    const timeline = await this.timelineOf(number5);
+    const timeline = await this.api.paginate(this.api.issues.listEventsForTimeline, { ...this.target, issue_number: number5, per_page: 100 });
     const events2 = timeline.flatMap((e) => {
       if (e.event !== "labeled" && e.event !== "unlabeled" || !("label" in e) || e.label?.name !== managedLabel || !("id" in e) || typeof e.id !== "number" || !("created_at" in e) || typeof e.created_at !== "string") return [];
       return [{ id: e.id, event: e.event, actor: "actor" in e ? e.actor?.login ?? "" : "", createdAt: e.created_at }];
@@ -72174,7 +71938,6 @@ var GitHubClient = class {
         dependencyStates.set(n, false);
       }
     }
-    const baseCommit = await this.api.repos.getBranch({ ...this.target, branch: repo.default_branch }).then((r) => r.data.commit?.sha).catch(() => void 0);
     return {
       issues,
       comments,
@@ -72183,7 +71946,6 @@ var GitHubClient = class {
       defaultBranch: repo.default_branch,
       dependencyStates,
       nativeDependencies: native.blockers,
-      ...baseCommit ? { baseCommit } : {},
       ...native.external.size ? { externalBlockers: native.external } : {}
     };
   }
@@ -72932,17 +72694,6 @@ function statusView(task, config2, context2) {
     state = [`**Blocked: ${task.blockReason}.**`];
     stage = "blocked";
     needs = task.blockReason.startsWith("Unresolved dependencies") ? 'Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.' : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.blockReason.endsWith(requestLimitBlockSuffix) ? `Shorten the task text or split it into smaller tasks: the coding request allows at most ${harnessRequestLimits.acceptanceCriteria} acceptance criteria of at most ${harnessRequestLimits.acceptanceCriterionChars} characters each and a description of at most ${harnessRequestLimits.descriptionChars} characters. The edited text is a new task version and starts again${context2.readyIsGrant ? " once `harness:ready` is applied" : " on its own"}.` : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
-  } else if (task.loop?.waiting && !(result?.status === "success" && !task.reworkReview)) {
-    if (task.loop.kind === "result") {
-      stage = "failed";
-      reason = task.loop.reason;
-      state = ["**Schleife erkannt.** Die letzten zwei L\xE4ufe endeten gleich, und an der Eingabe hat sich seitdem nichts ge\xE4ndert.", "", `Wiederholtes Ergebnis: ${quoted(task.loop.repeated)}`];
-      needs = "Nichts, die Aufgabe wartet auf eine \xC4nderung (Basis-Commit, PR-Head, Aufgabentext, Factory-Release, Konfiguration, Abh\xE4ngigkeiten oder Freigabe). Danach l\xE4uft sie im n\xE4chsten Durchlauf weiter.";
-    } else {
-      stage = "retry";
-      state = [`Die letzten ${task.loop.runs} L\xE4ufe endeten ohne Ergebnis. Die n\xE4chste Wiederholung wartet bis ${task.loop.until}.`];
-      needs = "Nichts; die Factory versucht es nach der Pause von selbst erneut (15 Minuten, 1 Stunde, dann 6 Stunden).";
-    }
   } else if (task.subscriptionApproval && !task.subscriptionApproval.approved && !rejection) {
     const { runs, max } = task.subscriptionApproval;
     stage = "awaiting-subscription-approval";
@@ -73483,7 +73234,7 @@ ${marker2}`;
           operation: this.config.workers.test.operation,
           worker: this.config.workers.coding && this.config.workers.coding.enabled ? "codex" : "test"
         });
-        await this.event(live2.number, `intent:${id}`, { type: "intent", input: input2, actionId: actionId(action, policyVersion(this.config)), attempt, inputFingerprint: task.inputNow });
+        await this.event(live2.number, `intent:${id}`, { type: "intent", input: input2, actionId: actionId(action, policyVersion(this.config)), attempt });
         if (this.config.execution.engine === "temporal") {
           if (!this.options.workerRuntime) throw new Error("Temporal runtime is required; legacy dispatch is forbidden");
           const receipt = await this.admit(input2, actionId(action, policyVersion(this.config)));
@@ -73605,9 +73356,8 @@ ${marker2}`;
       if (t.issue.state === "open" && t.latest?.result && ["blocked", "needs_approval"].includes(t.latest.result.status)) report.blockers.push(`#${t.issue.number}: worker reports ${t.latest.result.status}; revise task or provide missing input`);
       if (t.issue.state === "open" && t.latest?.result && ["failed", "cancelled"].includes(t.latest.result.status) && t.attemptsUsed >= t.attemptLimit) report.blockers.push(`#${t.issue.number}: retry budget exhausted`);
     }
-    const looped = new Set(tasks.filter((t) => t.loop?.waiting).map((t) => t.issue.number));
     const entries = reconciliationPlan(tasks).map((action) => ({ action, source: "reconcile" }));
-    const eligible2 = tasks.filter((t) => !t.loop?.waiting && t.issue.state === "open" && !t.blocked && !t.hasClosingMerge && !t.executions.some((e) => e.active) && !t.splitParts && !t.waitsForPart && !t.stackWaits);
+    const eligible2 = tasks.filter((t) => t.issue.state === "open" && !t.blocked && !t.hasClosingMerge && !t.executions.some((e) => e.active) && !t.splitParts && !t.waitsForPart && !t.stackWaits);
     const outcomes2 = /* @__PURE__ */ new Map(), started = /* @__PURE__ */ new Set();
     let planningFailure, aborted2 = false;
     if (eligible2.length && this.config.llm.maxCalls > 0) {
@@ -73621,7 +73371,6 @@ ${marker2}`;
     for (const t of tasks) {
       if (t.latest?.result) entries.push(...t.latest.result.proposedActions.map((action) => ({ action, source: "worker" })));
     }
-    for (let i = entries.length - 1; i >= 0; i--) if (looped.has(entries[i].action.issueNumber) && ["start_worker", "retry_worker"].includes(entries[i].action.kind)) entries.splice(i, 1);
     const budget = { actions: 0, newIssues: 0, activeWorkers: tasks.reduce((n, t) => n + t.executions.filter((e) => e.active).length, 0) };
     if (this.options.planned) {
       try {
@@ -73757,7 +73506,7 @@ ${marker2}`;
   }
 };
 function startable(t, readyIsGrant) {
-  return t.issue.state === "open" && !t.blocked && !t.latest && !t.hasOpenPR && !t.hasClosingMerge && !t.executions.some((e) => e.active) && !t.refusal?.waiting && !t.loop?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes("harness:ready"));
+  return t.issue.state === "open" && !t.blocked && !t.latest && !t.hasOpenPR && !t.hasClosingMerge && !t.executions.some((e) => e.active) && !t.refusal?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes("harness:ready"));
 }
 function deniedCode(reason) {
   if (reason === "Maximum parallel workers reached") return "WAITS_FOR_SLOT";
@@ -78091,7 +77840,6 @@ function hostedValidationCommand(target, logs) {
       "env",
       "-i",
       "HOME=/home/sf-validator",
-      "LANG=C.UTF-8",
       `PATH=${path4}`,
       ...java ? [`JAVA_HOME=${java}`] : [],
       ...Object.entries(values).map(([key, value]) => `${key}=${value}`),
