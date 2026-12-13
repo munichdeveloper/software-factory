@@ -83,7 +83,21 @@ jobs:
         if: fromJSON(steps.request.outputs.validation).profile == 'maven'
         run: |
           maven=$(command -v mvn || true)
-          if [[ -n "$maven" ]]; then echo "SF_MAVEN_HOME=$(dirname "$(dirname "$(readlink -f "$maven")")")" >> "$GITHUB_ENV"; fi
+          if [[ -n "$maven" ]]; then
+            echo "SF_MAVEN_HOME=$(dirname "$(dirname "$(readlink -f "$maven")")")" >> "$GITHUB_ENV"
+          else
+            # The Factory's runner pool (SF_RUNNER=sf-self-hosted) has no Maven, unlike ubuntu-latest; without it every
+            # maven validation fails with "mvn: No such file or directory" (n8n-instance-manager-premium#127).
+            version=3.9.9
+            sha512=a555254d6b53d267965a3404ecb14e53c3827c09c3b94b5678835887ab404556bfaf78dcfe03ba76fa2508649dca8531c74bca4d5846513522404d48e8c4ac8b
+            archive="$RUNNER_TEMP/apache-maven-$version-bin.tar.gz"
+            curl -fsSL --retry 3 -o "$archive" "https://archive.apache.org/dist/maven/maven-3/$version/binaries/apache-maven-$version-bin.tar.gz"
+            echo "$sha512  $archive" | sha512sum -c -
+            home="$RUNNER_TOOL_CACHE/sf-maven"
+            mkdir -p "$home" && tar -xzf "$archive" -C "$home" && rm -f "$archive"
+            chmod -R o+rX "$RUNNER_TOOL_CACHE/sf-maven" && chmod o+x "$RUNNER_TOOL_CACHE"
+            echo "SF_MAVEN_HOME=$home/apache-maven-$version" >> "$GITHUB_ENV"
+          fi
       - name: Write Maven settings for GitHub Packages repositories of the target
         if: fromJSON(steps.request.outputs.validation).profile == 'maven'
         env:
