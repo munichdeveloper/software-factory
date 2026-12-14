@@ -90,11 +90,12 @@ export function buildTimeline(input: TimelineInput): Timeline {
     lanes.push(lane);
   });
 
+  // Skipped runs did no work; a skipped deploy run triggered by a later commit would only stretch the lane (#707).
   const deployed = new Set<string>();
   for (const pull of input.pulls.sort((a, b) => a.number - b.number)) {
     const lane: TimelineLane = { id: `pr-${pull.number}`, label: `PR #${pull.number}`, bars: [], markers: [] };
     lane.bars.push(...bar(`PR #${pull.number} offen`, 'pr', pull.createdAt, pull.mergedAt ?? pull.closedAt, { url: pull.url }));
-    for (const r of input.runs.filter(r => r.event === 'pull_request' && pull.heads.includes(r.headSha)))
+    for (const r of input.runs.filter(r => r.event === 'pull_request' && pull.heads.includes(r.headSha) && r.conclusion !== 'skipped'))
       lane.bars.push(...bar(r.name, 'ci', r.startedAt ?? r.createdAt, r.completedAt, { outcome: r.conclusion, url: r.url }));
     const labels: Record<string, string> = { merge_review: 'KI-Review', merge_risk: 'Risiko', merge_handover: 'Übergabe an Person', merge_changes_requested: 'Nacharbeit verlangt',
       merge_approval_granted: 'Freigegeben', merge_completed: 'Gemergt', branch_update: 'Branch aktualisiert' };
@@ -104,7 +105,7 @@ export function buildTimeline(input: TimelineInput): Timeline {
     if (pull.mergeSha && !deployed.has(pull.mergeSha)) {
       deployed.add(pull.mergeSha);
       const after: TimelineLane = { id: `deploy-${pull.mergeSha}`, label: `Nach Merge #${pull.number}`, bars: [], markers: [] };
-      for (const r of input.runs.filter(r => r.event !== 'pull_request' && r.headSha === pull.mergeSha && !r.executionId))
+      for (const r of input.runs.filter(r => r.event !== 'pull_request' && r.headSha === pull.mergeSha && !r.executionId && r.conclusion !== 'skipped'))
         after.bars.push(...bar(r.name, /deploy/i.test(r.name) ? 'deploy' : 'ci', r.startedAt ?? r.createdAt, r.completedAt, { outcome: r.conclusion, url: r.url }));
       if (after.bars.length) lanes.push(after);
     }
