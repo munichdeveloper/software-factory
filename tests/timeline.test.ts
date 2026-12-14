@@ -50,6 +50,16 @@ describe('task timeline', () => {
     expect(t.end).toBe(at(78));
   });
 
+  it('leaves out skipped runs, which did no work and would stretch the lane', () => {
+    const base = input();
+    const t = buildTimeline(input({ runs: [...base.runs,
+      { id: 5, url: 'u5', name: 'Software Factory Deploy', event: 'workflow_run', headSha: merge, createdAt: at(200), startedAt: at(200), completedAt: at(200), conclusion: 'skipped', executionId: null, jobs: [] },
+      { id: 6, url: 'u6', name: 'Lint', event: 'pull_request', headSha: head, createdAt: at(53), startedAt: at(53), completedAt: at(53), conclusion: 'skipped', executionId: null, jobs: [] }] }));
+    expect(bars(t, `deploy-${merge}`)).toEqual([['Test', 'ci', 5], ['Software Factory Deploy', 'deploy', 7]]);
+    expect(bars(t, 'pr-9')).toEqual([['PR #9 offen', 'pr', 14], ['Test', 'ci', 5]]);
+    expect(t.end).toBe(at(78));
+  });
+
   it('counts busy time as the union of the work bars and the rest as idle time', () => {
     const t = buildTimeline(input());
     expect(t.leadMs).toBe(88 * min);
