@@ -35,8 +35,9 @@ describe('task timeline', () => {
   it('splits each run into preparation, runner queue, coding, validation and collection', () => {
     const t = buildTimeline(input());
     expect(t.start).toBe(at(-10));
-    // Between the runs, before the pull request and before the push CI nothing ran: waiting.
-    expect(bars(t, 'task')).toEqual([['Warten auf Start', 'wait', 10], ['Warten', 'wait', 10], ['Warten', 'wait', 1], ['Warten', 'wait', 1]]);
+    // Between the runs, before the PR checks and from the green checks to the push CI nothing ran: waiting.
+    // An open PR is a state, not work: it does not fill a gap.
+    expect(bars(t, 'task')).toEqual([['Warten auf Start', 'wait', 10], ['Warten', 'wait', 10], ['Warten', 'wait', 2], ['Warten', 'wait', 9]]);
     expect(bars(t, `run-${exec1}`)).toEqual([['Vorbereitung', 'prepare', 3], ['Runner-Warteschlange', 'queue', 0], ['code / validate', 'prepare', 1], ['Coding', 'coding', 10], ['Validierung', 'validation', 4], ['Ergebnis übernehmen', 'collect', 2]]);
     // No Actions run found for the second execution: one bar from intent to result.
     expect(bars(t, `run-${exec2}`)).toEqual([['Lauf', 'run', 20]]);
@@ -81,7 +82,7 @@ describe('task timeline', () => {
     expect(t.busyMs).toBe((20 + 20 + 5 + 12) * min);
     expect(t.idleMs).toBe(t.leadMs - t.busyMs);
     expect(t.totals.coding).toBe(10 * min);
-    expect(t.totals.wait).toBe((10 + 10 + 1 + 1) * min);
+    expect(t.totals.wait).toBe((10 + 10 + 2 + 9) * min);
   });
 
   it('keeps a running step open until now and waits until now without a start', () => {
@@ -106,6 +107,7 @@ describe('reading a timeline from GitHub', () => {
     contextReferences: [], executionId: exec1, allowedActions: ['publish_result' as const], limits: { timeoutMinutes: 30, maxOutputBytes: 16000 as const }, operation: 'sha256' as const };
   const fake = () => {
     const calls: string[] = [];
+    const oldHead = 'e'.repeat(40);
     const issueComments = [
       journal({ type: 'intent', input: workerInput, actionId: 'a'.repeat(64), attempt: 0 }, 0),
       journal({ type: 'result', result: { contractVersion: '1.0', executionId: exec1, issueNumber: 5, status: 'success', summary: 's', artifacts: [], error: null, proposedActions: [] } }, 20),
@@ -115,11 +117,13 @@ describe('reading a timeline from GitHub', () => {
     const api = {
       issues: { listEventsForTimeline: 'timeline', listComments: 'comments',
         get: async () => { calls.push('issues.get'); return { data: { title: 'Task', html_url: 'https://github.com/owner/repo/issues/5', created_at: at(-30), closed_at: at(45) } }; } },
-      pulls: { get: async () => { calls.push('pulls.get'); return { data: { html_url: 'p', created_at: at(21), merged_at: at(40), closed_at: at(40), merge_commit_sha: merge, head: { sha: head } } }; } },
+      pulls: { get: async () => { calls.push('pulls.get'); return { data: { html_url: 'p', created_at: at(21), merged_at: at(40), closed_at: at(40), merge_commit_sha: merge, head: { sha: head } } }; },
+        listCommits: async () => { calls.push('pulls.listCommits'); return { data: [{ sha: oldHead }, { sha: head }] }; } },
       actions: {
         listWorkflowRunsForRepo: async (p: { branch?: string; head_sha?: string }) => {
           calls.push(`runs:${p.branch ?? p.head_sha}`);
           const runs = p.branch ? [{ id: 1, html_url: 'r', name: 'Factory Temporal executor', event: 'workflow_dispatch', head_sha: 'c'.repeat(40), head_branch: p.branch, created_at: at(2), run_started_at: at(2), updated_at: at(19), status: 'completed', conclusion: 'success' }]
+            : p.head_sha === oldHead ? [{ id: 3, html_url: 'c', name: 'Test', event: 'pull_request', head_sha: oldHead, head_branch: 'sf/x', created_at: at(22), run_started_at: at(22), updated_at: at(30), status: 'completed', conclusion: 'failure' }]
             : p.head_sha === merge ? [{ id: 2, html_url: 'd', name: 'Software Factory Deploy', event: 'workflow_run', head_sha: merge, head_branch: 'main', created_at: at(41), run_started_at: at(41), updated_at: at(48), status: 'completed', conclusion: 'success' }] : [];
           return { data: { workflow_runs: runs } };
         },
@@ -144,9 +148,11 @@ describe('reading a timeline from GitHub', () => {
     expect(t.lanes.map(l => l.id)).toEqual(['task', `run-${exec1}`, 'pr-9', `deploy-${merge}`]);
     expect(t.lanes[1]!.bars.find(b => b.kind === 'coding')).toMatchObject({ start: at(3), end: at(15) });
     expect(t.lanes[3]!.bars[0]).toMatchObject({ kind: 'deploy', start: at(41), end: at(48) });
+    // The checks of an earlier head (before a rework) count too, not only those of the reviewed heads.
+    expect(t.lanes[2]!.bars.find(b => b.kind === 'ci')).toMatchObject({ start: at(22), end: at(30), outcome: 'failure' });
     expect(calls).not.toContain('comments:3');
     expect(t.requests).toBe(calls.length);
-    expect(t.requests).toBeLessThanOrEqual(12);
+    expect(t.requests).toBeLessThanOrEqual(14);
   });
 
   it('ignores journal comments of untrusted authors', async () => {

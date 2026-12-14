@@ -115,8 +115,9 @@ export function buildTimeline(input: TimelineInput): Timeline {
 
   const ends = [...lanes.flatMap(l => l.bars.map(b => b.end)), ...lanes.flatMap(l => l.markers.map(m => m.at)), origin];
   const end = ends.reduce(later);
-  // Every stretch in which no bar runs is waiting too (poll intervals, queue, locks): show it on the task lane.
-  for (const [from, to] of gaps(lanes.flatMap(l => l.bars).map(b => [ms(b.start), ms(b.end)] as [number, number]), ms(origin), ms(end)))
+  // Every stretch in which nothing runs is waiting too (poll intervals, queue, locks, an open PR nobody works on):
+  // show it on the task lane. An open PR alone is a state, not work, so it does not fill a gap.
+  for (const [from, to] of gaps(lanes.flatMap(l => l.bars).filter(b => b.kind !== 'pr').map(b => [ms(b.start), ms(b.end)] as [number, number]), ms(origin), ms(end)))
     if (to - from >= gapMinMs) task.bars.push(...bar('Warten', 'wait', new Date(from).toISOString(), new Date(to).toISOString()));
   for (const lane of lanes) { lane.bars.sort((a, b) => ms(a.start) - ms(b.start)); lane.markers.sort((a, b) => ms(a.at) - ms(b.at)); }
   const all = lanes.flatMap(l => l.bars);
@@ -162,9 +163,11 @@ const executorBranch = /^sf-temporal-executor\/([a-f0-9]{32})$/;
 
 /**
  * Reads a task's timeline from GitHub: the issue, up to 3 pages of its timeline and 5 of its comments, up to 4 pull requests
- * (2 pages of comments each), the Actions runs of the last 12 coding executions (with their jobs), of each pull request's last
- * 2 heads and of each merge commit. Usually 15 to 40 requests; the server caches the result.
+ * (2 pages of comments and its commits each), the Actions runs of the last 12 coding executions (with their jobs), of each
+ * pull request's last 8 heads and of each merge commit. Usually 15 to 50 requests; the server caches the result.
  */
+const maxHeads = 8;
+
 export class GitHubTimelineReader implements TimelineReader {
   constructor(private api: Octokit, private owner: string, private repo: string, private now: () => Date = () => new Date()) {}
   async read(number: number, trustedActors: string[]): Promise<Timeline> {
@@ -206,7 +209,9 @@ export class GitHubTimelineReader implements TimelineReader {
     for (const n of pullNumbers.slice(0, 4)) {
       const pr = (await this.api.pulls.get({ ...target, pull_number: n })).data; requests++;
       const prJournal = await journalOf(n, 2);
-      const heads = [...new Set([...prJournal.flatMap(e => e.head ? [e.head] : []), pr.head.sha])].slice(-2);
+      // Every rework pushes a new head, and each head gets its own PR checks: read the PR's commits, not only the reviewed heads.
+      const commits = (await this.api.pulls.listCommits({ ...target, pull_number: n, per_page: 100 })).data.map(c => c.sha); requests++;
+      const heads = [...new Set([...commits, ...prJournal.flatMap(e => e.head ? [e.head] : []), pr.head.sha])].slice(-maxHeads);
       pulls.push({ number: n, url: pr.html_url, createdAt: pr.created_at, mergedAt: pr.merged_at, closedAt: pr.closed_at,
         mergeSha: pr.merged_at ? pr.merge_commit_sha : null, heads, journal: prJournal });
     }
