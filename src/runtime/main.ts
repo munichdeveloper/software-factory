@@ -40,6 +40,7 @@ import { githubAcceptancePort } from './acceptance-github.js';
 import { acceptanceLimits, serviceResponseSchema } from '../acceptance/contract.js';
 import type { MergeIntervention } from '../merge/contract.js';
 import { GitHubOutcomeReader } from './outcomes.js';
+import { GitHubTimelineReader } from './timeline.js';
 import { configurePrices, setLlmCallSink } from '../llm/analytics.js';
 import { SanityMonitor } from './sanity.js';
 import { RuntimeEvents } from './events.js';
@@ -406,7 +407,7 @@ export async function main(args = process.argv.slice(2)) {
           if (holdAlerts && slack.enabled && rule?.enabled && channel) await holdAlerts.post(channel, text);
         } });
       return { repository, controller, ops, acceptance, planner: config => config.llm.provider === 'static' ? deterministic : config.llm.provider === 'jev' ? jev : planner, merge,
-        outcomes: new GitHubOutcomeReader(api, owner, repo) };
+        outcomes: new GitHubOutcomeReader(api, owner, repo), timeline: new GitHubTimelineReader(api, owner, repo) };
     };
     const bindings: RuntimeBinding[] = [];
     // Repositories the SF Manager registered (Temporal rollout): served with the PINNED worker release, the ready

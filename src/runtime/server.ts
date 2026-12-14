@@ -17,6 +17,7 @@ import type { QueueBoard } from './queue.js';
 import type { OpsRepository } from './ops-agent.js';
 import { loadAnalytics, type AnalyticsIssueSync } from './analytics.js';
 import type { OutcomeReader } from './outcomes.js';
+import type { Timeline, TimelineReader } from './timeline.js';
 import { loadMetrics } from './metrics.js';
 import type { AcceptancePort, AcceptanceRunner } from './acceptance.js';
 import type { AcceptanceStore } from './acceptance-store.js';
@@ -34,6 +35,8 @@ export interface RuntimeBinding { repository: RuntimeRepository; controller: Run
   merge?: RuntimeMerge;
   /** Reads the GitHub side of an issue's outcome class and wait phases (cost analytics); absent where nothing is derived. */
   outcomes?: OutcomeReader;
+  /** Reads one task's timeline from GitHub for the monitor's Gantt chart (runtime/timeline.ts); absent where not offered. */
+  timeline?: TimelineReader;
   /** The ops agent's view of the repository (runtime/ops-agent.ts); only the ops agent reads it. */
   ops?: (queue: QueueBoard) => OpsRepository;
   /** The acceptance run's GitHub access for the repository (runtime/acceptance.ts). */
@@ -188,6 +191,7 @@ async function codexToken(request: IncomingMessage, response: ServerResponse, be
   }
 }
 
+const timelineCacheMs = 120000;
 export function runtimeServer(options: ServerOptions) {
   if (options.managerToken.length < 32 || options.workerToken.length < 32 || secureEqual(options.managerToken, options.workerToken)) throw new Error('SEPARATE_RUNTIME_TOKENS_REQUIRED');
   if (new Set(options.bindings.map(b => b.repository.repositoryId)).size !== options.bindings.length) throw new Error('DUPLICATE_REPOSITORY_BINDING');
@@ -196,6 +200,7 @@ export function runtimeServer(options: ServerOptions) {
   const poolToken = options.runnerPool?.token;
   if (poolToken !== undefined && (poolToken.length < 32 || [options.managerToken, options.workerToken, monitorToken ?? ''].some(t => secureEqual(poolToken, t)))) throw new Error('SEPARATE_RUNTIME_TOKENS_REQUIRED');
   const poolFailures = { minute: 0, count: 0 };
+  const timelines = new Map<string, { at: number; value: Timeline }>();
   return createServer(async (request, response) => {
     try {
       const path = new URL(request.url ?? '/', 'http://localhost').pathname, token = request.headers.authorization?.replace(/^Bearer /, '') ?? '';
@@ -258,6 +263,29 @@ export function runtimeServer(options: ServerOptions) {
         const query = new URL(request.url ?? '/', 'http://localhost').searchParams;
         if (query.get('repository') && !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(query.get('repository')!)) { send(response, 400, { code: 'INVALID_REPOSITORY' }); return; }
         send(response, 200, await loadMetrics(options.store, query)); return;
+      }
+      if (path === '/v1/timeline') {
+        // Read-only, like the metrics: one task's steps and the time between them (software-factory#744, monitor Gantt chart).
+        // Read from GitHub on demand and cached for two minutes per task, so an open page does not drain the installation's quota.
+        if (!(monitorToken && secureEqual(token, monitorToken)) && !secureEqual(token, options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }
+        if (request.method !== 'GET') throw new Error('METHOD');
+        const query = new URL(request.url ?? '/', 'http://localhost').searchParams;
+        const repository = query.get('repository') ?? '', issue = Number(query.get('issue'));
+        if (!/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(repository)) { send(response, 400, { code: 'INVALID_REPOSITORY' }); return; }
+        if (!Number.isInteger(issue) || issue < 1 || issue > 10_000_000) { send(response, 400, { code: 'INVALID_ISSUE' }); return; }
+        const binding = options.bindings.find(b => b.repository.repository.toLowerCase() === repository.toLowerCase());
+        if (!binding?.timeline) { send(response, 404, { code: 'UNKNOWN_REPOSITORY' }); return; }
+        const key = `${binding.repository.repositoryId}#${issue}`, cached = timelines.get(key);
+        if (cached && Date.now() - cached.at < timelineCacheMs) { send(response, 200, cached.value); return; }
+        let value: Timeline;
+        try { value = await binding.timeline.read(issue, (await binding.repository.config()).manager.trustedActors); }
+        catch (error) {
+          if (error instanceof Error && error.message === 'NOT_AN_ISSUE' || blockedReason(error) === 'GITHUB_HTTP_404') { send(response, 404, { code: 'ISSUE_NOT_FOUND' }); return; }
+          throw error;
+        }
+        timelines.delete(key); timelines.set(key, { at: Date.now(), value });
+        while (timelines.size > 100) timelines.delete(timelines.keys().next().value!);
+        send(response, 200, value); return;
       }
       if (path === '/v1/incidents' || path === '/v1/intervention-rate') {
         // Read-only, like the metrics: the intervention log and the intervention rate computed from it.
