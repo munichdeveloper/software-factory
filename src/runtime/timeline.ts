@@ -92,7 +92,9 @@ export function buildTimeline(input: TimelineInput): Timeline {
 
   // Skipped runs did no work; a skipped deploy run triggered by a later commit would only stretch the lane (#707).
   const deployed = new Set<string>();
-  for (const pull of input.pulls.sort((a, b) => a.number - b.number)) {
+  // A pull request opened after the task was closed only mentions it (a release PR, say): not part of the task (#707 / #723).
+  const ownPulls = input.pulls.filter(p => !issue.closedAt || ms(p.createdAt) <= ms(issue.closedAt));
+  for (const pull of ownPulls.sort((a, b) => a.number - b.number)) {
     const lane: TimelineLane = { id: `pr-${pull.number}`, label: `PR #${pull.number}`, bars: [], markers: [] };
     lane.bars.push(...bar(`PR #${pull.number} offen`, 'pr', pull.createdAt, pull.mergedAt ?? pull.closedAt, { url: pull.url }));
     for (const r of input.runs.filter(r => r.event === 'pull_request' && pull.heads.includes(r.headSha) && r.conclusion !== 'skipped'))
@@ -111,16 +113,34 @@ export function buildTimeline(input: TimelineInput): Timeline {
     }
   }
 
+  const ends = [...lanes.flatMap(l => l.bars.map(b => b.end)), ...lanes.flatMap(l => l.markers.map(m => m.at)), origin];
+  const end = ends.reduce(later);
+  // Every stretch in which no bar runs is waiting too (poll intervals, queue, locks): show it on the task lane.
+  for (const [from, to] of gaps(lanes.flatMap(l => l.bars).map(b => [ms(b.start), ms(b.end)] as [number, number]), ms(origin), ms(end)))
+    if (to - from >= gapMinMs) task.bars.push(...bar('Warten', 'wait', new Date(from).toISOString(), new Date(to).toISOString()));
   for (const lane of lanes) { lane.bars.sort((a, b) => ms(a.start) - ms(b.start)); lane.markers.sort((a, b) => ms(a.at) - ms(b.at)); }
   const all = lanes.flatMap(l => l.bars);
-  const ends = [...all.map(b => b.end), ...lanes.flatMap(l => l.markers.map(m => m.at)), origin];
-  const end = ends.reduce(later);
   const totals = Object.fromEntries(barKinds.map(k => [k, 0])) as Record<BarKind, number>;
   for (const b of all) totals[b.kind] += ms(b.end) - ms(b.start);
   const busy = union(all.filter(b => b.kind !== 'wait' && b.kind !== 'pr').map(b => [ms(b.start), ms(b.end)] as [number, number]));
   const leadMs = Math.max(0, ms(end) - ms(origin));
   return { repository: input.repository, issueNumber: issue.number, title: issue.title, url: issue.url, start: origin, end, lanes, totals,
     leadMs, busyMs: busy, idleMs: Math.max(0, leadMs - busy), truncated: input.truncated, requests: input.requests };
+}
+
+const gapMinMs = 60000;
+
+/** Stretches between from and to that no interval covers. */
+export function gaps(intervals: [number, number][], from: number, to: number): [number, number][] {
+  const out: [number, number][] = [];
+  let cursor = from;
+  for (const [a, b] of [...intervals].sort((x, y) => x[0] - y[0])) {
+    if (a > cursor) out.push([cursor, Math.min(a, to)]);
+    cursor = Math.max(cursor, b);
+    if (cursor >= to) break;
+  }
+  if (cursor < to) out.push([cursor, to]);
+  return out.filter(([a, b]) => b > a);
 }
 
 /** Total length of the union of intervals. */
@@ -178,7 +198,8 @@ export class GitHubTimelineReader implements TimelineReader {
     const labeled = (name: string) => events.filter(e => e.event === 'labeled' && e.label?.name === name).map(e => e.created_at!).sort().at(-1) ?? null;
     const journal = await journalOf(number, 5);
     const full = `${this.owner}/${this.repo}`.toLowerCase();
-    const pullNumbers = [...new Set(events.filter(e => e.event === 'cross-referenced' && e.source?.issue?.pull_request && e.source.issue.repository?.full_name?.toLowerCase() === full)
+    const pullNumbers = [...new Set(events.filter(e => e.event === 'cross-referenced' && e.source?.issue?.pull_request && e.source.issue.repository?.full_name?.toLowerCase() === full
+      && (!issue.closed_at || !e.created_at || e.created_at <= issue.closed_at))
       .map(e => e.source!.issue!.number))].sort((a, b) => b - a);
     if (pullNumbers.length > 4) truncated = true;
     const pulls: TimelinePull[] = [];

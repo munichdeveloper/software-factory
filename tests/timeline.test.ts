@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { encodeEvent, type HarnessEvent } from '../src/state/events.js';
 import { runtimeServer, type RuntimeBinding } from '../src/runtime/server.js';
 import type { RuntimeStore } from '../src/runtime/store.js';
-import { buildTimeline, GitHubTimelineReader, union, type Timeline, type TimelineInput, type TimelineReader } from '../src/runtime/timeline.js';
+import { buildTimeline, gaps, GitHubTimelineReader, union, type Timeline, type TimelineInput, type TimelineReader } from '../src/runtime/timeline.js';
 import { config } from './helpers.js';
 
 const min = 60000;
@@ -35,7 +35,8 @@ describe('task timeline', () => {
   it('splits each run into preparation, runner queue, coding, validation and collection', () => {
     const t = buildTimeline(input());
     expect(t.start).toBe(at(-10));
-    expect(bars(t, 'task')).toEqual([['Warten auf Start', 'wait', 10]]);
+    // Between the runs, before the pull request and before the push CI nothing ran: waiting.
+    expect(bars(t, 'task')).toEqual([['Warten auf Start', 'wait', 10], ['Warten', 'wait', 10], ['Warten', 'wait', 1], ['Warten', 'wait', 1]]);
     expect(bars(t, `run-${exec1}`)).toEqual([['Vorbereitung', 'prepare', 3], ['Runner-Warteschlange', 'queue', 0], ['code / validate', 'prepare', 1], ['Coding', 'coding', 10], ['Validierung', 'validation', 4], ['Ergebnis übernehmen', 'collect', 2]]);
     // No Actions run found for the second execution: one bar from intent to result.
     expect(bars(t, `run-${exec2}`)).toEqual([['Lauf', 'run', 20]]);
@@ -60,6 +61,19 @@ describe('task timeline', () => {
     expect(t.end).toBe(at(78));
   });
 
+  it('leaves out pull requests opened after the task was closed, like a release PR that only mentions it', () => {
+    const base = input();
+    const release = { number: 12, url: 'https://github.com/owner/repo/pull/12', createdAt: at(1500), mergedAt: at(1510), closedAt: at(1510), mergeSha: 'd'.repeat(40), heads: ['e'.repeat(40)], journal: [] };
+    const t = buildTimeline(input({ pulls: [...base.pulls, release] }));
+    expect(t.lanes.map(l => l.id)).not.toContain('pr-12');
+    expect(t.end).toBe(at(78));
+  });
+
+  it('finds the stretches no interval covers', () => {
+    expect(gaps([[5, 10], [8, 12], [20, 30]], 0, 40)).toEqual([[0, 5], [12, 20], [30, 40]]);
+    expect(gaps([[0, 50]], 0, 40)).toEqual([]);
+  });
+
   it('counts busy time as the union of the work bars and the rest as idle time', () => {
     const t = buildTimeline(input());
     expect(t.leadMs).toBe(88 * min);
@@ -67,7 +81,7 @@ describe('task timeline', () => {
     expect(t.busyMs).toBe((20 + 20 + 5 + 12) * min);
     expect(t.idleMs).toBe(t.leadMs - t.busyMs);
     expect(t.totals.coding).toBe(10 * min);
-    expect(t.totals.wait).toBe(10 * min);
+    expect(t.totals.wait).toBe((10 + 10 + 1 + 1) * min);
   });
 
   it('keeps a running step open until now and waits until now without a start', () => {
