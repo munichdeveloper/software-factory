@@ -109,7 +109,7 @@ deploy:
     timeoutSeconds: 180    # also the docker compose --wait timeout
   rollback: true
   keepReleases: 5
-  timeoutMinutes: 30       # per upload and per activation
+  timeoutMinutes: 30       # total for all phases; the job is killed one minute later, naming the phase it hung in
   githubDeployment: false  # extra deployment record; the wrapper's environment already records one
   secrets:                 # application secrets from GitHub, see "Secrets from GitHub" below
     FACTORY_MONITOR_TOKEN: MONITOR_FACTORY_TOKEN   # variable on the host: GitHub secret name

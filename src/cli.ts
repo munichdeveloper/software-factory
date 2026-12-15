@@ -32,6 +32,11 @@ import { mkdir, stat } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
+/** Hard execution limit per command; a deploy gets one minute beyond the sum of its phase limits (deploy.timeoutMinutes). */
+export function hardLimitMinutes(command: string, config: { execution: { workerTimeoutMinutes: number }; deploy: { timeoutMinutes: number }; manager: { timeoutMinutes: number } }): number {
+  return command === 'worker' ? config.execution.workerTimeoutMinutes : command === 'deploy' ? config.deploy.timeoutMinutes + 1 : config.manager.timeoutMinutes;
+}
+
 export async function main(args = process.argv.slice(2)): Promise<void> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     repository: { type: 'string' }, 'config-path': { type: 'string', default: '.github/software-factory.yml' },
@@ -121,7 +126,8 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     throw new Error('Local mutations require --allow-local-writes and an exclusive operator session; prefer the serialized GitHub workflow');
   }
   const correlationId = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT ?? '1'}` : randomUUID();
-  const timer = setTimeout(() => { console.error(JSON.stringify({ correlationId, error: 'Hard execution time limit reached; next run will recover durable state' })); process.exit(1); }, (command === 'worker' ? config.execution.workerTimeoutMinutes : command === 'deploy' ? config.deploy.timeoutMinutes * 2 + 2 : config.manager.timeoutMinutes) * 60000);
+  const deployProgress = { phase: 'setup' };
+  const timer = setTimeout(() => { console.error(JSON.stringify({ correlationId, error: 'Hard execution time limit reached; next run will recover durable state', ...(command === 'deploy' ? { phase: deployProgress.phase } : {}) })); process.exit(1); }, hardLimitMinutes(command, config) * 60000);
   timer.unref();
   try {
     if (command === 'deploy-plan' || command === 'deploy') {
@@ -152,7 +158,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       const runUrl = process.env.GITHUB_SERVER_URL && process.env.GITHUB_RUN_ID
         ? `${process.env.GITHUB_SERVER_URL}/${repository}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
       const report = await executeDeploy({ config, sha: decision.sha, sourceDir: values.source ?? '.', transport: new SshTransport(target),
-        port, logUrl: runUrl, environment, acceptanceEnvironment, log: line => console.log(line) });
+        port, logUrl: runUrl, environment, acceptanceEnvironment, progress: deployProgress, log: line => console.log(line) });
       await writeSummary(deploySummary(report, decision, config.deploy.environment));
       console.log(JSON.stringify({ correlationId, ...report }));
       if (report.outcome !== 'deployed') process.exitCode = 1;

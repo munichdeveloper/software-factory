@@ -113,6 +113,8 @@ export function archive(sourceDir: string) {
 }
 
 export type DeployContext = { config: Config; sha: string; sourceDir: string; transport: Transport; port: DeployPort; logUrl?: string; log?: (line: string) => void;
+  /** Updated with the phase the deploy is currently in, so a caller's hard limit can name where it hung. */
+  progress?: { phase: string };
   /** Values from the wrapper's `deploy-env` input, written to the release's `.sf-deploy.env`. */
   environment?: DeployEnvironment;
   /** Values from the wrapper's `acceptance-env` input, written to the release's own `.sf-acceptance.env` (never to `.sf-deploy.env`). */
@@ -133,17 +135,34 @@ export async function executeDeploy(context: DeployContext): Promise<DeployRepor
     deploymentId = await port.createDeployment(sha, deploy.environment, `Software Factory docker-ssh deploy of ${sha.slice(0, 12)}`);
     await status('in_progress', 'Uploading release');
   }
-  const timeoutMs = deploy.timeoutMinutes * 60000;
+  const began = Date.now();
+  const deadline = began + deploy.timeoutMinutes * 60000;
+  // Every remote call gets what is left of deploy.timeoutMinutes, so the phases together never exceed it.
+  const timeoutMs = () => Math.max(1000, deadline - Date.now());
+  const enter = (phase: string) => { if (context.progress) context.progress.phase = phase; };
+  const seconds = (ms: number) => `${Math.round(ms / 1000)}s`;
+  const phaseLine = (name: string, start: number, ms: number, detail = '') =>
+    log(`Phase ${name}: start ${new Date(start).toISOString().slice(11, 19)}Z duration ${seconds(ms)}${detail}`);
+  let streamed = false;
+  const onLine = (line: string) => {
+    const started = /^SF_DEPLOY_PHASE_START=(\w+)$/.exec(line);
+    if (started) { enter(started[1]!); streamed = true; return; }
+    const ended = /^SF_DEPLOY_PHASE=(\w+) start=(\S+) duration=(\S+) status=(\d+)$/.exec(line);
+    if (ended) { streamed = true; log(`Phase ${ended[1]}: start ${ended[2]} duration ${ended[3]}${ended[4] === '0' ? '' : ` (failed, exit ${ended[4]})`}`); }
+  };
   try {
+    enter('upload');
+    const uploadStart = Date.now();
     const tar = archive(sourceDir);
-    const upload = await transport.run(uploadScript, [deploy.path, sha], tar.stream, timeoutMs);
+    const upload = await transport.run(uploadScript, [deploy.path, sha], tar.stream, timeoutMs());
+    phaseLine('upload', uploadStart, Date.now() - uploadStart, upload.code === 0 ? '' : ` (failed, exit ${upload.code})`);
     if ((await tar.done) !== 0 || upload.code !== 0 || remoteValue(upload.stdout, 'SF_DEPLOY_UPLOADED') !== sha) {
       log(upload.stderr.trim());
       throw new Error(`Deployment upload failed (exit ${upload.code})`);
     }
     log(`Uploaded ${sha} to ${deploy.path}/releases/${sha}`);
     const environment = context.environment ?? { values: [], empty: [] };
-    const written = await transport.run(environmentScript, [deploy.path, sha], Readable.from([renderDeployEnvironment(environment)]), timeoutMs);
+    const written = await transport.run(environmentScript, [deploy.path, sha], Readable.from([renderDeployEnvironment(environment)]), timeoutMs());
     if (written.code !== 0 || remoteValue(written.stdout, 'SF_DEPLOY_ENVIRONMENT') !== sha) {
       log(written.stderr.trim());
       throw new Error(`Deployment environment could not be written (exit ${written.code})`);
@@ -151,7 +170,7 @@ export async function executeDeploy(context: DeployContext): Promise<DeployRepor
     if (environment.values.length) log(`Deployment environment: ${environment.values.map(([name]) => name).join(', ')}`);
     if (environment.empty.length) log(`Deployment environment left out (empty): ${environment.empty.join(', ')}`);
     const acceptance = context.acceptanceEnvironment ?? { values: [], empty: [] };
-    const acceptanceWritten = await transport.run(acceptanceEnvironmentScript, [deploy.path, sha], Readable.from([renderDeployEnvironment(acceptance)]), timeoutMs);
+    const acceptanceWritten = await transport.run(acceptanceEnvironmentScript, [deploy.path, sha], Readable.from([renderDeployEnvironment(acceptance)]), timeoutMs());
     if (acceptanceWritten.code !== 0 || remoteValue(acceptanceWritten.stdout, 'SF_DEPLOY_ACCEPTANCE_ENVIRONMENT') !== sha) {
       log(acceptanceWritten.stderr.trim());
       throw new Error(`Acceptance environment could not be written (exit ${acceptanceWritten.code})`);
@@ -161,7 +180,9 @@ export async function executeDeploy(context: DeployContext): Promise<DeployRepor
     const project = deploy.project ?? deploy.path.split('/').at(-1)!.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
     const result = await transport.run(activateScript, [deploy.path, sha, project, deploy.composeFile, deploy.envFile ?? '',
       String(deploy.keepReleases), deploy.healthcheck.url ?? '', String(deploy.healthcheck.timeoutSeconds), deploy.rollback ? '1' : '0',
-      deploy.verify.script ?? '', String(deploy.verify.timeoutSeconds), deploy.verify.rollback ? '1' : '0'], undefined, timeoutMs);
+      deploy.verify.script ?? '', String(deploy.verify.timeoutSeconds), deploy.verify.rollback ? '1' : '0'], undefined, timeoutMs(), onLine);
+    // Transports that cannot stream deliver the phase lines only now.
+    if (!streamed) for (const line of result.stdout.split('\n')) onLine(line);
     if (result.stderr.trim()) log(result.stderr.trim());
     const unpruned = [...result.stdout.matchAll(/^SF_DEPLOY_PRUNE_FAILED=(.*)$/gm)].map(match => match[1]!.trim());
     if (unpruned.length) log(`Warning: old releases could not be removed (check their owner on the target): ${unpruned.join(', ')}`);
