@@ -20,15 +20,23 @@ it('waits for a pending check without a review or handover, then reviews the hea
   x.f.checks.find(c => c.name === 'lint')!.state = 'success';
   expect((await x.owned()).merged).toBe(1); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
 });
-it('hands a Factory pull request over when a check stays pending past the limit', async () => {
+it('never hands a pull request over only because a check keeps running', async () => {
   const x = reworking(); x.f.checks.push({ name: 'lint', state: 'queued' });
   await x.owned();
-  const wait = x.f.comments.find(c => decodeEvent(c, x.cfg.manager.trustedActors)?.key.startsWith('merge-checks-wait:'))!;
-  const event = decodeEvent(wait, x.cfg.manager.trustedActors)!;
-  x.f.comments = [{ ...wait, body: wait.body.replace(event.at, new Date(Date.now() - 7 * 3600000).toISOString()) }];
+  expect(x.f.comments.some(c => decodeEvent(c, x.cfg.manager.trustedActors)?.key.startsWith('merge-checks-wait:'))).toBe(false);
+  await x.owned();
+  expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.handovers()).toEqual([]); expect(x.needsHuman).not.toHaveBeenCalled();
+});
+it('hands a Factory pull request over at once when a required check is missing and all check suites are complete', async () => {
+  const x = reworking(); x.cfg.merge.requiredChecks = [...x.cfg.merge.requiredChecks, 'e2e'];
   await x.owned();
   expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.handovers()).toEqual([expect.objectContaining({ decision: 'defer' })]);
-  expect(x.needsHuman).toHaveBeenCalledWith(52, true); expect(x.f.comments.at(-1)!.body).toContain('lint');
+  expect(x.needsHuman).toHaveBeenCalledWith(52, true); expect(x.f.comments.at(-1)!.body).toContain('e2e');
+});
+it('does not hand over a missing required check while another check still runs', async () => {
+  const x = reworking(); x.cfg.merge.requiredChecks = [...x.cfg.merge.requiredChecks, 'e2e']; x.f.checks.push({ name: 'lint', state: 'in_progress' });
+  await x.owned();
+  expect(x.handovers()).toEqual([]); expect(x.needsHuman).not.toHaveBeenCalled();
 });
 it('sends a red check back to rework with its name and summary, without a review', async () => {
   const x = reworking(); x.f.checks.push({ name: 'lint', state: 'failure', summary: 'eslint: 3 errors' });

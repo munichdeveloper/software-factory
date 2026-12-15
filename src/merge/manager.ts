@@ -19,7 +19,6 @@ import { checkApproval, approvalOnTask, objectionCheck, approverOf, verdictStep,
 import { failure } from './failure.js';
 
 export { mergeGate } from './gate.js';
-export { pendingChecksLimitMs } from './checks.js';
 export type { MergeOptions, ReviewHoldPort } from './shared.js';
 
 export class MergeManager {
