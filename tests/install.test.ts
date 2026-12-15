@@ -25,7 +25,7 @@ describe('installation templates', () => {
   it('renders the deploy wrapper for the checks trigger', async () => {
     const workflow = parseDocument(renderTemplate('factory-deploy.yml', await template('factory-deploy.yml'), options)).toJS();
     expect(workflow.on.workflow_run.workflows).toEqual(['Application checks']);
-    expect(workflow.on).not.toHaveProperty('push');
+    expect(workflow.on).toHaveProperty('push');
     expect(workflow.jobs.deploy.environment).toBe('production');
     expect(workflow.jobs.deploy.steps[0].uses).toBe(`munichdeveloper/software-factory@${options.ref}`);
   });

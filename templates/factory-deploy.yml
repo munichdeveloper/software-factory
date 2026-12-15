@@ -6,9 +6,9 @@ on:
     workflows: [DEPLOY_AFTER_WORKFLOWS]
     types: [completed]
   # sf:trigger-checks:end
-  # sf:trigger-push:start deploy.trigger "push": directly after every push to the default branch.
+  # Always on: trigger "push" deploys directly; trigger "checks" deploys a merge whose tree equals the checked PR head right
+  # away and otherwise ends here, leaving the deploy to the workflow_run above.
   push:
-  # sf:trigger-push:end
   workflow_dispatch:
     inputs:
       dry_run:

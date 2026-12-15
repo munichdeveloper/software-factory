@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { PassThrough, Readable } from 'node:stream';
 import type { Config } from '../config/index.js';
-import type { DeployPort, DeploymentState } from './github.js';
+import { DEPLOYMENT_MARKER, type DeployPort, type DeploymentState } from './github.js';
 import { acceptanceEnvironmentScript, activateScript, environmentScript, remoteValue, uploadScript } from './remote.js';
 import { runProcess, type RemoteResult, type Transport } from './transport.js';
 
@@ -25,6 +25,26 @@ export async function readEvent(env: NodeJS.ProcessEnv = process.env): Promise<D
 }
 
 /**
+ * True when the tree of the merge commit equals the tree of the head of a merged pull request whose latest run of every
+ * listed workflow succeeded. A moved base changes the tree, a red, pending or missing run never qualifies.
+ */
+async function mergeEqualsCheckedPull(workflows: string[], sha: string, port: DeployPort): Promise<boolean> {
+  const heads = await port.mergedPullHeads(sha);
+  if (!heads.length) return false;
+  const tree = await port.commitTree(sha);
+  for (const head of heads) {
+    if (await port.commitTree(head) !== tree) continue;
+    const runs = await port.workflowRuns(head);
+    const green = workflows.every(name => {
+      const latest = runs.filter(r => r.name === name && r.event === 'pull_request').sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+      return latest?.status === 'completed' && latest.conclusion === 'success';
+    });
+    if (green) return true;
+  }
+  return false;
+}
+
+/**
  * Decides whether this event deploys and which commit. Only the current head of
  * the default branch is ever deployed: an older commit is skipped because the
  * newer commit's own run deploys it. With trigger "checks", every configured
@@ -38,9 +58,15 @@ export async function planDeploy(config: Config, event: DeployEvent, port: Deplo
   let source = event.name;
   if (event.name === 'workflow_dispatch') sha = branch.sha;
   else if (event.name === 'push') {
-    if (deploy.trigger !== 'push') return { deploy: false, reason: 'waiting-for-checks' };
     if (event.ref !== `refs/heads/${branch.name}`) return { deploy: false, reason: 'not-default-branch' };
     sha = String(event.payload.after ?? '');
+    if (deploy.trigger === 'checks') {
+      // Shortcut: a merge commit whose tree is the tree of a green-checked PR head needs no second CI run.
+      if (!SHA.test(sha)) return { deploy: false, reason: 'invalid-commit' };
+      if (sha !== branch.sha) return { deploy: false, reason: 'superseded', sha };
+      if (!(await mergeEqualsCheckedPull(deploy.workflows, sha, port))) return { deploy: false, reason: 'waiting-for-checks', sha };
+      return { deploy: true, sha, source: 'push:checked-pull-request' };
+    }
   } else if (event.name === 'workflow_run') {
     if (deploy.trigger !== 'checks') return { deploy: false, reason: 'push-trigger-configured' };
     const run = (event.payload.workflow_run ?? {}) as Record<string, unknown>;
@@ -49,6 +75,7 @@ export async function planDeploy(config: Config, event: DeployEvent, port: Deplo
     if (run.conclusion !== 'success') return { deploy: false, reason: 'checks-failed', sha: String(run.head_sha ?? '') };
     sha = String(run.head_sha ?? '');
     source = `workflow_run:${String(run.name)}`;
+    if (SHA.test(sha) && sha === branch.sha && await port.hasDeployed(sha)) return { deploy: false, reason: 'already-deployed', sha };
   } else return { deploy: false, reason: 'unsupported-event' };
   if (!SHA.test(sha)) return { deploy: false, reason: 'invalid-commit' };
   if (sha !== branch.sha) return { deploy: false, reason: 'superseded', sha };
@@ -139,7 +166,7 @@ export async function executeDeploy(context: DeployContext): Promise<DeployRepor
     if (deploymentId !== null) await port.setDeploymentStatus(deploymentId, state, description, logUrl).catch(() => log('Deployment status could not be recorded'));
   };
   if (deploy.githubDeployment) {
-    deploymentId = await port.createDeployment(sha, deploy.environment, `Software Factory docker-ssh deploy of ${sha.slice(0, 12)}`);
+    deploymentId = await port.createDeployment(sha, deploy.environment, `${DEPLOYMENT_MARKER} ${sha.slice(0, 12)}`);
     await status('in_progress', 'Uploading release');
   }
   const began = Date.now();
