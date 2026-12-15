@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { encodeEvent, type HarnessEvent } from '../src/state/events.js';
 import { runtimeServer, type RuntimeBinding } from '../src/runtime/server.js';
 import type { RuntimeStore } from '../src/runtime/store.js';
-import { buildTimeline, gaps, GitHubTimelineReader, union, type Timeline, type TimelineInput, type TimelineReader } from '../src/runtime/timeline.js';
+import { buildTimeline, gaps, mapLimit, GitHubTimelineReader, union, type Timeline, type TimelineInput, type TimelineReader } from '../src/runtime/timeline.js';
 import { config } from './helpers.js';
 
 const min = 60000;
@@ -26,17 +26,29 @@ const input = (over: Partial<TimelineInput> = {}): TimelineInput => ({
     { id: 2, url: 'u2', name: 'Test', event: 'pull_request', headSha: head, createdAt: at(52), startedAt: at(52), completedAt: at(57), conclusion: 'success', executionId: null, jobs: [] },
     { id: 3, url: 'u3', name: 'Test', event: 'push', headSha: merge, createdAt: at(66), startedAt: at(66), completedAt: at(71), conclusion: 'success', executionId: null, jobs: [] },
     { id: 4, url: 'u4', name: 'Software Factory Deploy', event: 'workflow_run', headSha: merge, createdAt: at(71), startedAt: at(71), completedAt: at(78), conclusion: 'success', executionId: null, jobs: [] },
+    // Started by hand on the merge commit later (a promotion): not the task's work, no lane bar and no waiting before it.
+    { id: 5, url: 'u5', name: 'Premium promote', event: 'workflow_dispatch', headSha: merge, createdAt: at(90), startedAt: at(90), completedAt: at(91), conclusion: 'success', executionId: null, jobs: [], byPerson: true },
   ],
   ...over,
 });
 const bars = (t: Timeline, lane: string) => t.lanes.find(l => l.id === lane)!.bars.map(b => [b.label, b.kind, (Date.parse(b.end) - Date.parse(b.start)) / min]);
 
+describe('mapLimit', () => {
+  it('keeps the input order and never runs more than the limit at once', async () => {
+    let running = 0, peak = 0;
+    const out = await mapLimit([5, 1, 4, 2, 3], 2, async n => { running++; peak = Math.max(peak, running); await new Promise(r => setTimeout(r, n)); running--; return n * 10; });
+    expect(out).toEqual([50, 10, 40, 20, 30]);
+    expect(peak).toBe(2);
+  });
+});
+
 describe('task timeline', () => {
   it('splits each run into preparation, runner queue, coding, validation and collection', () => {
     const t = buildTimeline(input());
     expect(t.start).toBe(at(-10));
-    // Between the runs, before the pull request and before the push CI nothing ran: waiting.
-    expect(bars(t, 'task')).toEqual([['Warten auf Start', 'wait', 10], ['Warten', 'wait', 10], ['Warten', 'wait', 1], ['Warten', 'wait', 1]]);
+    // Between the runs, before the PR checks and from the green checks to the push CI nothing ran: waiting.
+    // An open PR is a state, not work: it does not fill a gap.
+    expect(bars(t, 'task')).toEqual([['Warten auf Start', 'wait', 10], ['Warten', 'wait', 10], ['Warten', 'wait', 2], ['Warten', 'wait', 9]]);
     expect(bars(t, `run-${exec1}`)).toEqual([['Vorbereitung', 'prepare', 3], ['Runner-Warteschlange', 'queue', 0], ['code / validate', 'prepare', 1], ['Coding', 'coding', 10], ['Validierung', 'validation', 4], ['Ergebnis übernehmen', 'collect', 2]]);
     // No Actions run found for the second execution: one bar from intent to result.
     expect(bars(t, `run-${exec2}`)).toEqual([['Lauf', 'run', 20]]);
@@ -81,7 +93,7 @@ describe('task timeline', () => {
     expect(t.busyMs).toBe((20 + 20 + 5 + 12) * min);
     expect(t.idleMs).toBe(t.leadMs - t.busyMs);
     expect(t.totals.coding).toBe(10 * min);
-    expect(t.totals.wait).toBe((10 + 10 + 1 + 1) * min);
+    expect(t.totals.wait).toBe((10 + 10 + 2 + 9) * min);
   });
 
   it('keeps a running step open until now and waits until now without a start', () => {
@@ -106,6 +118,7 @@ describe('reading a timeline from GitHub', () => {
     contextReferences: [], executionId: exec1, allowedActions: ['publish_result' as const], limits: { timeoutMinutes: 30, maxOutputBytes: 16000 as const }, operation: 'sha256' as const };
   const fake = () => {
     const calls: string[] = [];
+    const oldHead = 'e'.repeat(40);
     const issueComments = [
       journal({ type: 'intent', input: workerInput, actionId: 'a'.repeat(64), attempt: 0 }, 0),
       journal({ type: 'result', result: { contractVersion: '1.0', executionId: exec1, issueNumber: 5, status: 'success', summary: 's', artifacts: [], error: null, proposedActions: [] } }, 20),
@@ -115,12 +128,15 @@ describe('reading a timeline from GitHub', () => {
     const api = {
       issues: { listEventsForTimeline: 'timeline', listComments: 'comments',
         get: async () => { calls.push('issues.get'); return { data: { title: 'Task', html_url: 'https://github.com/owner/repo/issues/5', created_at: at(-30), closed_at: at(45) } }; } },
-      pulls: { get: async () => { calls.push('pulls.get'); return { data: { html_url: 'p', created_at: at(21), merged_at: at(40), closed_at: at(40), merge_commit_sha: merge, head: { sha: head } } }; } },
+      pulls: { get: async () => { calls.push('pulls.get'); return { data: { html_url: 'p', created_at: at(21), merged_at: at(40), closed_at: at(40), merge_commit_sha: merge, head: { sha: head } } }; },
+        listCommits: async () => { calls.push('pulls.listCommits'); return { data: [{ sha: oldHead }, { sha: head }] }; } },
       actions: {
         listWorkflowRunsForRepo: async (p: { branch?: string; head_sha?: string }) => {
           calls.push(`runs:${p.branch ?? p.head_sha}`);
           const runs = p.branch ? [{ id: 1, html_url: 'r', name: 'Factory Temporal executor', event: 'workflow_dispatch', head_sha: 'c'.repeat(40), head_branch: p.branch, created_at: at(2), run_started_at: at(2), updated_at: at(19), status: 'completed', conclusion: 'success' }]
-            : p.head_sha === merge ? [{ id: 2, html_url: 'd', name: 'Software Factory Deploy', event: 'workflow_run', head_sha: merge, head_branch: 'main', created_at: at(41), run_started_at: at(41), updated_at: at(48), status: 'completed', conclusion: 'success' }] : [];
+            : p.head_sha === oldHead ? [{ id: 3, html_url: 'c', name: 'Test', event: 'pull_request', head_sha: oldHead, head_branch: 'sf/x', created_at: at(22), run_started_at: at(22), updated_at: at(30), status: 'completed', conclusion: 'failure' }]
+            : p.head_sha === merge ? [{ id: 2, html_url: 'd', name: 'Software Factory Deploy', event: 'workflow_run', head_sha: merge, head_branch: 'main', created_at: at(41), run_started_at: at(41), updated_at: at(48), status: 'completed', conclusion: 'success' },
+              { id: 6, html_url: 'p', name: 'Premium promote', event: 'workflow_dispatch', head_sha: merge, head_branch: 'main', created_at: at(55), run_started_at: at(55), updated_at: at(56), status: 'completed', conclusion: 'success', triggering_actor: { type: 'User' } }] : [];
           return { data: { workflow_runs: runs } };
         },
         listJobsForWorkflowRun: async () => { calls.push('jobs'); return { data: { jobs: [{ name: 'code / code', created_at: at(3), started_at: at(3), completed_at: at(15), conclusion: 'success' }] } }; },
@@ -144,9 +160,12 @@ describe('reading a timeline from GitHub', () => {
     expect(t.lanes.map(l => l.id)).toEqual(['task', `run-${exec1}`, 'pr-9', `deploy-${merge}`]);
     expect(t.lanes[1]!.bars.find(b => b.kind === 'coding')).toMatchObject({ start: at(3), end: at(15) });
     expect(t.lanes[3]!.bars[0]).toMatchObject({ kind: 'deploy', start: at(41), end: at(48) });
+    expect(t.lanes[3]!.bars).toHaveLength(1); // the promotion a person started by hand is left out
+    // The checks of an earlier head (before a rework) count too, not only those of the reviewed heads.
+    expect(t.lanes[2]!.bars.find(b => b.kind === 'ci')).toMatchObject({ start: at(22), end: at(30), outcome: 'failure' });
     expect(calls).not.toContain('comments:3');
     expect(t.requests).toBe(calls.length);
-    expect(t.requests).toBeLessThanOrEqual(12);
+    expect(t.requests).toBeLessThanOrEqual(14);
   });
 
   it('ignores journal comments of untrusted authors', async () => {
