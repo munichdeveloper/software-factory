@@ -27,7 +27,9 @@ export interface Timeline {
   truncated: boolean; requests: number;
 }
 
-export interface JournalEntry { at: string; type: string; executionId?: string; status?: string; head?: string; code?: string; decision?: string }
+export interface JournalEntry { at: string; type: string; executionId?: string; status?: string;
+  /** Result entries: how the independent validation ended (passed, failed, unsupported, invalid), from the broker's line in the result summary. */
+  validation?: string; head?: string; code?: string; decision?: string }
 export interface TimelineJob { name: string; createdAt: string | null; startedAt: string | null; completedAt: string | null; conclusion: string | null }
 export interface TimelineRun { id: number; url: string; name: string; event: string; headSha: string; createdAt: string; startedAt: string | null;
   completedAt: string | null; conclusion: string | null; executionId: string | null; jobs: TimelineJob[];
@@ -45,6 +47,18 @@ const ms = (iso: string) => Date.parse(iso);
 const later = (a: string, b: string) => ms(a) >= ms(b) ? a : b;
 const codingJob = (name: string) => /(^|\/ )code$/.test(name.trim());
 const validationJob = (name: string) => /independent-validation|verify/.test(name);
+
+/**
+ * How the independent validation ended, from a stored result: the broker's own line in the summary (only with a validation
+ * reference it created), else passed for a published success. Null where the result does not say.
+ */
+export function validationVerdict(r: { status: string; summary?: string; artifacts?: string[] }): string | null {
+  if (r.artifacts?.some(a => a.startsWith('urn:sf-validation:'))) {
+    const m = r.summary?.match(/\nOriginal model status: [a-z_]+\. Independent automated validation: ([a-z]+)\. Manual acceptance is not implied\.$/);
+    if (m) return m[1]!;
+  }
+  return r.status === 'success' ? 'passed' : null;
+}
 
 /** Pure: turns what the reader collected into lanes of bars. */
 export function buildTimeline(input: TimelineInput): Timeline {
@@ -83,7 +97,9 @@ export function buildTimeline(input: TimelineInput): Timeline {
       for (const j of jobs) {
         // Other jobs of the executor (request checks, say) are preparation inside Actions.
         const kind: BarKind = codingJob(j.name) ? 'coding' : validationJob(j.name) ? 'validation' : 'prepare';
-        lane.bars.push(...bar(kind === 'coding' ? 'Coding' : kind === 'validation' ? 'Validierung' : j.name, kind, j.startedAt, j.completedAt, { outcome: j.conclusion, url: run.url }));
+        // The validation job ends as success even when the validation failed: its result stands in the execution's journal result (#763).
+        const outcome = kind === 'validation' && result?.validation ? (result.validation === 'passed' ? 'success' : 'failure') : j.conclusion;
+        lane.bars.push(...bar(kind === 'coding' ? 'Coding' : kind === 'validation' ? 'Validierung' : j.name, kind, j.startedAt, j.completedAt, { outcome, url: run.url }));
       }
       if (lastJob) lane.bars.push(...bar('Ergebnis übernehmen', 'collect', lastJob, result?.at ?? null));
     } else {
@@ -199,7 +215,12 @@ export class GitHubTimelineReader implements TimelineReader {
         const d = e.data as Record<string, unknown> & { type: string };
         const entry: JournalEntry = { at: e.at, type: d.type };
         if (d.type === 'intent') entry.executionId = (d.input as { executionId: string }).executionId;
-        if (d.type === 'result') { const r = d.result as { executionId: string; status: string }; entry.executionId = r.executionId; entry.status = r.status; }
+        if (d.type === 'result') {
+          const r = d.result as { executionId: string; status: string; summary?: string; artifacts?: string[] };
+          entry.executionId = r.executionId; entry.status = r.status;
+          const verdict = validationVerdict(r);
+          if (verdict) entry.validation = verdict;
+        }
         if (typeof d.executionId === 'string') entry.executionId = d.executionId;
         if (typeof d.head === 'string') entry.head = d.head;
         if (typeof d.code === 'string') entry.code = d.code;
