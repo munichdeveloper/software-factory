@@ -71,7 +71,7 @@ import { CheckApprovals, GitHubCheckRuns } from '../merge/check-run.js';
 import type { MergeObserver } from './merge.js';
 import { BrokerLife, WorkerWatch } from './broker-health.js';
 import { ProviderHolds } from './provider-hold.js';
-import { probeClaude, probeCodex, type ProbeOutcome } from './agent-selection.js';
+import { confirmClaude, confirmCodex, probeClaude, probeCodex, type ProbeOutcome } from './agent-selection.js';
 import { exhaustionOf, ProvidersExhausted, type Account } from '../llm/exhaustion.js';
 import { assertCanaryConfig, bindCanaryRepository, canaryLabel, canaryRepository, judgeReconcileLog, runCanary } from './canary.js';
 import { ClaudeMergeReviewer, FallbackMergeReviewer, OpenAIMergeReviewer } from '../merge/reviewer.js';
@@ -217,13 +217,19 @@ export async function main(args = process.argv.slice(2)) {
     probe: async (target, _purpose, account) => {
       if (account === 'anthropic') return probeAnswer(await probeClaude(process.env.ANTHROPIC_API_KEY, models.review));
       if (account === 'openai') {
-        // The reactivation probe of a deactivated account names no repository: any repository's review model will do.
-        const config = await (holdConfigs.get(target.repositoryId) ?? holdConfigs.values().next().value)?.();
+        const config = await holdConfigs.get(target.repositoryId)?.();
         return config ? probeAnswer(await probeCodex(process.env.OPENAI_API_KEY, config.merge.review.model)) : 'unknown';
       }
       if (!subscription) return 'unknown';
       try { await subscription({ model: models.risk, maxTokens: 16, timeoutMs: 120000, system: 'Reply with ok true.', input: 'OK', schema: z.object({ ok: z.boolean() }) }); return 'available'; }
       catch (error) { return exhaustionOf(error) ? 'exhausted' : 'unknown'; }
+    },
+    // A deactivated API account comes back only on a real answer; it names no repository, so any repository's review model will do.
+    reactivationProbe: async (_target, _purpose, account) => {
+      if (account === 'anthropic') return confirmClaude(process.env.ANTHROPIC_API_KEY, models.review);
+      if (account !== 'openai') return 'unknown';
+      const config = await holdConfigs.values().next().value?.();
+      return config ? confirmCodex(process.env.OPENAI_API_KEY, config.merge.review.model) : 'unknown';
     } });
   // Review, risk and objection calls leave out an account the global limit state marks as used up (SF #590): its call answers at once
   // with the exhaustion the chain understands, so the next link runs, and where all are out the review hold starts without any request.
