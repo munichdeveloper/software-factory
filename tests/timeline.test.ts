@@ -55,6 +55,16 @@ describe('task timeline', () => {
     expect(t.lanes.find(l => l.id === `run-${exec2}`)!.label).toBe('Lauf 2');
   });
 
+  it('takes the validation bar outcome from the execution result, not from the job conclusion (#763)', () => {
+    const outcome = (validation?: string) => buildTimeline(input({ journal: [
+      { at: at(0), type: 'intent', executionId: exec1 }, { at: at(20), type: 'result', executionId: exec1, status: 'blocked', ...(validation ? { validation } : {}) }] }))
+      .lanes.find(l => l.id === `run-${exec1}`)!.bars.find(b => b.kind === 'validation')!.outcome;
+    // The job reports success in all cases.
+    expect(outcome('failed')).toBe('failure');
+    expect(outcome('passed')).toBe('success');
+    expect(outcome()).toBe('success');
+  });
+
   it('shows the pull request, its checks and what ran on the merge commit', () => {
     const t = buildTimeline(input());
     expect(bars(t, 'pr-9')).toEqual([['PR #9 offen', 'pr', 14], ['Test', 'ci', 5]]);
