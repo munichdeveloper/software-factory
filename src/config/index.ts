@@ -412,7 +412,8 @@ export function loadConfig(source: string): Config {
   return result.data;
 }
 export const monitoringSettings = (config: Config): MonitoringSettings => {
-  const { stuckRunMinutes: _stuckRunMinutes, stalledPasses: _stalledPasses, ...current } = config.monitoring ?? {};
+  const current: Record<string, unknown> = { ...config.monitoring };
+  for (const key of Object.keys(removedMonitoringKeys)) delete current[key];
   return monitoringSchema.parse(current);
 };
 /** Where a repository's sanity findings go in Slack, or null. */
