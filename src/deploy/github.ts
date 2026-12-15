@@ -5,6 +5,12 @@ export type DeploymentState = 'in_progress' | 'success' | 'failure' | 'error';
 export interface DeployPort {
   defaultBranch(): Promise<{ name: string; sha: string }>;
   workflowRuns(sha: string): Promise<CheckRun[]>;
+  /** Tree of a commit. */
+  commitTree(sha: string): Promise<string>;
+  /** Head commits of the merged pull requests whose merge commit on the default branch is `sha` (none for a direct push). */
+  mergedPullHeads(sha: string): Promise<string[]>;
+  /** True when a deployment of exactly this commit already succeeded. */
+  hasDeployed(sha: string): Promise<boolean>;
   createDeployment(sha: string, environment: string, description: string): Promise<number>;
   setDeploymentStatus(id: number, state: DeploymentState, description: string, logUrl?: string): Promise<void>;
 }
@@ -27,6 +33,23 @@ export class GitHubDeployPort implements DeployPort {
   async workflowRuns(sha: string) {
     const rows = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: sha, per_page: 100 });
     return rows.map(r => ({ name: r.name ?? '', event: r.event, status: r.status ?? 'unknown', conclusion: r.conclusion, createdAt: r.created_at }));
+  }
+  async commitTree(sha: string) {
+    const { data } = await this.api.git.getCommit({ ...this.target, commit_sha: sha });
+    return data.tree.sha;
+  }
+  async mergedPullHeads(sha: string) {
+    const pulls = await this.api.paginate(this.api.repos.listPullRequestsAssociatedWithCommit, { ...this.target, commit_sha: sha, per_page: 100 });
+    return pulls.filter(p => p.merged_at && p.merge_commit_sha === sha).map(p => p.head.sha);
+  }
+  async hasDeployed(sha: string) {
+    const deployments = await this.api.paginate(this.api.repos.listDeployments, { ...this.target, sha, per_page: 100 });
+    for (const d of deployments) {
+      const { data } = await this.api.repos.listDeploymentStatuses({ ...this.target, deployment_id: d.id, per_page: 100 });
+      // A successful status stays in the history when a later deployment turns it inactive.
+      if (data.some(status => status.state === 'success')) return true;
+    }
+    return false;
   }
   async createDeployment(sha: string, environment: string, description: string) {
     const { data } = await this.api.repos.createDeployment({ ...this.target, ref: sha, environment, description,

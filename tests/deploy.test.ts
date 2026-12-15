@@ -21,7 +21,14 @@ class FakePort implements DeployPort {
   statuses: { id: number; state: DeploymentState; description: string }[] = [];
   created: { sha: string; environment: string }[] = [];
   async defaultBranch() { return this.head; }
-  async workflowRuns() { return this.runs; }
+  async workflowRuns(sha?: string) { return sha && sha !== HEAD && this.pullRuns ? this.pullRuns : this.runs; }
+  pullRuns: CheckRun[] | null = null;
+  trees: Record<string, string> = {};
+  pulls: string[] = [];
+  deployed = false;
+  async commitTree(sha: string) { return this.trees[sha] ?? `tree-${sha}`; }
+  async mergedPullHeads() { return this.pulls; }
+  async hasDeployed() { return this.deployed; }
   async createDeployment(sha: string, environment: string) { this.created.push({ sha, environment }); return 7; }
   async setDeploymentStatus(id: number, state: DeploymentState, description: string) { this.statuses.push({ id, state, description }); }
 }
@@ -66,6 +73,38 @@ describe('deployment planning', () => {
     expect(await planDeploy(config({ trigger: 'push' }), push(), new FakePort())).toEqual({ deploy: true, sha: HEAD, source: 'push' });
     expect(await planDeploy(config({ trigger: 'push' }), push('refs/heads/dev'), new FakePort())).toMatchObject({ reason: 'not-default-branch' });
     expect(await planDeploy(config({ trigger: 'push' }), workflowRun(), new FakePort())).toMatchObject({ reason: 'push-trigger-configured' });
+  });
+  describe('immediate deploy of a merge commit', () => {
+    const PR = 'c'.repeat(40);
+    const push = (): DeployEvent => ({ name: 'push', ref: 'refs/heads/main', payload: { after: HEAD } });
+    const pr = (conclusion: string | null, status = 'completed') => ({ name: 'Application checks', event: 'pull_request', status, conclusion, createdAt: '2026-11-07T10:00:00Z' });
+    const setup = (conclusion: string | null = 'success', status = 'completed') => {
+      const port = new FakePort();
+      port.pulls = [PR]; port.trees = { [HEAD]: 'same', [PR]: 'same' }; port.pullRuns = [pr(conclusion, status)];
+      return port;
+    };
+    it('deploys right away when the merge tree equals the tree of the green PR head', async () => {
+      expect(await planDeploy(config(), push(), setup())).toEqual({ deploy: true, sha: HEAD, source: 'push:checked-pull-request' });
+    });
+    it('waits for the CI of main when the base moved since the check', async () => {
+      const port = setup(); port.trees[HEAD] = 'merged-with-moved-base';
+      expect(await planDeploy(config(), push(), port)).toMatchObject({ deploy: false, reason: 'waiting-for-checks' });
+    });
+    it.each([['failure', 'completed'], [null, 'in_progress']])('never deploys a red or pending PR check (%s)', async (conclusion, status) => {
+      expect(await planDeploy(config(), push(), setup(conclusion, status))).toMatchObject({ deploy: false, reason: 'waiting-for-checks' });
+    });
+    it('never deploys without a check run or without a merged PR', async () => {
+      const none = setup(); none.pullRuns = [];
+      expect(await planDeploy(config(), push(), none)).toMatchObject({ deploy: false });
+      const direct = setup(); direct.pulls = [];
+      expect(await planDeploy(config(), push(), direct)).toMatchObject({ deploy: false });
+    });
+    it('does not deploy an older commit, and the later CI run skips a commit that is already deployed', async () => {
+      const port = setup(); port.head = { name: 'main', sha: 'd'.repeat(40) };
+      expect(await planDeploy(config(), push(), port)).toMatchObject({ deploy: false, reason: 'superseded' });
+      const done = new FakePort(); done.runs = [run('Application checks', 'success')]; done.deployed = true;
+      expect(await planDeploy(config(), workflowRun(), done)).toMatchObject({ deploy: false, reason: 'already-deployed' });
+    });
   });
   it('lets a manual dispatch redeploy the current head, still gated by checks', async () => {
     const port = new FakePort();

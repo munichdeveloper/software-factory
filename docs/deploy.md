@@ -8,6 +8,12 @@ workers, merging and notifications: none of them changes behaviour.
 
 1. A push to the default branch triggers either directly (`trigger: push`) or,
    by default, after the listed CI workflows succeeded (`trigger: checks`).
+   With `checks`, the wrapper also starts on the push itself and deploys immediately when the merge commit's tree
+   equals the tree of the head of the merged pull request and the latest `pull_request` run of every listed workflow
+   on that head succeeded (squash or merge without the base having moved). A moved base, a red, pending or missing
+   check, or a direct push never qualifies: the run then ends with `waiting-for-checks` and the deploy follows the
+   successful CI of the merge commit as before. A commit that was already deployed is skipped (`already-deployed`)
+   when that CI run arrives. The listed workflows must therefore also run on `pull_request`.
 2. SF deploys only the **current head** of the default branch. An older commit is
    skipped (`superseded`) because the newer commit's own run deploys it. With
    `checks`, every listed workflow must have succeeded for exactly that commit.
