@@ -30,7 +30,9 @@ export interface Timeline {
 export interface JournalEntry { at: string; type: string; executionId?: string; status?: string; head?: string; code?: string; decision?: string }
 export interface TimelineJob { name: string; createdAt: string | null; startedAt: string | null; completedAt: string | null; conclusion: string | null }
 export interface TimelineRun { id: number; url: string; name: string; event: string; headSha: string; createdAt: string; startedAt: string | null;
-  completedAt: string | null; conclusion: string | null; executionId: string | null; jobs: TimelineJob[] }
+  completedAt: string | null; conclusion: string | null; executionId: string | null; jobs: TimelineJob[];
+  /** Started by hand by a person (workflow_dispatch by a user account), not by the Factory or CI. */
+  byPerson?: boolean }
 export interface TimelinePull { number: number; url: string; createdAt: string; mergedAt: string | null; closedAt: string | null; mergeSha: string | null;
   heads: string[]; journal: JournalEntry[] }
 export interface TimelineInput {
@@ -107,7 +109,8 @@ export function buildTimeline(input: TimelineInput): Timeline {
     if (pull.mergeSha && !deployed.has(pull.mergeSha)) {
       deployed.add(pull.mergeSha);
       const after: TimelineLane = { id: `deploy-${pull.mergeSha}`, label: `Nach Merge #${pull.number}`, bars: [], markers: [] };
-      for (const r of input.runs.filter(r => r.event !== 'pull_request' && r.headSha === pull.mergeSha && !r.executionId && r.conclusion !== 'skipped'))
+      // A workflow a person starts by hand on the merge commit later (a promotion, say) is not the task's work.
+      for (const r of input.runs.filter(r => r.event !== 'pull_request' && r.headSha === pull.mergeSha && !r.executionId && r.conclusion !== 'skipped' && !r.byPerson))
         after.bars.push(...bar(r.name, /deploy/i.test(r.name) ? 'deploy' : 'ci', r.startedAt ?? r.createdAt, r.completedAt, { outcome: r.conclusion, url: r.url }));
       if (after.bars.length) lanes.push(after);
     }
@@ -115,8 +118,9 @@ export function buildTimeline(input: TimelineInput): Timeline {
 
   const ends = [...lanes.flatMap(l => l.bars.map(b => b.end)), ...lanes.flatMap(l => l.markers.map(m => m.at)), origin];
   const end = ends.reduce(later);
-  // Every stretch in which no bar runs is waiting too (poll intervals, queue, locks): show it on the task lane.
-  for (const [from, to] of gaps(lanes.flatMap(l => l.bars).map(b => [ms(b.start), ms(b.end)] as [number, number]), ms(origin), ms(end)))
+  // Every stretch in which nothing runs is waiting too (poll intervals, queue, locks, an open PR nobody works on):
+  // show it on the task lane. An open PR alone is a state, not work, so it does not fill a gap.
+  for (const [from, to] of gaps(lanes.flatMap(l => l.bars).filter(b => b.kind !== 'pr').map(b => [ms(b.start), ms(b.end)] as [number, number]), ms(origin), ms(end)))
     if (to - from >= gapMinMs) task.bars.push(...bar('Warten', 'wait', new Date(from).toISOString(), new Date(to).toISOString()));
   for (const lane of lanes) { lane.bars.sort((a, b) => ms(a.start) - ms(b.start)); lane.markers.sort((a, b) => ms(a.at) - ms(b.at)); }
   const all = lanes.flatMap(l => l.bars);
@@ -157,14 +161,26 @@ export function union(intervals: [number, number][]): number {
 export interface TimelineReader { read(issue: number, trustedActors: string[]): Promise<Timeline> }
 
 type ApiRun = { id: number; html_url: string; name?: string | null; display_title?: string; event: string; head_sha: string; created_at: string;
-  run_started_at?: string; updated_at: string; status: string | null; conclusion: string | null; head_branch: string | null };
+  run_started_at?: string; updated_at: string; status: string | null; conclusion: string | null; head_branch: string | null;
+  triggering_actor?: { type?: string } | null };
 const executorBranch = /^sf-temporal-executor\/([a-f0-9]{32})$/;
 
 /**
  * Reads a task's timeline from GitHub: the issue, up to 3 pages of its timeline and 5 of its comments, up to 4 pull requests
- * (2 pages of comments each), the Actions runs of the last 12 coding executions (with their jobs), of each pull request's last
- * 2 heads and of each merge commit. Usually 15 to 40 requests; the server caches the result.
+ * (2 pages of comments and its commits each), the Actions runs of the last 12 coding executions (with their jobs), of each
+ * pull request's last 8 heads and of each merge commit. Usually 15 to 50 requests; the server caches the result.
  */
+const maxHeads = 8, parallel = 6;
+
+/** Maps the items with at most `limit` calls in flight; the result keeps the input order. */
+export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => { while (next < items.length) { const i = next++; out[i] = await fn(items[i]!); } };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
 export class GitHubTimelineReader implements TimelineReader {
   constructor(private api: Octokit, private owner: string, private repo: string, private now: () => Date = () => new Date()) {}
   async read(number: number, trustedActors: string[]): Promise<Timeline> {
@@ -191,44 +207,57 @@ export class GitHubTimelineReader implements TimelineReader {
         return [entry];
       });
     };
-    const issue = (await this.api.issues.get({ ...target, issue_number: number })).data; requests++;
+    // Independent requests run side by side (at most 6 at a time): one after the other they took about 10 s (#744 feedback).
+    const [issueRes, eventsRaw, journal] = await Promise.all([
+      this.api.issues.get({ ...target, issue_number: number }).then(r => { requests++; return r; }),
+      take(this.api.paginate.iterator(this.api.issues.listEventsForTimeline, { ...target, issue_number: number, per_page: 100 }), 3),
+      journalOf(number, 5),
+    ]);
+    const issue = issueRes.data;
     if (issue.pull_request) throw new Error('NOT_AN_ISSUE');
-    const events = await take(this.api.paginate.iterator(this.api.issues.listEventsForTimeline, { ...target, issue_number: number, per_page: 100 }), 3) as
+    const events = eventsRaw as
       { event?: string; created_at?: string; label?: { name?: string }; source?: { issue?: { number: number; pull_request?: unknown; repository?: { full_name?: string } } } }[];
     const labeled = (name: string) => events.filter(e => e.event === 'labeled' && e.label?.name === name).map(e => e.created_at!).sort().at(-1) ?? null;
-    const journal = await journalOf(number, 5);
     const full = `${this.owner}/${this.repo}`.toLowerCase();
     const pullNumbers = [...new Set(events.filter(e => e.event === 'cross-referenced' && e.source?.issue?.pull_request && e.source.issue.repository?.full_name?.toLowerCase() === full
       && (!issue.closed_at || !e.created_at || e.created_at <= issue.closed_at))
       .map(e => e.source!.issue!.number))].sort((a, b) => b - a);
     if (pullNumbers.length > 4) truncated = true;
-    const pulls: TimelinePull[] = [];
-    for (const n of pullNumbers.slice(0, 4)) {
-      const pr = (await this.api.pulls.get({ ...target, pull_number: n })).data; requests++;
-      const prJournal = await journalOf(n, 2);
-      const heads = [...new Set([...prJournal.flatMap(e => e.head ? [e.head] : []), pr.head.sha])].slice(-2);
-      pulls.push({ number: n, url: pr.html_url, createdAt: pr.created_at, mergedAt: pr.merged_at, closedAt: pr.closed_at,
-        mergeSha: pr.merged_at ? pr.merge_commit_sha : null, heads, journal: prJournal });
-    }
-    const runs: TimelineRun[] = [];
+    const pulls: TimelinePull[] = await mapLimit(pullNumbers.slice(0, 4), parallel, async n => {
+      const [prRes, prJournal, commitsRes] = await Promise.all([
+        this.api.pulls.get({ ...target, pull_number: n }).then(r => { requests++; return r; }),
+        journalOf(n, 2),
+        // Every rework pushes a new head, and each head gets its own PR checks: read the PR's commits, not only the reviewed heads.
+        this.api.pulls.listCommits({ ...target, pull_number: n, per_page: 100 }).then(r => { requests++; return r; }),
+      ]);
+      const pr = prRes.data, commits = commitsRes.data.map(c => c.sha);
+      const heads = [...new Set([...commits, ...prJournal.flatMap(e => e.head ? [e.head] : []), pr.head.sha])].slice(-maxHeads);
+      return { number: n, url: pr.html_url, createdAt: pr.created_at, mergedAt: pr.merged_at, closedAt: pr.closed_at,
+        mergeSha: pr.merged_at ? pr.merge_commit_sha : null, heads, journal: prJournal };
+    });
     const toRun = (r: ApiRun, jobs: TimelineJob[]): TimelineRun => ({ id: r.id, url: r.html_url, name: r.name ?? r.display_title ?? 'Workflow', event: r.event,
       headSha: r.head_sha, createdAt: r.created_at, startedAt: r.run_started_at ?? null, completedAt: r.status === 'completed' ? r.updated_at : null,
-      conclusion: r.conclusion, executionId: executorBranch.exec(r.head_branch ?? '')?.[1] ?? null, jobs });
+      conclusion: r.conclusion, executionId: executorBranch.exec(r.head_branch ?? '')?.[1] ?? null, jobs,
+      byPerson: r.event === 'workflow_dispatch' && r.triggering_actor?.type === 'User' });
     const jobsOf = async (runId: number): Promise<TimelineJob[]> => {
       const data = (await this.api.actions.listJobsForWorkflowRun({ ...target, run_id: runId, filter: 'latest', per_page: 100 })).data; requests++;
       return data.jobs.map(j => ({ name: j.name, createdAt: j.created_at ?? null, startedAt: j.started_at ?? null, completedAt: j.completed_at ?? null, conclusion: j.conclusion ?? null }));
     };
     const executions = [...new Set(journal.filter(e => e.type === 'intent' && e.executionId).map(e => e.executionId!))];
     if (executions.length > 12) truncated = true;
-    for (const id of executions.slice(-12)) {
-      const listed = (await this.api.actions.listWorkflowRunsForRepo({ ...target, branch: `sf-temporal-executor/${id}`, event: 'workflow_dispatch', per_page: 5 })).data.workflow_runs as ApiRun[]; requests++;
-      const latest = listed.sort((a, b) => ms(b.created_at) - ms(a.created_at))[0];
-      if (latest) runs.push(toRun(latest, await jobsOf(latest.id)));
-    }
-    for (const sha of [...new Set([...pulls.flatMap(p => p.heads), ...pulls.flatMap(p => p.mergeSha ? [p.mergeSha] : [])])]) {
-      const listed = (await this.api.actions.listWorkflowRunsForRepo({ ...target, head_sha: sha, per_page: 30 })).data.workflow_runs as ApiRun[]; requests++;
-      for (const r of listed.filter(r => r.head_sha === sha && !executorBranch.test(r.head_branch ?? ''))) runs.push(toRun(r, []));
-    }
+    const shas = [...new Set([...pulls.flatMap(p => p.heads), ...pulls.flatMap(p => p.mergeSha ? [p.mergeSha] : [])])];
+    const [executionRuns, shaRuns] = await Promise.all([
+      mapLimit(executions.slice(-12), parallel, async id => {
+        const listed = (await this.api.actions.listWorkflowRunsForRepo({ ...target, branch: `sf-temporal-executor/${id}`, event: 'workflow_dispatch', per_page: 5 })).data.workflow_runs as ApiRun[]; requests++;
+        const latest = listed.sort((a, b) => ms(b.created_at) - ms(a.created_at))[0];
+        return latest ? [toRun(latest, await jobsOf(latest.id))] : [];
+      }),
+      mapLimit(shas, parallel, async sha => {
+        const listed = (await this.api.actions.listWorkflowRunsForRepo({ ...target, head_sha: sha, per_page: 30 })).data.workflow_runs as ApiRun[]; requests++;
+        return listed.filter(r => r.head_sha === sha && !executorBranch.test(r.head_branch ?? '')).map(r => toRun(r, []));
+      }),
+    ]);
+    const runs: TimelineRun[] = [...executionRuns.flat(), ...shaRuns.flat()];
     return buildTimeline({ repository: `${this.owner}/${this.repo}`,
       issue: { number, title: issue.title, url: issue.html_url, createdAt: issue.created_at, closedAt: issue.closed_at, managedAt: labeled('harness:managed'), readyAt: labeled('harness:ready') },
       journal, pulls, runs, now: this.now().toISOString(), truncated, requests });
