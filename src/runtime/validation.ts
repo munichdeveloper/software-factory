@@ -46,7 +46,7 @@ export function hostedWritable(target: string): Writable {
  * (all pipes drained), so the validation can keep an excerpt of it in the report.
  */
 export type ValidationCommand = (name: string, args: string[], seconds: number, environment: Record<string, string>, capture?: (text: string) => void) => Promise<number>;
-const excerptLines = 40, excerptChars = 3000;
+const excerptLines = 50, excerptChars = 3000;
 /** The last lines of a check's output, without terminal sequences and with secrets masked. */
 export function outputExcerpt(text: string, secrets: string[] = []): string {
   const escape = String.fromCharCode(27), printable = (c: string) => c === '\n' || c === '\t' || c >= ' ' && c !== String.fromCharCode(127);
@@ -131,6 +131,8 @@ export async function runCodingValidation(options: { target: string; artifact: C
   const record = (name: ValidationReport['checks'][number]['name'], exitCode: number | null, passed = exitCode === 0) => {
     const output = passed ? '' : outputExcerpt(outputs.get(name) ?? '', Object.values(plan.environment));
     report.checks.push({ name, status: passed ? 'passed' : 'failed', exitCode, ...(output ? { output } : {}) });
+    // The masked tail goes to the job log too, so a failure is readable without downloading the artifact.
+    if (output) console.error(`::group::${name} failed (exit ${exitCode ?? 'none'}), last lines\n${output}\n::endgroup::`);
   };
   const environment = { ...plan.environment, CI: 'true', COMPOSE_PROJECT_NAME: `${plan.composeProjectPrefix}-${options.workflowRunId}` };
   let paths: string[] = [], before = '', docker = false, database = '';

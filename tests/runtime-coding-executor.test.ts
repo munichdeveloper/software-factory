@@ -214,7 +214,7 @@ it('hands a rework the previous attempt, its failed checks and their output, and
   expect(output.at(-1)).toMatch(/^sf-context validation-output test 3\/3: x+\nat tests\/browser\/camera-upload\.spec\.ts:80$/);
   for (const forbidden of [String.fromCharCode(27), String.fromCharCode(7), 'unrelated']) expect(output.join('')).not.toContain(forbidden);
   expect(references.slice(4 + output.length)).toEqual([`sf-context ref ${named} commit ${named.slice(0, 12)}`, `sf-context ref ${'6'.repeat(40)} pull #14`, `sf-context ref ${'3'.repeat(40)} branch feature/camera`,
-    `sf-context unavailable commit ${'9'.repeat(12)}`, 'sf-context unavailable pull #15']);
+    `sf-context unavailable commit ${'9'.repeat(12)}`, 'sf-context unavailable pull #15', 'sf-context sandbox registries registry.npmjs.org,repo.maven.apache.org,repo1.maven.org,maven.pkg.github.com,npm.pkg.github.com']);
   // Resolved once: the second poll rebuilt the same request from the stored receipt.
   expect(f.calls.filter(c => c === '/branches')).toHaveLength(1); expect(f.dispatches()).toBe(1);
 });
@@ -256,13 +256,13 @@ it('hands a rework the report excerpt for a cut log file and the end of a comple
   expect(cut).not.toContain('passing test'); expect(cut).not.toContain('later command');
 });
 it('adds nothing for a task that names no refs, and survives a missing previous branch or log', async () => {
-  const plain = fixture(); await plain.poll(); expect(plain.requests[0]!.task.contextReferences).toEqual([]);
+  const plain = fixture(); await plain.poll(); expect(plain.requests[0]!.task.contextReferences).toEqual(['sf-context sandbox registries registry.npmjs.org,repo.maven.apache.org,repo1.maven.org,maven.pkg.github.com,npm.pkg.github.com']);
   const previous = '7'.repeat(32), plan = defaultValidationPlan();
   const selected = snapshotSchema.parse({ ...snapshot, validationPlan: plan, admission: { ...snapshot.admission, input: { ...snapshot.admission.input, contextReferences: [`urn:sf-rework:${previous}`] } } });
   const f = fixture(selected, path => path === `/git/ref/heads/sf/issue-2/${previous}` ? null : path === '/actions/runs/77/artifacts' ? { total_count: 0, artifacts: [] } : undefined,
     async () => reportFor({ ...artifact(), result: { ...artifact().result, executionId: previous } }, plan, 'failed', 77));
   await f.poll();
-  expect(f.requests[0]!.task.contextReferences).toEqual([`urn:sf-rework:${previous}`, `sf-context unavailable branch sf/issue-2/${previous}`, 'sf-context validation-failed test:1']);
+  expect(f.requests[0]!.task.contextReferences).toEqual([`urn:sf-rework:${previous}`, `sf-context unavailable branch sf/issue-2/${previous}`, 'sf-context validation-failed test:1', 'sf-context sandbox registries registry.npmjs.org,repo.maven.apache.org,repo1.maven.org,maven.pkg.github.com,npm.pkg.github.com']);
 });
 
 it('leaves the request of an execution dispatched before context existed exactly as it was sent', async () => {
@@ -279,7 +279,7 @@ it('tells a new validated execution to run the offline checks itself when node_m
   await f.poll(); await f.poll();
   expect(f.requests).toHaveLength(1);
   expect(f.requests[0]!.task.description).toBe(snapshot.admission.input.description + validationGuidance + smallPullRequestGuidance + testSecretGuidance);
-  expect(validationGuidance).toContain('If `node_modules` exists');
+  expect(validationGuidance).toContain('registries of this repository');
   expect(validationGuidance).toContain('at most 5 minutes');
   expect(validationGuidance.length).toBeLessThanOrEqual(2000);
   expect(noChecksValidationGuidance).toContain('Do not install dependencies');
@@ -319,7 +319,7 @@ it('keeps the rule an execution was first sent when the repository switches it l
 });
 it('passes the repository\'s loopback opt-in to the executor and nothing by default', async () => {
   const f = fixture(); f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), loopback: true } as typeof f.cfg.workers.coding;
-  await f.poll(); expect(f.requests[0]!.task.contextReferences).toEqual(['sf-context sandbox loopback']);
+  await f.poll(); expect(f.requests[0]!.task.contextReferences).toEqual(['sf-context sandbox loopback', 'sf-context sandbox registries registry.npmjs.org,repo.maven.apache.org,repo1.maven.org,maven.pkg.github.com,npm.pkg.github.com']);
 });
 it('names the repository\'s coding agent, model and effort in the request and passes both agent keys through the wrapper', async () => {
   const f = fixture(); f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'max' } as typeof f.cfg.workers.coding;
@@ -758,7 +758,7 @@ it('adds the survey of related work to a first attempt once and never to a rewor
   const reconciler = { survey } as unknown as Reconciler;
   const f = fixture(snapshot, undefined, undefined, undefined, undefined, undefined, undefined, reconciler);
   await f.poll(); await f.poll();
-  expect(f.requests[0]!.task.contextReferences).toEqual(['sf-context reconcile 1/1: PR #46 changes the same file.', 'sf-context reconcile-overlap #46: x']);
+  expect(f.requests[0]!.task.contextReferences).toEqual(['sf-context sandbox registries registry.npmjs.org,repo.maven.apache.org,repo1.maven.org,maven.pkg.github.com,npm.pkg.github.com', 'sf-context reconcile 1/1: PR #46 changes the same file.', 'sf-context reconcile-overlap #46: x']);
   expect(survey).toHaveBeenCalledTimes(1);
   expect(survey).toHaveBeenCalledWith('owner/target', { owner: 'owner', repo: 'target' }, snapshot.admission.input);
   const previous = '6'.repeat(32);

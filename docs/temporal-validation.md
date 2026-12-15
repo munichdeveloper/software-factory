@@ -144,3 +144,10 @@ its Chromium before the isolated step and the Harness shares it read-only with t
 In this mode the checkout is marked untrusted for Codex, so a repository `.codex/config.toml` is not applied. The mode
 relies on an experimental Codex feature and is therefore opt-in per repository.
 
+
+## Package registries for the worker
+
+Every coding request carries `sf-context sandbox registries <hosts>`. The hosts are defined once, as `registryAllowlist` in
+`src/runtime/coding-context.ts`: npm, Maven Central and GitHub Packages (with the validation's read token). The executor
+workflow and Harness must allow exactly these hosts and nothing else. The worker then builds and tests like the repository's
+CI. When the hosted validation fails, the last 50 lines of the failed command (masked) are also written to the job log.

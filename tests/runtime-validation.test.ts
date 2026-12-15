@@ -197,12 +197,12 @@ it('classifies a browser that cannot be launched as test infrastructure, but a f
     command: browserCommand({ browserExit: 1, browserOutput: '1 failed\n  expected 2 received 3\n' }) });
   expect(ordinary.status).toBe('failed'); expect(ordinary.reason).toBe('CHECK_FAILED');
 });
-it('keeps the last 40 lines of a failed check with secrets masked, and none for passed checks', async () => {
+it('keeps the last 50 lines of a failed check with secrets masked, and none for passed checks', async () => {
   const f = await fixture(), plan = validationPlanSchema.parse({ environment: { SERVICE_TOKEN: 'not-a-real-token-value' } }); await materializeCodingArtifact(f.root, f.artifact, f.request);
   const report = await runCodingValidation({ target: f.root, artifact: f.artifact, plan, workflowRunId: 36, hosted: false,
     command: async (name, _a, _s, _e, capture) => { capture?.(Array.from({ length: 100 }, (_, i) => `line ${i + 1}`).join('\n') + '\nfailed with not-a-real-token-value\n'); return name === 'test' ? 1 : 0; } });
   const test = report.checks.find(c => c.name === 'test')!, lines = test.output!.split('\n');
-  expect(lines).toHaveLength(40); expect(lines.at(-1)).toBe('failed with ***'); expect(lines[0]).toBe('line 62'); expect(report.checks.find(c => c.name === 'install')?.output).toBeUndefined();
+  expect(lines).toHaveLength(50); expect(lines.at(-1)).toBe('failed with ***'); expect(lines[0]).toBe('line 52'); expect(report.checks.find(c => c.name === 'install')?.output).toBeUndefined();
 });
 it('captures output that arrives after the process exited', async () => {
   const result = await spawnCaptured('sh', ['-c', `node -e "setTimeout(() => console.log('late launch error'), 300)" & exit 3`], { cwd: tmpdir(), env: { PATH: process.env.PATH } });

@@ -84,6 +84,12 @@ export const reworkEntry = (commit: string, previousExecutionId: string) => {
 };
 /** The repository opted in to a private loopback for the worker's commands; read by the executor workflow. */
 export const loopbackEntry = 'sf-context sandbox loopback';
+/**
+ * The package registries the worker's network may reach while it codes, and nothing else: the one definition. The
+ * GitHub Packages entry is used with the validation's read token only. Read by the executor workflow.
+ */
+export const registryAllowlist = ['registry.npmjs.org', 'repo.maven.apache.org', 'repo1.maven.org', 'maven.pkg.github.com', 'npm.pkg.github.com'] as const;
+export const registriesEntry = `sf-context sandbox registries ${registryAllowlist.join(',')}`;
 export const failedChecksEntry = (report: ValidationReport) =>
   `sf-context validation-failed ${report.checks.filter(c => c.status === 'failed').map(c => `${c.name}:${c.exitCode ?? 'none'}`).join(', ')}`;
 

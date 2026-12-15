@@ -17,7 +17,7 @@ import { subscriptionApprovalId, subscriptionApprovalOf } from '../state/subscri
 import { bindValidation, logCutMarker, validationReportSchema, type ValidationReport } from './validation-contract.js';
 import { defaultCodingBudgetUsd, usageEntry, type UsageEntry, type UsageRecord } from './usage.js';
 import type { Reconciler } from './reconcile.js';
-import { failedChecksEntry, escalated, loopbackEntry, maxContextRefs, namedRefs, outputEntries, refEntry, reworkEntry, reworkOf, unavailableEntry } from './coding-context.js';
+import { failedChecksEntry, registriesEntry, escalated, loopbackEntry, maxContextRefs, namedRefs, outputEntries, refEntry, reworkEntry, reworkOf, unavailableEntry } from './coding-context.js';
 
 export const codingWorkflow = 'factory-temporal-executor.yml';
 /**
@@ -125,12 +125,11 @@ export const legacyValidationGuidance = '\n\nFactory execution context: a separa
  */
 export const noChecksValidationGuidance = '\n\nFactory execution context: your environment has no network access. After coding, a separate hosted validation job installs the dependencies and runs the project\'s build, tests, browser and configured Docker checks on your change; its result decides whether the change is accepted. Do not install dependencies or try to run the project\'s build, test, lint or browser commands here; if the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone, the Factory resolves the lockfile after your run; acceptance criteria that name such checks are covered by that job. Offline checks such as reading code or `git diff --check` are fine. Report `success` when the implementation is complete, and say which checks you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
 /**
- * The coding sandbox has no network, but the coding executor installs the locked npm dependencies before it closes.
- * With `node_modules` present the worker runs the offline type check and tests itself and fixes what they find, so
- * compile and test errors do not each cost a rework; without it every check stays with the independent validation
- * job, whose result decides either way.
+ * The coding sandbox reaches the package registries (`registryAllowlist`, requested by `registriesEntry`) and nothing
+ * else, so the worker builds and tests itself and fixes what it finds; compile and test errors do not each cost a
+ * rework. Checks it cannot run stay with the independent validation job, whose result decides either way.
  */
-export const validationGuidance = '\n\nFactory execution context: your environment has no network access. After coding, a separate hosted validation job installs the dependencies, runs the project\'s build, tests, browser and configured Docker checks on your change, and its result decides whether the change is accepted. Never install or update dependencies and never use the network; skip browser, Docker and any command that needs the network. If `node_modules` exists in the workspace, run the project\'s offline checks from its `package.json` scripts (type check and unit tests, for example `typecheck`, `test`, `lint`, whichever exist) before reporting, each limited with `timeout` (at most 5 minutes), fix the failures and run them again. If `node_modules` is missing, leave all checks to the validation job. If the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone; the Factory resolves the lockfile after your run. Report `success` when the implementation is complete, and say which checks you ran with their result and which you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
+export const validationGuidance = '\n\nFactory execution context: your network reaches only the package registries of this repository (npm, Maven Central, GitHub Packages with the validation\'s read token) and nothing else. Build and test like the repository\'s CI: install the dependencies, compile and run the relevant tests (for example `npm ci`, `npm test`, `mvn -B test`), each limited with `timeout` (at most 5 minutes), fix the failures and run them again. Skip browser and Docker checks and commands that need other hosts. After coding, a separate hosted validation job runs the project\'s build, tests, browser and configured Docker checks on your change, and its result decides whether the change is accepted. If a check cannot be verified here, leave it to that job: that is not `blocked`. Report `success` when the implementation is complete, and say which checks you ran with their result and which you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
 
 type Job = { name: string; conclusion: string | null; runner_id?: number | null; steps?: { name: string; conclusion: string | null }[] };
 /** The step of the code job that runs the coding harness; steps before it only prepare the runner and workspace. */
@@ -408,7 +407,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       }
       for (const name of named.names) if (name !== baseBranch && branches.has(name)) add(branches.get(name)!, 'branch', name);
     }
-    return [...entries, ...refs, ...unavailable.slice(0, 4)].slice(0, 30 - input.contextReferences.length);
+    return [...entries, ...refs, ...unavailable.slice(0, 4)].slice(0, 29 - input.contextReferences.length).concat(registriesEntry);
   }
   private async actors() { return typeof this.trustedActors === 'function' ? this.trustedActors() : this.trustedActors; }
   async stage(snapshot: RunSnapshot, binding: string): Promise<ExecutorStage | null> {
