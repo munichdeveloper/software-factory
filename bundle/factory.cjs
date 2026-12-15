@@ -75440,6 +75440,7 @@ var behind = (f, config2) => config2.merge.protection === "factory" ? !!f.behind
 
 // src/runtime/provider-hold.ts
 var holdProbeIntervalMs = 15 * 6e4;
+var apiReactivationProbeIntervalMs = 60 * 6e4;
 var reviewPausedText = "KI-Review pausiert: alle Review-Konten ersch\xF6pft";
 
 // src/merge/status.ts
