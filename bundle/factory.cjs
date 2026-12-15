@@ -65862,18 +65862,15 @@ var slackChannel = external_exports.string().regex(/^(?:[CG][A-Z0-9]{8,}|#[a-z0-
 var notificationRule = external_exports.strictObject({ enabled: external_exports.boolean().default(false), channel: slackChannel.nullable().default(null) });
 var monitoringSchema = external_exports.strictObject({
   enabled: external_exports.boolean().default(true),
-  /** A run still active this many minutes after its worker timeout is reported as stuck. */
-  stuckRunMinutes: bounded(5, 1440, 60),
   /** A run waiting this long at its approval gate is reported. */
   approvalWaitHours: bounded(1, 720, 48),
   /** This many attempts of a task in a row ending with the same error code count as an endless retry. */
   repeatedFailures: bounded(2, 20, 3),
-  /** Consecutive reconciliations a task's label may differ from its derived status, or a reconciliation may fail, before it is reported. */
-  stalledPasses: bounded(2, 200, 10),
   /** Posts new and resolved findings to Slack with the broker's bot, in `channel` or else the notifications channel where notifications are enabled. */
   slack: external_exports.boolean().default(true),
   channel: slackChannel.nullable().default(null)
 });
+var removedMonitoringKeys = { stuckRunMinutes: external_exports.number().int().optional(), stalledPasses: external_exports.number().int().optional() };
 var codingAgentName = external_exports.enum(["codex", "claude"]);
 var codingModel = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
 var codingEffort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
@@ -65944,6 +65941,7 @@ var routerSchema = external_exports.strictObject({
   planner: routerCandidates(llmCandidateSchema).optional()
 });
 var maxWorkerTimeoutMinutes = 60;
+var maxDispatchGraceMinutes = 60;
 var acceptanceSchema = external_exports.strictObject({
   url: external_exports.url({ protocol: /^https?$/ }).max(500),
   login: external_exports.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
@@ -65993,7 +65991,7 @@ var configSchema = external_exports.strictObject({
     maxRetries: bounded(0, 5, 2),
     maxNewIssues: bounded(0, 20, 3),
     workerTimeoutMinutes: bounded(1, maxWorkerTimeoutMinutes, 30),
-    dispatchGraceMinutes: bounded(1, 60, 10),
+    dispatchGraceMinutes: bounded(1, maxDispatchGraceMinutes, 10),
     /** A failed independent validation starts a further attempt, within maxRetries, instead of waiting for a person. */
     rework: external_exports.boolean().default(false),
     /**
@@ -66054,6 +66052,12 @@ var configSchema = external_exports.strictObject({
       validationWorkflow: external_exports.string().regex(/^[a-zA-Z0-9_-]+\.ya?ml$/).nullable().default(null),
       /** Temporal executor: the worker's commands may use a private loopback (local server, browser tests); other network stays closed. */
       loopback: external_exports.boolean().default(false),
+      /**
+       * Temporal executor: the worker's network also reaches the package registries (`registryAllowlist`), so it builds and
+       * tests like the repository's CI. Needs the executor workflow and Harness that open exactly those hosts. Optional without
+       * a default, so configurations that leave it out keep their hash.
+       */
+      registries: external_exports.boolean().optional(),
       /** Tells the worker to keep each change to the task's one concern and to propose a split instead of one large PR. */
       smallPullRequests: external_exports.boolean().default(true),
       /**
@@ -66228,7 +66232,7 @@ var configSchema = external_exports.strictObject({
       events: external_exports.array(external_exports.enum(["validation_failed", "start_refused", "start_resumed", "run_failed", "rescue_started", "attention_required", "start_held"])).min(1).max(7)
     })).max(5).optional()
   }).prefault({}),
-  monitoring: monitoringSchema.partial().optional(),
+  monitoring: monitoringSchema.partial().extend(removedMonitoringKeys).optional(),
   router: routerSchema.optional(),
   acceptance: acceptanceSchema.optional()
 }).superRefine((config2, context2) => {
@@ -70422,6 +70426,8 @@ function opsRunDescription(description, context2) {
   return keep > opsCut.length ? `${description}${separator}${fit()}` : description;
 }
 var label = (value) => value.replace(/[^A-Za-z0-9._/#-]/g, "").slice(0, 200);
+var registryAllowlist = ["registry.npmjs.org", "repo.maven.apache.org", "repo1.maven.org", "maven.pkg.github.com", "npm.pkg.github.com"];
+var registriesEntry = `sf-context sandbox registries ${registryAllowlist.join(",")}`;
 function reviewEntries(review, limit3 = 8) {
   const inert = (s) => [...s].filter((c) => c === "\n" || c >= " " && c !== String.fromCharCode(127)).join("").replace(/\s+/g, " ").trim();
   const findings = [...review.findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).slice(0, limit3);
@@ -71053,7 +71059,7 @@ var blockingOf = (review) => review.findings.filter((f) => f.severity === "block
 var findingKey = (f) => `${f.path}
 ${f.explanation}`;
 var validationAllowanceMinutes = 40;
-var overallLimitMinutes = (codingMinutes, dispatchGraceMinutes) => codingMinutes + validationAllowanceMinutes + dispatchGraceMinutes;
+var overallLimitMinutes = (codingMinutes, dispatchGraceMinutes, validated = false) => codingMinutes + (validated ? validationAllowanceMinutes : 0) + dispatchGraceMinutes;
 var executionTimeoutCode = "EXECUTION_TIMEOUT";
 function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
   const dayAgo = now.getTime() - 24 * 3600 * 1e3;
@@ -71151,7 +71157,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
         ...rejected ? { rejected, ...rejection?.data.type === "admission_rejected" ? { rejectedPolicy: rejection.data.policyHash } : {} } : {},
         orphaned: active && !!runtime && (issue2.state === "closed" || input2.taskVersion !== version2),
         ambiguous: !runtime && !run && !result && elapsed > config2.execution.dispatchGraceMinutes * 6e4,
-        timedOut: runtime?.phase !== "awaiting-approval" && !!(run || runtime) && active && elapsed > overallLimitMinutes(input2.limits.timeoutMinutes, config2.execution.dispatchGraceMinutes) * 6e4
+        timedOut: runtime?.phase !== "awaiting-approval" && !!(run || runtime) && active && elapsed > overallLimitMinutes(input2.limits.timeoutMinutes, config2.execution.dispatchGraceMinutes, runtime?.validated) * 6e4
       });
     }
     const currentExecutions = executions.filter((e) => e.input.taskVersion === version2);
@@ -71814,7 +71820,9 @@ var observationSchema = external_exports.strictObject({
    * Broker-internal like route and usage: the HTTP API leaves it out, so clients of earlier releases keep parsing their
    * observations; only the broker's own Manager (in-process) sees it, an HTTP client counts such a start as before.
    */
-  dispatchRefused: external_exports.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/).optional()
+  dispatchRefused: external_exports.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/).optional(),
+  /** The run has a validation plan, so its overall limit includes the validation allowance; broker-internal like route. */
+  validated: external_exports.boolean().optional()
 });
 var RuntimeAdmissionRejected = class extends Error {
   /** detail: the Factory's own explanation, where the code alone does not say enough (the provider hold's accounts). */
@@ -72877,11 +72885,11 @@ function blocked(task, repository, readyIsGrant, config2) {
     const failed = validation?.failed.map((c) => `\`${c.name}\`${c.exitCode === null ? "" : ` (exit code ${c.exitCode})`}`) ?? [];
     state.push(`**Blocked because the independent validation ${verdict === "failed" ? "failed" : `ended as \`${verdict}\``}**${validation ? `: ${validationReasons[validation.reason] ?? validation.reason}` : ""}.`);
     if (failed.length) state.push(`Failed checks: ${failed.join(", ")}.`);
-    for (const entry of validation?.outputs?.slice(0, 3) ?? []) state.push("", `Last output of \`${entry.name}\` (unverified program output):`, ...entry.output.split("\n").slice(-40).map((line) => `> ${quoted(line)}`.trimEnd()));
+    for (const entry of validation?.outputs?.slice(0, 3) ?? []) state.push("", `Last output of \`${entry.name}\` (unverified program output):`, ...entry.output.split("\n").slice(-50).map((line) => `> ${quoted(line)}`.trimEnd()));
     if (validation) state.push(
       `Validation run: https://github.com/${repository}/actions/runs/${validation.runId}`,
-      // The job log only carries the verdict; the output of each check is uploaded as a separate artifact of that run.
-      `Output of the checks: download the artifact \`coding-validation-logs-${task.latest.input.executionId}\` in the "Artifacts" section at the bottom of that run page (one log file per check, kept for 7 days).`
+      // The job log carries the verdict and the last lines of each failed check; the complete output of each check is uploaded as a separate artifact of that run.
+      `Complete output of the checks: download the artifact \`coding-validation-logs-${task.latest.input.executionId}\` in the "Artifacts" section at the bottom of that run page (one log file per check, kept for 7 days).`
     );
     state.push(model2 === "success" ? "The worker itself reported success; it could not run these checks in its isolated environment." : `The worker itself reported \`${model2 ?? "blocked"}\`.`);
     needs = `${task.reworkable ? "" : config2.execution.rework && task.attemptsUsed > 1 ? `The automatic rework attempts are used up (${task.attemptsUsed} of ${task.attemptLimit} attempts). ` : "The Factory does not repair a failed validation on its own in this installation. "}Either fix the failing checks in the draft pull request and merge it yourself, or ${again}.`;
@@ -73334,7 +73342,7 @@ var Manager = class {
       executionId: id,
       phase,
       elapsedMinutes: Math.max(0, Math.floor((this.now().getTime() - since) / 6e4)),
-      limitMinutes: overallLimitMinutes(execution.input.limits.timeoutMinutes, this.config.execution.dispatchGraceMinutes)
+      limitMinutes: overallLimitMinutes(execution.input.limits.timeoutMinutes, this.config.execution.dispatchGraceMinutes, execution.runtime?.validated)
     });
   }
   /** The grant a start is decided under, as digits of its time: the person's `harness:ready`, else `harness:managed`. */
@@ -76504,7 +76512,7 @@ async function intake(c) {
 }
 
 // src/merge/checks.ts
-var pendingChecksLimitMs = 6 * 36e5;
+var missingChecksGraceMs = 5 * 6e4;
 async function checksStep(c) {
   const { f, number: number5, snapshot: snapshot2, at, ownership: ownership2, owner, adopted } = c;
   const { report } = c.pass;
@@ -76575,21 +76583,22 @@ async function checksStep(c) {
     const running = f.checks.filter((c2) => !passingStates.has(c2.state) && !failedCheck(c2.state) && c2.state !== "action_required").map((c2) => c2.name);
     const pending = [.../* @__PURE__ */ new Set([...running, ...required2.filter((name) => !f.checks.some((c2) => c2.name === name))])];
     if (pending.length && !actionRequired) {
-      const waitKey = `merge-checks-wait:${hash2({ head: f.head })}`;
-      const since = this.events(f).find((e) => e.key === waitKey)?.at;
-      const waited = since ? Date.now() - Date.parse(since) : 0;
-      if (waited > pendingChecksLimitMs) {
-        at.phase = "\xDCbergabe wegen wartender Pr\xFCfungen";
-        const why = `Die Pr\xFCfung ${pending.join(", ")} l\xE4uft seit mehr als ${Math.round(pendingChecksLimitMs / 36e5)} Stunden oder fehlt weiterhin.`;
+      const missing = required2.filter((name) => !f.checks.some((c2) => c2.name === name));
+      const waitKey = `merge-checks-missing:${hash2({ head: f.head, missing })}`;
+      const since = !running.length && missing.length && f.checks.length ? this.events(f).find((e) => e.key === waitKey)?.at : void 0;
+      if (!running.length && missing.length && f.checks.length && !since)
+        await this.event(f, waitKey, { type: "merge_status", head: f.head, base: f.base, reason: `Pflichtpr\xFCfung ${missing.join(", ")} fehlt, obwohl keine Pr\xFCfung l\xE4uft.` });
+      if (since && Date.now() - Date.parse(since) >= missingChecksGraceMs) {
+        at.phase = "\xDCbergabe wegen fehlender Pflichtpr\xFCfung";
+        const why = `Die Pflichtpr\xFCfung ${missing.join(", ")} fehlt, obwohl alle Check-Suites abgeschlossen sind.`;
         if (owner && !adopted) {
           await this.event(f, `merge-handover:${waitKey}`, { type: "merge_handover", prNumber: number5, head: f.head, base: f.base, reviewKey: hash2({ waitKey }), decision: "defer" });
           await this.needsHuman(f, true);
           this.note(number5, "handover", why);
         } else this.note(number5, "checks", why);
-        await this.explain(f, `${why} Die Factory wartet nicht l\xE4nger; bitte die Pr\xFCfung pr\xFCfen oder neu starten.`);
+        await this.explain(f, `${why} Die Factory wartet nicht; bitte den Workflow pr\xFCfen oder neu starten.`);
         return true;
       }
-      if (!since) await this.event(f, waitKey, { type: "merge_status", head: f.head, base: f.base, reason: `Wartet auf Pr\xFCfung ${pending.join(", ")}.` });
       this.note(number5, "checks", `Pr\xFCfung ${pending.join(", ")} fehlt oder l\xE4uft noch.`);
       await this.explain(f, `Pr\xFCfung ${pending.join(", ")} fehlt oder l\xE4uft noch; Review und Merge folgen danach.`);
       return true;
@@ -77325,18 +77334,36 @@ healthy() {
   done
   return 1
 }
-start() { compose "$1" up --detach --build --remove-orphans --wait --wait-timeout "$health_timeout" && healthy; }
+# Each phase reports itself when it starts and again with its start time and duration when it ends, so a hung deploy names its phase.
+phase() {
+  local name=$1 began=$SECONDS status=0 at; shift
+  at=$(date -u +%H:%M:%SZ)
+  echo "SF_DEPLOY_PHASE_START=$name"
+  "$@" || status=$?
+  echo "SF_DEPLOY_PHASE=$name start=$at duration=$((SECONDS - began))s status=$status"
+  return "$status"
+}
+start() {
+  phase build compose "$1" build || return 1
+  phase up compose "$1" up --detach --build --remove-orphans --wait --wait-timeout "$health_timeout" || return 1
+  phase health healthy
+}
 verify() {
   [ -z "$verify_script" ] && return 0
+  phase canary run_verify
+}
+run_verify() {
   local status=0
   ( cd "$release" && SF_RELEASE_SHA=$sha SF_DEPLOY_PROJECT=$project SF_DEPLOY_COMPOSE_FILE=$compose_file SF_DEPLOY_RELEASE_DIR=$release       timeout --kill-after=10 "$verify_timeout" bash "$release/$verify_script" ) >&2 || status=$?
   if [ "$status" = 0 ]; then echo "SF_DEPLOY_VERIFY=passed"; return 0; fi
   echo "SF_DEPLOY_VERIFY=failed"; return 1
 }
-verified=1
-if start "$release" && { verify || { verified=0; [ "$verify_rollback" != 1 ]; }; }; then
-  ln -sfn "$release" "$root/current.next"
-  mv -Tf "$root/current.next" "$root/current"
+# Switches "current" to the new release and removes what it no longer needs.
+reconcile() {
+  local kept dir
+  # phase runs this with "||", which disables set -e: a failed switch must be returned explicitly, not masked by the housekeeping below.
+  ln -sfn "$release" "$root/current.next" || return 1
+  mv -Tf "$root/current.next" "$root/current" || return 1
   kept=1
   while IFS= read -r dir; do
     dir=\${dir%/}
@@ -77352,6 +77379,10 @@ if start "$release" && { verify || { verified=0; [ "$verify_rollback" != 1 ]; };
   # cache is shared by all projects on the host, so only entries unused for three days go.
   docker image prune --all --force --filter "label=com.docker.compose.project=$project" >/dev/null 2>&1 || true
   docker builder prune --force --filter until=72h >/dev/null 2>&1 || true
+}
+verified=1
+if start "$release" && { verify || { verified=0; [ "$verify_rollback" != 1 ]; }; }; then
+  phase reconcile reconcile || exit 1
   if [ "$verified" = 0 ]; then echo "SF_DEPLOY_RESULT=verify-failed"; exit 5; fi
   echo "SF_DEPLOY_RESULT=deployed"
   exit 0
@@ -77383,12 +77414,17 @@ var import_promises2 = require("node:fs/promises");
 var import_node_os2 = require("node:os");
 var import_node_path3 = require("node:path");
 var limit2 = (text3) => text3.length > 2e4 ? text3.slice(-2e4) : text3;
-function runProcess(command, args, stdin, timeoutMs = 6e5, env) {
+function runProcess(command, args, stdin, timeoutMs = 6e5, env, onLine) {
   return new Promise((resolve5, reject) => {
     const child = (0, import_node_child_process3.spawn)(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ?? process.env });
     let stdout = "", stderr = "";
+    let pending = "";
     child.stdout.on("data", (chunk) => {
       stdout = limit2(stdout + chunk);
+      if (!onLine) return;
+      const lines2 = (pending + chunk).split("\n");
+      pending = lines2.pop();
+      for (const line of lines2) onLine(line);
     });
     child.stderr.on("data", (chunk) => {
       stderr = limit2(stderr + chunk);
@@ -77403,6 +77439,7 @@ function runProcess(command, args, stdin, timeoutMs = 6e5, env) {
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      if (onLine && pending) onLine(pending);
       resolve5({ code: code ?? 1, stdout, stderr });
     });
     child.stdin.on("error", () => {
@@ -77434,7 +77471,7 @@ var SshTransport = class {
     })();
     return this.files;
   }
-  async run(script, args, stdin, timeoutMs) {
+  async run(script, args, stdin, timeoutMs, onLine) {
     const { key, hosts } = await this.prepare();
     return runProcess("ssh", [
       "-i",
@@ -77464,7 +77501,7 @@ var SshTransport = class {
       "--",
       this.target.host,
       bashCommand(script, args)
-    ], stdin, timeoutMs, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? (0, import_node_os2.tmpdir)() });
+    ], stdin, timeoutMs, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? (0, import_node_os2.tmpdir)() }, onLine);
   }
   async close() {
     if (this.files) await (0, import_promises2.rm)((await this.files).dir, { recursive: true, force: true });
@@ -77570,17 +77607,41 @@ async function executeDeploy(context2) {
     deploymentId = await port.createDeployment(sha6, deploy.environment, `Software Factory docker-ssh deploy of ${sha6.slice(0, 12)}`);
     await status("in_progress", "Uploading release");
   }
-  const timeoutMs = deploy.timeoutMinutes * 6e4;
+  const began = Date.now();
+  const deadline = began + deploy.timeoutMinutes * 6e4;
+  const timeoutMs = () => Math.max(1e3, deadline - Date.now());
+  const enter = (phase) => {
+    if (context2.progress) context2.progress.phase = phase;
+  };
+  const seconds = (ms) => `${Math.round(ms / 1e3)}s`;
+  const phaseLine = (name, start, ms, detail = "") => log(`Phase ${name}: start ${new Date(start).toISOString().slice(11, 19)}Z duration ${seconds(ms)}${detail}`);
+  let streamed = false;
+  const onLine = (line) => {
+    const started = /^SF_DEPLOY_PHASE_START=(\w+)$/.exec(line);
+    if (started) {
+      enter(started[1]);
+      streamed = true;
+      return;
+    }
+    const ended = /^SF_DEPLOY_PHASE=(\w+) start=(\S+) duration=(\S+) status=(\d+)$/.exec(line);
+    if (ended) {
+      streamed = true;
+      log(`Phase ${ended[1]}: start ${ended[2]} duration ${ended[3]}${ended[4] === "0" ? "" : ` (failed, exit ${ended[4]})`}`);
+    }
+  };
   try {
+    enter("upload");
+    const uploadStart = Date.now();
     const tar = archive(sourceDir);
-    const upload = await transport.run(uploadScript, [deploy.path, sha6], tar.stream, timeoutMs);
+    const upload = await transport.run(uploadScript, [deploy.path, sha6], tar.stream, timeoutMs());
+    phaseLine("upload", uploadStart, Date.now() - uploadStart, upload.code === 0 ? "" : ` (failed, exit ${upload.code})`);
     if (await tar.done !== 0 || upload.code !== 0 || remoteValue(upload.stdout, "SF_DEPLOY_UPLOADED") !== sha6) {
       log(upload.stderr.trim());
       throw new Error(`Deployment upload failed (exit ${upload.code})`);
     }
     log(`Uploaded ${sha6} to ${deploy.path}/releases/${sha6}`);
     const environment = context2.environment ?? { values: [], empty: [] };
-    const written = await transport.run(environmentScript, [deploy.path, sha6], import_node_stream.Readable.from([renderDeployEnvironment(environment)]), timeoutMs);
+    const written = await transport.run(environmentScript, [deploy.path, sha6], import_node_stream.Readable.from([renderDeployEnvironment(environment)]), timeoutMs());
     if (written.code !== 0 || remoteValue(written.stdout, "SF_DEPLOY_ENVIRONMENT") !== sha6) {
       log(written.stderr.trim());
       throw new Error(`Deployment environment could not be written (exit ${written.code})`);
@@ -77588,7 +77649,7 @@ async function executeDeploy(context2) {
     if (environment.values.length) log(`Deployment environment: ${environment.values.map(([name]) => name).join(", ")}`);
     if (environment.empty.length) log(`Deployment environment left out (empty): ${environment.empty.join(", ")}`);
     const acceptance = context2.acceptanceEnvironment ?? { values: [], empty: [] };
-    const acceptanceWritten = await transport.run(acceptanceEnvironmentScript, [deploy.path, sha6], import_node_stream.Readable.from([renderDeployEnvironment(acceptance)]), timeoutMs);
+    const acceptanceWritten = await transport.run(acceptanceEnvironmentScript, [deploy.path, sha6], import_node_stream.Readable.from([renderDeployEnvironment(acceptance)]), timeoutMs());
     if (acceptanceWritten.code !== 0 || remoteValue(acceptanceWritten.stdout, "SF_DEPLOY_ACCEPTANCE_ENVIRONMENT") !== sha6) {
       log(acceptanceWritten.stderr.trim());
       throw new Error(`Acceptance environment could not be written (exit ${acceptanceWritten.code})`);
@@ -77609,7 +77670,8 @@ async function executeDeploy(context2) {
       deploy.verify.script ?? "",
       String(deploy.verify.timeoutSeconds),
       deploy.verify.rollback ? "1" : "0"
-    ], void 0, timeoutMs);
+    ], void 0, timeoutMs(), onLine);
+    if (!streamed) for (const line of result.stdout.split("\n")) onLine(line);
     if (result.stderr.trim()) log(result.stderr.trim());
     const unpruned = [...result.stdout.matchAll(/^SF_DEPLOY_PRUNE_FAILED=(.*)$/gm)].map((match) => match[1].trim());
     if (unpruned.length) log(`Warning: old releases could not be removed (check their owner on the target): ${unpruned.join(", ")}`);
@@ -77798,7 +77860,7 @@ function hostedWritable(target) {
     }
   };
 }
-var excerptLines = 40;
+var excerptLines = 50;
 var excerptChars = 3e3;
 function outputExcerpt(text3, secrets = []) {
   const escape2 = String.fromCharCode(27), printable = (c) => c === "\n" || c === "	" || c >= " " && c !== String.fromCharCode(127);
@@ -77806,6 +77868,10 @@ function outputExcerpt(text3, secrets = []) {
   for (const secret of secrets) if (secret.length >= 4) plain = plain.split(secret).join("***");
   plain = plain.replace(/\b(Bearer\s+)\S+/gi, "$1***").replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, "***").replace(/((?:token|secret|password|passwd|api[_-]?key)\w*\s*[=:]\s*)\S+/gi, "$1***");
   return plain.split("\n").map((line) => line.trimEnd()).join("\n").trim().split("\n").slice(-excerptLines).join("\n").slice(-excerptChars);
+}
+function logExcerpt(name, exitCode, output2) {
+  return `${name} failed (exit ${exitCode ?? "none"}), last ${excerptLines} lines of its output (masked):
+${output2.split("\n").map((line) => `| ${line}`).join("\n")}`;
 }
 var launchFailure = /Failed to launch|executable doesn't exist|browserType\.launch/i;
 var absolutePath = /^\/[^\n\0]+$/;
@@ -77928,6 +77994,7 @@ async function runCodingValidation(options) {
   const record2 = (name, exitCode, passed = exitCode === 0) => {
     const output2 = passed ? "" : outputExcerpt(outputs.get(name) ?? "", Object.values(plan.environment));
     report.checks.push({ name, status: passed ? "passed" : "failed", exitCode, ...output2 ? { output: output2 } : {} });
+    if (output2) console.error(logExcerpt(name, exitCode, output2));
   };
   const environment = { ...plan.environment, CI: "true", COMPOSE_PROJECT_NAME: `${plan.composeProjectPrefix}-${options.workflowRunId}` };
   let paths = [], before = "", docker = false, database = "";
@@ -78274,6 +78341,9 @@ Software Factory regenerated after the run: ${entries.map((e) => `\`${e.command}
 var import_promises7 = require("node:fs/promises");
 var import_node_path7 = require("node:path");
 var import_node_child_process8 = require("node:child_process");
+function hardLimitMinutes(command, config2) {
+  return command === "worker" ? config2.execution.workerTimeoutMinutes : command === "deploy" ? config2.deploy.timeoutMinutes + 1 : config2.manager.timeoutMinutes;
+}
 async function main(args = process.argv.slice(2)) {
   const { values, positionals } = (0, import_node_util2.parseArgs)({ args, allowPositionals: true, options: {
     repository: { type: "string" },
@@ -78406,10 +78476,11 @@ ${result.regenerated.map((p) => `- ${p}`).join("\n")}
     throw new Error("Local mutations require --allow-local-writes and an exclusive operator session; prefer the serialized GitHub workflow");
   }
   const correlationId = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT ?? "1"}` : (0, import_node_crypto4.randomUUID)();
+  const deployProgress = { phase: "setup" };
   const timer = setTimeout(() => {
-    console.error(JSON.stringify({ correlationId, error: "Hard execution time limit reached; next run will recover durable state" }));
+    console.error(JSON.stringify({ correlationId, error: "Hard execution time limit reached; next run will recover durable state", ...command === "deploy" ? { phase: deployProgress.phase } : {} }));
     process.exit(1);
-  }, (command === "worker" ? config2.execution.workerTimeoutMinutes : command === "deploy" ? config2.deploy.timeoutMinutes * 2 + 2 : config2.manager.timeoutMinutes) * 6e4);
+  }, hardLimitMinutes(command, config2) * 6e4);
   timer.unref();
   try {
     if (command === "deploy-plan" || command === "deploy") {
@@ -78453,6 +78524,7 @@ sha=${decision.deploy ? decision.sha : ""}
         logUrl: runUrl,
         environment,
         acceptanceEnvironment,
+        progress: deployProgress,
         log: (line) => console.log(line)
       });
       await writeSummary(deploySummary(report2, decision, config2.deploy.environment));
