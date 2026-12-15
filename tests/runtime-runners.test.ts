@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { refusedForBilling, RemoteRunnerPool, RunnerDispenser, RunnerFallback, runnerLabel, runPageSize, startRunnerFallback, type RunnerJob, type RunnerRepositoryPort, type RunnerRun } from '../src/runtime/runners.js';
+import { persistentPoolLog, refusedForBilling, RemoteRunnerPool, RunnerDispenser, RunnerFallback, runnerLabel, runPageSize, startRunnerFallback, type RunnerJob, type RunnerRepositoryPort, type RunnerRun } from '../src/runtime/runners.js';
 
 const refusedJob = (runId: number): RunnerJob => ({ id: runId * 10, runId, status: 'completed', conclusion: 'failure', labels: ['ubuntu-latest'],
   runnerId: null, steps: 0, startedAt: '2026-11-17T15:08:58Z', completedAt: '2026-11-17T15:09:00Z' });
@@ -426,5 +426,89 @@ describe('RemoteRunnerPool (#359)', () => {
     expect(await dispenser.pass()).toBe(1);
     const pool = new RemoteRunnerPool(fallback, dispenser, { ...quiet, demandMaxAgeMs: 0 });
     expect(await pool.claim('r1')).toBeNull();
+  });
+});
+
+describe('pool dispensing after a restart, coding priority and wait log (#755)', () => {
+  const switchedRepo = (id: number, name: string) => { const r = new FakeRepo(id, name); r.variableValue = { value: runnerLabel, updatedAt: new Date().toISOString() }; return r; };
+  const queueRun = (repo: FakeRepo, runId: number, coding = false) => {
+    repo.queued.push({ id: runId, status: 'queued', conclusion: null, createdAt: new Date().toISOString(), coding });
+    repo.jobList.set(runId, [{ ...refusedJob(runId), status: 'queued', conclusion: null, labels: [runnerLabel] }]);
+  };
+  it('hands a slot to an already waiting job right after the start, not one dispense interval later', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const dir = await mkdtemp(join(tmpdir(), 'sf-runners-')); await mkdir(join(dir, '1'));
+      const a = switchedRepo(1, 'o/a'); queueRun(a, 5);
+      // A new broker: no state about the switch, a fresh fallback and dispenser.
+      const fallback = new RunnerFallback([a], quiet), dispenser = new RunnerDispenser(fallback, dir, () => {});
+      const stop = startRunnerFallback(fallback, dispenser, 3600000, 60000);
+      try {
+        await vi.advanceTimersByTimeAsync(6000);
+        await vi.waitFor(async () => expect(await readFile(join(dir, '1', 'jitconfig'), 'utf8')).toContain('jit:o/a'), { interval: 20, timeout: 5000 });
+      } finally { stop(); }
+    } finally { vi.useRealTimers(); }
+  });
+  it('serves a repository with a waiting coding job before one with only CI jobs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-')); await mkdir(join(dir, '1'));
+    const ci = switchedRepo(1, 'o/ci'), coding = switchedRepo(2, 'o/coding');
+    queueRun(ci, 5); queueRun(coding, 6, true);
+    const fallback = new RunnerFallback([ci, coding], quiet), log: Record<string, unknown>[] = [];
+    const dispenser = new RunnerDispenser(fallback, dir, l => log.push(l));
+    expect(await dispenser.pass()).toBe(1);
+    expect(log.filter(l => l.event === 'runner-dispensed')).toEqual([{ event: 'runner-dispensed', slot: '1', repositoryId: 2 }]);
+    expect(coding.configs).toBe(1); expect(ci.configs).toBe(0);
+  });
+  it('serves a waiting job right after a restart through the remote pool (production: no local slots)', async () => {
+    const a = switchedRepo(1, 'o/a'); queueRun(a, 5);
+    // A new broker: a fresh fallback and pool, no state about the switch; the first claim gets the configuration.
+    const pool = new RemoteRunnerPool(new RunnerFallback([a], quiet), null, quiet);
+    expect(await pool.claim('r1')).toContain('jit:o/a');
+  });
+  it('gives the next free remote slot to the repository with a waiting coding run before CI jobs', async () => {
+    const ci = switchedRepo(1, 'o/ci'), coding = switchedRepo(2, 'o/coding');
+    queueRun(ci, 5); queueRun(coding, 6, true);
+    const pool = new RemoteRunnerPool(new RunnerFallback([ci, coding], quiet), null, { ...quiet, demandMaxAgeMs: 0 });
+    expect(await pool.claim('r1')).toContain('jit:o/coding');
+    expect(await pool.claim('r2')).toContain('jit:o/ci');
+  });
+  it('logs the wait of a job when a runner took it, also without local slots', async () => {
+    let at = Date.parse('2026-12-14T19:16:00Z');
+    const a = switchedRepo(1, 'o/a'); queueRun(a, 5, true);
+    const log: Record<string, unknown>[] = [];
+    const fallback = new RunnerFallback([a], { log: l => log.push(l), now: () => new Date(at) });
+    const pool = new RemoteRunnerPool(fallback, null, { ...quiet, now: () => at, demandMaxAgeMs: 0 });
+    await pool.claim('r1');
+    a.queued = []; a.jobList.set(5, [{ ...refusedJob(5), status: 'in_progress', conclusion: null, labels: [runnerLabel], runnerId: 9 }]); at += 19 * 60000;
+    await pool.claim('r2');
+    expect(log.filter(l => l.event === 'runner-job-served')).toEqual([{ event: 'runner-job-served', jobId: 50, runId: 5, repositoryId: 1, repository: 'o/a', coding: true, waitMinutes: 19 }]);
+  });
+  it('counts the wait from the creation of the job and logs nothing for a cancelled job', async () => {
+    const at = Date.parse('2026-12-14T19:35:00Z'), log: Record<string, unknown>[] = [];
+    const a = switchedRepo(1, 'o/a'); queueRun(a, 5); queueRun(a, 6);
+    a.jobList.set(5, [{ ...a.jobList.get(5)![0]!, createdAt: '2026-12-14T19:16:00Z' }]);
+    const fallback = new RunnerFallback([a], { log: l => log.push(l), now: () => new Date(at) });
+    await fallback.demand();
+    a.queued = [];
+    a.jobList.set(5, [{ ...refusedJob(5), status: 'in_progress', conclusion: null, labels: [runnerLabel], runnerId: 9 }]);
+    a.jobList.set(6, [{ ...refusedJob(6), status: 'completed', conclusion: 'cancelled', labels: [runnerLabel] }]);
+    a.inProgress = [{ id: 5, status: 'in_progress', conclusion: null, createdAt: new Date(at).toISOString() }, { id: 6, status: 'in_progress', conclusion: null, createdAt: new Date(at).toISOString() }];
+    await fallback.demand(); await fallback.demand(); await fallback.demand();
+    expect(log.filter(l => l.event === 'runner-job-served')).toEqual([expect.objectContaining({ jobId: 50, repository: 'o/a', waitMinutes: 19 })]);
+  });
+  it('keeps the pool log in a file across restarts and drops lines older than the retention', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-')), file = join(dir, 'log', 'pool.log');
+    let now = Date.parse('2026-12-14T10:00:00Z');
+    const first = persistentPoolLog(file, { now: () => now, out: () => {} });
+    first({ event: 'runner-dispensed', slot: '1' });
+    await vi.waitFor(async () => expect(await readFile(file, 'utf8')).toContain('runner-dispensed'));
+    now += 30 * 3600000; // a restart a day and a half later
+    const second = persistentPoolLog(file, { now: () => now, out: () => {} });
+    second({ event: 'runner-job-served', jobId: 1 });
+    await vi.waitFor(async () => { const text = await readFile(file, 'utf8'); expect(text).toContain('runner-job-served'); expect(text).toContain('runner-dispensed'); });
+    now += 30 * 3600000;
+    const third = persistentPoolLog(file, { now: () => now, out: () => {} });
+    third({ event: 'later' });
+    await vi.waitFor(async () => { const text = await readFile(file, 'utf8'); expect(text).toContain('later'); expect(text).not.toContain('runner-dispensed'); });
   });
 });
