@@ -26,6 +26,7 @@ for (const path of [...(await readdir('.github/workflows')).map(f => `.github/wo
   }
   if (path === 'templates/factory-deploy.yml') {
     assert(workflow.concurrency && workflow.concurrency['cancel-in-progress'] === false, 'deployments must never be cancelled mid-flight');
+    assert(String(workflow.concurrency.group).includes('github.run_id') && String(workflow.concurrency.group).includes('workflow_run.head_branch == github.event.repository.default_branch'), 'only deploy-capable runs may enter the shared deploy concurrency group (#762)');
     assert(workflow.on.workflow_run && workflow.on.push !== undefined && workflow.on.workflow_dispatch);
     const job = workflow.jobs.deploy;
     assert.deepEqual(job.permissions, { contents: 'read', deployments: 'write', actions: 'read' });
