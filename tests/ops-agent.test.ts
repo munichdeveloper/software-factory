@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { activeRunMaxAgeMs, approvedActions, conflictCause, eventKind, conflictInstruction, conflictRunLimits, detectStuck, maskSecrets, maxIssuesPerDay, OpsAgent, waitReasons, withoutRunText, opsInstruction, opsRunContext,
-  opsRunContextLimits, StateTracker, stuckAfterMs, unchangedAfterMs, untrustedText, type CheckOutput, type ConflictRunner, type ConflictRunResult, type OpsActionName, type OpsContext, type OpsIssue,
+  opsRunContextLimits, StateTracker, stuckAfterMs, untrustedText, type CheckOutput, type ConflictRunner, type ConflictRunResult, type OpsActionName, type OpsContext, type OpsIssue,
   type OpsObservation, type OpsPull, type OpsRepository, type OpsStore, type OpsTask } from '../src/runtime/ops-agent.js';
 import { opsContextMax, opsRunDescription } from '../src/runtime/coding-context.js';
 import { harnessRequestLimits } from '../src/runtime/coding-contract.js';
@@ -352,9 +352,10 @@ describe('ops agent ops run', () => {
       advance(2);
       expect(await w.agent.checkInbox()).toBeNull();
       expect(w.observe).toHaveBeenCalledTimes(2);
-      // The same state delivered again (another event) starts nothing.
+      // The same state delivered again (another event) while the order's run is active starts nothing.
+      w.context.activeRun = true;
       w.st.queue(inboxEvent({ key: 'again' }));
-      expect(await w.agent.checkInbox()).toMatchObject({ stuck: 1, opsRuns: 0, issuesCreated: 0 });
+      expect(await w.agent.checkInbox()).toMatchObject({ opsRuns: 0, issuesCreated: 0 });
       expect(w.rework).toHaveBeenCalledOnce();
     });
     it('loses no event over a restart of the agent, also where the pass that read it ended early', async () => {
@@ -463,8 +464,10 @@ describe('ops agent ops run', () => {
     expect(w.order().review.reason).toContain('Ops-Lauf'); expect(w.order().review.reason).toContain('Ungeprüfte Rechtsaussage.');
     expect(w.order().review.findings).toEqual([{ severity: 'blocking', path: 'src/a.ts', explanation: 'AVV-Angabe ohne Quelle.' }]);
     expect(w.order().context).toContain(opsInstruction); expect(w.order().context).toContain('Review hat den Stand abgelehnt');
-    // While the order is young the same state starts nothing and opens no issue.
+    // While the ordered run is active the same state starts nothing and opens no issue.
+    w.context.activeRun = true;
     expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 0 }); await w.pass();
+    w.context.activeRun = false;
     expect(w.rework).toHaveBeenCalledTimes(1);
     expect(w.st.incidents).toMatchObject([{ actor: 'ops-agent', module: 'merge-review', issueNumber: 1, prNumber: 5, result: 'offen', escalation: false, actions: 1,
       measure: expect.stringContaining('Ops-Lauf auf dem PR-Branch angeordnet') }]);
@@ -473,10 +476,9 @@ describe('ops agent ops run', () => {
     w.obs.pulls[0]!.head = 'd'.repeat(40);
     expect(await w.pass()).toMatchObject({ opsRuns: 1 }); expect(w.rework).toHaveBeenCalledTimes(2);
   });
-  it('declares a dead end once the run of an unchanged state is 2 hours old and nothing runs', async () => {
+  it('declares a dead end once the ordered run has ended and the state is unchanged', async () => {
     const w = runWorld();
     await w.pass();
-    advance(unchangedAfterMs / 60000);
     expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
     expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain('der Lauf hat nichts verändert'); expect(w.created[0]).toContain('Eine Person muss entscheiden');
     expect(w.rework).toHaveBeenCalledTimes(1);
@@ -502,10 +504,7 @@ describe('ops agent ops run', () => {
     w.context.latestAttempt = lost('c'.repeat(32)).latestAttempt;
     expect(await w.pass()).toMatchObject({ opsRuns: 1 });
     w.context.latestAttempt = lost('d'.repeat(32)).latestAttempt;
-    expect(await w.pass()).toMatchObject({ opsRuns: 0 }); expect(w.rework).toHaveBeenCalledTimes(2);
-    advance(unchangedAfterMs / 60000);
-    w.context.latestAttempt = lost('e'.repeat(32)).latestAttempt;
-    expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
+    expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 }); expect(w.rework).toHaveBeenCalledTimes(2);
     expect(w.created[0]).toContain('Sackgasse'); expect(w.rework).toHaveBeenCalledTimes(2);
   });
   it('does the same for a task with harness:failed whose pull request is still open', async () => {
@@ -619,6 +618,7 @@ describe('ops agent ops run', () => {
     expect(order.context!.length).toBeLessThanOrEqual(opsContextMax);
     expect(w.st.incidents).toMatchObject([{ actor: 'ops-agent', result: 'offen', escalation: false, measure: expect.stringContaining('neuen Branch') }]);
     // Once per state.
+    w.context.activeRun = true;
     expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 0 }); expect(w.run).toHaveBeenCalledTimes(1);
     // A blocked task before its first attempt gets one as well.
     const blockedTask = runWorld({ obs: { tasks: [task({ stage: 'blocked', status: 'blocked', labels: ['harness:blocked'] })], pulls: [] }, context: { review: null, executionId: null, latestAttempt: null, attempts: [] } });
@@ -645,7 +645,7 @@ describe('ops agent ops run', () => {
   });
   it('declares a dead end for a task without a pull request whose run changed nothing, and for one whose run reported blocked', async () => {
     const w = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'] })], pulls: [] }, context: { review: null, executionId: null } });
-    await w.pass(); advance(unchangedAfterMs / 60000);
+    await w.pass();
     expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
     expect(w.created[0]).toContain('Sackgasse'); expect(w.run).toHaveBeenCalledTimes(1);
     const blockedRun = runWorld({ obs: { tasks: [task({ stage: 'blocked', labels: ['harness:blocked'] })], pulls: [] },
@@ -932,11 +932,11 @@ describe('ops agent outcomes (software-factory#594)', () => {
     expect(items(w.logs)).toEqual([{ event: 'factory-ops-item', repository: 'o/r', task: 1, pullRequest: 5, outcome: 'ordered', reason: 'rework' }]);
     expect(w.logs.at(-1)).toMatchObject({ event: 'factory-ops-agent', stuck: 1, ordered: 1, waiting: 0, deadEnds: 0, issues: 0, withoutRun: 0 });
   });
-  it('logs a wait with its reason: active run, already ordered, a task that is no hang (closed)', async () => {
+  it('logs a wait with its reason (active run), a dead end for an unchanged state, a task that is no hang (closed)', async () => {
     const active = setup({ context: { activeRun: true } });
     await active.pass(); expect(items(active.logs)).toMatchObject([{ outcome: 'waiting', reason: 'active-run' }]);
     const again = setup(); await again.pass(); again.logs.length = 0; await again.pass();
-    expect(items(again.logs)).toMatchObject([{ outcome: 'waiting', reason: 'already-ordered' }]);
+    expect(items(again.logs)).toMatchObject([{ outcome: 'dead-end', reason: 'ops-run-unchanged' }]);
     const person = setup({ obs: { tasks: [task({ number: 1, stage: 'closed', pullRequests: [5] })], pulls: [pull({ labels: ['sf:needs-human'] })] } }); await person.pass();
     expect(items(person.logs)).toMatchObject([{ outcome: 'waiting', reason: 'waits-for-person' }]);
   });

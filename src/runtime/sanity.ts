@@ -2,14 +2,14 @@ import { monitoringChannel, monitoringSettings, type Config, type MonitoringSett
 import { sanityText, type SanityAlertSink } from '../notifications/sanity-alerts.js';
 import type { Snapshot } from '../types.js';
 import type { RunReport } from '../manager/report.js';
-import { overallLimitMinutes, reconstruct, type Task } from '../state/reconstruct.js';
+import { reconstruct, type Task } from '../state/reconstruct.js';
 import { dependencies } from '../state/lifecycle.js';
 
 /**
  * What the broker's sanity check reports. Every finding names a fixed kind, at most an issue number and a detail built
  * from fixed codes and numbers only: never issue text, worker summaries or external error messages.
  */
-export const findingKinds = ['run_stuck', 'approval_waiting', 'run_orphaned', 'dispatch_unresolved', 'retries_exhausted',
+export const findingKinds = ['approval_waiting', 'run_orphaned', 'dispatch_unresolved', 'retries_exhausted',
   'repeated_failure', 'blocked_without_pr', 'dependency_cycle', 'status_stalled', 'reconcile_failing'] as const;
 export type FindingKind = typeof findingKinds[number];
 export interface Finding { key: string; kind: FindingKind; issueNumber: number | null; detail: string }
@@ -32,9 +32,6 @@ export function inspect(tasks: Task[], config: Config, settings: MonitoringSetti
       if (execution.ambiguous) found.push(finding('dispatch_unresolved', n, `Start of run ${id} unconfirmed for ${minutes(age)} min`, id));
       if (execution.runtime?.phase === 'awaiting-approval') {
         if (age > settings.approvalWaitHours * 3600000) found.push(finding('approval_waiting', n, `Run ${id} waits for approval for ${Math.floor(age / 3600000)} h`, id));
-      } else if (age > (overallLimitMinutes(execution.input.limits.timeoutMinutes, config.execution.dispatchGraceMinutes) + settings.stuckRunMinutes) * 60000) {
-        // Counted from the overall limit the Manager cancels at, not from the coding limit: validation runs after coding.
-        found.push(finding('run_stuck', n, `Run ${id} active for ${minutes(age)} min in phase ${execution.runtime?.phase ?? 'unknown'} (overall limit ${overallLimitMinutes(execution.input.limits.timeoutMinutes, config.execution.dispatchGraceMinutes)} min)`, id));
       }
     }
   }
@@ -88,13 +85,14 @@ const none = (): Streak => ({ passes: 0, since: 0 });
 const extend = (streak: Streak, now: number): Streak => streak.passes ? { passes: streak.passes + 1, since: streak.since } : { passes: 1, since: now };
 /**
  * Streaks are measured in time, not in passes (software-factory#197): webhooks trigger reconciliations in bursts and the
- * schedule only every 15 minutes, so a count of passes no longer says how long something lasted. `stalledPasses` keeps
+ * schedule only every 15 minutes, so a count of passes no longer says how long something lasted. `STALLED_PASSES` keeps
  * its meaning from the 3-minute schedule it was written for: a streak decides once it lasted (stalledPasses - 1) such
  * intervals and was seen at least twice.
  */
 export const STREAK_STEP_MS = 180000;
-const lasted = (streak: Streak, settings: MonitoringSettings, now: number) =>
-  streak.passes >= Math.min(2, settings.stalledPasses) && now - streak.since >= (settings.stalledPasses - 1) * STREAK_STEP_MS;
+const STALLED_PASSES = 10;
+const lasted = (streak: Streak, now: number) =>
+  streak.passes >= 2 && now - streak.since >= (STALLED_PASSES - 1) * STREAK_STEP_MS;
 const streakMinutes = (streak: Streak, now: number) => Math.round((now - streak.since) / 60000);
 
 /**
@@ -154,13 +152,13 @@ export class SanityMonitor {
         const key = `${task.status}->${task.desiredStatus}`, before = history.stalled.get(task.issue.number);
         const streak = extend(before?.status === key ? before : none(), at);
         stalled.set(task.issue.number, { status: key, ...streak });
-        if (lasted(streak, settings, at)) found.push(finding('status_stalled', task.issue.number, `Status ${task.status} should be ${task.desiredStatus} but has not changed for ${streakMinutes(streak, at)} minutes (${streak.passes} reconciliations)`));
+        if (lasted(streak, at)) found.push(finding('status_stalled', task.issue.number, `Status ${task.status} should be ${task.desiredStatus} but has not changed for ${streakMinutes(streak, at)} minutes (${streak.passes} reconciliations)`));
       }
       history.stalled = stalled;
       history.failures = none(); history.lastFailure = null;
       history.errorPasses = report.errors.length ? extend(history.errorPasses, at) : none();
       history.cleanPasses = report.errors.length ? none() : extend(history.cleanPasses, at);
-      if (lasted(history.errorPasses, settings, at)) {
+      if (lasted(history.errorPasses, at)) {
         found.push(finding('reconcile_failing', null, `Reconciliations have reported errors for ${streakMinutes(history.errorPasses, at)} minutes (${history.errorPasses.passes} in a row: ${errorCodes(report.errors).join(', ')})`));
       }
       await this.record(target, found, this.decided(history, settings, at) ? findingKinds : findingKinds.filter(k => k !== 'reconcile_failing'), now);
@@ -176,7 +174,7 @@ export class SanityMonitor {
       history.failures = extend(history.failures, at); history.lastFailure = code(reason) ?? 'OPERATION_FAILED'; history.cleanPasses = none();
       // Without a view of the repository only this finding can change; the others stay as last seen.
       // Below the threshold the pass decides nothing: an open finding is not resolved by a further failure.
-      if (!lasted(history.failures, settings, at)) return;
+      if (!lasted(history.failures, at)) return;
       await this.record(target, [finding('reconcile_failing', null, `Reconciliations have failed for ${streakMinutes(history.failures, at)} minutes (${history.failures.passes} in a row: ${history.lastFailure})`)], ['reconcile_failing'], now);
     });
   }
@@ -186,7 +184,7 @@ export class SanityMonitor {
    * planning) or a broker restart, which starts the counters over, must not report the problem as solved and new again.
    */
   private decided(history: History, settings: MonitoringSettings, at: number): boolean {
-    return lasted(history.errorPasses, settings, at) || lasted(history.cleanPasses, settings, at);
+    return lasted(history.errorPasses, at) || lasted(history.cleanPasses, at);
   }
   private async record({ repositoryId, repository }: Target, found: Finding[], kinds: readonly FindingKind[], now: Date) {
     const unique = [...new Map(found.map(f => [f.key, f])).values()];

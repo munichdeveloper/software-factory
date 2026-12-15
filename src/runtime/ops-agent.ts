@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { maxDispatchGraceMinutes, maxWorkerTimeoutMinutes } from '../config/index.js';
+import { overallLimitMinutes } from '../state/reconstruct.js';
 import type { QueueStage } from '../manager/status.js';
 import { needsHumanLabel, type MergeReview } from '../merge/contract.js';
 import type { Status } from '../types.js';
@@ -38,12 +40,10 @@ import { factoryPullRequest, type Incident, type IncidentModule, type IncidentRe
 export const opsIntervalMs = 15 * 60000;
 /** How often the agent looks into its inbox (a database read; GitHub is only asked when an event is there), and the pause between two wake-ups of one repository. */
 export const inboxIntervalMs = 60000;
-/** An unfinished run or an ordered rework older than this is no active run any more (the agent looks at the item again). */
-export const activeRunMaxAgeMs = 6 * 3600000;
+/** An unfinished run or an ordered rework older than this is no active run any more (the agent looks at the item again): the longest overall limit the Manager cancels a run at. */
+export const activeRunMaxAgeMs = overallLimitMinutes(maxWorkerTimeoutMinutes, maxDispatchGraceMinutes, true) * 60000;
 /** An item whose state did not change for this long is stuck: every task that is neither done nor in progress for 30 minutes gets an ops run. */
 export const stuckAfterMs = 30 * 60000;
-/** An ops run ordered this long ago for a state that is still unchanged, with nothing running, changed nothing: a dead end. */
-export const unchangedAfterMs = 2 * 3600000;
 /** An ops run that ended with one of these ended without a published result: like a run that changed nothing, no new state. */
 const lostStatuses = ['failed', 'cancelled', 'timed_out'];
 /** Limits of the action "resolve a merge conflict", fixed here and not in the task text. */
@@ -883,9 +883,7 @@ export class OpsAgent {
       const known = await store.opsFind(port.repository, 'ops-run', key);
       if (!known) break;
       if (known.result === opsRunFailed) continue;
-      // Ordered for this very state: the Manager may not have started it, GitHub may not show its push yet. An unchanged state
-      // after unchangedAfterMs, with nothing running, is a run that changed nothing: a dead end.
-      if (now.getTime() - Date.parse(known.at) < unchangedAfterMs) return waiting('already-ordered');
+      // Ordered for this very state and nothing runs any more (an active run is skipped before): a run that changed nothing, a dead end.
       const last = context?.attempts.at(-1);
       const said = last && last.status !== 'running' && last.summary ? ` Letzte Meldung des Laufs (Zitat): \`${lineOf(last.summary, 600).replace(/`/g, "'")}\`.` : '';
       return deadEnd(`ops-unchanged:${port.repository}:${key}`, 'Der Ops-Lauf hat den Stand nicht verändert', `Ops-Lauf ${known.at} ohne Änderung, Sackgasse, eskaliert`,

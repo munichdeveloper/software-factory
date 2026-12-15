@@ -18,12 +18,12 @@ const progressTtlMs = 48 * 3600000;
 
 /**
  * The merge pass of one repository in the broker. It runs after a reconciliation, in the background: an AI review can
- * take longer than the Manager waits for a reconciliation. At most one pass runs at a time, and a new one starts only
- * after `intervalMs`, so pull requests whose checks are still running are not re-read on every reconciliation.
+ * take longer than the Manager waits for a reconciliation. At most one pass runs at a time; a start during a pass is
+ * made up for at most once, right after it.
  */
 export class RuntimeMerge {
   private running?: Promise<void>;
-  private last = -Infinity;
+  private again?: { config: Config; snapshot: Snapshot };
   /** Errors of the last completed pass (pull request numbers and status codes only), reported with the next reconciliation. */
   errors: string[] = [];
   /** Applies a click on the approval button of the check run (issue #246); set where the broker has check runs. */
@@ -33,11 +33,11 @@ export class RuntimeMerge {
   /** What the merge pass saw for the intervention log since the last call (in memory, at most 500). */
   takeInterventions(): MergeIntervention[] { const taken = this.pending; this.pending = []; return taken; }
   constructor(private repositoryId: number, private pass: (config: Config, snapshot: Snapshot, observe: MergeObserver, intervene: (i: MergeIntervention) => void) => Promise<MergePassReport>,
-    private intervalMs = 180000, private now: () => number = Date.now) {}
-  /** Starts a pass unless merging is off, one is running or the last started recently. Never rejects. */
+    private now: () => number = Date.now) {}
+  /** Starts a pass unless merging is off or one is running; a start during a pass runs once after it. Never rejects. */
   start(config: Config, snapshot: Snapshot): Promise<void> | null {
-    if (!config.merge.enabled || this.running || this.now() - this.last < this.intervalMs) return null;
-    this.last = this.now();
+    if (!config.merge.enabled) return null;
+    if (this.running) { this.again = { config, snapshot }; return null; }
     this.running = this.pass(config, snapshot, (pullRequest, step, detail = null, risk = null) => {
       const previous = this.progressByPr.get(pullRequest);
       this.progressByPr.set(pullRequest, { pullRequest, step, detail: detail ? detail.slice(0, 400) : null,
@@ -52,7 +52,11 @@ export class RuntimeMerge {
       this.errors = [`Merge: pass failed before reading pull requests (${status})`];
       console.warn(JSON.stringify({ event: 'factory-merge-failed', repositoryId: this.repositoryId, status }));
     })
-      .finally(() => { this.running = undefined; });
+      .finally(() => {
+        this.running = undefined;
+        const next = this.again; this.again = undefined;
+        if (next) this.start(next.config, next.snapshot);
+      });
     return this.running;
   }
   /** The last step of every pull request the merge pass looked at recently. */

@@ -190,8 +190,8 @@ const blockingOf = (review: MergeReview) => review.findings.filter(f => f.severi
 const findingKey = (f: { path: string; explanation: string }) => `${f.path}\n${f.explanation}`;
 /** Fixed allowance for the independent validation after coding: the runtime's validation deadline (runtime worker and workflow). */
 export const validationAllowanceMinutes = 40;
-/** Overall execution limit the Manager cancels at: coding limit + validation allowance + dispatch grace. */
-export const overallLimitMinutes = (codingMinutes: number, dispatchGraceMinutes: number): number => codingMinutes + validationAllowanceMinutes + dispatchGraceMinutes;
+/** Overall execution limit the Manager cancels at: coding limit + validation allowance (only with a validation plan, like the workflow) + dispatch grace. */
+export const overallLimitMinutes = (codingMinutes: number, dispatchGraceMinutes: number, validated = false): number => codingMinutes + (validated ? validationAllowanceMinutes : 0) + dispatchGraceMinutes;
 /** Error code of an execution the Manager cancelled for exceeding the overall limit. */
 export const executionTimeoutCode = 'EXECUTION_TIMEOUT';
 export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()): Task[] {
@@ -259,7 +259,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
         ...(rejected ? { rejected, ...(rejection?.data.type === 'admission_rejected' ? { rejectedPolicy: rejection.data.policyHash } : {}) } : {}),
         orphaned: active && !!runtime && (issue.state === 'closed' || input.taskVersion !== version),
         ambiguous: !runtime && !run && !result && elapsed > config.execution.dispatchGraceMinutes * 60000,
-        timedOut: runtime?.phase !== 'awaiting-approval' && !!(run || runtime) && active && elapsed > overallLimitMinutes(input.limits.timeoutMinutes, config.execution.dispatchGraceMinutes) * 60000 });
+        timedOut: runtime?.phase !== 'awaiting-approval' && !!(run || runtime) && active && elapsed > overallLimitMinutes(input.limits.timeoutMinutes, config.execution.dispatchGraceMinutes, runtime?.validated) * 60000 });
     }
     const currentExecutions = executions.filter(e => e.input.taskVersion === version);
     currentExecutions.sort((a, b) => a.attempt - b.attempt);

@@ -16,14 +16,10 @@ const notificationRule = z.strictObject({ enabled: z.boolean().default(false), c
  */
 export const monitoringSchema = z.strictObject({
   enabled: z.boolean().default(true),
-  /** A run still active this many minutes after its worker timeout is reported as stuck. */
-  stuckRunMinutes: bounded(5, 1440, 60),
   /** A run waiting this long at its approval gate is reported. */
   approvalWaitHours: bounded(1, 720, 48),
   /** This many attempts of a task in a row ending with the same error code count as an endless retry. */
   repeatedFailures: bounded(2, 20, 3),
-  /** Consecutive reconciliations a task's label may differ from its derived status, or a reconciliation may fail, before it is reported. */
-  stalledPasses: bounded(2, 200, 10),
   /** Posts new and resolved findings to Slack with the broker's bot, in `channel` or else the notifications channel where notifications are enabled. */
   slack: z.boolean().default(true),
   channel: slackChannel.nullable().default(null)
@@ -108,6 +104,7 @@ export type CodingCandidate = z.infer<typeof codingCandidateSchema>;
 export type LlmCandidate = z.infer<typeof llmCandidateSchema>;
 /** The longest agent limit a repository may set; the coding executor's job limit leaves room for it (software-factory#356). */
 export const maxWorkerTimeoutMinutes = 60;
+export const maxDispatchGraceMinutes = 60;
 /**
  * Acceptance run (software-factory#602): once a day the broker checks recently merged and deployed tasks of the repository
  * against the running app. Optional without a default: without this section there is no acceptance run, and configurations
@@ -158,7 +155,7 @@ export const configSchema = z.strictObject({
     engine: z.enum(['github-actions', 'temporal']).default('github-actions'),
     dryRun: z.boolean().default(false), maxParallelWorkers: bounded(1, 20, 1),
     maxRetries: bounded(0, 5, 2), maxNewIssues: bounded(0, 20, 3),
-    workerTimeoutMinutes: bounded(1, maxWorkerTimeoutMinutes, 30), dispatchGraceMinutes: bounded(1, 60, 10),
+    workerTimeoutMinutes: bounded(1, maxWorkerTimeoutMinutes, 30), dispatchGraceMinutes: bounded(1, maxDispatchGraceMinutes, 10),
     /** A failed independent validation starts a further attempt, within maxRetries, instead of waiting for a person. */
     rework: z.boolean().default(false),
     /**

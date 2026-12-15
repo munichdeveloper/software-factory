@@ -85,7 +85,7 @@ or `failed`, or when its state did not change for 30 minutes.
   requirements). Configuration that must exist before the merge is no state of its own, it is such a reason. A refused start, a
   timeout, an infrastructure failure or a red check is **not** a dead end: it is a hang and gets the next ops run. A dead end comes
   from (a) a run that reports `blocked` (read back from the task's log, its explanation goes into the issue as a quote), (b) a run
-  that changed nothing (the same state 2 hours after the order, `unchangedAfterMs`, with nothing running: the next pass), or (c) the cost ceiling:
+  that changed nothing (the same state once the ordered run has ended and nothing runs: the next pass), or (c) the cost ceiling:
   `workers.coding.maxCostUsd` (default 10 $) times 3 (`opsCostCeilingFactor`), summed over all runs of the task version. Each
   opens or updates the item's `sf:ops` issue (escalation) with the reason against the merge and what a person must decide, and
   writes an escalated incident. Reaching the ceiling names the cost; it is never a silent stop.

@@ -6,17 +6,21 @@ const snapshot = new MemoryGitHub().state;
 const enabled = () => { const cfg = config(); cfg.merge.enabled = true; return cfg; };
 const report = { reviewed: 1, updated: 0, merged: 1, errors: [] as string[] };
 
-it('runs one pass at a time, at most once per interval, and only where merging is enabled', async () => {
-  let now = 0, finish!: () => void;
+it('runs one pass at a time, makes up for starts during a pass at most once right after it, and only where merging is enabled', async () => {
+  let finish!: () => void;
   const pass = vi.fn(() => new Promise<typeof report>(resolve => { finish = () => resolve(report); }));
-  const merge = new RuntimeMerge(42, pass, 180000, () => now);
+  const merge = new RuntimeMerge(42, pass, () => 0);
   expect(merge.start(config(), snapshot)).toBeNull();
-  now = 100000; const running = merge.start(enabled(), snapshot); expect(running).not.toBeNull();
-  now = 200000; expect(merge.start(enabled(), snapshot)).toBeNull(); // still running
+  const running = merge.start(enabled(), snapshot); expect(running).not.toBeNull();
+  expect(merge.start(enabled(), snapshot)).toBeNull(); // still running: made up for after it
+  expect(merge.start(enabled(), snapshot)).toBeNull(); // ... but only once
+  expect(pass).toHaveBeenCalledTimes(1);
   finish(); await running;
-  now = 250000; expect(merge.start(enabled(), snapshot)).toBeNull(); // within the interval of the last start
-  now = 380001; const next = merge.start(enabled(), snapshot); finish(); await next;
   expect(pass).toHaveBeenCalledTimes(2);
+  finish(); await new Promise(resolve => setImmediate(resolve));
+  expect(pass).toHaveBeenCalledTimes(2); // no pass after the catch-up one
+  const next = merge.start(enabled(), snapshot); expect(next).not.toBeNull(); finish(); await next; // no waiting interval
+  expect(pass).toHaveBeenCalledTimes(3);
 });
 it('logs counts and pull request numbers only, and never rejects when a pass fails', async () => {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {}), warn = vi.spyOn(console, 'warn').mockImplementation(() => {});

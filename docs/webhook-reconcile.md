@@ -78,9 +78,9 @@ Die Entprellung fängt das ab. Wenn das in den Logs zu viel wird, filtert der Ma
   `reconcileBinding` das heute schon verhindert. Bei Bedarf ein `Map<repoId, Promise>`-Riegel in `server.ts`.
 - **Sicherheitsnetz-Takt** über `FACTORY_RECONCILE_INTERVAL_SECONDS`, Ziel 900 s (15 min). Er fängt verlorene
   Webhooks, einen ausgefallenen Manager und zeitgesteuerte Dinge ab.
-- **Zeitbasierte Prüfungen unabhängig vom Takt.** Der Sanity-Check zählt heute Durchläufe (`stalledPasses` = 10).
+- **Zeitbasierte Prüfungen unabhängig vom Takt.** Der Sanity-Check zählt heute Durchläufe (feste 10 Durchläufe).
   Bei unregelmäßigen, webhookgetriebenen Durchläufen ändert sich damit die Bedeutung. Das sollte auf Zeit umgestellt
-  werden (z. B. „seit 30 min fehlerhaft“) oder nur Takt-Durchläufe zählen. Retry-Wartezeiten und `run_stuck`
+  werden (z. B. „seit 30 min fehlerhaft“) oder nur Takt-Durchläufe zählen. Retry-Wartezeiten
   hängen schon heute an Zeitstempeln. Ihre Auflösung wird höchstens so grob wie der Takt (15 min), was reicht.
 - Der Runner-Fallback (`startRunnerFallback`) hängt heute am selben Intervall (`max(interval, 60)`). Er braucht
   einen eigenen Takt (z. B. 120 s), weil abgelehnte Jobs schnell auf den eigenen Runner umziehen sollen. Alternativ
