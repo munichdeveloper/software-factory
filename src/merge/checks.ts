@@ -4,6 +4,8 @@ import type { MergeManager } from './manager.js';
 import { checksReview, threadsReview } from './conflict.js';
 import { failedCheck, blockedLabel, passingStates, behind, baseChanged, type Candidate } from './shared.js';
 
+/** A required check that is missing while nothing runs may still be created by a workflow that starts later; a person takes over after this grace. */
+export const missingChecksGraceMs = 5 * 60000;
 /** Required checks and review threads before any review; true when the pull request is done for this pass. */
 export async function checksStep(this: MergeManager, c: Candidate): Promise<boolean> {
   const { f, number, snapshot, at, ownership, owner, adopted } = c;
@@ -72,11 +74,15 @@ export async function checksStep(this: MergeManager, c: Candidate): Promise<bool
     const running = f.checks.filter(c => !passingStates.has(c.state) && !failedCheck(c.state) && c.state !== 'action_required').map(c => c.name);
     const pending = [...new Set([...running, ...required.filter(name => !f.checks.some(c => c.name === name))])];
     if (pending.length && !actionRequired) {
-      // Nothing runs any more and a required check is still missing: it will never come, a hang at once (software-factory#700).
+      // Nothing runs any more and a required check is still missing: the suites are complete, it will not come (software-factory#700).
       // Without any check at all the suites have not been created yet. Running checks fall under the general stall of the ops agent.
+      // A short grace covers a workflow that only starts after another check (a fast external check is already green, jobs wait for `needs`).
       const missing = required.filter(name => !f.checks.some(c => c.name === name));
-      if (!running.length && missing.length && f.checks.length) {
-        const waitKey = `merge-checks-missing:${hash({ head: f.head })}`;
+      const waitKey = `merge-checks-missing:${hash({ head: f.head, missing })}`;
+      const since = !running.length && missing.length && f.checks.length ? this.events(f).find(e => e.key === waitKey)?.at : undefined;
+      if (!running.length && missing.length && f.checks.length && !since)
+        await this.event(f, waitKey, { type: 'merge_status', head: f.head, base: f.base, reason: `Pflichtprüfung ${missing.join(', ')} fehlt, obwohl keine Prüfung läuft.` });
+      if (since && Date.now() - Date.parse(since) >= missingChecksGraceMs) {
         at.phase = 'Übergabe wegen fehlender Pflichtprüfung';
         const why = `Die Pflichtprüfung ${missing.join(', ')} fehlt, obwohl alle Check-Suites abgeschlossen sind.`;
         if (owner && !adopted) {

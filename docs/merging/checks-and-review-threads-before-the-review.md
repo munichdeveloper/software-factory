@@ -4,7 +4,7 @@ The merge pass resolves these itself instead of handing the PR to a person (issu
 
 - **Pending checks.** While any check on the head is still running (the Factory's own merge check excluded), or a
   required check is missing, no AI review runs and none is recorded for the head. The pass waits and looks again on
-  the next poll or webhook nudge. A required check that is missing once no check runs any more hands the PR at once; running checks have no time limit (the ops agent's general stall applies). It hands the PR
+  the next poll or webhook nudge. A required check that is missing once no check runs any more hands the PR over after a short grace of 5 minutes (a later workflow may still create it); running checks have no time limit (the ops agent's general stall applies). It hands the PR
   over (`handover`, `sf:needs-human`) with the check named.
 - **Red checks.** A failed check goes back to rework like `request_changes`; the task carries the check name and what
   it reports (check summary, failed steps). A secret-scanner alert (e.g. GitGuardian) asks the worker to replace the

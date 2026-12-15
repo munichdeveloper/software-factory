@@ -27,8 +27,13 @@ it('never hands a pull request over only because a check keeps running', async (
   await x.owned();
   expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.handovers()).toEqual([]); expect(x.needsHuman).not.toHaveBeenCalled();
 });
-it('hands a Factory pull request over at once when a required check is missing and all check suites are complete', async () => {
+it('hands a Factory pull request over when a required check is missing after the grace and no check runs', async () => {
   const x = reworking(); x.cfg.merge.requiredChecks = [...x.cfg.merge.requiredChecks, 'e2e'];
+  await x.owned();
+  expect(x.handovers()).toEqual([]); expect(x.needsHuman).not.toHaveBeenCalled();
+  const wait = x.f.comments.find(c => decodeEvent(c, x.cfg.manager.trustedActors)?.key.startsWith('merge-checks-missing:'))!;
+  const event = decodeEvent(wait, x.cfg.manager.trustedActors)!;
+  x.f.comments = x.f.comments.map(c => c === wait ? { ...wait, body: wait.body.replace(event.at, new Date(Date.now() - 10 * 60000).toISOString()) } : c);
   await x.owned();
   expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.handovers()).toEqual([expect.objectContaining({ decision: 'defer' })]);
   expect(x.needsHuman).toHaveBeenCalledWith(52, true); expect(x.f.comments.at(-1)!.body).toContain('e2e');

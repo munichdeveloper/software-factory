@@ -177,9 +177,10 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       // Required checks that are red on the base commit as well (the merge pass waits for the base): one entry per base commit.
       const redBases: { branch: string; base: string; checks: string[] }[] = [];
       for (const p of pulls) {
-        const red = p.checks.filter(c => c.required && ['failure', 'timed_out', 'startup_failure', 'error'].includes(c.state));
+        const isRed = (state: string) => ['failure', 'timed_out', 'startup_failure', 'error'].includes(state);
+        const red = p.checks.filter(c => c.required && isRed(c.state));
         if (!red.length || !port.baseChecks || redBases.some(r => r.base === p.base)) continue;
-        const onBase = await port.baseChecks(p.base).then(list => new Set(list.filter(c => c.state === 'failure').map(c => c.name)), () => new Set<string>());
+        const onBase = await port.baseChecks(p.base).then(list => new Set(list.filter(c => isRed(c.state)).map(c => c.name)), () => new Set<string>());
         const same = red.filter(c => onBase.has(c.name));
         if (same.length === red.length) redBases.push({ branch: p.baseBranch, base: p.base, checks: same.map(c => c.name) });
       }
