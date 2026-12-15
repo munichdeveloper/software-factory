@@ -459,16 +459,42 @@ describe('pool dispensing after a restart, coding priority and wait log (#755)',
     expect(log.filter(l => l.event === 'runner-dispensed')).toEqual([{ event: 'runner-dispensed', slot: '1', repositoryId: 2 }]);
     expect(coding.configs).toBe(1); expect(ci.configs).toBe(0);
   });
-  it('logs the wait of a job when it leaves the queue', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-')); await mkdir(join(dir, '1')); await writeFile(join(dir, '1', 'busy'), '');
+  it('serves a waiting job right after a restart through the remote pool (production: no local slots)', async () => {
+    const a = switchedRepo(1, 'o/a'); queueRun(a, 5);
+    // A new broker: a fresh fallback and pool, no state about the switch; the first claim gets the configuration.
+    const pool = new RemoteRunnerPool(new RunnerFallback([a], quiet), null, quiet);
+    expect(await pool.claim('r1')).toContain('jit:o/a');
+  });
+  it('gives the next free remote slot to the repository with a waiting coding run before CI jobs', async () => {
+    const ci = switchedRepo(1, 'o/ci'), coding = switchedRepo(2, 'o/coding');
+    queueRun(ci, 5); queueRun(coding, 6, true);
+    const pool = new RemoteRunnerPool(new RunnerFallback([ci, coding], quiet), null, { ...quiet, demandMaxAgeMs: 0 });
+    expect(await pool.claim('r1')).toContain('jit:o/coding');
+    expect(await pool.claim('r2')).toContain('jit:o/ci');
+  });
+  it('logs the wait of a job when a runner took it, also without local slots', async () => {
     let at = Date.parse('2026-12-14T19:16:00Z');
     const a = switchedRepo(1, 'o/a'); queueRun(a, 5, true);
-    const fallback = new RunnerFallback([a], { ...quiet, now: () => new Date(at) }), log: Record<string, unknown>[] = [];
-    const dispenser = new RunnerDispenser(fallback, dir, l => log.push(l), 600000, () => new Date(at));
-    await dispenser.pass();
-    a.queued = []; a.jobList.set(5, [{ ...refusedJob(5), status: 'in_progress', conclusion: null, labels: [runnerLabel] }]); at += 19 * 60000;
-    for (let i = 0; i < 4; i++) await dispenser.pass();
-    expect(log).toContainEqual({ event: 'runner-job-served', jobId: 50, runId: 5, repositoryId: 1, repository: 'o/a', coding: true, waitMinutes: 19 });
+    const log: Record<string, unknown>[] = [];
+    const fallback = new RunnerFallback([a], { log: l => log.push(l), now: () => new Date(at) });
+    const pool = new RemoteRunnerPool(fallback, null, { ...quiet, now: () => at, demandMaxAgeMs: 0 });
+    await pool.claim('r1');
+    a.queued = []; a.jobList.set(5, [{ ...refusedJob(5), status: 'in_progress', conclusion: null, labels: [runnerLabel], runnerId: 9 }]); at += 19 * 60000;
+    await pool.claim('r2');
+    expect(log.filter(l => l.event === 'runner-job-served')).toEqual([{ event: 'runner-job-served', jobId: 50, runId: 5, repositoryId: 1, repository: 'o/a', coding: true, waitMinutes: 19 }]);
+  });
+  it('counts the wait from the creation of the job and logs nothing for a cancelled job', async () => {
+    const at = Date.parse('2026-12-14T19:35:00Z'), log: Record<string, unknown>[] = [];
+    const a = switchedRepo(1, 'o/a'); queueRun(a, 5); queueRun(a, 6);
+    a.jobList.set(5, [{ ...a.jobList.get(5)![0]!, createdAt: '2026-12-14T19:16:00Z' }]);
+    const fallback = new RunnerFallback([a], { log: l => log.push(l), now: () => new Date(at) });
+    await fallback.demand();
+    a.queued = [];
+    a.jobList.set(5, [{ ...refusedJob(5), status: 'in_progress', conclusion: null, labels: [runnerLabel], runnerId: 9 }]);
+    a.jobList.set(6, [{ ...refusedJob(6), status: 'completed', conclusion: 'cancelled', labels: [runnerLabel] }]);
+    a.inProgress = [{ id: 5, status: 'in_progress', conclusion: null, createdAt: new Date(at).toISOString() }, { id: 6, status: 'in_progress', conclusion: null, createdAt: new Date(at).toISOString() }];
+    await fallback.demand(); await fallback.demand(); await fallback.demand();
+    expect(log.filter(l => l.event === 'runner-job-served')).toEqual([expect.objectContaining({ jobId: 50, repository: 'o/a', waitMinutes: 19 })]);
   });
   it('keeps the pool log in a file across restarts and drops lines older than the retention', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sf-runners-')), file = join(dir, 'log', 'pool.log');

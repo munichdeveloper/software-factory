@@ -1,6 +1,5 @@
 import { appendFile, mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { quota } from './quota.js';
 
 /**
@@ -17,8 +16,10 @@ export const runnerSlotPattern = /^[a-z0-9-]{1,40}$/;
 export interface RunnerJob {
   id: number; runId: number; status: string; conclusion: string | null; labels: string[];
   runnerId: number | null; steps: number; startedAt: string | null; completedAt: string | null;
+  /** When GitHub created (queued) the job; the wait of a job counts from here. */
+  createdAt?: string | null;
 }
-/** coding: the run belongs to a coding workflow (its workflow file name contains `coding`); such runs get pool slots first. */
+/** coding: the run is a coding run of the executor (its branch is `sf-temporal-executor/<id>`); such runs get pool slots first. */
 export interface RunnerRun { id: number; status: string; conclusion: string | null; createdAt: string; coding?: boolean }
 export type RunnerRunStatus = 'completed' | 'queued' | 'in_progress' | 'waiting';
 /** What one dispense pass found for one repository; ok is false when it could not be read, so nothing is known. */
@@ -89,6 +90,8 @@ export class RunnerFallback {
   private watched = new Map<number, Set<number>>(); private demandPass = 0;
   /** Runs known to be coding runs, kept while the run is watched (a watched run is not always in the run list). */
   private codingRuns = new Set<number>();
+  /** Pool jobs seen waiting, by job id: the wait is logged when a runner took the job (`runner-job-served`). */
+  private waits = new Map<number, { repositoryId: number; repository: string; runId: number; since: number; coding: boolean }>();
   /** Per repository and run status, the page the next run list of that status reads. */
   private runPages = new Map<string, number>();
   private now: () => Date; private log: (line: Record<string, unknown>) => void;
@@ -250,7 +253,8 @@ export class RunnerFallback {
     for (const id of [...this.watched.keys()]) if (!kept.has(id)) this.watched.delete(id);
     for (const key of [...this.runPages.keys()]) if (!kept.has(Number(key.split(':')[0]))) this.runPages.delete(key);
     for (const repo of switched) {
-      const queued: { runId: number; jobId: number; coding?: boolean }[] = [], watched = new Set<number>();
+      const queued: { runId: number; jobId: number; coding?: boolean }[] = [], watched = new Set<number>(), taken = new Set<number>();
+      const nowMs = this.now().getTime();
       try {
         const runs = new Set(this.watched.get(repo.repositoryId));
         const pageKey = `${repo.repositoryId}:${status}`, page = this.runPages.get(pageKey) ?? 1, listed = await repo.runs(null, status, page);
@@ -261,7 +265,15 @@ export class RunnerFallback {
           try { jobs = await repo.jobs(runId); }
           catch (error) { if (reason(error) === 'HTTP_404') continue; throw error; } // a deleted run waits for nothing
           const pool = jobs.filter(j => j.labels.includes(runnerLabel));
-          for (const job of pool) if (job.status === 'queued') queued.push({ runId, jobId: job.id, coding: this.codingRuns.has(runId) });
+          for (const job of pool) {
+            if (job.status === 'queued') {
+              queued.push({ runId, jobId: job.id, coding: this.codingRuns.has(runId) });
+              if (!this.waits.has(job.id)) {
+                const created = job.createdAt ? Date.parse(job.createdAt) : NaN;
+                this.waits.set(job.id, { repositoryId: repo.repositoryId, repository: repo.repository, runId, since: Number.isFinite(created) && created <= nowMs ? created : nowMs, coding: this.codingRuns.has(runId) });
+              }
+            } else if (job.runnerId !== null || job.status === 'in_progress') taken.add(job.id);
+          }
           if (!pool.length) continue;
           if (jobs.some(j => j.status !== 'completed')) { watched.add(runId); continue; }
           // All jobs seen have ended, but a run can still go on (a dynamic matrix or follow-up job not created yet):
@@ -275,16 +287,31 @@ export class RunnerFallback {
         continue;
       }
       this.watched.set(repo.repositoryId, watched);
+      this.served(repo.repositoryId, new Set(queued.map(q => q.jobId)), taken, nowMs);
       queued.sort((a, b) => Number(!!b.coding) - Number(!!a.coding));
       result.push({ repo, ok: true, jobs: queued.length, queued, runs: [...watched] });
     }
     for (const repo of unread) result.push({ repo, ok: false, jobs: 0, queued: [] });
+    for (const [id, wait] of this.waits) if (!kept.has(wait.repositoryId)) this.waits.delete(id); // no longer on the pool: nothing to wait for
     // Repositories with a waiting coding job get the next free slot first (stable: the order is otherwise kept).
     const codingFirst = (d: RunnerDemand) => d.queued.some(q => q.coding) ? 0 : 1;
     result.sort((a, b) => codingFirst(a) - codingFirst(b));
     const open = new Set([...this.watched.values()].flatMap(w => [...w]));
     for (const id of this.codingRuns) if (!open.has(id)) this.codingRuns.delete(id);
     return result;
+  }
+  /**
+   * A waiting job that is no longer queued and has a runner (or runs) was served: one log line with its wait. A job that
+   * vanished (cancelled, run deleted) is dropped without a line, so the waits stay those of real hand-overs.
+   */
+  private served(repositoryId: number, queued: Set<number>, taken: Set<number>, nowMs: number) {
+    for (const [id, wait] of this.waits) {
+      if (wait.repositoryId !== repositoryId || queued.has(id)) continue;
+      this.waits.delete(id);
+      if (!taken.has(id)) continue;
+      this.log({ event: 'runner-job-served', jobId: id, runId: wait.runId, repositoryId, repository: wait.repository, coding: wait.coding,
+        waitMinutes: Math.round((nowMs - wait.since) / 600) / 100 });
+    }
   }
   /** Posts an alert; true once it is delivered (or no alert channel is configured), false when the delivery failed. */
   async notify(text: string): Promise<boolean> {
@@ -304,7 +331,7 @@ export class RunnerFallback {
  */
 const reasonEveryMs = 600000, waitAlertMs = 1800000, alertRetryMaxMs = 1800000;
 /** A pool job seen waiting, and since when. */
-interface WaitingJob { repositoryId: number; repository: string; runId: number; since: number; coding?: boolean }
+interface WaitingJob { repositoryId: number; repository: string; runId: number; since: number }
 /** The alert of one run: delivered, or when the next delivery attempt is due. Kept until the run ends. */
 interface RunAlert { repositoryId: number; alerted: boolean; attempts: number; retryAt: number }
 export class RunnerDispenser {
@@ -415,14 +442,9 @@ export class RunnerDispenser {
       else if (left > 0 && why) this.lastReason.set(repo.repositoryId, why);
       else this.lastReason.delete(repo.repositoryId);
       const seen = new Set(queued.map(q => q.jobId));
-      for (const [id, job] of this.waiting) if (job.repositoryId === repo.repositoryId && !seen.has(id)) {
-        this.waiting.delete(id);
-        // The job left the queue: a runner took it. Wait as the broker saw it (from the first pass that listed it).
-        this.log({ event: 'runner-job-served', jobId: id, runId: job.runId, repositoryId: job.repositoryId, repository: job.repository,
-          coding: !!job.coding, waitMinutes: Math.round((nowMs - job.since) / 600) / 100 });
-      }
+      for (const [id, job] of this.waiting) if (job.repositoryId === repo.repositoryId && !seen.has(id)) this.waiting.delete(id);
       for (const q of queued) if (!this.waiting.has(q.jobId)) {
-        this.waiting.set(q.jobId, { repositoryId: repo.repositoryId, repository: repo.repository, runId: q.runId, since: nowMs, coding: q.coding });
+        this.waiting.set(q.jobId, { repositoryId: repo.repositoryId, repository: repo.repository, runId: q.runId, since: nowMs });
       }
       // A run's alert state goes once the run has ended (no pool job left that has not completed) and nothing of it waits.
       const open = new Set(runs ?? []), waitingRuns = new Set(queued.map(q => q.runId));
@@ -578,7 +600,7 @@ export function startRunnerFallback(fallback: RunnerFallback, dispenser: RunnerD
  */
 export function persistentPoolLog(file: string, options: { retentionMs?: number; now?: () => number; out?: (line: Record<string, unknown>) => void } = {}) {
   const retention = options.retentionMs ?? 48 * 3600000, now = options.now ?? Date.now, out = options.out ?? ((line: Record<string, unknown>) => console.log(JSON.stringify(line)));
-  let pruned = 0, chain: Promise<void> = Promise.resolve();
+  let pruned = 0, chain: Promise<void> = Promise.resolve(), failed = false;
   const prune = async () => {
     pruned = now();
     let text: string;
@@ -593,6 +615,9 @@ export function persistentPoolLog(file: string, options: { retentionMs?: number;
       await mkdir(dirname(file), { recursive: true });
       if (now() - pruned > 3600000) await prune();
       await appendFile(file, `${JSON.stringify({ at: new Date(now()).toISOString(), ...line })}\n`);
-    }).catch(() => { /* the log file never stops the pool */ });
+    }).catch(error => {
+      // The log file never stops the pool; a write that fails (a volume without write access) is reported once.
+      if (!failed) { failed = true; out({ event: 'runner-log-file-failed', file, reason: (error as NodeJS.ErrnoException)?.code ?? reason(error) }); }
+    });
   };
 }
