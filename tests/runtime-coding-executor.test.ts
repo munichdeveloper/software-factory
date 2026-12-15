@@ -1,7 +1,8 @@
 import { Octokit } from '@octokit/rest';
 import { zipSync, strToU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
-import { ActionsCodingExecutor, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, executorWrapperMatches, legacyValidationGuidance, noChecksValidationGuidance, routedAgents, routedAccounts, withAccountChoice, storedSelection, validationGuidance } from '../src/runtime/coding-executor.js';
+import { registryAllowlist } from '../src/runtime/coding-context.js';
+import { ActionsCodingExecutor, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, executorWrapperMatches, legacyValidationGuidance, noChecksValidationGuidance, routedAgents, routedAccounts, withAccountChoice, storedSelection, validationGuidance, registryValidationGuidance } from '../src/runtime/coding-executor.js';
 import type { AgentSelection } from '../src/runtime/agent-selection.js';
 import { smallPullRequestGuidance, testSecretGuidance } from '../src/workers/coding.js';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
@@ -284,6 +285,22 @@ it('tells a new validated execution to run the offline checks itself when node_m
   expect(validationGuidance.length).toBeLessThanOrEqual(2000);
   expect(noChecksValidationGuidance).toContain('Do not install dependencies');
   expect(noChecksValidationGuidance.length).toBeLessThanOrEqual(2000);
+});
+it('tells the worker to build and test with the package registries only after the repository opts in, and leaves the default offline', async () => {
+  const plan = snapshotSchema.parse({ ...snapshot, validationPlan: defaultValidationPlan() });
+  const off = fixture(plan); await off.poll();
+  expect(off.requests[0]!.task.description).toContain(validationGuidance);
+  expect(off.requests[0]!.task.contextReferences).toEqual([]);
+  expect(validationGuidance).toContain('not `blocked`');
+  const on = fixture(plan); on.cfg.workers.coding = { ...(on.cfg.workers.coding as object), registries: true } as typeof on.cfg.workers.coding;
+  await on.poll(); await on.poll();
+  expect(on.requests).toHaveLength(1);
+  expect(on.requests[0]!.task.description).toBe(snapshot.admission.input.description + registryValidationGuidance + smallPullRequestGuidance + testSecretGuidance);
+  expect(on.requests[0]!.task.contextReferences).toEqual([`sf-context sandbox registries ${registryAllowlist.join(',')}`]);
+  // Compile and test in a Maven repository, like its CI; a check the worker cannot run is no reason to block.
+  for (const text of ['mvn -B test', 'npm ci', 'at most 5 minutes', 'GitHub Packages', 'not `blocked`']) expect(registryValidationGuidance).toContain(text);
+  expect(registryValidationGuidance.length).toBeLessThanOrEqual(2000);
+  expect([...registryAllowlist]).toEqual(['registry.npmjs.org', 'repo.maven.apache.org', 'repo1.maven.org', 'maven.pkg.github.com', 'npm.pkg.github.com']);
 });
 it('keeps the earlier guidance for an execution dispatched before it changed', async () => {
   const selected = snapshotSchema.parse({ ...snapshot, validationPlan: defaultValidationPlan() });

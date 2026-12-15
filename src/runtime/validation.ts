@@ -46,7 +46,7 @@ export function hostedWritable(target: string): Writable {
  * (all pipes drained), so the validation can keep an excerpt of it in the report.
  */
 export type ValidationCommand = (name: string, args: string[], seconds: number, environment: Record<string, string>, capture?: (text: string) => void) => Promise<number>;
-const excerptLines = 40, excerptChars = 3000;
+const excerptLines = 50, excerptChars = 3000;
 /** The last lines of a check's output, without terminal sequences and with secrets masked. */
 export function outputExcerpt(text: string, secrets: string[] = []): string {
   const escape = String.fromCharCode(27), printable = (c: string) => c === '\n' || c === '\t' || c >= ' ' && c !== String.fromCharCode(127);
@@ -55,6 +55,14 @@ export function outputExcerpt(text: string, secrets: string[] = []): string {
   plain = plain.replace(/\b(Bearer\s+)\S+/gi, '$1***').replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, '***')
     .replace(/((?:token|secret|password|passwd|api[_-]?key)\w*\s*[=:]\s*)\S+/gi, '$1***');
   return plain.split('\n').map(line => line.trimEnd()).join('\n').trim().split('\n').slice(-excerptLines).join('\n').slice(-excerptChars);
+}
+/**
+ * The job-log form of a failed check's excerpt. The text is program output of the code under test: a line that starts
+ * with `::` (or `##[`) would run as a workflow command (`::stop-commands::`, `::add-mask::`, `::error::`, ...), and the
+ * runner ignores leading whitespace when it looks for one. Every line therefore gets a visible `| ` prefix.
+ */
+export function logExcerpt(name: string, exitCode: number | null, output: string): string {
+  return `${name} failed (exit ${exitCode ?? 'none'}), last ${excerptLines} lines of its output (masked):\n${output.split('\n').map(line => `| ${line}`).join('\n')}`;
 }
 const launchFailure = /Failed to launch|executable doesn't exist|browserType\.launch/i;
 const absolutePath = /^\/[^\n\0]+$/;
@@ -131,6 +139,8 @@ export async function runCodingValidation(options: { target: string; artifact: C
   const record = (name: ValidationReport['checks'][number]['name'], exitCode: number | null, passed = exitCode === 0) => {
     const output = passed ? '' : outputExcerpt(outputs.get(name) ?? '', Object.values(plan.environment));
     report.checks.push({ name, status: passed ? 'passed' : 'failed', exitCode, ...(output ? { output } : {}) });
+    // The masked tail goes to the job log too, so a failure is readable without downloading the artifact.
+    if (output) console.error(logExcerpt(name, exitCode, output));
   };
   const environment = { ...plan.environment, CI: 'true', COMPOSE_PROJECT_NAME: `${plan.composeProjectPrefix}-${options.workflowRunId}` };
   let paths: string[] = [], before = '', docker = false, database = '';
