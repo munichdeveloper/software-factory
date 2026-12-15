@@ -56,7 +56,7 @@ import { listenAddresses } from './listen.js';
 import { runtimeServer, type RuntimeBinding } from './server.js';
 import { startRuntimeWorker, type WorkerPackage } from './worker.js';
 import { appCommitIdentity, appInstallationId, scopedRuntimeGitHub } from './github-app.js';
-import { RemoteRunnerPool, RunnerDispenser, RunnerFallback, startRunnerFallback, type RunnerRepositoryPort } from './runners.js';
+import { persistentPoolLog, RemoteRunnerPool, RunnerDispenser, RunnerFallback, startRunnerFallback, type RunnerRepositoryPort } from './runners.js';
 import { runnerRepository } from './runner-github.js';
 import { ActionsCodingExecutor, codingWorkflow, storedSelection } from './coding-executor.js';
 import { RuntimeEffects } from './effects.js';
@@ -457,9 +457,11 @@ export async function main(args = process.argv.slice(2)) {
     // configurations over HTTPS with FACTORY_RUNNER_POOL_TOKEN (software-factory#359) and drains the local slots.
     const runnerFallback = process.env.FACTORY_RUNNER_FALLBACK === 'on' ? (() => {
       const channel = process.env.FACTORY_RUNNER_ALERT_CHANNEL, slack = process.env.SLACK_BOT_TOKEN && channel ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined;
-      const fallback = new RunnerFallback(runnerPorts, slack ? { alerts: { post: text => slack.post(channel!, text) } } : {});
-      const slots = process.env.FACTORY_RUNNER_SLOTS_DIR, dispenser = slots ? new RunnerDispenser(fallback, slots) : null;
-      const token = process.env.FACTORY_RUNNER_POOL_TOKEN || undefined, remote = token ? new RemoteRunnerPool(fallback, dispenser) : undefined;
+      // The pool's log lines also go to a file on a volume: the console log is lost when a deploy replaces the container.
+      const logFile = process.env.FACTORY_RUNNER_LOG_FILE, log = logFile ? persistentPoolLog(logFile) : undefined;
+      const fallback = new RunnerFallback(runnerPorts, { ...(slack ? { alerts: { post: text => slack.post(channel!, text) } } : {}), ...(log ? { log } : {}) });
+      const slots = process.env.FACTORY_RUNNER_SLOTS_DIR, dispenser = slots ? new RunnerDispenser(fallback, slots, log) : null;
+      const token = process.env.FACTORY_RUNNER_POOL_TOKEN || undefined, remote = token ? new RemoteRunnerPool(fallback, dispenser, log ? { log } : {}) : undefined;
       if (remote) dispenser?.attach(remote);
       return { fallback, dispenser, runnerPool: token && remote ? { token, pool: remote } : undefined };
     })() : undefined;

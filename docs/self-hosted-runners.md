@@ -126,3 +126,10 @@ The Docker daemons run privileged and the runners can mount and change packet fi
 machine its slot runs on. That machine is therefore not the runtime host: it holds no runtime credentials, has no
 inbound ports and no route to private networks, and reaches the broker only through the gateway's two routes with
 the pool token. The pool only serves the account's own private repositories, never public ones or forks.
+
+## Pool log, wait per job and priority (#755)
+
+- With `FACTORY_RUNNER_LOG_FILE` set (production: `/data/runner-pool/pool.log` on the volume `runner-pool-log`) every pool log line is also appended there as JSON with a time stamp. The file survives a deploy; lines older than 48 h are dropped.
+- `runner-job-served` (job, run, repository, `coding`, `waitMinutes`) is logged when a job leaves the queue: the minutes from the broker's first sighting of the job until a runner took it.
+- A repository with a waiting coding run (workflow file name contains `coding`) gets the next free slot before repositories with only CI jobs. A runner registers per repository, so within one repository GitHub still decides which queued job it takes.
+- After a broker start the dispenser runs right after the first fallback check (about 5 s) instead of one dispense interval later.
