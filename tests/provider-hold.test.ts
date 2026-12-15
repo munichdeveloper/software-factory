@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Client } from '@temporalio/client';
-import { holdProbeIntervalMs, ProviderHolds, type AccountProbe } from '../src/runtime/provider-hold.js';
+import { apiReactivationProbeIntervalMs, holdProbeIntervalMs, ProviderHolds, type AccountProbe } from '../src/runtime/provider-hold.js';
 import { RuntimeController, type RuntimeRepository } from '../src/runtime/controller.js';
 import { RuntimeAdmissionRejected } from '../src/runtime/contract.js';
 import type { RuntimeStore } from '../src/runtime/store.js';
@@ -251,7 +251,7 @@ describe('the global account limits', () => {
     limits.exhaustedAnswer(other, 'review', { account: 'anthropic', resetAt: null });
     expect(h.notices).toHaveLength(1);
     expect(h.notices[0]).toContain('SF API-Konto deaktiviert: Anthropic API');
-    expect(h.notices[0]).toContain('Nach dem Aufladen');
+    expect(h.notices[0]).toContain('nach dem Aufladen von selbst wieder');
     h.advance(24 * 3600000);
     await limits.workingAnswer(target, 'coding', 'anthropic');
     expect(limits.skip('anthropic')).toBe(true);
@@ -265,6 +265,50 @@ describe('the global account limits', () => {
     expect(await limits.coding(target, [{ account: 'anthropic' }])).toEqual({ held: false });
     await new Promise(r => setTimeout(r));
     expect(h.rows.size).toBe(0);
+  });
+  it('asks a deactivated API account once an hour and reactivates it when the probe answers', async () => {
+    let now = Date.parse('2026-12-15T12:00:00Z');
+    const answers: Record<string, 'available' | 'exhausted' | 'unknown'> = { anthropic: 'exhausted', openai: 'unknown' };
+    const asked: string[] = [];
+    const rows = new Map<string, unknown>();
+    const limits = new ProviderHolds({ now: () => now, probe: async (_t, _p, account) => { asked.push(account); return answers[account]!; },
+      ledger: { load: async () => [], save: async r => { rows.set(r.account, r); }, remove: async a => { rows.delete(a); } } });
+    limits.exhaustedAnswer(target, 'coding', { account: 'anthropic', resetAt: null });
+    limits.exhaustedAnswer(target, 'review', { account: 'openai', resetAt: null });
+    expect(await limits.probeDeactivated()).toEqual([]);
+    expect(asked).toEqual([]);
+    now += apiReactivationProbeIntervalMs;
+    expect(await limits.probeDeactivated()).toEqual([]);
+    expect(asked).toEqual(['anthropic', 'openai']);
+    expect(limits.skip('anthropic')).toBe(true);
+    // Within the hour nothing is asked again.
+    now += apiReactivationProbeIntervalMs / 2;
+    answers.anthropic = 'available';
+    expect(await limits.probeDeactivated()).toEqual([]);
+    expect(asked).toHaveLength(2);
+    now += apiReactivationProbeIntervalMs / 2;
+    expect(await limits.probeDeactivated()).toEqual(['anthropic']);
+    expect(limits.skip('anthropic')).toBe(false);
+    expect(limits.skip('openai')).toBe(true);
+    expect(await limits.coding(target, [{ account: 'anthropic' }])).toEqual({ held: false });
+    await new Promise(r => setTimeout(r));
+    expect([...rows.keys()]).toEqual(['openai']);
+    // A subscription account is never asked by this probe.
+    limits.exhaustedAnswer(target, 'coding', { account: 'subscription', resetAt: null });
+    now += apiReactivationProbeIntervalMs;
+    asked.length = 0;
+    await limits.probeDeactivated();
+    expect(asked).toEqual(['openai']);
+  });
+  it('asks a deactivation restored after a broker restart at once', async () => {
+    const at = '2026-12-01T10:00:00.000Z', asked: string[] = [];
+    const limits = new ProviderHolds({ now: () => Date.parse('2026-12-15T12:00:00Z'), probe: async (_t, _p, account) => { asked.push(account); return 'available'; },
+      ledger: { load: async () => [{ account: 'anthropic', kind: 'api', at, resetAt: null }], save: async () => undefined, remove: async () => undefined } });
+    await limits.restore();
+    expect(limits.skip('anthropic')).toBe(true);
+    expect(await limits.probeDeactivated()).toEqual(['anthropic']);
+    expect(asked).toEqual(['anthropic']);
+    expect(limits.limits()).toEqual([]);
   });
   it('keeps the reported reset time when a later answer names none, and never probes before it', async () => {
     const h = ledgerHolds(), limits = h.make(), resetAt = new Date(h.now() + 3 * 3600000).toISOString();

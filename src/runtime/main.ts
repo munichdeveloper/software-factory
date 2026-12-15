@@ -217,7 +217,8 @@ export async function main(args = process.argv.slice(2)) {
     probe: async (target, _purpose, account) => {
       if (account === 'anthropic') return probeAnswer(await probeClaude(process.env.ANTHROPIC_API_KEY, models.review));
       if (account === 'openai') {
-        const config = await holdConfigs.get(target.repositoryId)?.();
+        // The reactivation probe of a deactivated account names no repository: any repository's review model will do.
+        const config = await (holdConfigs.get(target.repositoryId) ?? holdConfigs.values().next().value)?.();
         return config ? probeAnswer(await probeCodex(process.env.OPENAI_API_KEY, config.merge.review.model)) : 'unknown';
       }
       if (!subscription) return 'unknown';
@@ -539,9 +540,13 @@ export async function main(args = process.argv.slice(2)) {
       if (costEvalSettings(process.env).enabled) void weeklyCostReport(store, claude, new Date(), process.env.FACTORY_COST_REPORT_MODEL || 'claude-opus-5-5', usageSink, usageChannel).catch(() => undefined);
     }, 600000);
     report.unref();
+    // Deactivated API accounts are asked again once an hour and come back by themselves after a top-up (provider-hold.ts).
+    const reactivation = setInterval(() => { void providerHolds.probeDeactivated().catch(() => undefined); }, 5 * 60000);
+    reactivation.unref();
+    void providerHolds.probeDeactivated().catch(() => undefined);
     console.log(JSON.stringify({ service: 'factory-runtime', port, addresses, reconcileIntervalSeconds: interval, repositories: bindings.map(b => b.repository.repositoryId) }));
     await new Promise<void>(resolve => {
-      const stop = () => { void life.stopped(); clearInterval(watch); stopRunners(); clearInterval(report); void stopSchedule().finally(() => Promise.all(servers.map(server => new Promise<void>(done => server.close(() => done())))).then(() => resolve())); };
+      const stop = () => { void life.stopped(); clearInterval(watch); stopRunners(); clearInterval(report); clearInterval(reactivation); void stopSchedule().finally(() => Promise.all(servers.map(server => new Promise<void>(done => server.close(() => done())))).then(() => resolve())); };
       process.once('SIGINT', stop); process.once('SIGTERM', stop);
     });
   } finally { await connection.close(); await store.pool.end(); }
