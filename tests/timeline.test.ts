@@ -26,6 +26,8 @@ const input = (over: Partial<TimelineInput> = {}): TimelineInput => ({
     { id: 2, url: 'u2', name: 'Test', event: 'pull_request', headSha: head, createdAt: at(52), startedAt: at(52), completedAt: at(57), conclusion: 'success', executionId: null, jobs: [] },
     { id: 3, url: 'u3', name: 'Test', event: 'push', headSha: merge, createdAt: at(66), startedAt: at(66), completedAt: at(71), conclusion: 'success', executionId: null, jobs: [] },
     { id: 4, url: 'u4', name: 'Software Factory Deploy', event: 'workflow_run', headSha: merge, createdAt: at(71), startedAt: at(71), completedAt: at(78), conclusion: 'success', executionId: null, jobs: [] },
+    // Started by hand on the merge commit later (a promotion): not the task's work, no lane bar and no waiting before it.
+    { id: 5, url: 'u5', name: 'Premium promote', event: 'workflow_dispatch', headSha: merge, createdAt: at(90), startedAt: at(90), completedAt: at(91), conclusion: 'success', executionId: null, jobs: [], byPerson: true },
   ],
   ...over,
 });
@@ -124,7 +126,8 @@ describe('reading a timeline from GitHub', () => {
           calls.push(`runs:${p.branch ?? p.head_sha}`);
           const runs = p.branch ? [{ id: 1, html_url: 'r', name: 'Factory Temporal executor', event: 'workflow_dispatch', head_sha: 'c'.repeat(40), head_branch: p.branch, created_at: at(2), run_started_at: at(2), updated_at: at(19), status: 'completed', conclusion: 'success' }]
             : p.head_sha === oldHead ? [{ id: 3, html_url: 'c', name: 'Test', event: 'pull_request', head_sha: oldHead, head_branch: 'sf/x', created_at: at(22), run_started_at: at(22), updated_at: at(30), status: 'completed', conclusion: 'failure' }]
-            : p.head_sha === merge ? [{ id: 2, html_url: 'd', name: 'Software Factory Deploy', event: 'workflow_run', head_sha: merge, head_branch: 'main', created_at: at(41), run_started_at: at(41), updated_at: at(48), status: 'completed', conclusion: 'success' }] : [];
+            : p.head_sha === merge ? [{ id: 2, html_url: 'd', name: 'Software Factory Deploy', event: 'workflow_run', head_sha: merge, head_branch: 'main', created_at: at(41), run_started_at: at(41), updated_at: at(48), status: 'completed', conclusion: 'success' },
+              { id: 6, html_url: 'p', name: 'Premium promote', event: 'workflow_dispatch', head_sha: merge, head_branch: 'main', created_at: at(55), run_started_at: at(55), updated_at: at(56), status: 'completed', conclusion: 'success', triggering_actor: { type: 'User' } }] : [];
           return { data: { workflow_runs: runs } };
         },
         listJobsForWorkflowRun: async () => { calls.push('jobs'); return { data: { jobs: [{ name: 'code / code', created_at: at(3), started_at: at(3), completed_at: at(15), conclusion: 'success' }] } }; },
@@ -148,6 +151,7 @@ describe('reading a timeline from GitHub', () => {
     expect(t.lanes.map(l => l.id)).toEqual(['task', `run-${exec1}`, 'pr-9', `deploy-${merge}`]);
     expect(t.lanes[1]!.bars.find(b => b.kind === 'coding')).toMatchObject({ start: at(3), end: at(15) });
     expect(t.lanes[3]!.bars[0]).toMatchObject({ kind: 'deploy', start: at(41), end: at(48) });
+    expect(t.lanes[3]!.bars).toHaveLength(1); // the promotion a person started by hand is left out
     // The checks of an earlier head (before a rework) count too, not only those of the reviewed heads.
     expect(t.lanes[2]!.bars.find(b => b.kind === 'ci')).toMatchObject({ start: at(22), end: at(30), outcome: 'failure' });
     expect(calls).not.toContain('comments:3');

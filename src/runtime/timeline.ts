@@ -30,7 +30,9 @@ export interface Timeline {
 export interface JournalEntry { at: string; type: string; executionId?: string; status?: string; head?: string; code?: string; decision?: string }
 export interface TimelineJob { name: string; createdAt: string | null; startedAt: string | null; completedAt: string | null; conclusion: string | null }
 export interface TimelineRun { id: number; url: string; name: string; event: string; headSha: string; createdAt: string; startedAt: string | null;
-  completedAt: string | null; conclusion: string | null; executionId: string | null; jobs: TimelineJob[] }
+  completedAt: string | null; conclusion: string | null; executionId: string | null; jobs: TimelineJob[];
+  /** Started by hand by a person (workflow_dispatch by a user account), not by the Factory or CI. */
+  byPerson?: boolean }
 export interface TimelinePull { number: number; url: string; createdAt: string; mergedAt: string | null; closedAt: string | null; mergeSha: string | null;
   heads: string[]; journal: JournalEntry[] }
 export interface TimelineInput {
@@ -107,7 +109,8 @@ export function buildTimeline(input: TimelineInput): Timeline {
     if (pull.mergeSha && !deployed.has(pull.mergeSha)) {
       deployed.add(pull.mergeSha);
       const after: TimelineLane = { id: `deploy-${pull.mergeSha}`, label: `Nach Merge #${pull.number}`, bars: [], markers: [] };
-      for (const r of input.runs.filter(r => r.event !== 'pull_request' && r.headSha === pull.mergeSha && !r.executionId && r.conclusion !== 'skipped'))
+      // A workflow a person starts by hand on the merge commit later (a promotion, say) is not the task's work.
+      for (const r of input.runs.filter(r => r.event !== 'pull_request' && r.headSha === pull.mergeSha && !r.executionId && r.conclusion !== 'skipped' && !r.byPerson))
         after.bars.push(...bar(r.name, /deploy/i.test(r.name) ? 'deploy' : 'ci', r.startedAt ?? r.createdAt, r.completedAt, { outcome: r.conclusion, url: r.url }));
       if (after.bars.length) lanes.push(after);
     }
@@ -158,7 +161,8 @@ export function union(intervals: [number, number][]): number {
 export interface TimelineReader { read(issue: number, trustedActors: string[]): Promise<Timeline> }
 
 type ApiRun = { id: number; html_url: string; name?: string | null; display_title?: string; event: string; head_sha: string; created_at: string;
-  run_started_at?: string; updated_at: string; status: string | null; conclusion: string | null; head_branch: string | null };
+  run_started_at?: string; updated_at: string; status: string | null; conclusion: string | null; head_branch: string | null;
+  triggering_actor?: { type?: string } | null };
 const executorBranch = /^sf-temporal-executor\/([a-f0-9]{32})$/;
 
 /**
@@ -218,7 +222,8 @@ export class GitHubTimelineReader implements TimelineReader {
     const runs: TimelineRun[] = [];
     const toRun = (r: ApiRun, jobs: TimelineJob[]): TimelineRun => ({ id: r.id, url: r.html_url, name: r.name ?? r.display_title ?? 'Workflow', event: r.event,
       headSha: r.head_sha, createdAt: r.created_at, startedAt: r.run_started_at ?? null, completedAt: r.status === 'completed' ? r.updated_at : null,
-      conclusion: r.conclusion, executionId: executorBranch.exec(r.head_branch ?? '')?.[1] ?? null, jobs });
+      conclusion: r.conclusion, executionId: executorBranch.exec(r.head_branch ?? '')?.[1] ?? null, jobs,
+      byPerson: r.event === 'workflow_dispatch' && r.triggering_actor?.type === 'User' });
     const jobsOf = async (runId: number): Promise<TimelineJob[]> => {
       const data = (await this.api.actions.listJobsForWorkflowRun({ ...target, run_id: runId, filter: 'latest', per_page: 100 })).data; requests++;
       return data.jobs.map(j => ({ name: j.name, createdAt: j.created_at ?? null, startedAt: j.started_at ?? null, completedAt: j.completed_at ?? null, conclusion: j.conclusion ?? null }));
