@@ -57,12 +57,12 @@ describe('manager integration with simulated GitHub responses', () => {
   });
   it('8: cancels timed out runs before a retry can begin', async () => {
     const { github, cfg, run } = setup(); github.state.issues.push(issue()); await run();
-    await run(new StaticPlanner(), new Date(clock.getTime() + 41 * 60000)); expect(github.mutations).not.toContain('cancel:1');
-    await run(new StaticPlanner(), new Date(clock.getTime() + 81 * 60000));
+    await run(new StaticPlanner(), new Date(clock.getTime() + 39 * 60000)); expect(github.mutations).not.toContain('cancel:1');
+    await run(new StaticPlanner(), new Date(clock.getTime() + 41 * 60000));
     expect(github.mutations).toContain('cancel:1'); expect(github.dispatches).toBe(1);
-    // The cancelled run's result names the limit (30 + 40 + 10) and the phase it was in: its job was running, so coding.
-    const result = reconstruct(github.state, cfg, new Date(clock.getTime() + 81 * 60000))[0]!.executions[0]!.result;
-    expect(result).toMatchObject({ status: 'cancelled', error: 'EXECUTION_TIMEOUT', summary: 'Cancelled: exceeded the overall execution limit of 80 min after 81 min; phase at cancel time: coding' });
+    // The cancelled run's result names the limit (30 + 10, no validation plan) and the phase it was in: its job was running, so coding.
+    const result = reconstruct(github.state, cfg, new Date(clock.getTime() + 41 * 60000))[0]!.executions[0]!.result;
+    expect(result).toMatchObject({ status: 'cancelled', error: 'EXECUTION_TIMEOUT', summary: 'Cancelled: exceeded the overall execution limit of 40 min after 41 min; phase at cancel time: coding' });
   });
   it('8b: does not cancel a timed out run that completed between the snapshot and the cancellation', async () => {
     const { github, cfg, run } = setup(); github.state.issues.push(issue()); await run();

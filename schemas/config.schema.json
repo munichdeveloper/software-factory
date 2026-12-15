@@ -1296,12 +1296,6 @@
           "default": true,
           "type": "boolean"
         },
-        "stuckRunMinutes": {
-          "default": 60,
-          "type": "integer",
-          "minimum": 5,
-          "maximum": 1440
-        },
         "approvalWaitHours": {
           "default": 48,
           "type": "integer",
@@ -1313,12 +1307,6 @@
           "type": "integer",
           "minimum": 2,
           "maximum": 20
-        },
-        "stalledPasses": {
-          "default": 10,
-          "type": "integer",
-          "minimum": 2,
-          "maximum": 200
         },
         "slack": {
           "default": true,
@@ -1335,6 +1323,16 @@
               "type": "null"
             }
           ]
+        },
+        "stuckRunMinutes": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "stalledPasses": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
         }
       },
       "additionalProperties": false

@@ -77,7 +77,7 @@ abgelehnter Start erholt sich nicht von selbst, sobald die Ursache weg ist.
   `admissionBackoffMinutes`). Früher geht es nur, wenn sich Policy, `harness:ready` oder `harness:managed` geändert
   haben (`src/state/reconstruct.ts`). **Ein Release-Rollout zählt nicht als Änderung.** Nach dem Rollout kann es
   also bis zu sechs Stunden dauern, bis die Nachbesserung wieder anläuft.
-- **Laufüberwachung:** `src/runtime/sanity.ts` erkennt festhängende Läufe (`run_stuck`, `retries_exhausted`,
+- **Laufüberwachung:** `src/runtime/sanity.ts` erkennt erschöpfte Läufe (`retries_exhausted`,
   `blocked_without_pr` …) und meldet sie optional in Slack (`monitoring:`). Gescheiterte Prüfschritte und
   abgelehnte Starts gehören nicht dazu.
 - **Slack-Ereignisse:** `notifications.slack.events` kennt `run_started`, `approval_required`, `grant_required`,

@@ -110,8 +110,8 @@ const send = (response: ServerResponse, code: number, body: unknown) => { respon
  * broker's own schedule and, while it still sends them, the SF Manager. The actor of a Manager call never grants execution.
  */
 /** Observations as the HTTP API answers them: without the broker-internal routing decision (see observationSchema). */
-const wire = <T extends { route?: unknown; usage?: unknown; billing?: unknown; dispatchRefused?: unknown }>(observation: T): Omit<T, 'route' | 'usage' | 'billing' | 'dispatchRefused'> => {
-  const { route: _route, usage: _usage, billing: _billing, dispatchRefused: _refused, ...rest } = observation; void _route; void _usage; void _billing; void _refused; return rest;
+const wire = <T extends { route?: unknown; usage?: unknown; billing?: unknown; dispatchRefused?: unknown; validated?: unknown }>(observation: T): Omit<T, 'route' | 'usage' | 'billing' | 'dispatchRefused' | 'validated'> => {
+  const { route: _route, usage: _usage, billing: _billing, dispatchRefused: _refused, validated: _validated, ...rest } = observation; void _route; void _usage; void _billing; void _refused; void _validated; return rest;
 };
 export async function reconcileBinding(binding: RuntimeBinding, options: Pick<ServerOptions, 'store' | 'notifications' | 'monitor' | 'queue' | 'analytics' | 'events' | 'incidents'>) {
   const config = await binding.repository.config();

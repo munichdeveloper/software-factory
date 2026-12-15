@@ -259,7 +259,7 @@ export class Manager {
     const id = execution.input.executionId, since = new Date(execution.runtime?.createdAt ?? execution.run?.createdAt ?? execution.at).getTime();
     await this.event(task.issue.number, `timeout:${id}`, { type: 'timeout_cancelled', executionId: id, phase,
       elapsedMinutes: Math.max(0, Math.floor((this.now().getTime() - since) / 60000)),
-      limitMinutes: overallLimitMinutes(execution.input.limits.timeoutMinutes, this.config.execution.dispatchGraceMinutes) });
+      limitMinutes: overallLimitMinutes(execution.input.limits.timeoutMinutes, this.config.execution.dispatchGraceMinutes, execution.runtime?.validated) });
   }
   /** The grant a start is decided under, as digits of its time: the person's `harness:ready`, else `harness:managed`. */
   private grantMark(task: Task, snapshot: Snapshot): string | undefined {

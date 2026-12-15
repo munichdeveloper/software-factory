@@ -1,7 +1,7 @@
 import type { Finding, FindingKind } from '../runtime/sanity.js';
 
 const labels: Record<FindingKind, string> = {
-  run_stuck: 'Lauf hängt', approval_waiting: 'Lauf wartet lange auf Freigabe', run_orphaned: 'Verwaister Lauf',
+  approval_waiting: 'Lauf wartet lange auf Freigabe', run_orphaned: 'Verwaister Lauf',
   dispatch_unresolved: 'Start eines Laufs unbestätigt', retries_exhausted: 'Retries ausgeschöpft', repeated_failure: 'Endlos-Retry',
   blocked_without_pr: 'Blockiert ohne PR', dependency_cycle: 'Deadlock: Abhängigkeitszyklus', status_stalled: 'Status stellt sich nicht ein',
   reconcile_failing: 'Abgleich scheitert wiederholt',

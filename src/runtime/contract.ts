@@ -77,6 +77,8 @@ export const observationSchema = z.strictObject({
    * observations; only the broker's own Manager (in-process) sees it, an HTTP client counts such a start as before.
    */
   dispatchRefused: z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/).optional(),
+  /** The run has a validation plan, so its overall limit includes the validation allowance; broker-internal like route. */
+  validated: z.boolean().optional(),
 });
 export type RuntimeObservation = z.infer<typeof observationSchema>;
 /**

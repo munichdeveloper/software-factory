@@ -60,7 +60,7 @@ describe('regular Factory manager on Temporal', () => {
     expect((f.github.state.comments.get(1) ?? []).some(c => decodeEvent(c, f.cfg.manager.trustedActors)?.data.type === 'result')).toBe(true);
   });
   it('does not cancel a run in validation past its coding limit before the overall limit, then cancels it and reports the phase', async () => {
-    const f = fixture(); await f.run(); const r = f.observations[0]!; r.phase = 'running';
+    const f = fixture(); await f.run(); const r = f.observations[0]!; r.phase = 'running'; r.validated = true;
     f.runtime.stage = vi.fn(async () => 'validation' as const);
     const coding = f.cfg.execution.workerTimeoutMinutes, overall = coding + 40 + f.cfg.execution.dispatchGraceMinutes;
     await f.run(at(coding + 1)); await f.run(at(overall - 1)); expect(f.runtime.cancel).not.toHaveBeenCalled();
