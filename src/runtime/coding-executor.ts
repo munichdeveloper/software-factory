@@ -17,7 +17,7 @@ import { subscriptionApprovalId, subscriptionApprovalOf } from '../state/subscri
 import { bindValidation, logCutMarker, validationReportSchema, type ValidationReport } from './validation-contract.js';
 import { defaultCodingBudgetUsd, usageEntry, type UsageEntry, type UsageRecord } from './usage.js';
 import type { Reconciler } from './reconcile.js';
-import { failedChecksEntry, escalated, loopbackEntry, maxContextRefs, namedRefs, outputEntries, refEntry, reworkEntry, reworkOf, unavailableEntry } from './coding-context.js';
+import { failedChecksEntry, escalated, loopbackEntry, registriesEntry, maxContextRefs, namedRefs, outputEntries, refEntry, reworkEntry, reworkOf, unavailableEntry } from './coding-context.js';
 
 export const codingWorkflow = 'factory-temporal-executor.yml';
 /**
@@ -130,7 +130,13 @@ export const noChecksValidationGuidance = '\n\nFactory execution context: your e
  * compile and test errors do not each cost a rework; without it every check stays with the independent validation
  * job, whose result decides either way.
  */
-export const validationGuidance = '\n\nFactory execution context: your environment has no network access. After coding, a separate hosted validation job installs the dependencies, runs the project\'s build, tests, browser and configured Docker checks on your change, and its result decides whether the change is accepted. Never install or update dependencies and never use the network; skip browser, Docker and any command that needs the network. If `node_modules` exists in the workspace, run the project\'s offline checks from its `package.json` scripts (type check and unit tests, for example `typecheck`, `test`, `lint`, whichever exist) before reporting, each limited with `timeout` (at most 5 minutes), fix the failures and run them again. If `node_modules` is missing, leave all checks to the validation job. If the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone; the Factory resolves the lockfile after your run. Report `success` when the implementation is complete, and say which checks you ran with their result and which you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
+export const validationGuidance = '\n\nFactory execution context: your environment has no network access. After coding, a separate hosted validation job installs the dependencies, runs the project\'s build, tests, browser and configured Docker checks on your change, and its result decides whether the change is accepted. Never install or update dependencies and never use the network; skip browser, Docker and any command that needs the network. If `node_modules` exists in the workspace, run the project\'s offline checks from its `package.json` scripts (type check and unit tests, for example `typecheck`, `test`, `lint`, whichever exist) before reporting, each limited with `timeout` (at most 5 minutes), fix the failures and run them again. If `node_modules` is missing, leave all checks to the validation job; a check you cannot run here is not `blocked`. If the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone; the Factory resolves the lockfile after your run. Report `success` when the implementation is complete, and say which checks you ran with their result and which you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
+/**
+ * With `workers.coding.registries` the executor workflow and Harness open the worker's network to `registryAllowlist` (the
+ * request carries `registriesEntry`), so the worker builds and tests like the repository's CI. Sent only then: until the
+ * grant exists the guidance above stays true. Resolved once per execution like `validationGuidance`.
+ */
+export const registryValidationGuidance = '\n\nFactory execution context: your network reaches only the package registries of this repository (npm, Maven Central, GitHub Packages with the validation\'s read token) and nothing else. Build and test like the repository\'s CI: install the dependencies, compile and run the relevant tests (for example `npm ci`, `npm test`, `mvn -B test`), each limited with `timeout` (at most 5 minutes), fix the failures and run them again. Skip browser and Docker checks and commands that need other hosts. After coding, a separate hosted validation job runs the project\'s build, tests, browser and configured Docker checks on your change, and its result decides whether the change is accepted. A check you cannot run here is left to that job; that alone is not `blocked`. Never install or update dependencies for any other purpose than building and testing. If the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone; the Factory resolves the lockfile after your run. Report `success` when the implementation is complete, and say which checks you ran with their result and which you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
 
 type Job = { name: string; conclusion: string | null; runner_id?: number | null; steps?: { name: string; conclusion: string | null }[] };
 /** The step of the code job that runs the coding harness; steps before it only prepare the runner and workspace. */
@@ -345,8 +351,8 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
    * outcome of its validation, and the refs of this repository that the task names. Task text only names candidates;
    * every commit comes from this repository's own refs, and nothing here can fail the run.
    */
-  private async context(snapshot: RunSnapshot, target: { owner: string; repo: string }, baseBranch: string, loopback: boolean): Promise<string[]> {
-    const input = snapshot.admission.input, entries: string[] = loopback ? [loopbackEntry] : [], seen = new Set([snapshot.baseSha]);
+  private async context(snapshot: RunSnapshot, target: { owner: string; repo: string }, baseBranch: string, loopback: boolean, registries: boolean): Promise<string[]> {
+    const input = snapshot.admission.input, entries: string[] = [...loopback ? [loopbackEntry] : [], ...registries ? [registriesEntry] : []], seen = new Set([snapshot.baseSha]);
     const missing = (error: unknown) => !!error && typeof error === 'object' && 'status' in error && [404, 422].includes(error.status as number);
     const previousId = reworkOf(input), report = previousId ? await this.previousValidation(previousId) : null;
     // A rework always continues the previous attempt's branch; a failed validation adds its checks and their output.
@@ -540,7 +546,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       apply: async () => {
         try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { text: legacyValidationGuidance }; }
         catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
-        return { text: validationGuidance };
+        return { text: coding.registries === true ? registryValidationGuidance : validationGuidance };
       } })).text : '';
     // Resolved once and stored like the guidance above: switching the rule later does not change a dispatched request.
     const scope = (await effects.perform({ key: 'coding-scope', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
@@ -567,7 +573,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         // An execution whose executor ref exists was dispatched before its context was resolved; its request stays as sent.
         try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { entries: [] }; }
         catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
-        return { entries: fitContextReferences(await this.context(snapshot, target, snapshot.baseRef ?? metadata.default_branch, coding.loopback)) };
+        return { entries: fitContextReferences(await this.context(snapshot, target, snapshot.baseRef ?? metadata.default_branch, coding.loopback, coding.registries === true)) };
       } });
     // The survey of related work (SF #255), once per execution and stored like the context above. Only a first attempt
     // gets one: a rework continues its branch with the review's or the checks' findings. It never fails the run.
