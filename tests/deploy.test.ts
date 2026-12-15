@@ -297,6 +297,18 @@ describe('docker-ssh deployment', () => {
     expect(lines).toContain(`Warning: old releases could not be removed (check their owner on the target): ${shas[1]}`);
   });
 
+  it('fails the deployment when the current link cannot be switched', async () => {
+    const first = await commit({ 'compose.yaml': 'services: {}\n', 'app.txt': 'v0' });
+    expect((await deploy(first)).outcome).toBe('deployed');
+    // An mv on the PATH that refuses to replace the current link, like a read-only target; the housekeeping after it succeeds.
+    await writeFile(join(bin, 'mv'), '#!/usr/bin/env bash\nfor a in "$@"; do [ "${a##*/}" = current ] && { echo "mv: cannot move $a: Read-only file system" >&2; exit 1; }; done\nexec /bin/mv "$@"\n');
+    await chmod(join(bin, 'mv'), 0o755);
+    const next = await commit({ 'app.txt': 'v1' });
+    const report = await deploy(next);
+    expect(report.outcome).toBe('failed');
+    expect(await readlink(join(root, 'srv', 'app', 'current'))).toBe(join(root, 'srv', 'app', 'releases', first));
+  });
+
   it('restores the previous release when the new one fails to start', async () => {
     const good = await commit({ 'compose.yaml': 'services: {}\n' });
     await deploy(good);

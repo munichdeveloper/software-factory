@@ -137,8 +137,9 @@ run_verify() {
 # Switches "current" to the new release and removes what it no longer needs.
 reconcile() {
   local kept dir
-  ln -sfn "$release" "$root/current.next"
-  mv -Tf "$root/current.next" "$root/current"
+  # phase runs this with "||", which disables set -e: a failed switch must be returned explicitly, not masked by the housekeeping below.
+  ln -sfn "$release" "$root/current.next" || return 1
+  mv -Tf "$root/current.next" "$root/current" || return 1
   kept=1
   while IFS= read -r dir; do
     dir=\${dir%/}
@@ -157,7 +158,7 @@ reconcile() {
 }
 verified=1
 if start "$release" && { verify || { verified=0; [ "$verify_rollback" != 1 ]; }; }; then
-  phase reconcile reconcile
+  phase reconcile reconcile || exit 1
   if [ "$verified" = 0 ]; then echo "SF_DEPLOY_RESULT=verify-failed"; exit 5; fi
   echo "SF_DEPLOY_RESULT=deployed"
   exit 0
