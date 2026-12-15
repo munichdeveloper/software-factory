@@ -300,6 +300,21 @@ describe('the global account limits', () => {
     await limits.probeDeactivated();
     expect(asked).toEqual(['openai']);
   });
+  it('starts the hour anew after a manual reactivation and a new deactivation', async () => {
+    let now = Date.parse('2026-12-15T12:00:00Z');
+    const asked: string[] = [];
+    const limits = new ProviderHolds({ now: () => now, reactivationProbe: async (_t, _p, account) => { asked.push(account); return 'exhausted'; } });
+    limits.exhaustedAnswer(target, 'coding', { account: 'anthropic', resetAt: null });
+    now += apiReactivationProbeIntervalMs;
+    await limits.probeDeactivated();
+    expect(asked).toEqual(['anthropic']);
+    limits.reactivate('anthropic', 'monitor');
+    now += 60000;
+    limits.exhaustedAnswer(target, 'coding', { account: 'anthropic', resetAt: null });
+    now += apiReactivationProbeIntervalMs / 2;
+    await limits.probeDeactivated();
+    expect(asked).toEqual(['anthropic']);
+  });
   it('asks a deactivation restored after a broker restart at once', async () => {
     const at = '2026-12-01T10:00:00.000Z', asked: string[] = [];
     const limits = new ProviderHolds({ now: () => Date.parse('2026-12-15T12:00:00Z'), probe: async (_t, _p, account) => { asked.push(account); return 'available'; },

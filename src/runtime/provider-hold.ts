@@ -80,6 +80,8 @@ export class ProviderHolds {
     notice?: (target: Target, text: string) => Promise<void>;
     /** Probes an account of a review hold; without it the one call per interval is the probe. */
     probe?: AccountProbe;
+    /** The strict probe of a deactivated API account: 'available' only for a real answer (falls back to probe). */
+    reactivationProbe?: AccountProbe;
     /** Where the global limit state is kept across restarts (SF #590). */
     ledger?: LimitLedger;
     now?: () => number;
@@ -126,6 +128,7 @@ export class ProviderHolds {
   reactivate(account: Account, actor = 'unknown'): boolean {
     const known = this.answers.has(account);
     this.forget(account);
+    this.apiProbedAt.delete(account);
     this.successAt.delete(account);
     console.log(JSON.stringify({ event: 'factory-account-limits', outcome: 'reactivated', account, actor, wasRemembered: known }));
     return known;
@@ -136,7 +139,7 @@ export class ProviderHolds {
    * deactivated. Returns the accounts reactivated.
    */
   async probeDeactivated(): Promise<Account[]> {
-    const probe = this.options.probe, reactivated: Account[] = [];
+    const probe = this.options.reactivationProbe ?? this.options.probe, reactivated: Account[] = [];
     if (!probe) return reactivated;
     for (const account of ['anthropic', 'openai'] as const) {
       const answer = this.answers.get(account);
@@ -145,7 +148,7 @@ export class ProviderHolds {
       this.apiProbedAt.set(account, this.now());
       const outcome = await probe({ repositoryId: 0, repository: '' }, 'coding', account).catch(() => 'unknown' as const);
       console.log(JSON.stringify({ event: 'factory-account-limits', outcome: 'reactivation-probe', account, answer: outcome }));
-      if (outcome === 'available' && this.answers.has(account)) { this.reactivate(account, 'probe'); this.apiProbedAt.delete(account); reactivated.push(account); }
+      if (outcome === 'available' && this.answers.has(account)) { this.reactivate(account, 'probe'); reactivated.push(account); }
     }
     return reactivated;
   }

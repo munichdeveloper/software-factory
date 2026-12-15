@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { describe, expect, it } from 'vitest';
-import { probeClaude, probeClaudeSubscription, probeCodex, probeCodexSubscription, providerProbe, selectAgent, type CommandRunner, type ProbeOutcome } from '../src/runtime/agent-selection.js';
+import { confirmCodex, probeClaude, probeClaudeSubscription, probeCodex, probeCodexSubscription, providerProbe, selectAgent, type CommandRunner, type ProbeOutcome } from '../src/runtime/agent-selection.js';
 import { codingExecutionSchema, type CodingExecutionRequest } from '../src/runtime/coding-contract.js';
 
 const request = (fallbacks?: CodingExecutionRequest['fallbacks']): CodingExecutionRequest => codingExecutionSchema.parse({
@@ -124,6 +124,18 @@ describe('probeCodex', () => {
     expect(await probeCodex('sk-x', 'gpt-6.1-sol', reply(401, { error: { code: 'invalid_api_key' } }))).toBe('rejected');
     expect(await probeCodex('sk-x', 'gpt-6.1-sol', reply(500, {}))).toBe('available');
     expect(await probeCodex('sk-x', 'gpt-6.1-sol', async () => { throw new Error('network'); })).toBe('available');
+  });
+});
+
+describe('the strict reactivation probe', () => {
+  const reply = (status: number, body: unknown) => async () => new Response(JSON.stringify(body), { status });
+  it('counts only a real answer as available', async () => {
+    expect(await confirmCodex('test-key', 'gpt-6.1-sol', reply(200, {}))).toBe('available');
+    expect(await confirmCodex('test-key', 'gpt-6.1-sol', reply(429, { error: { code: 'insufficient_quota', type: 'insufficient_quota' } }))).toBe('exhausted');
+    expect(await confirmCodex('test-key', 'gpt-6.1-sol', reply(429, { error: { code: 'rate_limit_exceeded' } }))).toBe('unknown');
+    expect(await confirmCodex('test-key', 'gpt-6.1-sol', reply(500, {}))).toBe('unknown');
+    expect(await confirmCodex('test-key', 'gpt-6.1-sol', async () => { throw new Error('network'); })).toBe('unknown');
+    expect(await confirmCodex(undefined, 'gpt-6.1-sol')).toBe('unknown');
   });
 });
 

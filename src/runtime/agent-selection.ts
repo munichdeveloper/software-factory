@@ -112,6 +112,34 @@ export async function probeCodex(key: string | undefined, model: string, fetcher
   return openaiExhausted(response.status, code, message) ? 'exhausted' : 'available';
 }
 
+/**
+ * The strict probe that may reactivate a deactivated API account (provider-hold.ts probeDeactivated): only a real answer counts as
+ * available. A timeout, network error, 5xx, rate limit or refused key is 'unknown' and keeps the account deactivated, unlike the
+ * run probes above, which let a run try on anything but a definite exhaustion answer.
+ */
+export async function confirmClaude(key: string | undefined, model: string, client?: Anthropic): Promise<'available' | 'exhausted' | 'unknown'> {
+  if (!key) return 'unknown';
+  const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0, timeout: probeTimeout });
+  try {
+    await anthropic.messages.create({ model, max_tokens: 16, messages: [{ role: 'user', content: probeText }] });
+    return 'available';
+  } catch (error) { return anthropicExhausted(error) ? 'exhausted' : 'unknown'; }
+}
+/** OpenAI's strict reactivation probe (see confirmClaude). */
+export async function confirmCodex(key: string | undefined, model: string, fetcher: Fetcher = fetch): Promise<'available' | 'exhausted' | 'unknown'> {
+  if (!key) return 'unknown';
+  let response: Response;
+  try {
+    response = await fetcher('https://api.openai.com/v1/responses', { method: 'POST', signal: AbortSignal.timeout(probeTimeout),
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model, input: probeText, max_output_tokens: 16, store: false }) });
+  } catch { return 'unknown'; }
+  if (response.ok) return 'available';
+  let code = '', message = '';
+  try { const body = await response.json() as { error?: { code?: unknown; type?: unknown; message?: unknown } }; code = `${String(body.error?.code ?? '')} ${String(body.error?.type ?? '')}`; message = String(body.error?.message ?? ''); } catch { /* no body */ }
+  return openaiExhausted(response.status, code, message) ? 'exhausted' : 'unknown';
+}
+
 export type CommandRunner = (command: string, args: string[], env: Record<string, string>, timeoutMs: number) => Promise<{ code: number; stdout: string }>;
 const runCommand: CommandRunner = (command, args, env, timeoutMs) => new Promise(resolve => {
   const child = execFile(command, args, { env, timeout: timeoutMs, maxBuffer: 1 << 20 }, (error, stdout) => {
