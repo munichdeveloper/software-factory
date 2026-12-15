@@ -98,6 +98,8 @@ jobs:
       contents: read
       # The ChatGPT subscription: the token step below authenticates to the broker with the job's OIDC token.
       id-token: write
+      # Package registries (workers.coding.registries): the harness registry proxy reads GitHub Packages with the job token.
+      packages: read
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -206,13 +208,17 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" .
           [[ -z "${status:-}" ]] || exit "$status"
       # Opt-in per repository (workers.coding.loopback), passed on by the broker: local servers and browser tests for the worker.
+      # Likewise workers.coding.registries: the hosts of the entry `sf-context sandbox registries <host,...>`; the harness
+      # keeps only those on its own allowlist and reaches them through its registry proxy.
       - id: sandbox
         env:
           SF_CODING_REQUEST: ${{ steps.request.outputs.request }}
         run: |
           loopback=false
           if jq -e '.task.contextReferences | index("sf-context sandbox loopback")' <<<"$SF_CODING_REQUEST" >/dev/null; then loopback=true; fi
-          echo "loopback=$loopback" >> "$GITHUB_OUTPUT"
+          registries="$(jq -r '[.task.contextReferences[] | select(startswith("sf-context sandbox registries ")) | ltrimstr("sf-context sandbox registries ")] | first // ""' <<<"$SF_CODING_REQUEST")"
+          [[ -z "$registries" || "$registries" =~ ^[a-z0-9.-]+(,[a-z0-9.-]+)*$ ]] || registries=""
+          { echo "loopback=$loopback"; echo "registries=$registries"; } >> "$GITHUB_OUTPUT"
       - id: browsers
         name: Prepare the locked Playwright browser before network-isolated coding
         if: ${{ steps.sandbox.outputs.loopback == 'true' && hashFiles('target/node_modules/playwright/cli.js') != '' }}
@@ -264,6 +270,10 @@ jobs:
         uses: ./.runtime/harness
         with:
           loopback: ${{ steps.sandbox.outputs.loopback }}
+          registries: ${{ steps.sandbox.outputs.registries }}
+          # Held only by the harness registry proxy, and only when registries are requested.
+          packages-token: ${{ steps.sandbox.outputs.registries != '' && github.token || '' }}
+          packages-user: ${{ github.actor }}
           browser-cache: ${{ steps.browsers.outputs.path }}
           request: ${{ steps.request.outputs.request }}
           execution-id: ${{ needs.validate.outputs.execution-id }}
