@@ -77268,44 +77268,48 @@ function bashCommand(script, args) {
   return ["bash", "-c", script, "sf-deploy", ...args].map(shellQuote).join(" ");
 }
 var uploadScript = `set -euo pipefail
-root=$1 sha=$2
+root=$1 sha=$2 budget=\${3:-300}
 release="$root/releases/$sha"
 mkdir -p "$root/releases"
 rm -rf -- "$release.upload"
 mkdir -p "$release.upload"
-tar -x -C "$release.upload"
+timeout --kill-after=5 "$budget" tar -x -C "$release.upload"
 rm -rf -- "$release"
 mv -- "$release.upload" "$release"
 echo "SF_DEPLOY_UPLOADED=$sha"
 `;
 var environmentScript = `set -euo pipefail
-root=$1 sha=$2
+root=$1 sha=$2 budget=\${3:-300}
 release="$root/releases/$sha"
 [ -d "$release" ] || { echo "SF_DEPLOY_ERROR=release-missing"; exit 4; }
 umask 077
-cat > "$release/.sf-deploy.env.tmp"
+timeout --kill-after=5 "$budget" cat > "$release/.sf-deploy.env.tmp"
 mv -f -- "$release/.sf-deploy.env.tmp" "$release/.sf-deploy.env"
 echo "SF_DEPLOY_ENVIRONMENT=$sha"
 `;
 var acceptanceEnvironmentScript = `set -euo pipefail
-root=$1 sha=$2
+root=$1 sha=$2 budget=\${3:-300}
 release="$root/releases/$sha"
 [ -d "$release" ] || { echo "SF_DEPLOY_ERROR=release-missing"; exit 4; }
 umask 077
-cat > "$release/.sf-acceptance.env.tmp"
+timeout --kill-after=5 "$budget" cat > "$release/.sf-acceptance.env.tmp"
 mv -f -- "$release/.sf-acceptance.env.tmp" "$release/.sf-acceptance.env"
 echo "SF_DEPLOY_ACCEPTANCE_ENVIRONMENT=$sha"
 `;
 var activateScript = `set -euo pipefail
 root=$1 sha=$2 project=$3 compose_file=$4 env_file=$5 keep=$6 health_url=$7 health_timeout=$8 rollback=$9
-verify_script=\${10:-} verify_timeout=\${11:-900} verify_rollback=\${12:-0}
+verify_script=\${10:-} verify_timeout=\${11:-900} verify_rollback=\${12:-0} budget=\${13:-3600}
+deadline=$((SECONDS + budget))
+# Seconds left of the budget (at least 1) and the smaller of a step's own limit and that rest.
+remaining() { local left=$((deadline - SECONDS)); (( left < 1 )) && left=1; echo "$left"; }
+within() { local left; left=$(remaining); (( $1 < left )) && echo "$1" || echo "$left"; }
 release="$root/releases/$sha"
 fail() { echo "SF_DEPLOY_ERROR=$1"; exit 4; }
 command -v docker >/dev/null || fail docker-missing
 docker compose version >/dev/null 2>&1 || fail compose-missing
 if command -v flock >/dev/null; then
   exec 9>"$root/.sf-deploy.lock"
-  flock -w 600 9 || fail lock-timeout
+  flock -w "$(within 600)" 9 || fail lock-timeout
 fi
 [ -d "$release" ] || fail release-missing
 [ -f "$release/$compose_file" ] || fail compose-file-missing
@@ -77319,11 +77323,11 @@ previous=""
 if [ -L "$root/current" ]; then previous=$(readlink "$root/current"); fi
 echo "SF_DEPLOY_PREVIOUS=$(basename "\${previous:-none}")"
 # The compose file may use SF_RELEASE_SHA, e.g. as a build argument or image label of the release.
-compose() { local dir=$1; shift; SF_RELEASE_SHA=$(basename "$dir") docker compose --project-name "$project" --project-directory "$dir" --file "$dir/$compose_file" "$@"; }
+compose() { local dir=$1; shift; SF_RELEASE_SHA=$(basename "$dir") timeout --kill-after=10 "$(remaining)" docker compose --project-name "$project" --project-directory "$dir" --file "$dir/$compose_file" "$@"; }
 healthy() {
   [ -z "$health_url" ] && return 0
-  local deadline=$((SECONDS + health_timeout))
-  while (( SECONDS < deadline )); do
+  local until=$((SECONDS + $(within "$health_timeout")))
+  while (( SECONDS < until )); do
     if command -v curl >/dev/null; then
       curl -fsS -o /dev/null --max-time 10 "$health_url" && return 0
     elif command -v wget >/dev/null; then
@@ -77346,7 +77350,7 @@ phase() {
 }
 start() {
   phase build compose "$1" build || return 1
-  phase up compose "$1" up --detach --build --remove-orphans --wait --wait-timeout "$health_timeout" || return 1
+  phase up compose "$1" up --detach --build --remove-orphans --wait --wait-timeout "$(within "$health_timeout")" || return 1
   phase health healthy
 }
 verify() {
@@ -77355,7 +77359,7 @@ verify() {
 }
 run_verify() {
   local status=0
-  ( cd "$release" && SF_RELEASE_SHA=$sha SF_DEPLOY_PROJECT=$project SF_DEPLOY_COMPOSE_FILE=$compose_file SF_DEPLOY_RELEASE_DIR=$release       timeout --kill-after=10 "$verify_timeout" bash "$release/$verify_script" ) >&2 || status=$?
+  ( cd "$release" && SF_RELEASE_SHA=$sha SF_DEPLOY_PROJECT=$project SF_DEPLOY_COMPOSE_FILE=$compose_file SF_DEPLOY_RELEASE_DIR=$release       timeout --kill-after=10 "$(within "$verify_timeout")" bash "$release/$verify_script" ) >&2 || status=$?
   if [ "$status" = 0 ]; then echo "SF_DEPLOY_VERIFY=passed"; return 0; fi
   echo "SF_DEPLOY_VERIFY=failed"; return 1
 }
@@ -77363,8 +77367,8 @@ run_verify() {
 reconcile() {
   local kept dir
   # phase runs this with "||", which disables set -e: a failed switch must be returned explicitly, not masked by the housekeeping below.
-  ln -sfn "$release" "$root/current.next" || return 1
-  mv -Tf "$root/current.next" "$root/current" || return 1
+  timeout --kill-after=5 "$(remaining)" ln -sfn "$release" "$root/current.next" || return 1
+  timeout --kill-after=5 "$(remaining)" mv -Tf "$root/current.next" "$root/current" || return 1
   kept=1
   while IFS= read -r dir; do
     dir=\${dir%/}
@@ -77372,14 +77376,14 @@ reconcile() {
     if (( kept < keep )); then kept=$((kept + 1)); continue; fi
     # Pruning is housekeeping: a release the deploy user cannot remove (e.g. files owned by another user)
     # must not fail a deployment whose new release is already active.
-    rm -rf -- "$dir" 2>/dev/null || echo "SF_DEPLOY_PRUNE_FAILED=$(basename "$dir")"
+    timeout --kill-after=5 "$(remaining)" rm -rf -- "$dir" 2>/dev/null || echo "SF_DEPLOY_PRUNE_FAILED=$(basename "$dir")"
   done < <(ls -1dt "$root"/releases/*/ 2>/dev/null)
   # Every deployment builds images and build cache that nothing removed: only dangling images went, so each release
   # left its tagged images (app:<sha>) and the BuildKit cache grew without bound (Hostinger disk alerts 2026-11-23).
   # --all drops every image of this project no container uses; a rollback to a kept release rebuilds it. The build
   # cache is shared by all projects on the host, so only entries unused for three days go.
-  docker image prune --all --force --filter "label=com.docker.compose.project=$project" >/dev/null 2>&1 || true
-  docker builder prune --force --filter until=72h >/dev/null 2>&1 || true
+  timeout --kill-after=5 "$(remaining)" docker image prune --all --force --filter "label=com.docker.compose.project=$project" >/dev/null 2>&1 || true
+  timeout --kill-after=5 "$(remaining)" docker builder prune --force --filter until=72h >/dev/null 2>&1 || true
 }
 verified=1
 if start "$release" && { verify || { verified=0; [ "$verify_rollback" != 1 ]; }; }; then
@@ -77591,8 +77595,14 @@ function archive(sourceDir) {
       resolve5(1);
     });
   });
-  return { stream: stream2, done };
+  const abort = () => {
+    child.kill("SIGKILL");
+    stream2.destroy();
+  };
+  return { stream: stream2, done, abort };
 }
+var SHORT_STEP_LIMIT_MS = 5 * 6e4;
+var TRANSPORT_GRACE_MS = 5e3;
 async function executeDeploy(context2) {
   const { config: config2, sha: sha6, sourceDir, transport, port, logUrl } = context2;
   const deploy = config2.deploy;
@@ -77611,6 +77621,25 @@ async function executeDeploy(context2) {
   const began = Date.now();
   const deadline = began + deploy.timeoutMinutes * 6e4;
   const timeoutMs = () => Math.max(1e3, deadline - Date.now());
+  const stepMs = () => Math.min(SHORT_STEP_LIMIT_MS, timeoutMs());
+  const budgetArg = (ms) => String(Math.max(1, Math.floor(ms / 1e3) - 5));
+  const call = async (phase, ms, run, abort) => {
+    enter(phase);
+    let timer;
+    const silent = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Deployment phase ${phase} timed out after ${seconds(ms)}`)), ms + TRANSPORT_GRACE_MS);
+    });
+    try {
+      const result = await Promise.race([run(), silent]);
+      if (result.code !== 0 && result.stderr.includes("Timed out")) abort?.();
+      return result;
+    } catch (error62) {
+      abort?.();
+      throw error62;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   const enter = (phase) => {
     if (context2.progress) context2.progress.phase = phase;
   };
@@ -77634,15 +77663,18 @@ async function executeDeploy(context2) {
     enter("upload");
     const uploadStart = Date.now();
     const tar = archive(sourceDir);
-    const upload = await transport.run(uploadScript, [deploy.path, sha6], tar.stream, timeoutMs());
+    const uploadMs = stepMs();
+    const upload = await call("upload", uploadMs, () => transport.run(uploadScript, [deploy.path, sha6, budgetArg(uploadMs)], tar.stream, uploadMs), tar.abort);
     phaseLine("upload", uploadStart, Date.now() - uploadStart, upload.code === 0 ? "" : ` (failed, exit ${upload.code})`);
-    if (await tar.done !== 0 || upload.code !== 0 || remoteValue(upload.stdout, "SF_DEPLOY_UPLOADED") !== sha6) {
+    if (upload.code !== 0) tar.abort();
+    if (upload.code !== 0 || await tar.done !== 0 || remoteValue(upload.stdout, "SF_DEPLOY_UPLOADED") !== sha6) {
       log(upload.stderr.trim());
       throw new Error(`Deployment upload failed (exit ${upload.code})`);
     }
     log(`Uploaded ${sha6} to ${deploy.path}/releases/${sha6}`);
     const environment = context2.environment ?? { values: [], empty: [] };
-    const written = await transport.run(environmentScript, [deploy.path, sha6], import_node_stream.Readable.from([renderDeployEnvironment(environment)]), timeoutMs());
+    const writeMs = stepMs();
+    const written = await call("environment", writeMs, () => transport.run(environmentScript, [deploy.path, sha6, budgetArg(writeMs)], import_node_stream.Readable.from([renderDeployEnvironment(environment)]), writeMs));
     if (written.code !== 0 || remoteValue(written.stdout, "SF_DEPLOY_ENVIRONMENT") !== sha6) {
       log(written.stderr.trim());
       throw new Error(`Deployment environment could not be written (exit ${written.code})`);
@@ -77650,7 +77682,8 @@ async function executeDeploy(context2) {
     if (environment.values.length) log(`Deployment environment: ${environment.values.map(([name]) => name).join(", ")}`);
     if (environment.empty.length) log(`Deployment environment left out (empty): ${environment.empty.join(", ")}`);
     const acceptance = context2.acceptanceEnvironment ?? { values: [], empty: [] };
-    const acceptanceWritten = await transport.run(acceptanceEnvironmentScript, [deploy.path, sha6], import_node_stream.Readable.from([renderDeployEnvironment(acceptance)]), timeoutMs());
+    const acceptanceMs = stepMs();
+    const acceptanceWritten = await call("acceptance-environment", acceptanceMs, () => transport.run(acceptanceEnvironmentScript, [deploy.path, sha6, budgetArg(acceptanceMs)], import_node_stream.Readable.from([renderDeployEnvironment(acceptance)]), acceptanceMs));
     if (acceptanceWritten.code !== 0 || remoteValue(acceptanceWritten.stdout, "SF_DEPLOY_ACCEPTANCE_ENVIRONMENT") !== sha6) {
       log(acceptanceWritten.stderr.trim());
       throw new Error(`Acceptance environment could not be written (exit ${acceptanceWritten.code})`);
@@ -77658,7 +77691,8 @@ async function executeDeploy(context2) {
     if (acceptance.values.length) log(`Acceptance environment: ${acceptance.values.map(([name]) => name).join(", ")}`);
     if (acceptance.empty.length) log(`Acceptance environment left out (empty): ${acceptance.empty.join(", ")}`);
     const project = deploy.project ?? deploy.path.split("/").at(-1).toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-    const result = await transport.run(activateScript, [
+    const activateMs = timeoutMs();
+    const result = await call("activate", activateMs, () => transport.run(activateScript, [
       deploy.path,
       sha6,
       project,
@@ -77670,8 +77704,9 @@ async function executeDeploy(context2) {
       deploy.rollback ? "1" : "0",
       deploy.verify.script ?? "",
       String(deploy.verify.timeoutSeconds),
-      deploy.verify.rollback ? "1" : "0"
-    ], void 0, timeoutMs(), onLine);
+      deploy.verify.rollback ? "1" : "0",
+      budgetArg(activateMs)
+    ], void 0, activateMs, onLine));
     if (!streamed) for (const line of result.stdout.split("\n")) onLine(line);
     if (result.stderr.trim()) log(result.stderr.trim());
     const unpruned = [...result.stdout.matchAll(/^SF_DEPLOY_PRUNE_FAILED=(.*)$/gm)].map((match) => match[1].trim());
