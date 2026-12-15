@@ -25,6 +25,8 @@ export const monitoringSchema = z.strictObject({
   channel: slackChannel.nullable().default(null)
 });
 export type MonitoringSettings = z.infer<typeof monitoringSchema>;
+/** Removed settings that repositories may still carry: accepted and ignored for one release so their configuration keeps loading. */
+const removedMonitoringKeys = { stuckRunMinutes: z.number().int().optional(), stalledPasses: z.number().int().optional() };
 const codingAgentName = z.enum(['codex', 'claude']);
 const codingModel = z.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
 const codingEffort = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -374,7 +376,7 @@ export const configSchema = z.strictObject({
     url: z.url({ protocol: /^https$/ }).max(500),
     events: z.array(z.enum(['validation_failed', 'start_refused', 'start_resumed', 'run_failed', 'rescue_started', 'attention_required', 'start_held'])).min(1).max(7)
   })).max(5).optional() }).prefault({}),
-  monitoring: monitoringSchema.partial().optional(),
+  monitoring: monitoringSchema.partial().extend(removedMonitoringKeys).optional(),
   router: routerSchema.optional(),
   acceptance: acceptanceSchema.optional()
 }).superRefine((config, context) => {
@@ -409,7 +411,10 @@ export function loadConfig(source: string): Config {
   if (!result.success) throw new Error(`Invalid factory configuration: ${result.error.issues.map(i => `${i.path.join('.') || 'root'}: ${i.message}`).join('; ')}`);
   return result.data;
 }
-export const monitoringSettings = (config: Config): MonitoringSettings => monitoringSchema.parse(config.monitoring ?? {});
+export const monitoringSettings = (config: Config): MonitoringSettings => {
+  const { stuckRunMinutes: _stuckRunMinutes, stalledPasses: _stalledPasses, ...current } = config.monitoring ?? {};
+  return monitoringSchema.parse(current);
+};
 /** Where a repository's sanity findings go in Slack, or null. */
 export function monitoringChannel(config: Config): string | null {
   const settings = monitoringSettings(config);

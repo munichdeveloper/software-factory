@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { dependencyCycles, errorCodes, inspect, SanityMonitor, type Finding, type FindingKind, type SanityStore } from '../src/runtime/sanity.js';
-import { monitoringSettings } from '../src/config/index.js';
+import { configSchema, monitoringSettings } from '../src/config/index.js';
 import type { Execution, Task } from '../src/state/reconstruct.js';
 import type { RunReport } from '../src/manager/report.js';
 import { clock, config, issue } from './helpers.js';
@@ -171,4 +171,9 @@ it('posts new and resolved findings once to the configured or the notifications 
   cfg.monitoring = { slack: false }; alerts.post.mockClear();
   await monitor.observed(repo, cfg, fine, report());
   expect(alerts.post).not.toHaveBeenCalled();
+});
+
+it('still loads a configuration that sets the removed stuckRunMinutes and stalledPasses and ignores both', () => {
+  const parsed = configSchema.parse({ ...config(), monitoring: { stuckRunMinutes: 60, stalledPasses: 10, repeatedFailures: 4 } });
+  expect(monitoringSettings(parsed)).toEqual({ enabled: true, approvalWaitHours: 48, repeatedFailures: 4, slack: true, channel: null });
 });
