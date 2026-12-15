@@ -106,6 +106,15 @@ describe('deployment planning', () => {
       expect(await planDeploy(config(), workflowRun(), done)).toMatchObject({ deploy: false, reason: 'already-deployed' });
     });
   });
+  it('still deploys on the CI run of main after a push run that ended without a deploy', async () => {
+    const PR = 'c'.repeat(40);
+    const port = new FakePort();
+    port.pulls = [PR]; port.trees = { [HEAD]: 'merged-with-moved-base', [PR]: 'pr-tree' }; port.runs = [run('Application checks', 'success')];
+    const pushed: DeployEvent = { name: 'push', ref: 'refs/heads/main', payload: { after: HEAD } };
+    expect(await planDeploy(config(), pushed, port)).toMatchObject({ deploy: false, reason: 'waiting-for-checks' });
+    // That run only left GitHub's environment record of the wrapper job; nothing was deployed, so hasDeployed stays false.
+    expect(await planDeploy(config(), workflowRun(), port)).toEqual({ deploy: true, sha: HEAD, source: 'workflow_run:Application checks' });
+  });
   it('lets a manual dispatch redeploy the current head, still gated by checks', async () => {
     const port = new FakePort();
     const dispatch: DeployEvent = { name: 'workflow_dispatch', ref: 'refs/heads/main', payload: {} };

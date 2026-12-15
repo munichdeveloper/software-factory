@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { GitHubDeployPort } from '../src/deploy/github.js';
+import { DEPLOYMENT_MARKER, GitHubDeployPort } from '../src/deploy/github.js';
 
 const head = 'a'.repeat(40);
 function fixture() {
@@ -12,6 +12,10 @@ function fixture() {
     else if (path.endsWith('/git/ref/heads/main')) value = { object: { sha: head } };
     else if (path.endsWith('/actions/runs')) value = { total_count: 1, workflow_runs: [{ name: 'Application checks', event: 'push', status: 'completed', conclusion: 'success', created_at: '2026-11-07T00:00:00Z' }] };
     else if (path.endsWith('/deployments') && method === 'POST') value = { id: 42 };
+    else if (path.endsWith('/deployments')) value = [{ id: 40, description: null }, { id: 41, description: `${DEPLOYMENT_MARKER} aaaaaaaaaaaa` }, { id: 43, description: `${DEPLOYMENT_MARKER} aaaaaaaaaaaa` }];
+    else if (path.endsWith('/deployments/40/statuses')) value = [{ state: 'success' }];
+    else if (path.endsWith('/deployments/41/statuses')) value = [{ state: 'failure' }];
+    else if (path.endsWith('/deployments/43/statuses')) value = [{ state: 'in_progress' }, { state: 'success' }];
     else if (path.endsWith('/deployments/42/statuses')) value = { id: 1 };
     else return new Response('{"message":"Not Found"}', { status: 404, headers: { 'content-type': 'application/json' } });
     const response = new Response(JSON.stringify(value), { status: method === 'POST' ? 201 : 200, headers: { 'content-type': 'application/json' } });
@@ -36,6 +40,13 @@ it('records deployments without merging or requiring extra contexts', async () =
   expect(String(calls.at(-1)?.body.description)).toHaveLength(140);
   await port.setDeploymentStatus(42, 'failure', 'failed');
   expect(calls.at(-1)?.body).not.toHaveProperty('log_url');
+});
+
+it('counts only the action\'s own successful deployment record as deployed', async () => {
+  const { port, calls } = fixture();
+  expect(await port.hasDeployed(head)).toBe(true);
+  // The record of the wrapper job's environment (no marker) has a success status but proves nothing; it is never read.
+  expect(calls.some(call => call.path.endsWith('/deployments/40/statuses'))).toBe(false);
 });
 
 it('validates repository and token', () => {

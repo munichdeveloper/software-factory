@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { PassThrough, Readable } from 'node:stream';
 import type { Config } from '../config/index.js';
-import type { DeployPort, DeploymentState } from './github.js';
+import { DEPLOYMENT_MARKER, type DeployPort, type DeploymentState } from './github.js';
 import { acceptanceEnvironmentScript, activateScript, environmentScript, remoteValue, uploadScript } from './remote.js';
 import { runProcess, type RemoteResult, type Transport } from './transport.js';
 
@@ -166,7 +166,7 @@ export async function executeDeploy(context: DeployContext): Promise<DeployRepor
     if (deploymentId !== null) await port.setDeploymentStatus(deploymentId, state, description, logUrl).catch(() => log('Deployment status could not be recorded'));
   };
   if (deploy.githubDeployment) {
-    deploymentId = await port.createDeployment(sha, deploy.environment, `Software Factory docker-ssh deploy of ${sha.slice(0, 12)}`);
+    deploymentId = await port.createDeployment(sha, deploy.environment, `${DEPLOYMENT_MARKER} ${sha.slice(0, 12)}`);
     await status('in_progress', 'Uploading release');
   }
   const began = Date.now();
