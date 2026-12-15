@@ -29,7 +29,7 @@ workers, merging and notifications: none of them changes behaviour.
    deployment. Failure prints recent container logs and,
    with `rollback: true`, starts the previous release again. The job then fails.
 
-Deployments are serialized (wrapper concurrency plus a `flock` on the host). The
+Deployments are serialized (wrapper concurrency plus a `flock` on the host). Only runs that can deploy (default branch, successful CI) enter the shared concurrency group; CI of PR branches gets a group of its own, because GitHub keeps one waiting run per group and would otherwise replace a waiting deploy of a merged commit. The
 Compose project name stays fixed across releases, so named volumes keep their data.
 If the application already runs on the host, set `project` to its existing Compose
 project name (by default the directory it was started from), otherwise Docker

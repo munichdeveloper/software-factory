@@ -35,6 +35,20 @@ describe('installation templates', () => {
     expect(Object.keys(workflow.on)).toEqual(['push', 'workflow_dispatch']);
     expect(rendered).not.toContain('sf:trigger');
   });
+  it.each(['checks', 'push'] as const)('keeps runs that cannot deploy out of the shared concurrency group (%s trigger)', async deployTrigger => {
+    const workflow = parseDocument(renderTemplate('factory-deploy.yml', await template('factory-deploy.yml'), { ...options, deployTrigger })).toJS();
+    const group: string = workflow.concurrency.group;
+    expect(workflow.concurrency['cancel-in-progress']).toBe(false);
+    expect(group).toContain('-software-factory-deploy');
+    // A PR-branch CI run must not replace the waiting deploy of a merged commit (#762): the group is only shared when
+    // the run is allowed to deploy, i.e. the same default-branch condition as the job's `if`.
+    expect(group).toContain("github.event.workflow_run.head_branch == github.event.repository.default_branch");
+    expect(group).toContain("github.event.workflow_run.conclusion == 'success'");
+    expect(group).toContain("github.ref_name == github.event.repository.default_branch");
+    expect(group).toContain("format('-skipped-{0}', github.run_id)");
+    const condition = (text: string) => text.match(/\(\(github\.event_name == 'workflow_dispatch'\)[\s\S]*?default_branch\)\)/)?.[0].replace(/^\(/, '').replace(/\)$/, '').replace(/\s+/g, ' ');
+    expect(condition(group)).toBe(String(workflow.jobs.deploy.if).replace(/\s+/g, ' '));
+  });
   it('rejects unsafe installation values', () => {
     expect(() => renderTemplate('x', '', { ...options, ref: 'main' })).toThrow('40 character');
     expect(() => renderTemplate('x', '', { ...options, deployAfter: ['a"b'] })).toThrow('--deploy-after');

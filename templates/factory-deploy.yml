@@ -16,8 +16,16 @@ on:
         default: false
 permissions: {}
 concurrency:
-  # Deployments run strictly one after another; only the newest queued run is kept.
-  group: ${{ github.repository }}-software-factory-deploy
+  # Deployments run strictly one after another; only the newest queued run is kept. GitHub keeps one waiting run per group,
+  # so only runs that can deploy (same condition as the job's `if`) enter the shared group. Every other run (CI of a PR
+  # branch, a failed CI) gets a group of its own and cannot replace the waiting deploy of a merged commit.
+  group: >-
+    ${{ github.repository }}-software-factory-deploy${{
+      ((github.event_name == 'workflow_dispatch') ||
+      (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch))
+      && '' || format('-skipped-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   deploy:
