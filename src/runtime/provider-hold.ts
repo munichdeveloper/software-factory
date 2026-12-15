@@ -12,13 +12,17 @@ import type { Account, Exhaustion } from '../llm/exhaustion.js';
  * Account limits are global (SF #590): one state per account across all repositories and purposes, kept in the optional
  * ledger (database), so a broker restart does not lose it. A subscription account (Claude, ChatGPT) works again at its
  * reported reset time; without one the existing probe asks again. An API account (Anthropic API, OpenAI) is deactivated
- * on exhaustion and stays so until a person reactivates it (reactivate(), the broker's POST /v1/limits/reactivate).
+ * on exhaustion. A person can reactivate it at once (reactivate(), the broker's POST /v1/limits/reactivate); besides,
+ * the broker asks a deactivated API account once an hour with the minimal probe request and reactivates it by itself
+ * as soon as the probe answers (probeDeactivated(), after a top-up nobody has to remember the reactivation).
  * The holds themselves (which repository is paused for which purpose) are derived from that state.
  */
 export type HoldPurpose = 'coding' | 'review';
 /** Queue and status code of a start the hold kept back; nothing was dispatched and no attempt counted. */
 export const providerHoldCode = 'PROVIDER_HOLD';
 export const holdProbeIntervalMs = 15 * 60000;
+/** How often a deactivated API account is asked again with the minimal probe request. */
+export const apiReactivationProbeIntervalMs = 60 * 60000;
 /** The merge pass's status of a pull request waiting for a review while the review accounts are used up. */
 export const reviewPausedText = 'KI-Review pausiert: alle Review-Konten erschöpft';
 const accountLabels: Record<Account, string> = { anthropic: 'Anthropic API', subscription: 'Abo', openai: 'OpenAI', chatgpt: 'ChatGPT-Abo' };
@@ -65,6 +69,8 @@ export class ProviderHolds {
   private answers = new Map<Account, { at: number; resetAt: number | null }>();
   /** The latest successful answer per account: an older exhaustion answer arriving later is ignored. */
   private successAt = new Map<Account, number>();
+  /** When a deactivated API account was last asked again (probeDeactivated). */
+  private apiProbedAt = new Map<Account, number>();
   private active = new Map<string, Active>();
   /** The repository that got the start notice of a paused purpose; its end notice goes there too. */
   private noticed = new Map<HoldPurpose, Target>();
@@ -124,6 +130,25 @@ export class ProviderHolds {
     console.log(JSON.stringify({ event: 'factory-account-limits', outcome: 'reactivated', account, actor, wasRemembered: known }));
     return known;
   }
+  /**
+   * Asks every deactivated API account again, each at most once per hour (from the time it was deactivated, or at once after a
+   * broker restart that restored an older deactivation). A probe that answers reactivates the account; any other answer keeps it
+   * deactivated. Returns the accounts reactivated.
+   */
+  async probeDeactivated(): Promise<Account[]> {
+    const probe = this.options.probe, reactivated: Account[] = [];
+    if (!probe) return reactivated;
+    for (const account of ['anthropic', 'openai'] as const) {
+      const answer = this.answers.get(account);
+      if (!answer) { this.apiProbedAt.delete(account); continue; }
+      if (this.now() - (this.apiProbedAt.get(account) ?? answer.at) < apiReactivationProbeIntervalMs) continue;
+      this.apiProbedAt.set(account, this.now());
+      const outcome = await probe({ repositoryId: 0, repository: '' }, 'coding', account).catch(() => 'unknown' as const);
+      console.log(JSON.stringify({ event: 'factory-account-limits', outcome: 'reactivation-probe', account, answer: outcome }));
+      if (outcome === 'available' && this.answers.has(account)) { this.reactivate(account, 'probe'); this.apiProbedAt.delete(account); reactivated.push(account); }
+    }
+    return reactivated;
+  }
   /** A definite exhaustion answer of an account, observed at `at` (an older answer than the last success is ignored). */
   exhaustedAnswer(target: Target, purpose: HoldPurpose, exhaustion: Exhaustion, at = this.now()) {
     const key = exhaustion.account, previous = this.answers.get(key);
@@ -141,7 +166,7 @@ export class ProviderHolds {
     if (kind === 'api' && !previous) {
       console.log(JSON.stringify({ event: 'factory-account-limits', outcome: 'disabled', account: key, repositoryId: target.repositoryId, purpose }));
       void this.notify(target, [`SF API-Konto deaktiviert: ${accountLabels[key]}`, `${accountLabels[key]} meldet erschöpftes Guthaben bzw. Kontingent und wurde deaktiviert; die Factory nutzt es nicht mehr.`,
-        `Nach dem Aufladen muss es wieder aktiviert werden: POST /v1/limits/reactivate am Broker mit {"account":"${key}"} (Monitor oder SF Manager). Bis dahin laufen Aufgaben auf den übrigen Konten oder bleiben in der Warteschlange.`]);
+        `Die Factory fragt das Konto stündlich mit einer kleinen Anfrage ab und nutzt es nach dem Aufladen von selbst wieder; sofort geht es mit POST /v1/limits/reactivate am Broker mit {"account":"${key}"}. Bis dahin laufen Aufgaben auf den übrigen Konten oder bleiben in der Warteschlange.`]);
     }
   }
   /** A successful answer (a probe, a run or a call) of an account: it is no longer used up, and a hold of the purpose ends. A deactivated API account stays so. */
