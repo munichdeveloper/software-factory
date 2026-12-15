@@ -217,6 +217,12 @@ export const configSchema = z.strictObject({
       validationWorkflow: z.string().regex(/^[a-zA-Z0-9_-]+\.ya?ml$/).nullable().default(null),
       /** Temporal executor: the worker's commands may use a private loopback (local server, browser tests); other network stays closed. */
       loopback: z.boolean().default(false),
+      /**
+       * Temporal executor: the worker's network also reaches the package registries (`registryAllowlist`), so it builds and
+       * tests like the repository's CI. Needs the executor workflow and Harness that open exactly those hosts. Optional without
+       * a default, so configurations that leave it out keep their hash.
+       */
+      registries: z.boolean().optional(),
       /** Tells the worker to keep each change to the task's one concern and to propose a split instead of one large PR. */
       smallPullRequests: z.boolean().default(true),
       /**

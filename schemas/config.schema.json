@@ -428,6 +428,9 @@
                   "default": false,
                   "type": "boolean"
                 },
+                "registries": {
+                  "type": "boolean"
+                },
                 "smallPullRequests": {
                   "default": true,
                   "type": "boolean"

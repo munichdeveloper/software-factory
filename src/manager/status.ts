@@ -39,10 +39,10 @@ function blocked(task: Task, repository: string, readyIsGrant: boolean, config: 
     state.push(`**Blocked because the independent validation ${verdict === 'failed' ? 'failed' : `ended as \`${verdict}\``}**${validation ? `: ${validationReasons[validation.reason] ?? validation.reason}` : ''}.`);
     if (failed.length) state.push(`Failed checks: ${failed.join(', ')}.`);
     // Program output, repeated as inert plain text in a code-free quotation (last lines of each failed check).
-    for (const entry of validation?.outputs?.slice(0, 3) ?? []) state.push('', `Last output of \`${entry.name}\` (unverified program output):`, ...entry.output.split('\n').slice(-40).map(line => `> ${quoted(line)}`.trimEnd()));
+    for (const entry of validation?.outputs?.slice(0, 3) ?? []) state.push('', `Last output of \`${entry.name}\` (unverified program output):`, ...entry.output.split('\n').slice(-50).map(line => `> ${quoted(line)}`.trimEnd()));
     if (validation) state.push(`Validation run: https://github.com/${repository}/actions/runs/${validation.runId}`,
-      // The job log only carries the verdict; the output of each check is uploaded as a separate artifact of that run.
-      `Output of the checks: download the artifact \`coding-validation-logs-${task.latest!.input.executionId}\` in the "Artifacts" section at the bottom of that run page (one log file per check, kept for 7 days).`);
+      // The job log carries the verdict and the last lines of each failed check; the complete output of each check is uploaded as a separate artifact of that run.
+      `Complete output of the checks: download the artifact \`coding-validation-logs-${task.latest!.input.executionId}\` in the "Artifacts" section at the bottom of that run page (one log file per check, kept for 7 days).`);
     state.push(model === 'success' ? 'The worker itself reported success; it could not run these checks in its isolated environment.' : `The worker itself reported \`${model ?? 'blocked'}\`.`);
     needs = `${task.reworkable ? '' : config.execution.rework && task.attemptsUsed > 1 ? `The automatic rework attempts are used up (${task.attemptsUsed} of ${task.attemptLimit} attempts). ` : 'The Factory does not repair a failed validation on its own in this installation. '}Either fix the failing checks in the draft pull request and merge it yourself, or ${again}.`;
   } else {

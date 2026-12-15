@@ -56,6 +56,14 @@ export function outputExcerpt(text: string, secrets: string[] = []): string {
     .replace(/((?:token|secret|password|passwd|api[_-]?key)\w*\s*[=:]\s*)\S+/gi, '$1***');
   return plain.split('\n').map(line => line.trimEnd()).join('\n').trim().split('\n').slice(-excerptLines).join('\n').slice(-excerptChars);
 }
+/**
+ * The job-log form of a failed check's excerpt. The text is program output of the code under test: a line that starts
+ * with `::` (or `##[`) would run as a workflow command (`::stop-commands::`, `::add-mask::`, `::error::`, ...), and the
+ * runner ignores leading whitespace when it looks for one. Every line therefore gets a visible `| ` prefix.
+ */
+export function logExcerpt(name: string, exitCode: number | null, output: string): string {
+  return `${name} failed (exit ${exitCode ?? 'none'}), last ${excerptLines} lines of its output (masked):\n${output.split('\n').map(line => `| ${line}`).join('\n')}`;
+}
 const launchFailure = /Failed to launch|executable doesn't exist|browserType\.launch/i;
 const absolutePath = /^\/[^\n\0]+$/;
 async function fingerprint(root: string, paths: string[]) {
@@ -132,7 +140,7 @@ export async function runCodingValidation(options: { target: string; artifact: C
     const output = passed ? '' : outputExcerpt(outputs.get(name) ?? '', Object.values(plan.environment));
     report.checks.push({ name, status: passed ? 'passed' : 'failed', exitCode, ...(output ? { output } : {}) });
     // The masked tail goes to the job log too, so a failure is readable without downloading the artifact.
-    if (output) console.error(`::group::${name} failed (exit ${exitCode ?? 'none'}), last lines\n${output}\n::endgroup::`);
+    if (output) console.error(logExcerpt(name, exitCode, output));
   };
   const environment = { ...plan.environment, CI: 'true', COMPOSE_PROJECT_NAME: `${plan.composeProjectPrefix}-${options.workflowRunId}` };
   let paths: string[] = [], before = '', docker = false, database = '';

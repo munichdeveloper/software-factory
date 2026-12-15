@@ -98,9 +98,7 @@ describe('context references the broker adds', () => {
     const refs = requests[0]!.task.contextReferences;
     expect(refs).toHaveLength(limits.contextReferences);
     expect(refs.every(r => r.length <= limits.contextReferenceChars)).toBe(true);
-    // The registries entry takes the first free slot; the survey's long entry follows and is trimmed.
-    expect(refs[27]).toMatch(/^sf-context sandbox registries /);
-    expect(refs[28]).toHaveLength(limits.contextReferenceChars);
+    expect(refs[27]).toHaveLength(limits.contextReferenceChars);
   });
 });
 

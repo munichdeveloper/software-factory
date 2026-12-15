@@ -1,10 +1,10 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, basename, resolve, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
-import { capturedLog, materializeCodingArtifact, runCodingValidation, runnerDockerHost, spawnCaptured } from '../src/runtime/validation.js';
+import { logExcerpt, capturedLog, materializeCodingArtifact, runCodingValidation, runnerDockerHost, spawnCaptured } from '../src/runtime/validation.js';
 import { bindValidation, defaultValidationPlan, logCutMarker, validationPlanSchema } from '../src/runtime/validation-contract.js';
 import type { CodingArtifact } from '../src/workers/coding.js';
 import { reportFor } from './validation-fixtures.js';
@@ -203,6 +203,21 @@ it('keeps the last 50 lines of a failed check with secrets masked, and none for 
     command: async (name, _a, _s, _e, capture) => { capture?.(Array.from({ length: 100 }, (_, i) => `line ${i + 1}`).join('\n') + '\nfailed with not-a-real-token-value\n'); return name === 'test' ? 1 : 0; } });
   const test = report.checks.find(c => c.name === 'test')!, lines = test.output!.split('\n');
   expect(lines).toHaveLength(50); expect(lines.at(-1)).toBe('failed with ***'); expect(lines[0]).toBe('line 52'); expect(report.checks.find(c => c.name === 'install')?.output).toBeUndefined();
+});
+it('writes the masked last 50 lines of a failed check to the job log, without lines that act as workflow commands', async () => {
+  const f = await fixture(), plan = validationPlanSchema.parse({ environment: { SERVICE_TOKEN: 'not-a-real-token-value' } }); await materializeCodingArtifact(f.root, f.artifact, f.request);
+  const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  try {
+    await runCodingValidation({ target: f.root, artifact: f.artifact, plan, workflowRunId: 37, hosted: false,
+      command: async (name, _a, _s, _e, capture) => { capture?.(['::stop-commands::abc', '  ::add-mask::x', '##[error]boom', ...Array.from({ length: 60 }, (_, i) => `line ${i + 1}`), '::error::injected', 'failed with not-a-real-token-value'].join('\n')); return name === 'test' ? 1 : 0; } });
+    const text = log.mock.calls.map(c => String(c[0])).join('\n'), lines = text.split('\n');
+    expect(lines[0]).toBe('test failed (exit 1), last 50 lines of its output (masked):');
+    expect(lines.slice(1)).toHaveLength(50); expect(lines.slice(1).every(line => line.startsWith('| '))).toBe(true);
+    expect(lines.at(-1)).toBe('| failed with ***'); expect(text).not.toContain('not-a-real-token-value');
+    expect(lines.some(line => /^\s*(::|##\[)/.test(line))).toBe(false); expect(text).toContain('| ::error::injected');
+    expect(text).not.toContain('install failed');
+  } finally { log.mockRestore(); }
+  expect(logExcerpt('build', null, '::endgroup::\nok')).toBe('build failed (exit none), last 50 lines of its output (masked):\n| ::endgroup::\n| ok');
 });
 it('captures output that arrives after the process exited', async () => {
   const result = await spawnCaptured('sh', ['-c', `node -e "setTimeout(() => console.log('late launch error'), 300)" & exit 3`], { cwd: tmpdir(), env: { PATH: process.env.PATH } });

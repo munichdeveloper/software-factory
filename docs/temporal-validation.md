@@ -2,7 +2,7 @@
 
 Coding and automated validation are separate jobs. The coding job keeps its restricted model environment. A fresh GitHub-hosted runner downloads the original artifact, checks its execution/task/base binding, applies bounded file changes to a clean checkout, and validates without the model secret or broker credentials. It never runs on the Temporal host or a production deployment host.
 
-The original model artifact remains immutable: its own `blocked` status is never rewritten. The run result is a separate decision. When the model reported `blocked` for a nonempty change and the independent validation of exactly that change `passed`, the run result is `success`, so the task continues to its pull request and the merge pass like any validated run. The coding sandbox is offline, so a worker that could not install dependencies or run checks itself reports `blocked` for complete work (controla#63); the passed validation is the evidence it lacked. Both statuses appear in the Draft PR and durable broker records. The coding request tells the worker that its environment is offline, that it should not install dependencies or run the project's build, test, lint or browser commands, and that it reports `blocked` only for an incomplete implementation; the validation job runs those checks. The text is stored once per execution, so an execution dispatched before this guidance keeps the request it was sent. A valid nonempty `success` or `blocked` artifact can produce a review Draft, including when checks fail or the project is unsupported. Failed/unsupported checks remain explicit and cannot make the task successful. Missing, invalid, mismatched or ambiguous artifacts/reports fail closed before publication. Manual acceptance criteria remain separate.
+The original model artifact remains immutable: its own `blocked` status is never rewritten. The run result is a separate decision. When the model reported `blocked` for a nonempty change and the independent validation of exactly that change `passed`, the run result is `success`, so the task continues to its pull request and the merge pass like any validated run. By default the coding sandbox is offline, so a worker that could not install dependencies or run checks itself reports `blocked` for complete work (controla#63); the passed validation is the evidence it lacked. A result that could not be verified in the worker is not `blocked` as long as the validation can check it. Both statuses appear in the Draft PR and durable broker records. The coding request tells the worker that its environment is offline, that it should not install dependencies or run the project's build, test, lint or browser commands, and that it reports `blocked` only for an incomplete implementation; the validation job runs those checks. The text is stored once per execution, so an execution dispatched before this guidance keeps the request it was sent. A valid nonempty `success` or `blocked` artifact can produce a review Draft, including when checks fail or the project is unsupported. Failed/unsupported checks remain explicit and cannot make the task successful. Missing, invalid, mismatched or ambiguous artifacts/reports fail closed before publication. Manual acceptance criteria remain separate.
 
 ## Installation and compatibility
 
@@ -36,7 +36,7 @@ Repositories that check in generated files (for example a bundle built from `src
 
 #### Regeneration after the run
 
-The coding worker runs offline without installed dependencies, so it can never run such a command itself. An entry with `"regenerate": true` lets the Factory do it (SF #281):
+The coding worker usually runs without network (see "Package registries for the worker" for the opt-in), so it cannot run such a command itself. An entry with `"regenerate": true` lets the Factory do it (SF #281):
 
 ```json
 { "generated": [{ "command": "npm run bundle", "paths": ["bundle"], "regenerate": true }] }
@@ -58,7 +58,7 @@ Project commands run as a separate `sf-validator` account with an empty inherite
 
 Reports bind execution ID, task ID/version, frozen base SHA, canonical original artifact hash, plan hash, source Actions run, validation run and first run attempt. The broker verifies these against its correlated run and stores an immutable report plus digest separately from the original coding artifact. A passing report requires required checks and source integrity; mutations of tracked/applied source during validation prevent a pass. Source integrity is not proof that repository tests are complete or adversary-proof. No artifact source enters Temporal history.
 
-Artifacts are named `coding-result-EXECUTION_ID`, `coding-validation-EXECUTION_ID` and `coding-validation-logs-EXECUTION_ID` with seven-day retention. The bounded report is `validation.json`; logs are separate, capped per check, and not forwarded as GitHub command-channel output. Publication continues through durable claims, receipts and reconciliation. Restart between artifact and report persistence reuses the same compute run. Review Draft publication preserves normal scope/path/approval checks and does not authorize merge or deployment.
+Artifacts are named `coding-result-EXECUTION_ID`, `coding-validation-EXECUTION_ID` and `coding-validation-logs-EXECUTION_ID` with seven-day retention. The bounded report is `validation.json`; logs are separate and capped per check. The artifacts are not forwarded as GitHub command-channel output; the job log only gets the masked last 50 lines of each failed check, each line prefixed with `| ` so that output of the code under test cannot act as a workflow command (`::…::`, `##[…]`). Publication continues through durable claims, receipts and reconciliation. Restart between artifact and report persistence reuses the same compute run. Review Draft publication preserves normal scope/path/approval checks and does not authorize merge or deployment.
 
 Focused tests cover original blocked status with passing/failing validation, missing/forged report rejection, hostile paths/symlinks, source mutation, Docker cleanup, reserved environment names and publication response-loss reconciliation. The real GitHub/Temporal acceptance evidence is recorded separately; a unit fixture is not a real model or browser/Docker run.
 
@@ -144,10 +144,19 @@ its Chromium before the isolated step and the Harness shares it read-only with t
 In this mode the checkout is marked untrusted for Codex, so a repository `.codex/config.toml` is not applied. The mode
 relies on an experimental Codex feature and is therefore opt-in per repository.
 
-
 ## Package registries for the worker
 
-Every coding request carries `sf-context sandbox registries <hosts>`. The hosts are defined once, as `registryAllowlist` in
-`src/runtime/coding-context.ts`: npm, Maven Central and GitHub Packages (with the validation's read token). The executor
-workflow and Harness must allow exactly these hosts and nothing else. The worker then builds and tests like the repository's
-CI. When the hosted validation fails, the last 50 lines of the failed command (masked) are also written to the job log.
+By default the worker has no network, and the request says so (the offline guidance above). With
+`workers.coding.registries: true` the broker instead adds `sf-context sandbox registries <hosts>` to the request and tells
+the worker that its network reaches the package registries of the repository and nothing else: it installs dependencies,
+compiles and runs the tests like the repository's CI (`npm ci`, `npm test`, `mvn -B test`, each within 5 minutes), and
+leaves checks it cannot run to the hosted validation, which is not `blocked`. Browser and Docker checks stay with the validation.
+
+The hosts are defined once, as `registryAllowlist` in `src/runtime/coding-context.ts`: `registry.npmjs.org`,
+`repo.maven.apache.org`, `repo1.maven.org`, `maven.pkg.github.com` and `npm.pkg.github.com` (GitHub Packages only with the
+validation's read token). The option stays off until the executor workflow and the Harness open the worker's network to
+exactly these hosts (and drop the npm preparation step before the network is closed); the broker does not grant network
+itself. Do not switch it on earlier: the worker would then try installations that fail.
+
+When the hosted validation fails, the masked last 50 lines of each failed command are written to the job log, and the
+result comment quotes them with the failed checks; the complete log stays in the artifact.
