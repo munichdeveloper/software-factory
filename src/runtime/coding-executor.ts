@@ -132,6 +132,15 @@ export const noChecksValidationGuidance = '\n\nFactory execution context: your e
  */
 export const validationGuidance = '\n\nFactory execution context: your environment has no network access. After coding, a separate hosted validation job installs the dependencies, runs the project\'s build, tests, browser and configured Docker checks on your change, and its result decides whether the change is accepted. Never install or update dependencies and never use the network; skip browser, Docker and any command that needs the network. If `node_modules` exists in the workspace, run the project\'s offline checks from its `package.json` scripts (type check and unit tests, for example `typecheck`, `test`, `lint`, whichever exist) before reporting, each limited with `timeout` (at most 5 minutes), fix the failures and run them again. If `node_modules` is missing, leave all checks to the validation job; a check you cannot run here is not `blocked`. If the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone; the Factory resolves the lockfile after your run. Report `success` when the implementation is complete, and say which checks you ran with their result and which you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
 /**
+ * The plan's own check commands (`generated` entries without `regenerate`, e.g. `npm run lint`), named to the worker so it
+ * runs them before reporting; '' without such entries, so the request stays as it was. Appended to the guidance before it is stored.
+ */
+export function planChecksGuidance(plan: { generated?: { command: string; regenerate?: true }[] }): string {
+  const commands = [...new Set((plan.generated ?? []).filter(e => !e.regenerate).map(e => e.command))];
+  if (!commands.length) return '';
+  return ` The validation plan of this repository also runs ${commands.map(c => `\`${c}\``).join(', ')}: if \`node_modules\` exists, run ${commands.length > 1 ? 'each of these commands' : 'this command'} before reporting, limited with \`timeout\` (at most 5 minutes), and fix what it reports; a failure found only by the validation job costs a whole rework run.`;
+}
+/**
  * With `workers.coding.registries` the executor workflow and Harness open the worker's network to `registryAllowlist` (the
  * request carries `registriesEntry`), so the worker builds and tests like the repository's CI. Sent only then: until the
  * grant exists the guidance above stays true. Resolved once per execution like `validationGuidance`.
@@ -542,11 +551,11 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     // Resolved once and stored, like the coding context below: an execution dispatched before this guidance existed
     // keeps the text it was sent, so its later polls rebuild the identical request.
     const guidance = snapshot.validationPlan ? (await effects.perform({ key: 'coding-guidance', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
-      validate: z.strictObject({ text: z.string().max(2000) }).parse, reconcile: async () => null,
+      validate: z.strictObject({ text: z.string().max(4000) }).parse, reconcile: async () => null,
       apply: async () => {
         try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { text: legacyValidationGuidance }; }
         catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
-        return { text: coding.registries === true ? registryValidationGuidance : validationGuidance };
+        return { text: (coding.registries === true ? registryValidationGuidance : validationGuidance) + planChecksGuidance(snapshot.validationPlan!) };
       } })).text : '';
     // Resolved once and stored like the guidance above: switching the rule later does not change a dispatched request.
     const scope = (await effects.perform({ key: 'coding-scope', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
