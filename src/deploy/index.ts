@@ -4,7 +4,7 @@ import { PassThrough, Readable } from 'node:stream';
 import type { Config } from '../config/index.js';
 import type { DeployPort, DeploymentState } from './github.js';
 import { acceptanceEnvironmentScript, activateScript, environmentScript, remoteValue, uploadScript } from './remote.js';
-import { runProcess, type Transport } from './transport.js';
+import { runProcess, type RemoteResult, type Transport } from './transport.js';
 
 export type DeployEvent = { name: string; ref: string; payload: Record<string, unknown> };
 export type DeployDecision =
@@ -109,8 +109,15 @@ export function archive(sourceDir: string) {
   const stream = new PassThrough({ highWaterMark: 1 << 20 });
   child.stdout.pipe(stream);
   const done = new Promise<number>(resolve => { child.on('close', code => resolve(code ?? 1)); child.on('error', () => { stream.destroy(); resolve(1); }); });
-  return { stream, done };
+  /** Ends `git archive` and destroys the stream: with nobody reading, git would block on its write and `done` never settle. */
+  const abort = () => { child.kill('SIGKILL'); stream.destroy(); };
+  return { stream, done, abort };
 }
+
+/** Upper bound for the upload and for writing each environment file; never more than what is left of deploy.timeoutMinutes. */
+export const SHORT_STEP_LIMIT_MS = 5 * 60000;
+/** How long past a step's limit a transport that ignores its timeout is waited for. */
+const TRANSPORT_GRACE_MS = 5000;
 
 export type DeployContext = { config: Config; sha: string; sourceDir: string; transport: Transport; port: DeployPort; logUrl?: string; log?: (line: string) => void;
   /** Updated with the phase the deploy is currently in, so a caller's hard limit can name where it hung. */
@@ -139,6 +146,19 @@ export async function executeDeploy(context: DeployContext): Promise<DeployRepor
   const deadline = began + deploy.timeoutMinutes * 60000;
   // Every remote call gets what is left of deploy.timeoutMinutes, so the phases together never exceed it.
   const timeoutMs = () => Math.max(1000, deadline - Date.now());
+  const stepMs = () => Math.min(SHORT_STEP_LIMIT_MS, timeoutMs());
+  const budgetArg = (ms: number) => String(Math.max(1, Math.floor(ms / 1000) - 5));
+  /** Runs a remote call; a transport that does not answer within its limit (plus grace) fails the deploy naming the phase. */
+  const call = async (phase: string, ms: number, run: () => Promise<RemoteResult>, abort?: () => void): Promise<RemoteResult> => {
+    enter(phase);
+    let timer: NodeJS.Timeout | undefined;
+    const silent = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`Deployment phase ${phase} timed out after ${seconds(ms)}`)), ms + TRANSPORT_GRACE_MS); });
+    try {
+      const result = await Promise.race([run(), silent]);
+      if (result.code !== 0 && result.stderr.includes('Timed out')) abort?.();
+      return result;
+    } catch (error) { abort?.(); throw error; } finally { clearTimeout(timer); }
+  };
   const enter = (phase: string) => { if (context.progress) context.progress.phase = phase; };
   const seconds = (ms: number) => `${Math.round(ms / 1000)}s`;
   const phaseLine = (name: string, start: number, ms: number, detail = '') =>
@@ -154,15 +174,19 @@ export async function executeDeploy(context: DeployContext): Promise<DeployRepor
     enter('upload');
     const uploadStart = Date.now();
     const tar = archive(sourceDir);
-    const upload = await transport.run(uploadScript, [deploy.path, sha], tar.stream, timeoutMs());
+    const uploadMs = stepMs();
+    const upload = await call('upload', uploadMs, () => transport.run(uploadScript, [deploy.path, sha, budgetArg(uploadMs)], tar.stream, uploadMs), tar.abort);
     phaseLine('upload', uploadStart, Date.now() - uploadStart, upload.code === 0 ? '' : ` (failed, exit ${upload.code})`);
-    if ((await tar.done) !== 0 || upload.code !== 0 || remoteValue(upload.stdout, 'SF_DEPLOY_UPLOADED') !== sha) {
+    // A failed upload leaves nobody reading the archive: end it instead of waiting for it.
+    if (upload.code !== 0) tar.abort();
+    if (upload.code !== 0 || (await tar.done) !== 0 || remoteValue(upload.stdout, 'SF_DEPLOY_UPLOADED') !== sha) {
       log(upload.stderr.trim());
       throw new Error(`Deployment upload failed (exit ${upload.code})`);
     }
     log(`Uploaded ${sha} to ${deploy.path}/releases/${sha}`);
     const environment = context.environment ?? { values: [], empty: [] };
-    const written = await transport.run(environmentScript, [deploy.path, sha], Readable.from([renderDeployEnvironment(environment)]), timeoutMs());
+    const writeMs = stepMs();
+    const written = await call('environment', writeMs, () => transport.run(environmentScript, [deploy.path, sha, budgetArg(writeMs)], Readable.from([renderDeployEnvironment(environment)]), writeMs));
     if (written.code !== 0 || remoteValue(written.stdout, 'SF_DEPLOY_ENVIRONMENT') !== sha) {
       log(written.stderr.trim());
       throw new Error(`Deployment environment could not be written (exit ${written.code})`);
@@ -170,7 +194,8 @@ export async function executeDeploy(context: DeployContext): Promise<DeployRepor
     if (environment.values.length) log(`Deployment environment: ${environment.values.map(([name]) => name).join(', ')}`);
     if (environment.empty.length) log(`Deployment environment left out (empty): ${environment.empty.join(', ')}`);
     const acceptance = context.acceptanceEnvironment ?? { values: [], empty: [] };
-    const acceptanceWritten = await transport.run(acceptanceEnvironmentScript, [deploy.path, sha], Readable.from([renderDeployEnvironment(acceptance)]), timeoutMs());
+    const acceptanceMs = stepMs();
+    const acceptanceWritten = await call('acceptance-environment', acceptanceMs, () => transport.run(acceptanceEnvironmentScript, [deploy.path, sha, budgetArg(acceptanceMs)], Readable.from([renderDeployEnvironment(acceptance)]), acceptanceMs));
     if (acceptanceWritten.code !== 0 || remoteValue(acceptanceWritten.stdout, 'SF_DEPLOY_ACCEPTANCE_ENVIRONMENT') !== sha) {
       log(acceptanceWritten.stderr.trim());
       throw new Error(`Acceptance environment could not be written (exit ${acceptanceWritten.code})`);
@@ -178,9 +203,10 @@ export async function executeDeploy(context: DeployContext): Promise<DeployRepor
     if (acceptance.values.length) log(`Acceptance environment: ${acceptance.values.map(([name]) => name).join(', ')}`);
     if (acceptance.empty.length) log(`Acceptance environment left out (empty): ${acceptance.empty.join(', ')}`);
     const project = deploy.project ?? deploy.path.split('/').at(-1)!.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
-    const result = await transport.run(activateScript, [deploy.path, sha, project, deploy.composeFile, deploy.envFile ?? '',
+    const activateMs = timeoutMs();
+    const result = await call('activate', activateMs, () => transport.run(activateScript, [deploy.path, sha, project, deploy.composeFile, deploy.envFile ?? '',
       String(deploy.keepReleases), deploy.healthcheck.url ?? '', String(deploy.healthcheck.timeoutSeconds), deploy.rollback ? '1' : '0',
-      deploy.verify.script ?? '', String(deploy.verify.timeoutSeconds), deploy.verify.rollback ? '1' : '0'], undefined, timeoutMs(), onLine);
+      deploy.verify.script ?? '', String(deploy.verify.timeoutSeconds), deploy.verify.rollback ? '1' : '0', budgetArg(activateMs)], undefined, activateMs, onLine));
     // Transports that cannot stream deliver the phase lines only now.
     if (!streamed) for (const line of result.stdout.split('\n')) onLine(line);
     if (result.stderr.trim()) log(result.stderr.trim());

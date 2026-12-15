@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -378,6 +378,59 @@ describe('docker-ssh deployment', () => {
     await expect(executeDeploy({ config: config({ githubDeployment: true }), sha, sourceDir: repo, transport: failing, port })).rejects.toThrow('Deployment upload failed (exit 255)');
     expect(port.statuses.map(s => s.state)).toEqual(['in_progress', 'error']);
   });
+
+  it('ends at once with the phase named when the upload fails without reading the archive', async () => {
+    // A large archive fills the pipe: without an abort, git archive would block and tar.done never settle.
+    const sha = await commit({ 'compose.yaml': 'services: {}\n', 'big.bin': 'x'.repeat(8 << 20) });
+    const failing: Transport = { run: async () => ({ code: 255, stdout: '', stderr: 'Connection reset' }), close: async () => {} };
+    const began = Date.now();
+    await expect(executeDeploy({ config: config(), sha, sourceDir: repo, transport: failing, port: new FakePort() })).rejects.toThrow('Deployment upload failed (exit 255)');
+    expect(Date.now() - began).toBeLessThan(5000);
+  });
+
+  it('gives the upload and each environment write a short limit and names a phase that never answers', async () => {
+    const sha = await commit({ 'compose.yaml': 'services: {}\n' });
+    const limits: number[] = [];
+    const scriptArgs: string[][] = [];
+    const base = new LocalTransport(env);
+    const recording: Transport = { close: () => base.close(),
+      run: (script, args, stdin, timeoutMs, onLine) => { limits.push(timeoutMs!); scriptArgs.push(args); return base.run(script, args, stdin, timeoutMs, onLine); } };
+    const report = await executeDeploy({ config: config({ path: join(root, 'srv', 'app'), project: 'app', timeoutMinutes: 60 }), sha, sourceDir: repo, transport: recording, port: new FakePort() });
+    expect(report.outcome).toBe('deployed');
+    expect(limits.slice(0, 3).every(ms => ms <= 5 * 60000)).toBe(true);
+    expect(limits[3]).toBeGreaterThan(5 * 60000);
+    expect(scriptArgs[3]!.at(-1)).toMatch(/^\d+$/);
+    expect(Number(scriptArgs[3]!.at(-1))).toBeLessThan(3600);
+
+    const silent: Transport = { run: () => new Promise(() => {}), close: async () => {} };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const progress = { phase: '' };
+      const result = expect(executeDeploy({ config: config({ path: join(root, 'srv', 'app'), timeoutMinutes: 60 }), sha, sourceDir: repo, transport: silent, port: new FakePort(), progress })).rejects.toThrow('Deployment phase upload timed out after 300s');
+      while (progress.phase !== 'upload') await new Promise(resolve => setImmediate(resolve));
+      await vi.advanceTimersByTimeAsync(5 * 60000 + 6000);
+      await result;
+      expect(progress.phase).toBe('upload');
+    } finally { vi.useRealTimers(); }
+  }, 30000);
+
+  it('stops a remote step at its limit, reports its phase as failed and releases the deploy lock', async () => {
+    const sha = await commit({ 'compose.yaml': 'services: {}\n' });
+    // Fake docker that hangs on build; the script's own budget must end it long before the local limit.
+    await writeFile(join(bin, 'docker'), fakeDocker.replace('dir=""', '[ "$2" = "--project-directory" ] || true\ncase " $* " in *" build "*) sleep 60 ;; esac\ndir=""'));
+    const lines: string[] = [];
+    const began = Date.now();
+    const base = new LocalTransport(env);
+    // Budget of 8 seconds instead of the 60 minutes the local side would allow.
+    const transport: Transport = { close: () => base.close(),
+      run: (script, args, stdin, timeoutMs, onLine) => base.run(script, args.length === 13 ? [...args.slice(0, 12), '8'] : args, stdin, timeoutMs, onLine) };
+    const report = await executeDeploy({ config: config({ path: join(root, 'srv', 'app'), project: 'app', rollback: false, timeoutMinutes: 60 }), sha, sourceDir: repo, transport, port: new FakePort(), log: line => lines.push(line) });
+    expect(report.outcome).toBe('failed');
+    expect(Date.now() - began).toBeLessThan(30000);
+    expect(lines.some(line => /^Phase build: .*\(failed, exit (124|137)\)/.test(line))).toBe(true);
+    // The lock is free again: a non-blocking flock on it succeeds.
+    execFileSync('flock', ['-n', join(root, 'srv', 'app', '.sf-deploy.lock'), 'true']);
+  }, 60000);
 
   it('invokes OpenSSH with a pinned host key and a private key file only', async () => {
     const sha = await commit({ 'compose.yaml': 'services: {}\n' });
