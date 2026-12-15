@@ -2,7 +2,7 @@ import { Octokit } from '@octokit/rest';
 import { zipSync, strToU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
 import { registryAllowlist } from '../src/runtime/coding-context.js';
-import { ActionsCodingExecutor, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, executorWrapperMatches, legacyValidationGuidance, noChecksValidationGuidance, routedAgents, routedAccounts, withAccountChoice, storedSelection, validationGuidance, registryValidationGuidance } from '../src/runtime/coding-executor.js';
+import { ActionsCodingExecutor, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, executorWrapperMatches, legacyValidationGuidance, noChecksValidationGuidance, routedAgents, routedAccounts, withAccountChoice, storedSelection, validationGuidance, registryValidationGuidance, planChecksGuidance } from '../src/runtime/coding-executor.js';
 import type { AgentSelection } from '../src/runtime/agent-selection.js';
 import { smallPullRequestGuidance, testSecretGuidance } from '../src/workers/coding.js';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
@@ -285,6 +285,19 @@ it('tells a new validated execution to run the offline checks itself when node_m
   expect(validationGuidance.length).toBeLessThanOrEqual(2000);
   expect(noChecksValidationGuidance).toContain('Do not install dependencies');
   expect(noChecksValidationGuidance.length).toBeLessThanOrEqual(2000);
+});
+it('names the plan\'s generated check commands to the worker, and leaves the text alone without them or for an older execution', async () => {
+  const withLint = { ...defaultValidationPlan(), generated: [{ command: 'npm run lint', paths: ['dist'] }, { command: 'npm run gen', paths: ['gen'], regenerate: true as const }] };
+  const f = fixture(snapshotSchema.parse({ ...snapshot, validationPlan: withLint })); await f.poll(); await f.poll();
+  const text = f.requests[0]!.task.description;
+  expect(text).toBe(snapshot.admission.input.description + validationGuidance + planChecksGuidance(withLint) + smallPullRequestGuidance + testSecretGuidance);
+  expect(text).toContain('`npm run lint`'); expect(text).not.toContain('`npm run gen`'); expect(text).toContain('`timeout`');
+  expect(planChecksGuidance(defaultValidationPlan())).toBe('');
+  expect(planChecksGuidance({ generated: [{ command: 'npm run gen', regenerate: true }] })).toBe('');
+  const old = fixture(snapshotSchema.parse({ ...snapshot, validationPlan: withLint }), path => path === `/git/ref/heads/sf-temporal-executor/${snapshot.admission.input.executionId}` ? { object: { sha: snapshot.baseSha } } : undefined);
+  await old.poll();
+  expect(old.requests[0]!.task.description).toContain(legacyValidationGuidance);
+  expect(old.requests[0]!.task.description).not.toContain('npm run lint');
 });
 it('tells the worker to build and test with the package registries only after the repository opts in, and leaves the default offline', async () => {
   const plan = snapshotSchema.parse({ ...snapshot, validationPlan: defaultValidationPlan() });
