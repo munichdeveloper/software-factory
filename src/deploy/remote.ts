@@ -109,19 +109,37 @@ healthy() {
   done
   return 1
 }
-start() { compose "$1" up --detach --build --remove-orphans --wait --wait-timeout "$health_timeout" && healthy; }
+# Each phase reports itself when it starts and again with its start time and duration when it ends, so a hung deploy names its phase.
+phase() {
+  local name=$1 began=$SECONDS status=0 at; shift
+  at=$(date -u +%H:%M:%SZ)
+  echo "SF_DEPLOY_PHASE_START=$name"
+  "$@" || status=$?
+  echo "SF_DEPLOY_PHASE=$name start=$at duration=$((SECONDS - began))s status=$status"
+  return "$status"
+}
+start() {
+  phase build compose "$1" build || return 1
+  phase up compose "$1" up --detach --build --remove-orphans --wait --wait-timeout "$health_timeout" || return 1
+  phase health healthy
+}
 verify() {
   [ -z "$verify_script" ] && return 0
+  phase canary run_verify
+}
+run_verify() {
   local status=0
   ( cd "$release" && SF_RELEASE_SHA=$sha SF_DEPLOY_PROJECT=$project SF_DEPLOY_COMPOSE_FILE=$compose_file SF_DEPLOY_RELEASE_DIR=$release \
       timeout --kill-after=10 "$verify_timeout" bash "$release/$verify_script" ) >&2 || status=$?
   if [ "$status" = 0 ]; then echo "SF_DEPLOY_VERIFY=passed"; return 0; fi
   echo "SF_DEPLOY_VERIFY=failed"; return 1
 }
-verified=1
-if start "$release" && { verify || { verified=0; [ "$verify_rollback" != 1 ]; }; }; then
-  ln -sfn "$release" "$root/current.next"
-  mv -Tf "$root/current.next" "$root/current"
+# Switches "current" to the new release and removes what it no longer needs.
+reconcile() {
+  local kept dir
+  # phase runs this with "||", which disables set -e: a failed switch must be returned explicitly, not masked by the housekeeping below.
+  ln -sfn "$release" "$root/current.next" || return 1
+  mv -Tf "$root/current.next" "$root/current" || return 1
   kept=1
   while IFS= read -r dir; do
     dir=\${dir%/}
@@ -137,6 +155,10 @@ if start "$release" && { verify || { verified=0; [ "$verify_rollback" != 1 ]; };
   # cache is shared by all projects on the host, so only entries unused for three days go.
   docker image prune --all --force --filter "label=com.docker.compose.project=$project" >/dev/null 2>&1 || true
   docker builder prune --force --filter until=72h >/dev/null 2>&1 || true
+}
+verified=1
+if start "$release" && { verify || { verified=0; [ "$verify_rollback" != 1 ]; }; }; then
+  phase reconcile reconcile || exit 1
   if [ "$verified" = 0 ]; then echo "SF_DEPLOY_RESULT=verify-failed"; exit 5; fi
   echo "SF_DEPLOY_RESULT=deployed"
   exit 0

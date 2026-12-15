@@ -153,8 +153,8 @@ describe('shell quoting', () => {
 class LocalTransport implements Transport {
   closed = false;
   constructor(private env: NodeJS.ProcessEnv) {}
-  run(script: string, args: string[], stdin?: Readable, timeoutMs?: number) {
-    return runProcess('sh', ['-c', bashCommand(script, args)], stdin, timeoutMs, this.env);
+  run(script: string, args: string[], stdin?: Readable, timeoutMs?: number, onLine?: (line: string) => void) {
+    return runProcess('sh', ['-c', bashCommand(script, args)], stdin, timeoutMs, this.env, onLine);
   }
   async close() { this.closed = true; }
 }
@@ -207,6 +207,21 @@ describe('docker-ssh deployment', () => {
     expect(await readFile(log, 'utf8')).toContain(`up ${sha} project=app env=SECRET=1 release=${sha}`);
     expect(port.created).toEqual([{ sha, environment: 'production' }]);
     expect(port.statuses.map(s => s.state)).toEqual(['in_progress', 'success']);
+  });
+
+  it('logs one line per phase with start and duration as each phase ends, and tracks the current phase', async () => {
+    const sha = await commit({ 'compose.yaml': 'services: {}\n', 'verify.sh': 'exit 0\n' });
+    const lines: string[] = [], progress = { phase: '' }, seen: string[] = [];
+    const base = new LocalTransport(env);
+    const transport: Transport = { close: () => base.close(),
+      run: (script, args, stdin, timeoutMs, onLine) => base.run(script, args, stdin, timeoutMs, onLine && (line => { onLine(line); seen.push(progress.phase); })) };
+    const report = await executeDeploy({ config: config({ path: join(root, 'srv', 'app'), project: 'app', healthcheck: { timeoutSeconds: 10 }, verify: { script: 'verify.sh' } }),
+      sha, sourceDir: repo, transport, port: new FakePort(), log: line => lines.push(line), progress });
+    expect(report.outcome).toBe('deployed');
+    const phases = lines.filter(line => line.startsWith('Phase ')).map(line => line.split(':')[0]);
+    expect(phases).toEqual(['Phase upload', 'Phase build', 'Phase up', 'Phase health', 'Phase canary', 'Phase reconcile']);
+    for (const line of lines.filter(l => l.startsWith('Phase '))) expect(line).toMatch(/^Phase \w+: start \d\d:\d\d:\d\d\w* duration \d+s$/);
+    expect(seen).toContain('canary');
   });
 
   it('writes the deployment environment privately into the release before starting it', async () => {
@@ -280,6 +295,18 @@ describe('docker-ssh deployment', () => {
     expect(report.outcome).toBe('deployed');
     expect(await readlink(join(root, 'srv', 'app', 'current'))).toBe(join(root, 'srv', 'app', 'releases', next));
     expect(lines).toContain(`Warning: old releases could not be removed (check their owner on the target): ${shas[1]}`);
+  });
+
+  it('fails the deployment when the current link cannot be switched', async () => {
+    const first = await commit({ 'compose.yaml': 'services: {}\n', 'app.txt': 'v0' });
+    expect((await deploy(first)).outcome).toBe('deployed');
+    // An mv on the PATH that refuses to replace the current link, like a read-only target; the housekeeping after it succeeds.
+    await writeFile(join(bin, 'mv'), '#!/usr/bin/env bash\nfor a in "$@"; do [ "${a##*/}" = current ] && { echo "mv: cannot move $a: Read-only file system" >&2; exit 1; }; done\nexec /bin/mv "$@"\n');
+    await chmod(join(bin, 'mv'), 0o755);
+    const next = await commit({ 'app.txt': 'v1' });
+    const report = await deploy(next);
+    expect(report.outcome).toBe('failed');
+    expect(await readlink(join(root, 'srv', 'app', 'current'))).toBe(join(root, 'srv', 'app', 'releases', first));
   });
 
   it('restores the previous release when the new one fails to start', async () => {

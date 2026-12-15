@@ -11,7 +11,7 @@ vi.mock('../src/deploy/github.js', () => ({ GitHubDeployPort: class {
   defaultBranch = port.defaultBranch; workflowRuns = port.workflowRuns; createDeployment = port.createDeployment; setDeploymentStatus = port.setDeploymentStatus;
 } }));
 vi.mock('../src/deploy/index.js', async original => ({ ...(await original<typeof import('../src/deploy/index.js')>()), executeDeploy: deploy.executeDeploy }));
-import { main } from '../src/cli.js';
+import { hardLimitMinutes, main } from '../src/cli.js';
 
 const head = 'a'.repeat(40);
 const key = '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----';
@@ -62,4 +62,23 @@ it('respects the global kill switch', async () => {
   github.readConfig.mockResolvedValue('version: 1\nfactory:\n  enabled: false\n  scope: test\ndeploy:\n  enabled: true\n  trigger: push\n');
   await main(['deploy-plan']);
   expect(await readFile(join(dir, 'output'), 'utf8')).toBe('');
+});
+
+it('limits a deploy to just over deploy.timeoutMinutes instead of double plus two', () => {
+  const limits = { execution: { workerTimeoutMinutes: 40 }, deploy: { timeoutMinutes: 30 }, manager: { timeoutMinutes: 15 } };
+  expect(hardLimitMinutes('deploy', limits)).toBe(31);
+  expect(hardLimitMinutes('worker', limits)).toBe(40);
+  expect(hardLimitMinutes('manager', limits)).toBe(15);
+});
+it('names the phase a hung deploy was in when the hard limit fires', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout'] });
+  const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  deploy.executeDeploy.mockImplementation(async (context: { progress: { phase: string } }) => { context.progress.phase = 'canary'; await new Promise(() => {}); });
+  void main(['deploy', '--sha', head, '--source', dir]);
+  while (!deploy.executeDeploy.mock.calls.length) await new Promise(resolve => setImmediate(resolve));
+  await vi.advanceTimersByTimeAsync(31 * 60000 + 1);
+  expect(exit).toHaveBeenCalledWith(1);
+  expect(error).toHaveBeenCalledWith(expect.stringContaining('"phase":"canary"'));
+  vi.useRealTimers();
 });
