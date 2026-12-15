@@ -3,8 +3,8 @@ run-name: Factory deploy ${{ github.event.workflow_run.head_sha || github.sha }}
 on:
   # deploy.trigger "checks" (default): after these CI workflows succeeded on the default branch.
   workflow_run:
-    workflows: ["CI"]
-    types: [completed]
+    workflows: [ "CI" ]
+    types: [ completed ]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -12,15 +12,25 @@ on:
         default: false
 permissions: {}
 concurrency:
-  # Deployments run strictly one after another; only the newest queued run is kept.
-  group: ${{ github.repository }}-software-factory-deploy
+  # Deployments run strictly one after another; only the newest queued run is kept. GitHub keeps one waiting run per group,
+  # so only runs that can deploy (same condition as the job's `if`) enter the shared group. Every other run (CI of a PR
+  # branch, a failed CI) gets a group of its own and cannot replace the waiting deploy of a merged commit. The shared name is
+  # a non-empty literal on purpose: in Actions expressions '' is falsy, so `cond && '' || x` would always yield x.
+  group: >-
+    ${{ github.repository }}-software-factory-${{
+      ((github.event_name == 'workflow_dispatch') ||
+      (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch))
+      && 'deploy' || format('deploy-skipped-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   deploy:
     if: >-
-      (github.event_name == 'workflow_dispatch') ||
-      (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      (github.event_name == 'workflow_dispatch') || (github.event_name == 'push'
+      && github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch)
     runs-on: ${{ vars.SF_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 75
@@ -31,7 +41,7 @@ jobs:
       deployments: write
       actions: read
     steps:
-      - uses: munichdeveloper/software-factory@ab4503d771b01356c8a809f308141d456f5ef0b8
+      - uses: munichdeveloper/software-factory@c78910deefdc51f6bac354b9cb61935d9beffda0
         with:
           mode: deploy
           dry-run: ${{ inputs.dry_run || false }}
