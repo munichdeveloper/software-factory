@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { encodeEvent, type HarnessEvent } from '../src/state/events.js';
 import { runtimeServer, type RuntimeBinding } from '../src/runtime/server.js';
 import type { RuntimeStore } from '../src/runtime/store.js';
-import { buildTimeline, gaps, GitHubTimelineReader, union, type Timeline, type TimelineInput, type TimelineReader } from '../src/runtime/timeline.js';
+import { buildTimeline, gaps, mapLimit, GitHubTimelineReader, union, type Timeline, type TimelineInput, type TimelineReader } from '../src/runtime/timeline.js';
 import { config } from './helpers.js';
 
 const min = 60000;
@@ -32,6 +32,15 @@ const input = (over: Partial<TimelineInput> = {}): TimelineInput => ({
   ...over,
 });
 const bars = (t: Timeline, lane: string) => t.lanes.find(l => l.id === lane)!.bars.map(b => [b.label, b.kind, (Date.parse(b.end) - Date.parse(b.start)) / min]);
+
+describe('mapLimit', () => {
+  it('keeps the input order and never runs more than the limit at once', async () => {
+    let running = 0, peak = 0;
+    const out = await mapLimit([5, 1, 4, 2, 3], 2, async n => { running++; peak = Math.max(peak, running); await new Promise(r => setTimeout(r, n)); running--; return n * 10; });
+    expect(out).toEqual([50, 10, 40, 20, 30]);
+    expect(peak).toBe(2);
+  });
+});
 
 describe('task timeline', () => {
   it('splits each run into preparation, runner queue, coding, validation and collection', () => {
