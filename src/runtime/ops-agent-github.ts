@@ -174,9 +174,19 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         pulls.push({ number: f.number, title: f.title, headBranch: f.headBranch, head: f.head, base: f.base, baseBranch: f.baseBranch, draft: f.draft, sameRepository: f.sameRepository,
           labels: f.labels, mergeState: f.mergeState, checks: f.checks.map(c => ({ name: c.name, state: c.state, required: required.has(c.name), ...(c.summary ? { summary: inert(c.summary, checkExcerptMax) } : {}) })), mergeStep: step?.step ?? null, mergeDetail: step?.detail ?? null, adopted });
       }
+      // Required checks that are red on the base commit as well (the merge pass waits for the base): one entry per base commit.
+      const redBases: { branch: string; base: string; checks: string[] }[] = [];
+      for (const p of pulls) {
+        const isRed = (state: string) => ['failure', 'timed_out', 'startup_failure', 'error'].includes(state);
+        const red = p.checks.filter(c => c.required && isRed(c.state));
+        if (!red.length || !port.baseChecks || redBases.some(r => r.base === p.base)) continue;
+        const onBase = await port.baseChecks(p.base).then(list => new Set(list.filter(c => isRed(c.state)).map(c => c.name)), () => new Set<string>());
+        const same = red.filter(c => onBase.has(c.name));
+        if (same.length === red.length) redBases.push({ branch: p.baseBranch, base: p.base, checks: same.map(c => c.name) });
+      }
       const findings = (await a.store.findings(a.repositoryId)).filter(f => !f.resolvedAt)
         .map(f => ({ key: f.key, kind: f.kind, issueNumber: f.issueNumber, detail: f.detail, firstSeen: f.firstSeen }));
-      return { ...empty, tasks, pulls, findings, failure: view?.failure ?? null, maxCostUsd: (config.workers.coding && config.workers.coding.maxCostUsd) || null };
+      return { ...empty, tasks, pulls, findings, redBases, failure: view?.failure ?? null, maxCostUsd: (config.workers.coding && config.workers.coding.maxCostUsd) || null };
     },
     issues: {
       async open() { return (await a.api.paginate(a.api.issues.listForRepo, { owner, repo, labels: opsLabel, state: 'open', per_page: 100 })).filter(i => !i.pull_request).map(issue); },

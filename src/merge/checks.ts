@@ -4,8 +4,8 @@ import type { MergeManager } from './manager.js';
 import { checksReview, threadsReview } from './conflict.js';
 import { failedCheck, blockedLabel, passingStates, behind, baseChanged, type Candidate } from './shared.js';
 
-/** The Factory waits at most this long for checks that stay pending on one head; then a person takes over. */
-export const pendingChecksLimitMs = 6 * 3600000;
+/** A required check that is missing while nothing runs may still be created by a workflow that starts later; a person takes over after this grace. */
+export const missingChecksGraceMs = 5 * 60000;
 /** Required checks and review threads before any review; true when the pull request is done for this pass. */
 export async function checksStep(this: MergeManager, c: Candidate): Promise<boolean> {
   const { f, number, snapshot, at, ownership, owner, adopted } = c;
@@ -74,20 +74,24 @@ export async function checksStep(this: MergeManager, c: Candidate): Promise<bool
     const running = f.checks.filter(c => !passingStates.has(c.state) && !failedCheck(c.state) && c.state !== 'action_required').map(c => c.name);
     const pending = [...new Set([...running, ...required.filter(name => !f.checks.some(c => c.name === name))])];
     if (pending.length && !actionRequired) {
-      const waitKey = `merge-checks-wait:${hash({ head: f.head })}`;
-      const since = this.events(f).find(e => e.key === waitKey)?.at;
-      const waited = since ? Date.now() - Date.parse(since) : 0;
-      if (waited > pendingChecksLimitMs) {
-        at.phase = 'Übergabe wegen wartender Prüfungen';
-        const why = `Die Prüfung ${pending.join(', ')} läuft seit mehr als ${Math.round(pendingChecksLimitMs / 3600000)} Stunden oder fehlt weiterhin.`;
+      // Nothing runs any more and a required check is still missing: the suites are complete, it will not come (software-factory#700).
+      // Without any check at all the suites have not been created yet. Running checks fall under the general stall of the ops agent.
+      // A short grace covers a workflow that only starts after another check (a fast external check is already green, jobs wait for `needs`).
+      const missing = required.filter(name => !f.checks.some(c => c.name === name));
+      const waitKey = `merge-checks-missing:${hash({ head: f.head, missing })}`;
+      const since = !running.length && missing.length && f.checks.length ? this.events(f).find(e => e.key === waitKey)?.at : undefined;
+      if (!running.length && missing.length && f.checks.length && !since)
+        await this.event(f, waitKey, { type: 'merge_status', head: f.head, base: f.base, reason: `Pflichtprüfung ${missing.join(', ')} fehlt, obwohl keine Prüfung läuft.` });
+      if (since && Date.now() - Date.parse(since) >= missingChecksGraceMs) {
+        at.phase = 'Übergabe wegen fehlender Pflichtprüfung';
+        const why = `Die Pflichtprüfung ${missing.join(', ')} fehlt, obwohl alle Check-Suites abgeschlossen sind.`;
         if (owner && !adopted) {
           await this.event(f, `merge-handover:${waitKey}`, { type: 'merge_handover', prNumber: number, head: f.head, base: f.base, reviewKey: hash({ waitKey }), decision: 'defer' });
           await this.needsHuman(f, true);
           this.note(number, 'handover', why);
         } else this.note(number, 'checks', why);
-        await this.explain(f, `${why} Die Factory wartet nicht länger; bitte die Prüfung prüfen oder neu starten.`); return true;
+        await this.explain(f, `${why} Die Factory wartet nicht; bitte den Workflow prüfen oder neu starten.`); return true;
       }
-      if (!since) await this.event(f, waitKey, { type: 'merge_status', head: f.head, base: f.base, reason: `Wartet auf Prüfung ${pending.join(', ')}.` });
       this.note(number, 'checks', `Prüfung ${pending.join(', ')} fehlt oder läuft noch.`);
       await this.explain(f, `Prüfung ${pending.join(', ')} fehlt oder läuft noch; Review und Merge folgen danach.`); return true;
     }

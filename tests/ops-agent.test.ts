@@ -54,9 +54,30 @@ const kindsOf = (obs: OpsObservation, when = new Date(clock), owned = true) => d
 describe('detection of stuck work', () => {
   it('does not treat a task waiting for its predecessors or for a person\'s own block as stuck', () => {
     const blocked = (reason: string) => task({ stage: 'blocked', status: 'blocked', labels: ['harness:managed', 'harness:blocked'], reason });
-    expect(kindsOf(observation({ tasks: [blocked('Unresolved dependencies: #233, #210')] }))).toEqual([]);
+    const owned = [task({ number: 233, labels: ['harness:managed'] }), task({ number: 210, labels: [], pullRequests: [9] })];
+    expect(kindsOf(observation({ tasks: [blocked('Unresolved dependencies: #233, #210'), ...owned], pulls: [pull({ number: 9, headBranch: 'sf/issue-210/' + 'a'.repeat(32) })] }))
+      .filter(([key]) => key === 'o/r#1')).toEqual([]);
     expect(kindsOf(observation({ tasks: [blocked('Issue explicitly marked blocked; clear the blocked label to resume')] }))).toEqual([]);
     expect(kindsOf(observation({ tasks: [blocked('WORKER_BLOCKED')] }))).toEqual([['o/r#1', ['blocked']]]);
+  });
+  it('makes a task waiting for an open dependency without harness:managed and without open pull request a hang at once, naming it (#696)', () => {
+    const waiting = task({ stage: 'blocked', status: 'blocked', reason: 'Unresolved dependencies: #7, #8', since: at(1) });
+    const found = detectStuck(observation({ tasks: [waiting, task({ number: 8, labels: ['harness:managed'], stage: 'queued' })] }), new StateTracker(), new Date(clock));
+    expect(found).toMatchObject([{ key: 'o/r#1', kinds: ['dependency'], reasons: expect.arrayContaining([expect.stringContaining('#7')]) }]);
+    expect(found[0]!.reasons.join()).not.toContain('PR: #8');
+    expect(opsRunContext(found[0]!, null, null, [], undefined, waiting)).toContain('#7');
+    // An open pull request of the dependency counts as an owner.
+    expect(kindsOf(observation({ tasks: [waiting, task({ number: 8, labels: ['harness:managed'] })], pulls: [pull({ number: 3, headBranch: 'sf/issue-7/' + 'b'.repeat(32) })] })).filter(([k]) => k === 'o/r#1')).toEqual([]);
+  });
+  it('treats a refused stage and refused starts of the repository as a hang at once (#699)', () => {
+    const found = detectStuck(observation({ tasks: [task({ stage: 'refused', since: at(1), reason: 'RUNNER_UNAVAILABLE' })] }), new StateTracker(), new Date(clock));
+    expect(found.map(s => [s.scope, s.kinds])).toEqual([['task', ['stalled']], ['repository', ['starts-refused']]]);
+  });
+  it('reports a red base once per repository and base commit as a repository-wide hang (#701)', () => {
+    const obs = observation({ redBases: [{ branch: 'main', base: 'b'.repeat(40), checks: ['ci'] }] });
+    const found = detectStuck(obs, new StateTracker(), new Date(clock));
+    expect(found).toMatchObject([{ scope: 'repository', kinds: ['base-red'], key: `o/r:base-red:${'b'.repeat(40)}`, reasons: ['main ist rot (Prüfung ci)'] }]);
+    expect(detectStuck(obs, new StateTracker(), new Date(clock + 1000))[0]!.key).toBe(found[0]!.key);
   });
   it('finds merge conflicts of Factory and adopted pull requests (drafts included), not of other pull requests', () => {
     expect(kindsOf(observation({ pulls: [pull({ mergeState: 'DIRTY' })] }))).toEqual([['o/r#pr5', ['conflict']]]);
@@ -236,12 +257,17 @@ describe('ops agent', () => {
     expect(w.created).toHaveLength(maxIssuesPerDay + 1); expect(w.created.at(-1)!.title).toContain('Tageslimit');
     await w.pass(); expect(w.created).toHaveLength(maxIssuesPerDay + 1);
   });
-  it('never runs earlier than 15 minutes after its last pass', async () => {
-    const w = world({ tasks: [task()] });
-    await w.agent.pass(); advance(5);
-    expect(await w.agent.pass()).toMatchObject({ skipped: true, repositories: 0 });
-    advance(11);
+  it('plans the next pass at the earliest known due time, without a 15-minute minimum (#698)', async () => {
+    const w = world({ tasks: [task()], pulls: [pull()] });
+    await w.agent.pass();
+    expect(w.agent.nextDue()?.getTime()).toBe(clock + stuckAfterMs);
+    advance(5);
     expect(await w.agent.pass()).toMatchObject({ skipped: false, repositories: 1 });
+    // While the GitHub limit pauses the agent, the end of the pause is due.
+    const until = clock + 60000;
+    (w.agent as unknown as { options: { deferred: () => boolean; deferredUntil: () => number } }).options.deferred = () => true;
+    (w.agent as unknown as { options: { deferredUntil: () => number } }).options.deferredUntil = () => until;
+    expect(w.agent.nextDue()?.getTime()).toBe(until);
   });
   it('records the model calls of a conflict run under the step ops-agent', async () => {
     const records: LlmCallRecord[] = [];
