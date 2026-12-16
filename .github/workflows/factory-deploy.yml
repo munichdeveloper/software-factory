@@ -10,6 +10,7 @@ on:
       dry_run:
         type: boolean
         default: false
+  push:
 permissions: {}
 concurrency:
   # Deployments run strictly one after another; only the newest queued run is kept. GitHub keeps one waiting run per group,
@@ -41,7 +42,7 @@ jobs:
       deployments: write
       actions: read
     steps:
-      - uses: munichdeveloper/software-factory@c78910deefdc51f6bac354b9cb61935d9beffda0
+      - uses: munichdeveloper/software-factory@112ce625e83a7dca7df7ff5a42030d7edc72d777
         with:
           mode: deploy
           dry-run: ${{ inputs.dry_run || false }}
