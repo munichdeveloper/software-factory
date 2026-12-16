@@ -126,8 +126,8 @@ export interface MergePort {
   needsHuman?(number: number, on: boolean): Promise<void>;
   /** Adds a label to the pull request (`sf:doku` on a documentation order's pull request). */
   addLabel?(number: number, label: string): Promise<void>;
-  /** The checks of the base commit `base` (one extra read per base sha; the manager caches it); empty or absent when unknown. */
-  baseChecks?(base: string): Promise<{ name: string; state: string }[]>;
+  /** The checks of the base commit `base` (only runs on the base branch `branch` when given; the manager caches it briefly); empty or absent when unknown. */
+  baseChecks?(base: string, branch?: string): Promise<{ name: string; state: string }[]>;
   /**
    * The open pull request from the stack branch of `origin` to the default branch, created (with the adopt label) where
    * the branch exists, is ahead of the default branch and has none; null when there is nothing to propose.

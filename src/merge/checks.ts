@@ -28,7 +28,7 @@ export async function checksStep(this: MergeManager, c: Candidate): Promise<bool
     }
     // A required check that is red on the base as well is no defect of this change: wait for the base to be fixed.
     if (failed.length && this.api.baseChecks) {
-      const onBase = await this.baseRed(f.base);
+      const onBase = await this.baseRed(f.base, f.baseBranch);
       const same = failed.filter(c => onBase.has(c.name));
       if (same.length === failed.length) {
         at.phase = 'Basis ebenfalls rot';
