@@ -550,7 +550,7 @@ export class AcceptanceRunner {
 
   /** The list the monitor reads (GET /v1/acceptance). */
   async list(days: number, repository?: string) {
-    return (await this.deps.store.list(days, this.now(), repository)).map(r => ({ id: r.id, role: r.role ?? 'acceptance', repository: r.repository, issue: r.issue, pullRequest: r.pullRequest, status: r.status,
+    return (await this.deps.store.list(days, this.now(), repository)).map(r => ({ id: r.id, role: r.role ?? 'acceptance', repository: r.repository, issue: { number: r.issue, title: r.issueTitle }, pullRequest: r.pullRequest, status: r.status,
       outcome: r.outcome, startedAt: r.startedAt, finishedAt: r.finishedAt, costUsd: r.costUsd, summary: r.summary,
       criteria: r.criteria.map(c => ({ criterion: c.criterion, result: c.result, observed: c.observed, files: c.screenshots })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue,
       ...(r.role === 'ui-review' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, browser: f.browser, width: f.width, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })),
