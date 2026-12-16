@@ -372,6 +372,33 @@ describe('github port', () => {
   });
 });
 
+describe('github port: deployment environment', () => {
+  const mk = (asked: unknown[]) => ({ repos: { get: async () => ({ data: { default_branch: 'main' } }),
+    listDeployments: async (q: unknown) => { asked.push(q); return { data: [{ id: 1, sha: 'later' }] }; },
+    listDeploymentStatuses: async () => ({ data: [{ state: 'success' }] }),
+    compareCommitsWithBasehead: async () => ({ data: { status: 'ahead' } }) } }) as unknown as Octokit;
+  const withEnv = (api: Octokit, deploymentEnvironment?: string) => githubAcceptancePort({ repositoryId: 1, repository: 'o/letterflow', api,
+    config: async () => ({ acceptance: { ...acceptance, ...(deploymentEnvironment ? { deploymentEnvironment } : {}) } }) as Config });
+  it('asks the configured environment, production without the field', async () => {
+    const asked: unknown[] = [];
+    const port = withEnv(mk(asked), 'controla:main-test');
+    expect(await port.deployed('merge')).toBe(true);
+    expect(await port.bugHunt!.deployedCommit()).toBe('later');
+    expect(asked).toHaveLength(2);
+    for (const q of asked) expect(q).toMatchObject({ environment: 'controla:main-test' });
+    const plain: unknown[] = [];
+    const p2 = withEnv(mk(plain));
+    await p2.deployed('merge'); await p2.bugHunt!.deployedCommit();
+    for (const q of plain) expect(q).toMatchObject({ environment: 'production' });
+  });
+  it('validates the field length', async () => {
+    const { acceptanceSchema } = await import('../src/config/index.js');
+    expect(acceptanceSchema.safeParse({ ...acceptance, deploymentEnvironment: '' }).success).toBe(false);
+    expect(acceptanceSchema.safeParse({ ...acceptance, deploymentEnvironment: 'x'.repeat(201) }).success).toBe(false);
+    expect(acceptanceSchema.safeParse({ ...acceptance, deploymentEnvironment: 'x'.repeat(200) }).success).toBe(true);
+  });
+});
+
 describe('cost limits', () => {
   it('passes each run at most 2 dollars and stops the day at 15 dollars for all roles together', async () => {
     const list = [1, 2, 3, 4, 5, 6, 7].map(n => candidate(n, 2));

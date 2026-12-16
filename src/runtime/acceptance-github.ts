@@ -27,8 +27,9 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
       async isPublic() { return (await a.api.repos.get({ owner, repo })).data.private === false; },
       async deployedCommit() {
         // The same rule as `deployed`: the newest successful production deployment whose commit is on the default branch.
+        const environment = (await a.config()).acceptance?.deploymentEnvironment ?? 'production';
         const { data: info } = await a.api.repos.get({ owner, repo });
-        const deployments = await a.api.repos.listDeployments({ owner, repo, environment: 'production', per_page: 30 });
+        const deployments = await a.api.repos.listDeployments({ owner, repo, environment, per_page: 30 });
         let checked = 0;
         for (const d of deployments.data) {
           if (checked >= 10) break;
@@ -118,9 +119,10 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
       return out;
     },
     async deployed(mergeSha) {
-      // Only production deployments count (not the previews of pull request branches), and only commits on the default branch.
+      // Only deployments of the configured environment (default production) count (not the previews of pull request branches), and only commits on the default branch.
+      const environment = (await a.config()).acceptance?.deploymentEnvironment ?? 'production';
       const { data: info } = await a.api.repos.get({ owner, repo });
-      const deployments = await a.api.repos.listDeployments({ owner, repo, environment: 'production', per_page: 30 });
+      const deployments = await a.api.repos.listDeployments({ owner, repo, environment, per_page: 30 });
       const onMain = async (sha: string) => {
         try {
           const { data } = await a.api.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${sha}...${info.default_branch}` });

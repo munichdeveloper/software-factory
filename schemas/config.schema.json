@@ -1623,6 +1623,11 @@
           "minLength": 1,
           "maxLength": 2000
         },
+        "deploymentEnvironment": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
         "api": {
           "type": "object",
           "properties": {
