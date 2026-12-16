@@ -10,6 +10,7 @@ import { opsContextMax, replaceMarker } from './coding-context.js';
 import { harnessRequestLimits } from './coding-contract.js';
 import { defaultCodingBudgetUsd } from './usage.js';
 import type { OpsInboxEvent, RuntimeEvent } from './events.js';
+import { cut, opsAuditContextMax, opsAuditRetentionDays, recordOpsAudit, untrustedSummary, type NewOpsAuditEntry } from './ops-audit.js';
 import { factoryPullRequest, type Incident, type IncidentModule, type IncidentResult, type IncidentStore } from './incidents.js';
 
 /**
@@ -453,6 +454,10 @@ export function conflictCause(files: string[] | undefined): string {
  */
 export type OpsActionKind = 'conflict-run' | 'conflict-after' | 'issue' | 'repository-issue' | 'ops-run' | 'agent-action' | 'agent-slot';
 export interface OpsStore extends IncidentStore {
+  /** The ops audit log (ops-audit.ts); a store without it logs nothing. */
+  opsAuditAdd?(entry: NewOpsAuditEntry): Promise<void>;
+  /** Removes audit entries older than `before`. */
+  opsAuditPrune?(before: Date): Promise<void>;
   /** Records an action once per (repository, kind, key); false when it was already recorded. */
   opsClaim(a: { repository: string; kind: OpsActionKind; key: string; pullRequest: number | null; at: string }): Promise<boolean>;
   opsResult(repository: string, kind: OpsActionKind, key: string, result: string): Promise<void>;
@@ -805,10 +810,18 @@ export class OpsAgent {
           if ([...wanted].some(w => w.startsWith(`${repository}\n`) && keyHash(w.slice(repository.length + 1)) === m[1])) continue;
           // The stuck item of a repository that could not be read this pass may still exist: the agent cannot tell that it is gone.
           if (failed.has(m[3]!)) continue;
-          try { await entry.port.issues.comment(issue.number, 'Der Hänger besteht nicht mehr: Der Ops-Agent findet ihn bei der aktuellen Suche nicht. Dieses Issue wird geschlossen.'); await entry.port.issues.close(issue.number); report.issuesClosed++; }
+          const about = { issue: { number: issue.number, url: issue.url, title: issue.title }, sourceRepository: m[3] };
+          try {
+            await entry.port.issues.comment(issue.number, 'Der Hänger besteht nicht mehr: Der Ops-Agent findet ihn bei der aktuellen Suche nicht. Dieses Issue wird geschlossen.');
+            await this.audit({ repository, issueNumber: null, prNumber: null, action: 'issue-commented', itemKey: null, summary: `Sf:ops-Issue #${issue.number} kommentiert: Der Hänger besteht nicht mehr.`, details: about }, now);
+            await entry.port.issues.close(issue.number); report.issuesClosed++;
+            await this.audit({ repository, issueNumber: null, prNumber: null, action: 'issue-closed', itemKey: null, summary: `Sf:ops-Issue #${issue.number} geschlossen, weil der Hänger nicht mehr besteht.`, details: about }, now);
+          }
           catch { this.log({ event: 'factory-ops-agent-failed', repository, code: 'CLOSE_FAILED' }); }
         }
       }
+      // Audit entries older than the retention are removed; a failure only logs.
+      try { await this.options.store.opsAuditPrune?.(new Date(now.getTime() - opsAuditRetentionDays * dayMs)); } catch { this.log({ event: 'factory-ops-audit-failed', code: 'AUDIT_NOT_PRUNED' }); }
     } finally { this.running = false; }
     this.log({ event: 'factory-ops-agent', repositories: report.repositories, stuck: report.stuck, modelCalls: report.modelCalls, opsRuns: report.opsRuns, actions: report.actions,
       issuesCreated: report.issuesCreated, issuesClosed: report.issuesClosed, ordered: report.outcomes.ordered, waiting: report.outcomes.waiting, deadEnds: report.outcomes['dead-end'],
@@ -852,6 +865,9 @@ export class OpsAgent {
     const request: ConflictRunRequest = { repository: port.repository, pullRequest: pull.number, task: stuck.task, headBranch: pull.headBranch, head: pull.head,
       baseBranch: pull.baseBranch, base: pull.base, instruction: conflictInstruction, maxCostUsd: stuck.maxCostUsd };
     const started = Date.now();
+    const conflictDetails = { headBranch: pull.headBranch, head: pull.head, baseBranch: pull.baseBranch, base: pull.base, maxCostUsd: stuck.maxCostUsd, stateKey: pair };
+    await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: pull.number, action: 'conflict-run', itemKey: stuck.key,
+      summary: `Konfliktlauf auf dem Branch von PR #${pull.number} gestartet.`, details: { phase: 'start', ...conflictDetails } }, now);
     let result: ConflictRunResult;
     try {
       result = await withLlmContext({ repository: port.repository, prNumber: pull.number, issueNumber, step: 'ops-agent', selection: 'configured' }, async () => {
@@ -862,6 +878,10 @@ export class OpsAgent {
     } catch (error) { result = { status: 'failed', reason: error instanceof Error && /^[A-Z_]{3,60}$/.test(error.message) ? error.message : 'RUN_FAILED' }; }
     const cause = conflictCause(result.files);
     const minutes = Math.max(1, Math.round((Date.now() - started) / 60000));
+    await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: pull.number, action: 'conflict-run', itemKey: stuck.key,
+      summary: result.status === 'pushed' ? `Konfliktlauf auf PR #${pull.number} hat den Head ${result.head.slice(0, 7)} gepusht.` : `Konfliktlauf auf PR #${pull.number} ist gescheitert (${result.reason}).`,
+      details: { phase: 'result', ...conflictDetails, status: result.status, ...(result.status === 'pushed' ? { newHead: result.head } : { reason: result.reason }), files: (result.files ?? []).slice(0, 200), cause,
+        minutes, models: (result.usage ?? []).map(u => ({ provider: u.provider, model: u.model, effort: u.effort ?? null })) } }, now);
     if (result.status === 'pushed') {
       await store.opsResult(port.repository, 'conflict-run', pair, `${pushedText} ${result.head.slice(0, 7)} gepusht`);
       // The new head with the same base must not get a second run: if it still conflicts, that is an issue.
@@ -898,9 +918,13 @@ export class OpsAgent {
     const context = await contextOf();
     const module = moduleOf(stuck, p, context);
     // A dead end: the reason against the merge and what a person must decide, in the item's issue and the incident log.
-    const deadEnd = async (key: string, cause: string, measure: string, line: string, reason: string): Promise<RunDecision> => {
-      await this.incident({ port, key, issueNumber: stuck.task!, pullRequest: p?.number ?? null, at: now, symptom: kindText[stuck.kinds[0]!], cause: lineOf(cause, 300) || 'unklar', measure, result: 'eskaliert',
+    const deadEnd = async (key: string, cause: string, measure: string, line: string, reason: string, why: string, numbers: Record<string, unknown>): Promise<RunDecision> => {
+      const fresh = await this.incident({ port, key, issueNumber: stuck.task!, pullRequest: p?.number ?? null, at: now, symptom: kindText[stuck.kinds[0]!], cause: lineOf(cause, 300) || 'unklar', measure, result: 'eskaliert',
         escalation: true, module, actions: 0, minutes: 1 });
+      // Once per dead end: a pass that meets the same one again adds nothing (the incident key is the same).
+      if (fresh) await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p?.number ?? null, action: 'dead-end', itemKey: stuck.key,
+        executionId: context?.executionId ?? null, summary: `Sackgasse (${why}): ${lineOf(measure, 200)}.`,
+        details: { reason: why, code: reason, kinds: stuck.kinds, factoryReasons: stuck.reasons, escalated: true, ...numbers } }, now);
       return { handled: false, attempts: [line], quiet: true, outcome: 'dead-end', reason };
     };
     // The latest ops run reported `blocked`: a reason against the merge that it cannot solve. Its explanation goes into the issue, no further run.
@@ -909,7 +933,8 @@ export class OpsAgent {
       // The run's text is untrusted: one line as inline code, so it can neither format the issue nor mention anyone.
       const explanation = lineOf(blocked.explanation, 1500).replace(/`/g, "'");
       return deadEnd(`ops-blocked:${port.repository}:${blocked.executionId}`, blocked.explanation, `Ops-Lauf ${blocked.executionId.slice(0, 7)} meldet blocked, Sackgasse, eskaliert`,
-        `Sackgasse: Ops-Lauf ${blocked.executionId.slice(0, 7)} meldet blocked (Grund gegen den Merge laut Lauf, Zitat): ${explanation ? `\`${explanation}\`` : 'ohne Erklärung'}. Eine Person muss entscheiden, wie es weitergeht (die Erklärung nennt, was zu entscheiden oder einzurichten ist).`, 'ops-run-blocked');
+        `Sackgasse: Ops-Lauf ${blocked.executionId.slice(0, 7)} meldet blocked (Grund gegen den Merge laut Lauf, Zitat): ${explanation ? `\`${explanation}\`` : 'ohne Erklärung'}. Eine Person muss entscheiden, wie es weitergeht (die Erklärung nennt, was zu entscheiden oder einzurichten ist).`, 'ops-run-blocked',
+        'Lauf meldet blocked', { blockedExecutionId: blocked.executionId, explanation: untrustedSummary(blocked.explanation) });
     }
     // A task that is done, never granted, at the approval gate or held by the subscription quota is no hang (the same stages detectStuck skips).
     if (task && (waitsForPerson.has(task.stage) || docWaits(task, obs))) return waiting('waits-for-person');
@@ -920,13 +945,15 @@ export class OpsAgent {
     if (context?.costUsd !== undefined && context.costUsd >= ceiling) {
       const costText = `${context.costUsd.toFixed(2)} $ von höchstens ${ceiling.toFixed(2)} $ (${opsCostCeilingFactor}-fache Kostengrenze je Lauf)`;
       return deadEnd(`ops-cost:${port.repository}:${stuck.task}@${context.taskVersion ?? '-'}`, `Kostengrenze der Aufgabe erreicht: ${costText}`, `Kostengrenze der Aufgabe erreicht (${costText}), Sackgasse, eskaliert`,
-        `Sackgasse: die Kosten der Läufe dieser Aufgabe haben die Grenze erreicht: ${costText}. Eine Person muss entscheiden, ob die Aufgabe geteilt, anders beschrieben oder abgebrochen wird oder ob die Grenze angehoben wird.`, 'cost-ceiling');
+        `Sackgasse: die Kosten der Läufe dieser Aufgabe haben die Grenze erreicht: ${costText}. Eine Person muss entscheiden, ob die Aufgabe geteilt, anders beschrieben oder abgebrochen wird oder ob die Grenze angehoben wird.`, 'cost-ceiling',
+        'Kostengrenze', { costUsd: context.costUsd, ceilingUsd: ceiling, maxCostUsd: stuck.maxCostUsd ?? defaultCodingBudgetUsd, factor: opsCostCeilingFactor });
     }
     // One run per held loop (#676): the run the agent ordered on it ended the same way again, the task stays held for a person.
     if (context?.loop?.opsRunSpent) {
       const l = context.loop;
       return deadEnd(`ops-loop:${port.repository}:${stuck.task}:${l.results.at(-1)!.executionId}`, `Schleife erkannt: ${l.repeated}`, 'Ops-Lauf auf die Schleife endete wieder gleich, Aufgabe bleibt zurückgehalten, eskaliert',
-        `Sackgasse: der Ops-Lauf auf die erkannte Schleife endete wieder gleich (${lineOf(l.repeated, 300)}). Die Aufgabe bleibt zurückgehalten, bis sich die Eingabe ändert. Eine Person muss entscheiden, wie es weitergeht.`, 'ops-loop-held');
+        `Sackgasse: der Ops-Lauf auf die erkannte Schleife endete wieder gleich (${lineOf(l.repeated, 300)}). Die Aufgabe bleibt zurückgehalten, bis sich die Eingabe ändert. Eine Person muss entscheiden, wie es weitergeht.`, 'ops-loop-held',
+        'Schleife', { repeated: lineOf(l.repeated, 300), results: l.results.map(r => ({ executionId: r.executionId, status: r.status })) });
     }
     // Once per item state: the state of the task, its pull request (if any) and its latest attempt, without 'stalled' (no new state, only time).
     // A new result, a refused start or an infrastructure failure of a run is a new state: the next run follows.
@@ -947,7 +974,8 @@ export class OpsAgent {
       const last = context?.attempts.at(-1);
       const said = last && last.status !== 'running' && last.summary ? ` Letzte Meldung des Laufs (Zitat): \`${lineOf(last.summary, 600).replace(/`/g, "'")}\`.` : '';
       return deadEnd(`ops-unchanged:${port.repository}:${key}`, 'Der Ops-Lauf hat den Stand nicht verändert', `Ops-Lauf ${known.at} ohne Änderung, Sackgasse, eskaliert`,
-        `Sackgasse: Ops-Lauf für diesen Stand angeordnet (${known.at}); der Stand ist seither unverändert und nichts läuft, der Lauf hat nichts verändert.${said} Eine Person muss entscheiden, ob die Aufgabe anders beschrieben, geteilt oder geschlossen wird oder ob eine Einstellung fehlt.`, 'ops-run-unchanged');
+        `Sackgasse: Ops-Lauf für diesen Stand angeordnet (${known.at}); der Stand ist seither unverändert und nichts läuft, der Lauf hat nichts verändert.${said} Eine Person muss entscheiden, ob die Aufgabe anders beschrieben, geteilt oder geschlossen wird oder ob eine Einstellung fehlt.`, 'ops-run-unchanged',
+        'Lauf ohne Änderung', { orderedAt: known.at, stateKey: key, lastRun: last ? { attempt: last.attempt, status: last.status, summary: untrustedSummary(last.summary) } : null });
     }
     if (tries >= 3) return none('order-failed', 'Der Ops-Lauf für diesen Stand konnte dreimal nicht angeordnet werden.');
     // The claims come before the order: a crash or a second pass never orders the same state twice.
@@ -959,6 +987,11 @@ export class OpsAgent {
     // The task text comes first in the run's description: the context gets what the harness limit leaves (the Manager cuts as well).
     const budget = harnessRequestLimits.descriptionChars - (context?.taskText.length ?? 0) - 400;
     const opsContext = opsRunContext(stuck, p ?? null, context, outputs, budget, task);
+    // What the order says, for the audit log: the context itself is kept only in part (opsAuditContextMax).
+    const sources = ['factory-status', ...(context?.review ? [`review (${context.review.cause})`] : []), ...(context?.loop ? ['loop'] : []), ...(context?.attempts.length ? ['attempts'] : []),
+      ...(context?.failedValidation?.checks ?? []).map(c => `validation: ${c.name}`), ...outputs.map(o => `${o.source === 'actions-log' ? 'job-log' : 'check-output'}: ${o.name}`)];
+    const orderDetails: Record<string, unknown> = { kinds: stuck.kinds, factoryReasons: stuck.reasons, head: p?.head ?? null, base: p?.base ?? null, headBranch: p?.headBranch ?? null,
+      sourceExecutionId: context?.executionId ?? null, stateKey: key, contextSources: sources, contextLength: opsContext.length, context: cut(opsContext, opsAuditContextMax) };
     try {
       if (p) {
         const asked = context?.review?.cause === 'review' ? context.review : null;
@@ -966,11 +999,16 @@ export class OpsAgent {
           reason: `Ops-Lauf: Stand der Aufgabe und des PR klären, herausfinden wo und warum es hängt und die Schritte einleiten, die es lösen (Code oder Tests auf diesem Branch ändern, die Aufgabe abschließen oder blocked mit Erklärung melden); der Kontext steht in der Beschreibung unter "Ops run".${asked ? ` Letztes Review: ${lineOf(asked.reason, 1500)}` : ''}`.slice(0, 3000) };
         await port.rework!({ task: stuck.task, pullRequest: p.number, head: p.head, executionId: context!.executionId!, review, key, context: opsContext });
       } else await port.run!({ task: stuck.task, key, context: opsContext });
-    } catch {
+    } catch (error) {
       await store.opsResult(port.repository, 'ops-run', key, opsRunFailed);
+      await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p?.number ?? null, action: 'order-failed', itemKey: stuck.key, executionId: context?.executionId ?? null,
+        summary: `Der Ops-Lauf ${p ? 'auf dem PR-Branch' : 'auf einem neuen Branch'} konnte nicht angeordnet werden (Versuch ${tries + 1} von 3).`,
+        details: { ...orderDetails, error: error instanceof Error && /^[A-Z_0-9]{3,60}$/.test(error.message) ? error.message : 'ORDER_FAILED', attempt: tries + 1 } }, now);
       return waiting('order-failed');
     }
     await store.opsResult(port.repository, 'ops-run', key, 'angeordnet');
+    await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p?.number ?? null, action: p ? 'ops-rework-ordered' : 'ops-run-ordered', itemKey: stuck.key,
+      executionId: context?.executionId ?? null, summary: p ? `Nacharbeit auf dem Branch von PR #${p.number} angeordnet.` : 'Lauf auf einem neuen Branch von der Basis angeordnet.', details: orderDetails }, now);
     report.actions++; report.opsRuns++;
     await this.incident({ port, key: `ops-run:${port.repository}:${key}`, issueNumber: stuck.task, pullRequest: p?.number ?? null, at: now, symptom: kindText[stuck.kinds[0]!],
       cause: stuck.reasons[0] ?? 'unklar', measure: `Ops-Lauf ${p ? 'auf dem PR-Branch' : 'auf einem neuen Branch von der Basis'} angeordnet (${outputs.length} Job-Log- oder Prüfungsausgaben im Kontext)`, result: 'offen', escalation: false,
@@ -978,16 +1016,20 @@ export class OpsAgent {
     return { handled: true, outcome: 'ordered', reason: p ? 'rework' : 'run' };
   }
 
+  /** One entry of the ops audit log; a failed write is logged (AUDIT_NOT_WRITTEN) and never fails the action. */
+  private audit(entry: Omit<NewOpsAuditEntry, 'at'>, now: Date) { return recordOpsAudit(this.options.store, { ...entry, at: now.toISOString() }, this.log); }
+
   private async incident(i: { port: OpsRepository; key: string; issueNumber: number; pullRequest: number | null; at: Date; symptom: string; cause: string; measure: string;
-    result: IncidentResult; escalation: boolean; module: IncidentModule; actions: number; minutes: number }) {
+    result: IncidentResult; escalation: boolean; module: IncidentModule; actions: number; minutes: number }): Promise<boolean> {
     const { store } = this.options;
     try {
-      if ((await store.incidentsOfIssue(i.port.repository, i.issueNumber)).some(x => x.keys.includes(i.key))) return;
+      if ((await store.incidentsOfIssue(i.port.repository, i.issueNumber)).some(x => x.keys.includes(i.key))) return false;
       const incident: Incident = { id: null, repository: i.port.repository, issueNumber: i.issueNumber, prNumber: i.pullRequest, trigger: i.escalation ? 'escalation' : 'ops-action',
         symptom: i.symptom, cause: i.cause, measure: `${i.measure} (Aufwand: ${i.actions} Aktion, ca. ${i.minutes} min)`, actor: 'ops-agent', result: i.escalation ? 'eskaliert' : i.result, actions: i.actions,
         module: i.module, escalation: i.escalation, occurredAt: i.at.toISOString(), lastActionAt: i.at.toISOString(), resolvedAt: null, keys: [i.key] };
       await store.saveIncident(incident);
     } catch { this.log({ event: 'factory-ops-agent-failed', repository: i.port.repository, code: 'INCIDENT_NOT_WRITTEN' }); }
+    return true;
   }
 
   /** `counted`: a new issue counts toward the daily limit (tasks and pull requests); a repository-wide item's issue does not. */
@@ -999,8 +1041,13 @@ export class OpsAgent {
       // The same state adds nothing; a changed state is added to the issue as a comment and in its text.
       if (markerPattern.exec(existing.body)?.[2] !== state) {
         const body = `${marker(stuck.key, state, source)}\n${issueBody(stuck, attempts, now)}`;
+        const about = { issue: { number: existing.number, url: existing.url, title: existing.title }, kinds: stuck.kinds, factoryReasons: stuck.reasons, sourceRepository: stuck.repository };
         await port.issues.comment(existing.number, `Aktualisierter Stand (${now.toISOString()}):\n\n${issueBody(stuck, attempts, now)}`);
+        await this.audit({ repository: stuck.repository, issueNumber: stuck.task, prNumber: stuck.pullRequest, action: 'issue-commented', itemKey: stuck.key,
+          summary: `Sf:ops-Issue #${existing.number} um den aktualisierten Stand ergänzt.`, details: about }, now);
         await port.issues.update(existing.number, body);
+        await this.audit({ repository: stuck.repository, issueNumber: stuck.task, prNumber: stuck.pullRequest, action: 'issue-updated', itemKey: stuck.key,
+          summary: `Text des sf:ops-Issues #${existing.number} aktualisiert.`, details: about }, now);
         existing.body = body;
       }
       return;
@@ -1013,6 +1060,9 @@ export class OpsAgent {
     const created = await port.issues.create(issueTitle(stuck), body, labels);
     entry.issues.push({ ...created, body });
     report.issuesCreated++;
+    await this.audit({ repository: stuck.repository, issueNumber: stuck.task, prNumber: stuck.pullRequest, action: 'issue-created', itemKey: stuck.key,
+      summary: `Sf:ops-Issue #${created.number} für einen Hänger angelegt.`, details: { issue: { number: created.number, url: created.url, title: created.title }, issueRepository: port.repository,
+        sourceRepository: stuck.repository, kinds: stuck.kinds, factoryReasons: stuck.reasons, counted } }, now);
     // An escalated ops run is already an incident of its own.
     if (!quiet) await this.incident({ port, key: `ops-issue:${port.repository}:${created.number}`, issueNumber: stuck.task ?? stuck.pullRequest ?? created.number, pullRequest: stuck.pullRequest, at: now,
       symptom: kindText[stuck.kinds[0]!], cause: stuck.kinds.includes('conflict') ? conflictCause(undefined) : stuck.reasons[0] ?? 'unklar',
@@ -1024,12 +1074,20 @@ export class OpsAgent {
     const state = createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 16);
     const body = ['## Weitere Hänger', '', `Das Tageslimit von ${maxIssuesPerDay} neuen Issues ist erreicht. Diese Hänger bekommen erst wieder ein eigenes Issue, wenn das Limit es zulässt:`, '', ...lines].join('\n');
     const hash = keyHash(collectiveKey), existing = entry.issues.find(i => markerPattern.exec(i.body)?.[1] === hash);
+    const about = (i: OpsIssue) => ({ issue: { number: i.number, url: i.url, title: i.title }, dailyLimit: maxIssuesPerDay,
+      items: overflow.map(o => ({ key: o.stuck.key, repository: o.stuck.repository, task: o.stuck.task, pullRequest: o.stuck.pullRequest, kinds: o.stuck.kinds })) });
     const full = `${marker(collectiveKey, state, port.repository)}\n${body}`;
     if (existing) {
-      if (markerPattern.exec(existing.body)?.[2] !== state) { await port.issues.comment(existing.number, `Aktualisierter Stand (${now.toISOString()}):\n\n${body}`); await port.issues.update(existing.number, full); existing.body = full; }
+      if (markerPattern.exec(existing.body)?.[2] !== state) {
+        await port.issues.comment(existing.number, `Aktualisierter Stand (${now.toISOString()}):\n\n${body}`); await port.issues.update(existing.number, full); existing.body = full;
+        await this.audit({ repository: port.repository, issueNumber: null, prNumber: null, action: 'collective-issue', itemKey: collectiveKey,
+          summary: `Sammel-Issue #${existing.number} mit ${overflow.length} Hängern ohne eigenes Issue aktualisiert.`, details: { change: 'updated', ...about(existing) } }, now);
+      }
       return;
     }
     const created = await port.issues.create('Hänger: Tageslimit für neue Issues erreicht', full, [opsLabel]);
     entry.issues.push({ ...created, body: full });
+    await this.audit({ repository: port.repository, issueNumber: null, prNumber: null, action: 'collective-issue', itemKey: collectiveKey,
+      summary: `Sammel-Issue #${created.number} für ${overflow.length} Hänger ohne eigenes Issue angelegt.`, details: { change: 'created', ...about(created) } }, now);
   }
 }

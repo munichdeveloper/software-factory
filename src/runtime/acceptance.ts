@@ -242,7 +242,7 @@ export class AcceptanceRunner {
     if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); return 'stop'; }
     // A cost that is not credible still counts against the day at the run's budget.
     const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
-    if (!response || response.status === 'invalid' || response.status === 'findings' || response.status === 'ui-review') {
+    if (!response || response.status === 'invalid' || response.status === 'findings' || response.status === 'ui-review' || response.status === 'doc-check') {
       const invalidDays = new Set(earlier.filter(r => r.issue === task.issue.number && (r.status === 'invalid' || r.status === 'escalated')).map(r => r.day)).size + 1;
       if (invalidDays >= acceptanceLimits.maxInvalidDays) {
         const number = await port.createIssue(`Abnahme nicht auswertbar: ${task.issue.title}`.slice(0, 250),

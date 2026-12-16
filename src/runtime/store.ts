@@ -14,6 +14,7 @@ import { costJudgementSchema, costReportSchema, type CostEvalInput, type CostEva
 import { outcomeClasses, type Outcome, type OutcomeResult, type PendingOutcome, type WaitKind, type WaitPhase } from './outcomes.js';
 import { escalationMarker, opsReworkMarker } from './coding-context.js';
 import type { Incident, IncidentApproval, IncidentStore } from './incidents.js';
+import type { NewOpsAuditEntry, OpsAuditAction, OpsAuditEntry, OpsAuditQuery } from './ops-audit.js';
 import type { OpsInboxEvent, RuntimeEvent, RuntimeEventStore, RuntimeEventType, StoredRuntimeEvent } from './events.js';
 
 export interface Registration { repositoryId: number; repository: string; githubInstallationId: number }
@@ -119,6 +120,12 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
         repository text NOT NULL, kind text NOT NULL, key text NOT NULL, pr_number integer, at timestamptz NOT NULL, result text,
         PRIMARY KEY(repository, kind, key));
       CREATE INDEX IF NOT EXISTS factory_ops_actions_time ON factory_ops_actions(kind, at);
+      CREATE TABLE IF NOT EXISTS factory_ops_audit (
+        id bigserial PRIMARY KEY, at timestamptz NOT NULL, repository text NOT NULL, issue_number integer, pr_number integer, action text NOT NULL,
+        summary text NOT NULL, details jsonb NOT NULL, item_key text, execution_id text);
+      CREATE INDEX IF NOT EXISTS factory_ops_audit_time ON factory_ops_audit(at);
+      CREATE INDEX IF NOT EXISTS factory_ops_audit_issue ON factory_ops_audit(repository, issue_number);
+      CREATE UNIQUE INDEX IF NOT EXISTS factory_ops_audit_result ON factory_ops_audit(execution_id) WHERE action = 'ops-run-result';
       CREATE TABLE IF NOT EXISTS factory_ops_inbox (
         id bigserial PRIMARY KEY, repository_id bigint NOT NULL, repository text NOT NULL, key text NOT NULL, type text NOT NULL,
         issue_number integer NOT NULL, task_version text NOT NULL, data jsonb NOT NULL, occurred_at timestamptz NOT NULL,
@@ -647,6 +654,20 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       [kind, since, filter.repository?.toLowerCase() ?? null, filter.pullRequest ?? null]);
     return Number(rows[0]?.n ?? 0);
   }
+  /** The ops audit log (ops-audit.ts): insert only. A result entry exists once per execution. */
+  async opsAuditAdd(e: NewOpsAuditEntry): Promise<void> {
+    await this.db().query('INSERT INTO factory_ops_audit(at,repository,issue_number,pr_number,action,summary,details,item_key,execution_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING',
+      [e.at, e.repository, e.issueNumber, e.prNumber, e.action, e.summary, JSON.stringify(e.details), e.itemKey, e.executionId ?? null]);
+  }
+  async opsAuditList(q: OpsAuditQuery): Promise<OpsAuditEntry[]> {
+    const { rows } = await this.db().query<{ id: string; at: Date; repository: string; issue_number: number | null; pr_number: number | null; action: OpsAuditAction; summary: string;
+      details: Record<string, unknown>; item_key: string | null; execution_id: string | null }>(
+      `SELECT * FROM factory_ops_audit WHERE at >= $1 AND ($2::text IS NULL OR lower(repository)=lower($2)) AND ($3::int IS NULL OR issue_number=$3) AND ($4::text IS NULL OR action=$4)
+        AND ($5::bigint IS NULL OR id < $5) ORDER BY id DESC LIMIT $6`, [q.since, q.repository, q.issue, q.action, q.before, q.limit]);
+    return rows.map(r => ({ id: Number(r.id), at: r.at.toISOString(), repository: r.repository, issueNumber: r.issue_number, prNumber: r.pr_number, action: r.action, summary: r.summary,
+      details: r.details, itemKey: r.item_key, executionId: r.execution_id }));
+  }
+  async opsAuditPrune(before: Date): Promise<void> { await this.db().query('DELETE FROM factory_ops_audit WHERE at < $1', [before]); }
   /** Open findings and those resolved in the last week, newest first. */
   async findings(repositoryId: number): Promise<StoredFinding[]> {
     const { rows } = await this.db().query<{ key: string; kind: FindingKind; issue_number: number | null; detail: string; first_seen: Date; last_seen: Date; resolved_at: Date | null }>(

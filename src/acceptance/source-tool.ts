@@ -94,8 +94,25 @@ export function createSourceTool(rootInput: string) {
 
   return { listDir, readFile, search };
 }
+export type SourceTool = ReturnType<typeof createSourceTool> & { /** Names of the roots; set when the tool serves several named roots (each call then names its `root`). */ roots?: string[] };
 
-const tools = [
+/** Several named, read-only roots (doc-check: `code`, `doc`); every call names its root, and a path never leaves that root. */
+export const sourceRootName = /^[a-z][a-z0-9-]{0,19}$/;
+export function createNamedSourceTool(roots: Record<string, string>): SourceTool {
+  const names = Object.keys(roots);
+  for (const name of names) if (!sourceRootName.test(name)) throw new Error('SOURCE_ROOT_NAME_INVALID');
+  const tools = new Map(names.map(name => [name, createSourceTool(roots[name] as string)]));
+  const pick = (input: { root?: unknown }) => typeof input.root === 'string' && Object.hasOwn(roots, input.root) ? tools.get(input.root) ?? null : null;
+  const unknown = { ok: false, text: `root is required: ${names.join(' or ')}.` };
+  return {
+    roots: names,
+    listDir: async input => pick(input as { root?: unknown })?.listDir(input) ?? unknown,
+    readFile: async input => pick(input as { root?: unknown })?.readFile(input) ?? unknown,
+    search: async input => pick(input as { root?: unknown })?.search(input) ?? unknown
+  };
+}
+
+const baseTools = [
   { name: 'list_dir', description: 'List a directory of the app\'s source text (read-only). path is relative to the source root; default the root.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' } } } },
   { name: 'read_file', description: 'Read a text file of the source with line numbers (at most 400 lines per call; use offset and limit to page).',
@@ -104,14 +121,17 @@ const tools = [
     inputSchema: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' }, ignoreCase: { type: 'boolean' } }, required: ['pattern'] } }
 ];
 
+const toolsFor = (roots?: string[]) => !roots ? baseTools : baseTools.map(t => ({ ...t, inputSchema: { ...t.inputSchema,
+  properties: { root: { type: 'string', enum: roots, description: 'Which source to read' }, ...t.inputSchema.properties }, required: ['root', ...((t.inputSchema as { required?: string[] }).required ?? [])] } }));
+
 /** Handles one JSON-RPC message; returns the answer or null for notifications. */
-export async function handleMessage(tool: ReturnType<typeof createSourceTool>, message: { id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } }) {
+export async function handleMessage(tool: SourceTool, message: { id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } }) {
   const reply = (result: unknown) => ({ jsonrpc: '2.0', id: message.id, result });
   if (message.id === undefined) return null;
   switch (message.method) {
     case 'initialize': return reply({ protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'sf-source', version: '1.0.0' } });
     case 'ping': return reply({});
-    case 'tools/list': return reply({ tools });
+    case 'tools/list': return reply({ tools: toolsFor(tool.roots) });
     case 'tools/call': {
       const name = message.params?.name, args = message.params?.arguments ?? {};
       const handler = name === 'list_dir' ? tool.listDir : name === 'read_file' ? tool.readFile : name === 'search' ? tool.search : null;
@@ -124,9 +144,11 @@ export async function handleMessage(tool: ReturnType<typeof createSourceTool>, m
 }
 
 async function main() {
-  const [root] = process.argv.slice(2);
-  if (!root) throw new Error('SOURCE_TOOL_ARGUMENTS_MISSING');
-  const tool = createSourceTool(root);
+  const args = process.argv.slice(2);
+  if (!args.length) throw new Error('SOURCE_TOOL_ARGUMENTS_MISSING');
+  // One directory, or several named ones as name=directory (e.g. code=/a doc=/b).
+  const named = args.every(a => /^[a-z][a-z0-9-]{0,19}=./.test(a));
+  const tool: SourceTool = named ? createNamedSourceTool(Object.fromEntries(args.map(a => [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)]))) : createSourceTool(args[0] as string);
   for await (const line of createInterface({ input: process.stdin })) {
     if (!line.trim()) continue;
     try {

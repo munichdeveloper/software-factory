@@ -21,6 +21,7 @@ import type { Timeline, TimelineReader } from './timeline.js';
 import { loadMetrics } from './metrics.js';
 import type { AcceptancePort, AcceptanceRunner } from './acceptance.js';
 import type { AcceptanceStore } from './acceptance-store.js';
+import { loadOpsAudit, parseOpsAuditQuery } from './ops-audit.js';
 import { loadIncidents, loadInterventionRate, type IncidentLog } from './incidents.js';
 import type { RemoteRunnerPool } from './runners.js';
 import { rateLimitReset } from './quota.js';
@@ -295,6 +296,14 @@ export function runtimeServer(options: ServerOptions) {
         if (query.get('repository') && !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(query.get('repository')!)) { send(response, 400, { code: 'INVALID_REPOSITORY' }); return; }
         if (query.get('bucket') && !['day', 'week'].includes(query.get('bucket')!)) { send(response, 400, { code: 'INVALID_BUCKET' }); return; }
         send(response, 200, path === '/v1/incidents' ? await loadIncidents(options.store, query) : await loadInterventionRate(options.store, query)); return;
+      }
+      if (path === '/v1/ops-audit') {
+        // Read-only, like the incidents: what the ops agent did, one entry per action and per result of a run it ordered.
+        if (!(monitorToken && secureEqual(token, monitorToken)) && !secureEqual(token, options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }
+        if (request.method !== 'GET') throw new Error('METHOD');
+        const parsed = parseOpsAuditQuery(new URL(request.url ?? '/', 'http://localhost').searchParams);
+        if (!parsed.ok) { send(response, 400, { code: parsed.code }); return; }
+        send(response, 200, await loadOpsAudit(options.store, parsed.query)); return;
       }
       if (path.startsWith('/v1/runner-pool/')) {
         // The remote runner pool: its token claims one-job runner configurations and nothing else.
