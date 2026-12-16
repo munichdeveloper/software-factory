@@ -1068,6 +1068,14 @@ describe('bug hunt: publication', () => {
     expect(calls.issues[0]!.body).toContain('1. Formular öffnen');
     expect(record).toMatchObject({ role: 'bug-hunt', status: 'completed', issue: 0, findings: [{ published: 'issue', reference: '900', files: ['shot-1.png'] }] });
   });
+  it('assigns each finding only the files it names', async () => {
+    const h = huntPort({}, {});
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    const answer = { ...huntAnswer([huntFinding({ title: 'Erster', evidenceFiles: ['a.png'] }), huntFinding({ title: 'Zweiter', security: true, evidenceFiles: ['b.png'] })]), files: ['a.png', 'b.png', 'c.png'] };
+    await new AcceptanceRunner({ ports: () => [h.port], store, service: async () => answer, now: () => wednesday, log: () => {}, monitorUrl: 'https://monitor.example.test/abnahmen' }).runDaily();
+    const [record] = await store.list(1, wednesday);
+    expect(record!.findings!.map(f => f.files)).toEqual([['a.png'], ['b.png']]);
+  });
   it('turns a security finding into a private advisory draft and writes no issue, comment or label', async () => {
     const { calls, advisories, notices, store } = await hunt([huntFinding({ title: 'Konto B liest Daten von Konto A', security: true, severity: 'high', steps: ['Mit B anmelden', 'URL von A öffnen'] })]);
     expect(advisories).toHaveLength(1);
@@ -1402,7 +1410,9 @@ describe('bug hunt: service', () => {
     const { bugHuntSystemPrompt, systemPromptFor } = await import('../src/acceptance/service.js');
     expect(systemPromptFor({ role: 'bug-hunt' })).toBe(bugHuntSystemPrompt);
     for (const part of ['errors and security vulnerabilities', 'Permissions between the accounts', 'Input validation', 'Error handling', 'Broken flows', 'no load or denial-of-service tests', 'no trying of passwords',
-      'no external services and no e-mail to third parties', 'a few requests per second', 'reproducible proof', 'At most 5 findings']) expect(bugHuntSystemPrompt).toContain(part);
+      'no external services and no e-mail to third parties', 'a few requests per second', 'reproducible proof', 'At most 5 findings',
+      'create the test data it needs anew', 'clearly named test data for this finding only', 'delete afterwards what you created', 'The steps to reproduce begin with creating this data',
+      'freshly loaded state (reload the page, forms empty)', 'Input of other findings or earlier attempts must not be visible', 'only screenshots that were taken while reproducing exactly this finding']) expect(bugHuntSystemPrompt).toContain(part);
     expect(systemPromptFor({})).not.toContain('bug hunter');
   });
 });
