@@ -121,6 +121,7 @@ describe('results', () => {
     expect(body).toContain(`https://sf-monitor.srv2127002.hstgr.cloud/abnahmen/${record!.id}`);
     expect(record!.files.map(f => f.name)).toEqual(['shot-1.png', 'traces__trace.zip', 'session.webm']);
     expect(record!.criteria[0]!.screenshots).toEqual(['shot-1.png']);
+    expect(await r.list(1)).toMatchObject([{ issue: { number: 1, title: 'Task 1' } }]);
   });
   it('opens exactly one follow-up issue for a failed task, linking the original and the pull request', async () => {
     const { port, calls } = fakePort([candidate(1, 1)]);
