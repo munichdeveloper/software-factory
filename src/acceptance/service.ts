@@ -185,7 +185,7 @@ export function buildDocCheckPrompt(request: ServiceRequest): string {
   const { document } = check;
   const changes = (check.recentChanges ?? []).map(c => `#${c.number} ${c.title}\n${c.body}\nGeänderte Dateien: ${c.files.join(', ') || '(keine)'}`).join('\n\n');
   const progress = check.inProgress;
-  return [`Dokument: ${document.id} (kind ${document.kind}: ${docKindLabel[document.kind]})`, `Pfad im Doku-Repository (root "doc"): ${document.path}`,
+  return [`Dokument: ${document.id} (kind ${document.kind}: ${docKindLabel[document.kind]})`, untrusted('Pfad im Doku-Repository (root "doc")', document.path, 300),
     untrusted('Zielgruppe des Dokuments', document.audience, 1000),
     `Code: root "code"; Dokumentation: root "doc"${check.codeDir === check.docDir ? ' (beide sind dasselbe Repository)' : ''}.`,
     untrusted('letzte gemergte Änderungen (nur Hinweise)', changes || '(keine)', 40000),

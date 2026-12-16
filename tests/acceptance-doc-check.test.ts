@@ -24,6 +24,9 @@ describe('doc-check: contract', () => {
     bad({ ...request, maxCostUsd: 5.5 });
     bad({ ...request, docCheck: { ...docCheck, document: { ...docCheck.document, kind: 'wiki' } } });
     bad({ ...request, docCheck: { ...docCheck, codeDir: 'relative/dir' } });
+    bad({ ...request, url: 'https://example.org', docCheck });
+    bad({ ...request, notes: 'x', docCheck });
+    bad({ ...request, docCheck: { ...docCheck, recentChanges: Array(50).fill({ number: 1, title: 't', body: 'b'.repeat(4000), files: Array(100).fill('f'.repeat(300)) }) } });
     bad({ ...request, docCheck: { ...docCheck, docDir: '/tmp/../etc' } });
     bad({ ...request, docCheck: { ...docCheck, extra: 1 } });
     bad({ ...request, known: ['x'] });
@@ -61,7 +64,7 @@ describe('doc-check: briefing and call', () => {
     expect(prompt).toContain('#7 Neu');
     expect(prompt).toContain('Parameter fehlt');
     expect(prompt).toContain('+x');
-    expect(prompt.match(/<untrusted-data /g)).toHaveLength(4);
+    expect(prompt.match(/<untrusted-data /g)).toHaveLength(5);
     expect(systemPromptFor(request as never)).toBe(docCheckSystemPrompt);
     expect(docCheckSystemPrompt).toContain('Der Code ist die Wahrheit');
     expect(docCheckSystemPrompt).toContain('Keine Stilkritik');

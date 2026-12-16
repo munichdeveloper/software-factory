@@ -113,6 +113,8 @@ export const agentAnswerSchema = z.strictObject({
 });
 export type AgentAnswer = z.infer<typeof agentAnswerSchema>;
 
+/** The most the docCheck part of a request may be as JSON (the service takes bodies up to 200000 bytes). */
+export const docCheckMaxBytes = 150000;
 /** Role doc-check (software-factory#803): checks read-only whether a document still matches the code. */
 export const docKinds = ['manual', 'spec', 'reference', 'readme'] as const;
 export const docKind = z.enum(docKinds);
@@ -182,8 +184,10 @@ const requestBase = z.strictObject({
 export const serviceRequestSchema = requestBase.superRefine((request, context) => {
   if (request.role === 'doc-check') {
     if (!request.docCheck) context.addIssue({ code: 'custom', path: ['docCheck'], message: 'doc-check needs docCheck' });
+    // The service refuses bodies above 200000 bytes (acceptanceServer): do not accept requests it would never take.
+    if (request.docCheck && JSON.stringify(request.docCheck).length > docCheckMaxBytes) context.addIssue({ code: 'custom', path: ['docCheck'], message: `docCheck is at most ${docCheckMaxBytes} characters` });
     if (request.maxCostUsd > docCheckMaxUsd) context.addIssue({ code: 'custom', path: ['maxCostUsd'], message: `doc-check costs at most ${docCheckMaxUsd} USD` });
-    if (request.task || request.origin || request.database || request.api || request.logins || request.source || request.known || request.browsers || request.viewports) context.addIssue({ code: 'custom', path: ['role'], message: 'doc-check takes only the document, the directories and the changes' });
+    if (request.task || request.origin || request.database || request.api || request.logins || request.source || request.known || request.browsers || request.viewports || request.url || request.usernameEnv || request.passwordEnv || request.notes) context.addIssue({ code: 'custom', path: ['role'], message: 'doc-check takes only the document, the directories and the changes' });
     return;
   }
   if (request.docCheck) context.addIssue({ code: 'custom', path: ['docCheck'], message: 'docCheck belongs to the doc-check role' });
