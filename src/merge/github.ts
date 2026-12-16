@@ -127,10 +127,12 @@ export class GitHubMergePort implements MergePort {
     }
   }
   /** The latest attempt of every Actions job on `head`, named and reported like its check run. */
-  private async actionJobs(head: string) {
-    const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, per_page: 100 });
+  private async actionJobs(head: string, branch?: string) {
+    const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, ...(branch ? { branch } : {}), per_page: 100 });
     const checks: { name: string; state: string; summary?: string }[] = [];
-    for (const run of runs.filter(r => r.head_sha === head)) {
+    // Oldest first, so that with `branch` a later run of the same job replaces an earlier one below.
+    const mine = runs.filter(r => r.head_sha === head && (!branch || r.head_branch === branch)).sort((x, y) => x.id - y.id);
+    for (const run of mine) {
       const jobs = await this.api.paginate(this.api.actions.listJobsForWorkflowRun, { ...this.target, run_id: run.id, filter: 'latest', per_page: 100 });
       checks.push(...jobs.map(j => {
         const steps = (j.steps ?? []).filter(x => x.conclusion === 'failure').map(x => x.name);
@@ -138,7 +140,7 @@ export class GitHubMergePort implements MergePort {
           ...(steps.length ? { summary: `Fehlgeschlagene Schritte: ${steps.join(', ')} (${j.html_url ?? run.html_url})` } : {}) };
       }));
     }
-    return checks;
+    return branch ? [...new Map(checks.map(c => [c.name, c])).values()] : checks;
   }
   /** `maxBytes` bounds the whole loaded context; a context larger than one review part is split by merge/parts.ts. */
   async context(facts: MergeFacts, maxFiles: number, maxBytes: number): Promise<ReviewInput> {
@@ -312,11 +314,24 @@ export class GitHubMergePort implements MergePort {
     if (!pr.draft) return;
     await this.api.graphql('mutation($id:ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { isDraft } } }', { id: pr.node_id });
   }
-  /** The checks of a base commit, read like those of a head (check runs, else the Actions jobs). */
-  async baseChecks(base: string) {
+  /** The checks of a base commit on the base branch `branch` (runs of other branches at the same commit are ignored); the newest run per name counts. */
+  async baseChecks(base: string, branch?: string) {
     const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: 'latest', per_page: 100 })
-      .then(list => list.map(c => ({ name: c.name, state: c.status === 'completed' ? c.conclusion ?? 'unknown' : c.status })))
-      .catch(async (error: unknown) => { if (!forbidden(error)) throw error; return (await this.actionJobs(base)).map(({ name, state }) => ({ name, state })); });
+      .then(list => {
+        const newest = new Map<string, { id: number; state: string }>();
+        for (const c of list) {
+          const on = (c.check_suite as { head_branch?: string | null } | null | undefined)?.head_branch;
+          if (branch && on !== undefined && on !== null && on !== branch) continue;
+          if (branch && !on) continue;
+          if (newest.has(c.name) && newest.get(c.name)!.id > c.id) continue;
+          newest.set(c.name, { id: c.id, state: c.status === 'completed' ? c.conclusion ?? 'unknown' : c.status });
+        }
+        return [...newest].map(([name, c]) => ({ name, state: c.state }));
+      })
+      .catch(async (error: unknown) => {
+        if (!forbidden(error)) throw error;
+        return (await this.actionJobs(base, branch)).map(({ name, state }) => ({ name, state }));
+      });
     return runs;
   }
   async rerunFailed(number: number, head: string, checks: string[]) {
