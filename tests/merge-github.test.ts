@@ -397,3 +397,13 @@ it('formats hunks like GitHub patches', () => {
   expect(textPatch('same\n', 'same\n')).toBe('');
   expect(textPatch('', 'x\n')).toBe('@@ -0,0 +1,1 @@\n+x');
 });
+
+it('reads the base status from runs of the base branch only, newest run per name (executor branches do not count)', async () => {
+  const check = (id: number, name: string, conclusion: string, branch: string) => ({ id, name, status: 'completed', conclusion, check_suite: { head_branch: branch } });
+  const fetcher = (async (input) => { const response = new Response(JSON.stringify({ total_count: 4, check_runs: [
+    check(1, 'test-docker', 'failure', 'sf-temporal-executor/abc'), check(2, 'test-docker', 'failure', 'main'),
+    check(3, 'test-docker', 'success', 'main'), check(4, 'lint', 'failure', 'sf/issue-1/run')] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    Object.defineProperty(response, 'url', { value: String(input) }); return response; }) as typeof fetch;
+  const port = new GitHubMergePort('owner/target', 'test-token', 'Community', 'sf:automerge', fetcher);
+  expect(await port.baseChecks(base, 'main')).toEqual([{ name: 'test-docker', state: 'success' }]);
+});
