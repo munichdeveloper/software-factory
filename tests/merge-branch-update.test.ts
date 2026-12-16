@@ -103,6 +103,20 @@ describe('a changed base is re-evaluated before a red check counts as a defect (
     x.f.base = 'e'.repeat(40); x.f.behindBy = 1; baseChecks.mockResolvedValue([{ name: 'test-backend', state: 'success' }]);
     await x.owned(); expect(x.api.update).toHaveBeenCalledTimes(1);
   });
+  it('reads a red base again after five minutes, without a new base sha (a re-run turned it green)', async () => {
+    vi.useFakeTimers();
+    try {
+      const x = red(); x.f.base = 'f'.repeat(40); x.f.behindBy = 0;
+      const baseChecks = vi.fn(async () => [{ name: 'test-backend', state: 'failure' }]);
+      Object.assign(x.api, { baseChecks });
+      await x.owned(); expect(x.f.comments.at(-1)!.body).toContain('Basis ist ebenfalls rot');
+      baseChecks.mockResolvedValue([{ name: 'test-backend', state: 'success' }]);
+      vi.advanceTimersByTime(4 * 60_000); await x.owned(); expect(baseChecks).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(2 * 60_000); await x.owned(); expect(baseChecks).toHaveBeenCalledTimes(2);
+      expect(baseChecks).toHaveBeenCalledWith('f'.repeat(40), x.f.baseBranch);
+      expect(x.rerunFailed).toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
   it('picks a hand-over for red checks up again when the base moved, but leaves other hand-overs alone', async () => {
     const x = red(); x.f.behindBy = 0; x.cfg.execution.rework = false;
     await x.owned(); expect(x.f.labels).toContain('sf:needs-human'); expect(kinds(x)).toContain('merge_handover');

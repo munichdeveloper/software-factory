@@ -180,7 +180,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         const isRed = (state: string) => ['failure', 'timed_out', 'startup_failure', 'error'].includes(state);
         const red = p.checks.filter(c => c.required && isRed(c.state));
         if (!red.length || !port.baseChecks || redBases.some(r => r.base === p.base)) continue;
-        const onBase = await port.baseChecks(p.base).then(list => new Set(list.filter(c => isRed(c.state)).map(c => c.name)), () => new Set<string>());
+        const onBase = await port.baseChecks(p.base, p.baseBranch).then(list => new Set(list.filter(c => isRed(c.state)).map(c => c.name)), () => new Set<string>());
         const same = red.filter(c => onBase.has(c.name));
         if (same.length === red.length) redBases.push({ branch: p.baseBranch, base: p.base, checks: same.map(c => c.name) });
       }
