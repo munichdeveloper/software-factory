@@ -189,6 +189,6 @@ describe('ui-review: publication', () => {
     await runner.publishUiReview(failing, record!);
     expect(h.issues).toHaveLength(2);
     const [listed] = await runner.list(1);
-    expect(listed).toMatchObject({ role: 'ui-review', findings: [{ title: 'Menü überlappt Inhalt', browser: 'webkit', width: 390 }], suggestions: [{ title: 'Kontrast der Links erhöhen' }] });
+    expect(listed).toMatchObject({ role: 'ui-review', issue: { number: 0, title: 'UI-Prüfung' }, findings: [{ title: 'Menü überlappt Inhalt', browser: 'webkit', width: 390 }], suggestions: [{ title: 'Kontrast der Links erhöhen' }] });
   });
 });
