@@ -14,6 +14,7 @@ import { createActivities } from '../src/runtime/worker.js';
 import type { CodingArtifact } from '../src/workers/coding.js';
 import { defaultValidationPlan, type ValidationReport } from '../src/runtime/validation-contract.js';
 import { reportFor } from './validation-fixtures.js';
+import type { NewOpsAuditEntry } from '../src/runtime/ops-audit.js';
 
 class MemoryStore extends RuntimeStore {
   row: StoredRun | null = null; effect = false; private tail = Promise.resolve();
@@ -37,6 +38,8 @@ class MemoryStore extends RuntimeStore {
   override async effectReceipt(_repo: number, _id: string, effect: string) { return effect === 'coding-route' ? this.routeReceipt : null; }
   override async effectClaimed() { return false; }
   override async saveValidation(_repo: number, _id: string, report: ValidationReport) { this.validationState = report; }
+  audit: NewOpsAuditEntry[] = []; auditFails = false;
+  override async opsAuditAdd(e: NewOpsAuditEntry) { if (this.auditFails) throw new Error('db down'); this.audit.push(e); }
   override async cancel() { this.row!.cancelled = true; this.row!.approved = false; }
   override async gate(_repositoryId: number, _executionId: string, binding: string, _actor: string, approved: boolean) {
     if (this.row?.binding !== binding || this.row.terminal || this.row.cancelled) throw new Error('STALE_APPROVAL'); this.row.approved = approved;
@@ -385,5 +388,63 @@ describe('a dispatch that outlives its worker request (software-factory#663)', (
     expect(runs).toHaveLength(0);
     for (let i = 0; i < 3; i++) await f.controller.executeCoding(row.snapshot, row.binding);
     expect(runs).toHaveLength(1);
+  });
+});
+
+describe('ops audit log: the result of a run the ops agent ordered (software-factory#802)', () => {
+  /** The stored run is marked as an ops rework (the Manager writes the marker into the intent); its binding follows. */
+  async function opsRun(marker = 'urn:sf-ops-rework') {
+    const f = await fixture(false, true); await f.controller.start(f.admission); const row = f.store.row!;
+    row.snapshot.admission.input.contextReferences.push(marker, ...(marker === 'urn:sf-ops-rework' ? [`urn:sf-rework:${'9'.repeat(32)}`] : [])); row.binding = hash(row.snapshot);
+    return { f, row };
+  }
+  const artifactOf = (f: Awaited<ReturnType<typeof fixture>>, summary: string): CodingArtifact => ({ contractVersion: '3.0', baseSha: f.store.row!.snapshot.baseSha,
+    result: { contractVersion: '2.0', executionId: f.admission.input.executionId, taskId: `github:${f.github.repository}#1`, taskVersion: f.admission.input.taskVersion, status: 'success', summary, artifacts: [], error: null },
+    changes: [{ path: 'src/a.ts', content: 'eA==', mode: '100644' }, { path: 'src/b.ts', content: null, mode: '100644' }] });
+  it('records the published result with files, branch, replaced pull request, runtime, model and cost, the summary cut and marked untrusted', async () => {
+    const { f, row } = await opsRun();
+    vi.spyOn(f.controller, 'authorize').mockResolvedValue({} as never);
+    const artifact = artifactOf(f, `Replace: ${'x'.repeat(1900)}`);
+    f.store.codingArtifact = artifact;
+    f.store.usageRecord = { record: { model: 'claude-test', costUsd: 1.25 }, billing: 'api' };
+    f.repo.coding = { executor: { poll: vi.fn(), cancel: vi.fn() }, publish: vi.fn(async () => ({ url: 'https://github.com/owner/target/pull/9', number: 9, head: 'e'.repeat(40),
+      audit: { branch: `sf/issue-1/${'f'.repeat(32)}`, mode: 'replaced' as const, replacedPullRequest: 4 } })) };
+    const result = (f.controller as unknown as { codingResult(s: unknown, a: CodingArtifact, v: null): WorkerResult }).codingResult(row.snapshot, artifact, null);
+    await f.controller.publish(row.snapshot, row.binding, result);
+    expect(f.store.audit).toMatchObject([{ action: 'ops-run-result', repository: f.github.repository, issueNumber: 1, prNumber: 9, executionId: f.admission.input.executionId,
+      details: { status: 'published', marker: 'urn:sf-ops-rework', newHead: 'e'.repeat(40), files: ['src/a.ts', 'src/b.ts'], branch: `sf/issue-1/${'f'.repeat(32)}`,
+        pullRequest: { mode: 'replaced', number: 9, replacedNumber: 4 }, model: 'claude-test', costUsd: 1.25, minutes: expect.any(Number), runSummary: { untrusted: true } } }]);
+    expect((f.store.audit[0]!.details.runSummary as { text: string }).text).toHaveLength(1500);
+    expect(f.store.audit[0]!.summary).toContain('PR #4');
+  });
+  it('records a blocked result without a publication', async () => {
+    const { f, row } = await opsRun('urn:sf-ops-run');
+    vi.spyOn(f.controller, 'authorize').mockResolvedValue({} as never);
+    f.store.codingArtifact = { ...artifactOf(f, 'Blocker: needs a decision'), result: { ...artifactOf(f, 'x').result, status: 'blocked', summary: 'Blocker: needs a decision' }, changes: [] };
+    const result: WorkerResult = { ...f.result, status: 'blocked', summary: 'Blocker: needs a decision' };
+    vi.spyOn(f.controller as unknown as { codingResult: () => WorkerResult }, 'codingResult').mockReturnValue(result);
+    await f.controller.publish(row.snapshot, row.binding, result);
+    expect(f.store.audit).toMatchObject([{ action: 'ops-run-result', prNumber: null, details: { status: 'blocked', marker: 'urn:sf-ops-run', files: [], pullRequest: null, runSummary: { untrusted: true, text: 'Blocker: needs a decision' } } }]);
+  });
+  it('records a run that was lost or timed out', async () => {
+    for (const [workflow, status] of [['FAILED', 'lost'], ['TIMED_OUT', 'timed_out']] as const) {
+      const { f, row } = await opsRun('urn:sf-ops-run');
+      Object.assign(f.handle, { result: async () => { throw new Error('x'); } }); f.status(workflow);
+      await f.controller.observations([f.result.executionId]); await f.controller.observations([f.result.executionId]);
+      expect(f.store.audit).toMatchObject([{ action: 'ops-run-result', executionId: row.snapshot.admission.input.executionId, details: { status, runSummary: null, files: [], pullRequest: null } }, expect.anything()]);
+    }
+  });
+  it('records nothing for a run the ops agent did not order, and a failed audit write does not fail the publication', async () => {
+    const plain = await fixture(false, true); await plain.controller.start(plain.admission);
+    Object.assign(plain.handle, { result: async () => { throw new Error('x'); } }); plain.status('FAILED');
+    await plain.controller.observations([plain.result.executionId]);
+    expect(plain.store.audit).toEqual([]);
+    const { f, row } = await opsRun();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    f.store.auditFails = true; Object.assign(f.handle, { result: async () => { throw new Error('x'); } }); f.status('FAILED');
+    const observed = (await f.controller.observations([row.snapshot.admission.input.executionId]))[0]!;
+    expect(observed.status).toBe('failed');
+    expect(log.mock.calls.map(c => String(c[0]))).toContain(JSON.stringify({ event: 'factory-ops-audit-failed', code: 'AUDIT_NOT_WRITTEN', repository: f.github.repository, action: 'ops-run-result' }));
+    log.mockRestore();
   });
 });

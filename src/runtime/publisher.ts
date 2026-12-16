@@ -235,7 +235,8 @@ export class RuntimeCodingPublisher {
         if (value.body !== journal || !this.trustedActors.includes(value.user?.login ?? '')) throw new Error('PUBLICATION_COMMENT_CONFLICT');
         return { id: value.id };
       }, apply: async () => ({ id: (await this.api.issues.createComment({ ...target, issue_number: input.issueNumber, body: journal })).data.id }) });
-    return pr;
+    // What the ops audit log records about the publication (the receipt itself stays as it is).
+    return Object.assign({}, pr, { audit: { branch, mode: replaced ? 'replaced' as const : continued ? 'continued' as const : 'opened' as const, replacedPullRequest: replaced?.number ?? null } });
   }
   /** The earlier attempt's open pull request, when this attempt may publish on its branch; null starts a branch of its own. */
   private async continuation(target: { owner: string; repo: string }, snapshot: RunSnapshot, previousId: string, baseBranch: string) {

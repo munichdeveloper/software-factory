@@ -6,6 +6,7 @@ import { opsContextMax, opsRunDescription } from '../src/runtime/coding-context.
 import { harnessRequestLimits } from '../src/runtime/coding-contract.js';
 import { setLlmCallSink, type LlmCallRecord } from '../src/llm/analytics.js';
 import type { Incident } from '../src/runtime/incidents.js';
+import { opsAuditContextMax, type NewOpsAuditEntry } from '../src/runtime/ops-audit.js';
 import type { OpsInboxEvent } from '../src/runtime/events.js';
 
 const start = new Date('2026-12-03T10:00:00Z');
@@ -26,6 +27,9 @@ class MemoryStore implements OpsStore {
   }
   async opsSeenLoad() { return this.seen.map(x => ({ ...x })); }
   async opsSeenSave(rows: { key: string; fingerprint: string; since: string }[]) { this.seen = rows.map(x => ({ ...x })); }
+  audit: NewOpsAuditEntry[] = []; auditFails = false; pruned: Date[] = [];
+  async opsAuditAdd(e: NewOpsAuditEntry) { if (this.auditFails) throw new Error('db down'); this.audit.push(e); }
+  async opsAuditPrune(before: Date) { this.pruned.push(before); }
   incidents: Incident[] = []; actions: { repository: string; kind: string; key: string; pr: number | null; at: string; result: string | null }[] = [];
   async incidentsOfIssue(repository: string, n: number) { return this.incidents.filter(i => i.repository === repository && i.issueNumber === n); }
   async openIncidents(repository: string) { return this.incidents.filter(i => i.repository === repository && ['offen', 'eskaliert'].includes(i.result)); }
@@ -755,6 +759,101 @@ describe('ops agent ops run', () => {
     delete w.repo.run; // the broker cannot order a run: the task gets an issue
     await w.pass();
     expect(w.created.some(b => b.includes('Tageslimit'))).toBe(true);
+  });
+
+  describe('ops audit log (software-factory#802)', () => {
+    const entries = (w: { st: MemoryStore }, action: string) => w.st.audit.filter(e => e.action === action);
+    it('records an order on a new branch with kinds, reasons, state key, context sources and a cut context', async () => {
+      const w = runWorld({ obs: { tasks: [task({ stage: 'failed', status: 'failed', labels: ['harness:failed'], reason: 'WORKER_TIMEOUT' })], pulls: [] },
+        context: { review: null, executionId: null, taskText: 'T'.repeat(20000), latestAttempt: { executionId: 'c'.repeat(32), status: 'failed', infrastructure: false } } });
+      await w.pass();
+      expect(entries(w, 'ops-run-ordered')).toMatchObject([{ repository: 'o/r', issueNumber: 1, prNumber: null, itemKey: 'o/r#1', executionId: null, summary: expect.stringContaining('neuen Branch'),
+        details: { kinds: ['failed'], factoryReasons: expect.arrayContaining(['WORKER_TIMEOUT']), head: null, base: null, sourceExecutionId: null, stateKey: expect.stringMatching(/^o\/r#1@[a-f0-9]{16}$/),
+          contextSources: ['factory-status', 'attempts'], contextLength: w.run.mock.calls[0]![0].context!.length } }]);
+      expect((entries(w, 'ops-run-ordered')[0]!.details.context as string).length).toBeLessThanOrEqual(opsAuditContextMax);
+      expect(w.st.audit.map(e => e.action)).toEqual(['ops-run-ordered']);
+    });
+    it('records a rework on the pull request branch with head, base, source execution and the sources of the context', async () => {
+      const w = runWorld({ context: { review: null, failedValidation: { checks: [{ name: 'test', excerpt: 'FAIL a' }] } },
+        obs: { pulls: [pull({ labels: ['sf:needs-human'], mergeStep: 'handover', checks: [{ name: 'test-backend', state: 'failure', required: true }, { name: 'lint', state: 'success' }] })] },
+        outputs: [{ name: 'test-backend', source: 'actions-log', text: 'boom' }, { name: 'scan', source: 'check-output', text: 'leak' }] });
+      await w.pass();
+      expect(entries(w, 'ops-rework-ordered')).toMatchObject([{ issueNumber: 1, prNumber: 5, itemKey: 'o/r#pr5', executionId,
+        details: { head: 'a'.repeat(40), base: 'b'.repeat(40), headBranch: pull().headBranch, sourceExecutionId: executionId, kinds: expect.any(Array), factoryReasons: expect.any(Array),
+          contextSources: expect.arrayContaining(['validation: test', 'job-log: test-backend', 'check-output: scan', 'factory-status']), contextLength: w.order().context!.length } }]);
+    });
+    it('records a failed order with its code, once per try', async () => {
+      const w = runWorld();
+      w.rework.mockRejectedValueOnce(new Error('MANAGER_REFUSED'));
+      await w.pass();
+      expect(entries(w, 'order-failed')).toMatchObject([{ prNumber: 5, details: { error: 'MANAGER_REFUSED', attempt: 1, stateKey: expect.any(String) } }]);
+      expect(entries(w, 'ops-rework-ordered')).toEqual([]);
+      await w.pass();
+      expect(entries(w, 'ops-rework-ordered')).toHaveLength(1);
+    });
+    it('records a conflict run at its start and at its result', async () => {
+      const w = world(conflict());
+      await w.pass();
+      expect(entries(w, 'conflict-run')).toMatchObject([
+        { prNumber: 5, issueNumber: 1, itemKey: 'o/r#pr5', details: { phase: 'start', head: 'a'.repeat(40), base: 'b'.repeat(40), headBranch: pull().headBranch, baseBranch: 'main', maxCostUsd: 5 } },
+        { prNumber: 5, details: { phase: 'result', status: 'pushed', newHead: 'e'.repeat(40), files: ['package-lock.json'], cause: 'Konflikt nur in Lockfiles', minutes: expect.any(Number) } }]);
+      const failed = world(conflict(), { status: 'failed', reason: 'RUN_FAILED' });
+      await failed.pass();
+      expect(entries(failed, 'conflict-run')[1]).toMatchObject({ details: { phase: 'result', status: 'failed', reason: 'RUN_FAILED' } });
+    });
+    it('records each dead end once with its reason and numbers', async () => {
+      const cost = runWorld({ context: { costUsd: 15.5 } });
+      await cost.pass(); await cost.pass();
+      expect(entries(cost, 'dead-end')).toMatchObject([{ prNumber: 5, itemKey: 'o/r#pr5', details: { reason: 'Kostengrenze', costUsd: 15.5, ceilingUsd: 15, maxCostUsd: 5, factor: 3, escalated: true, kinds: expect.any(Array) } }]);
+      const blockedRun = runWorld({ obs: { tasks: [task({ stage: 'blocked', labels: ['harness:blocked'] })], pulls: [] },
+        context: { review: null, executionId: null, opsBlocked: { executionId: 'c'.repeat(32), explanation: 'E'.repeat(3000) } } });
+      await blockedRun.pass();
+      const dead = entries(blockedRun, 'dead-end')[0]!;
+      expect(dead.details).toMatchObject({ reason: 'Lauf meldet blocked', blockedExecutionId: 'c'.repeat(32), explanation: { untrusted: true } });
+      expect(((dead.details.explanation as { text: string }).text).length).toBe(1500);
+      const unchanged = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'] })], pulls: [] }, context: { review: null, executionId: null } });
+      await unchanged.pass(); await unchanged.pass();
+      expect(entries(unchanged, 'dead-end')).toMatchObject([{ details: { reason: 'Lauf ohne Änderung', orderedAt: expect.any(String), stateKey: expect.any(String) } }]);
+      const loop = runWorld({ obs: { tasks: [task({ stage: 'failed', status: 'failed', labels: ['harness:failed'] })], pulls: [] }, context: { review: null, executionId: null,
+        latestAttempt: { executionId: 'b'.repeat(32), status: 'failed', infrastructure: false },
+        loop: { repeated: 'failed (CODING_DEADLINE)', opsRunSpent: true, results: [{ executionId: 'b'.repeat(32), status: 'failed', summary: 'x' }, { executionId: 'd'.repeat(32), status: 'failed', summary: 'y' }] } } });
+      await loop.pass();
+      expect(entries(loop, 'dead-end')).toMatchObject([{ details: { reason: 'Schleife', repeated: 'failed (CODING_DEADLINE)', results: [{ executionId: 'b'.repeat(32) }, { executionId: 'd'.repeat(32) }] } }]);
+    });
+    it('records issue created, commented, updated and closed with number, url and title', async () => {
+      const w = world({ tasks: [task({ labels: ['sf:needs-human'], reason: 'A_CODE', stage: 'failed' })] });
+      await w.pass();
+      expect(entries(w, 'issue-created')).toMatchObject([{ issueNumber: 1, itemKey: 'o/r#1', details: { issue: { number: 100, url: 'https://github.com/o/r/issues/100', title: w.created[0]!.title }, kinds: expect.any(Array) } }]);
+      w.obs.tasks[0]!.reason = 'ANOTHER_CODE';
+      await w.pass();
+      expect(entries(w, 'issue-commented')).toMatchObject([{ details: { issue: { number: 100, url: 'https://github.com/o/r/issues/100' } } }]);
+      expect(entries(w, 'issue-updated')).toMatchObject([{ details: { issue: { number: 100 } } }]);
+      w.obs.tasks[0]!.labels = [];
+      await w.pass();
+      expect(entries(w, 'issue-closed')).toMatchObject([{ repository: 'o/r', details: { issue: { number: 100, url: 'https://github.com/o/r/issues/100' }, sourceRepository: 'o/r' } }]);
+      expect(entries(w, 'issue-commented')).toHaveLength(2);
+    });
+    it('records the collective issue when created and when updated', async () => {
+      const w = world({ tasks: Array.from({ length: 12 }, (_, i) => task({ number: 1 + i, labels: ['sf:needs-human'], stage: 'failed' })) });
+      await w.pass();
+      expect(entries(w, 'collective-issue')).toMatchObject([{ itemKey: 'collective', details: { change: 'created', dailyLimit: maxIssuesPerDay, issue: { number: 110, title: expect.stringContaining('Tageslimit') }, items: [{ task: 11 }, { task: 12 }] } }]);
+      w.obs.tasks.push(task({ number: 13, labels: ['sf:needs-human'], stage: 'failed' }));
+      await w.pass();
+      expect(entries(w, 'collective-issue')[1]).toMatchObject({ details: { change: 'updated' } });
+    });
+    it('does not fail the action when the audit log cannot be written, and logs its own code', async () => {
+      const w = runWorld();
+      w.st.auditFails = true;
+      expect(await w.pass()).toMatchObject({ opsRuns: 1, actions: 1 });
+      expect(w.rework).toHaveBeenCalledOnce();
+      expect(w.logs.filter(l => l.event === 'factory-ops-audit-failed')).toMatchObject([{ code: 'AUDIT_NOT_WRITTEN', action: 'ops-rework-ordered' }]);
+      expect(w.st.incidents).toHaveLength(1);
+    });
+    it('removes entries older than 90 days with each pass', async () => {
+      const w = runWorld();
+      await w.pass();
+      expect(w.st.pruned.at(-1)!.toISOString()).toBe(new Date(start.getTime() - 90 * 86400000).toISOString());
+    });
   });
 });
 
