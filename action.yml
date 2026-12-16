@@ -9,7 +9,7 @@ inputs:
     default: .github/software-factory.yml
   harness-ref:
     description: Immutable independent Harness runtime commit
-    default: aff33e28748d12c156033e637530051a1bcc8e16
+    default: 9ccc4debaa8900054809b9b6ecb3ad9f93ac3828
   execution-id:
     description: SF delegation execution identifier
     default: ''

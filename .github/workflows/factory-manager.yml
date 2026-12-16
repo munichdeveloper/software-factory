@@ -30,7 +30,7 @@ jobs:
     uses: munichdeveloper/software-factory/.github/workflows/temporal-coding-executor.yml@c78910deefdc51f6bac354b9cb61935d9beffda0
     with:
       factory-ref: c78910deefdc51f6bac354b9cb61935d9beffda0
-      harness-ref: aff33e28748d12c156033e637530051a1bcc8e16
+      harness-ref: 9ccc4debaa8900054809b9b6ecb3ad9f93ac3828
       request: ${{ inputs.request }}
       validation: ${{ inputs.validation }}
     secrets:
