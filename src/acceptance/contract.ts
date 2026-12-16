@@ -38,7 +38,7 @@ export type AcceptanceExtraLogin = z.infer<typeof acceptanceExtraLoginSchema>;
 export const acceptanceExtraLoginsSchema = z.array(acceptanceExtraLoginSchema).max(10).refine(list => new Set(list.map(l => l.name)).size === list.length, { message: 'login names must be unique' });
 
 /** Roles of the acceptance service (software-factory#716): a role is a briefing, tools, a trigger and a budget. `acceptance` is the original role. */
-export const acceptanceRoleName = z.enum(['acceptance', 'bug-hunt', 'ui-review']);
+export const acceptanceRoleName = z.enum(['acceptance', 'bug-hunt', 'ui-review', 'doc-check']);
 export type AcceptanceRoleName = z.infer<typeof acceptanceRoleName>;
 export const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'] as const;
 export const weekdayName = z.enum(weekdays);
@@ -113,12 +113,43 @@ export const agentAnswerSchema = z.strictObject({
 });
 export type AgentAnswer = z.infer<typeof agentAnswerSchema>;
 
+/** The most the docCheck part of a request may be as JSON (the service takes bodies up to 200000 bytes). */
+export const docCheckMaxBytes = 150000;
+/** Role doc-check (software-factory#803): checks read-only whether a document still matches the code. */
+export const docKinds = ['manual', 'spec', 'reference', 'readme'] as const;
+export const docKind = z.enum(docKinds);
+export type DocKind = z.infer<typeof docKind>;
+/** The directory of an already unpacked archive: absolute, no parent segments. */
+const runDirectory = z.string().min(1).max(500).refine(p => p.startsWith('/') && !p.includes('\0') && !p.split('/').includes('..'), { message: 'an absolute directory without ..' });
+export const docCheckRequestSchema = z.strictObject({
+  document: z.strictObject({
+    id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/),
+    kind: docKind,
+    path: z.string().min(1).max(300),
+    audience: z.string().min(1).max(500)
+  }),
+  /** Run directories of the two unpacked archives; they may be the same repository (and the same directory). */
+  codeDir: runDirectory,
+  docDir: runDirectory,
+  /** Merged pull requests since the last check, shortened. */
+  recentChanges: z.array(z.strictObject({
+    number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(4000), files: z.array(z.string().max(300)).max(100)
+  })).max(50).optional(),
+  /** Already in work: open documentation issues (with the titles of their deviations) and open documentation pull requests (shortened diff). */
+  inProgress: z.strictObject({
+    issues: z.array(z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), deviations: z.array(z.string().max(300)).max(50) })).max(50),
+    pullRequests: z.array(z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), diff: z.string().max(20000) })).max(20)
+  }).optional()
+});
+export type DocCheckRequest = z.infer<typeof docCheckRequestSchema>;
+
 const requestBase = z.strictObject({
   runId: z.string().regex(/^[a-z0-9-]{8,80}$/),
   /** GitHub id of the repository the run is for; the login names must be exactly its names (acceptanceLoginNames). */
   repositoryId: z.number().int().positive(),
-  url: z.url({ protocol: /^https?$/ }).max(500),
-  usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName,
+  /** Required for every role but doc-check (no app, no login). */
+  url: z.url({ protocol: /^https?$/ }).max(500).optional(),
+  usernameEnv: acceptanceEnvName.optional(), passwordEnv: acceptanceEnvName.optional(),
   notes: z.string().max(2000).optional(),
   /** Test API of the repository (`acceptance.api`): the agent gets the read-only http_get tool for it. */
   api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
@@ -148,9 +179,21 @@ const requestBase = z.strictObject({
   recheck: z.array(z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(6000) })).max(10).optional(),
   /** Role ui-review: the engines (one browser server each) and the widths in px the agent goes through. Absent: all engines, 390/768/1280. Model and effort default to Sonnet, medium. */
   browsers: browsersList.optional(),
-  viewports: viewportsList.optional()
+  viewports: viewportsList.optional(),
+  /** Role doc-check: the document, the unpacked archives and what changed lately (all untrusted data in the prompt). */
+  docCheck: docCheckRequestSchema.optional()
 });
 export const serviceRequestSchema = requestBase.superRefine((request, context) => {
+  if (request.role === 'doc-check') {
+    if (!request.docCheck) context.addIssue({ code: 'custom', path: ['docCheck'], message: 'doc-check needs docCheck' });
+    // The service refuses bodies above 200000 bytes (acceptanceServer): do not accept requests it would never take.
+    if (request.docCheck && JSON.stringify(request.docCheck).length > docCheckMaxBytes) context.addIssue({ code: 'custom', path: ['docCheck'], message: `docCheck is at most ${docCheckMaxBytes} characters` });
+    if (request.maxCostUsd > docCheckMaxUsd) context.addIssue({ code: 'custom', path: ['maxCostUsd'], message: `doc-check costs at most ${docCheckMaxUsd} USD` });
+    if (request.task || request.origin || request.database || request.api || request.logins || request.source || request.known || request.browsers || request.viewports || request.url || request.usernameEnv || request.passwordEnv || request.notes) context.addIssue({ code: 'custom', path: ['role'], message: 'doc-check takes only the document, the directories and the changes' });
+    return;
+  }
+  if (request.docCheck) context.addIssue({ code: 'custom', path: ['docCheck'], message: 'docCheck belongs to the doc-check role' });
+  if (!request.url || !request.usernameEnv || !request.passwordEnv) context.addIssue({ code: 'custom', path: ['url'], message: 'url and login are required' });
   const bugHunt = request.role === 'bug-hunt', uiReview = request.role === 'ui-review';
   if (!bugHunt && !uiReview && !request.task) context.addIssue({ code: 'custom', path: ['task'], message: 'the acceptance role needs a task' });
   if ((bugHunt || uiReview) && (request.task || request.origin || request.database)) context.addIssue({ code: 'custom', path: ['role'], message: 'bug-hunt and ui-review take neither task, origin nor database' });
@@ -179,6 +222,25 @@ export const bugHuntAnswerSchema = z.strictObject({
   /** One entry per issue of `recheck`: fixed or still present. */
   rechecks: z.array(z.strictObject({ number: z.number().int().positive(), fixed: z.boolean(), observed: text(1000) })).max(10).default([])
 });
+/** The most a doc-check run may cost, USD. */
+export const docCheckMaxUsd = 5;
+export const maxDocDeviations = 10, maxDocOutline = 30;
+/** What the doc-check agent answers (also the --json-schema of the Claude Code call). */
+export const docCheckAnswerSchema = z.strictObject({
+  status: z.enum(['up-to-date', 'drift', 'missing']),
+  summary: text(3000),
+  deviations: z.array(z.strictObject({ title: text(200), codeRef: text(500), docRef: text(500), observed: text(2000), expected: text(2000) })).max(maxDocDeviations),
+  /** Status missing: the proposed outline of the document. */
+  outline: z.array(text(300)).max(maxDocOutline).optional(),
+  /** More than 10 deviations: a proposal how to split the work. */
+  split: text(2000).optional()
+}).superRefine((answer, context) => {
+  if (answer.status === 'missing' && !answer.outline?.length) context.addIssue({ code: 'custom', path: ['outline'], message: 'missing needs an outline' });
+  if (answer.status !== 'missing' && answer.outline) context.addIssue({ code: 'custom', path: ['outline'], message: 'only missing has an outline' });
+  if (answer.status === 'drift' && !answer.deviations.length) context.addIssue({ code: 'custom', path: ['deviations'], message: 'drift needs deviations' });
+  if (answer.status === 'up-to-date' && answer.deviations.length) context.addIssue({ code: 'custom', path: ['deviations'], message: 'up-to-date has no deviations' });
+});
+export type DocCheckAnswer = z.infer<typeof docCheckAnswerSchema>;
 export type BugHuntAnswer = z.infer<typeof bugHuntAnswerSchema>;
 
 /** At most this many defects and this many suggestions per ui-review run. */
@@ -208,6 +270,8 @@ export const serviceResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('ok'), answer: agentAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
   /** Role bug-hunt: a valid list of findings (possibly empty). */
   z.strictObject({ status: z.literal('findings'), answer: bugHuntAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
+  /** Role doc-check: the verdict on one document. */
+  z.strictObject({ status: z.literal('doc-check'), answer: docCheckAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
   /** Role ui-review: valid lists of defects and suggestions (possibly empty). */
   z.strictObject({ status: z.literal('ui-review'), answer: uiReviewAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
   /** A limit ended the run without a result: cost (budget), timeout, or the model account (usage). The task is chosen again the next day. */
