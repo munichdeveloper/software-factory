@@ -1,4 +1,4 @@
-FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS build
+FROM mirror.gcr.io/library/node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS build
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -9,7 +9,7 @@ COPY scripts/bundle.ts ./scripts/bundle.ts
 RUN npm run build && npm run bundle && npm prune --omit=dev --ignore-scripts
 RUN git init /harness && cd /harness && git remote add origin https://github.com/munichdeveloper/dev-agent-harness.git && git fetch --depth=1 origin 9ccc4debaa8900054809b9b6ecb3ad9f93ac3828 && git checkout --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = 9ccc4debaa8900054809b9b6ecb3ad9f93ac3828 && npm ci --ignore-scripts && npm run build && npm prune --omit=dev --ignore-scripts
 
-FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS base-runtime
+FROM mirror.gcr.io/library/node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS base-runtime
 WORKDIR /app
 ARG FACTORY_SHA
 RUN node -e "if(!/^[a-f0-9]{40}$/.test(process.env.FACTORY_SHA||''))process.exit(1)"
@@ -31,7 +31,7 @@ CMD ["serve", "--file", "/run/factory/registry.json"]
 # The PINNED worker release: built from the published Factory commit WORKER_FACTORY_SHA, never from the commit being
 # deployed, and packed at build time so image and package are one immutable unit. The repository is public; the
 # Harness pin is the one that release itself declares.
-FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS worker-tools
+FROM mirror.gcr.io/library/node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS worker-tools
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY operations/temporal-runtime/build-worker.sh /usr/local/bin/build-worker
 WORKDIR /app
@@ -50,7 +50,7 @@ ARG WORKER_DEPLOYMENT
 ARG WORKER_QUEUE
 RUN sh /usr/local/bin/build-worker "$PREVIOUS_WORKER_FACTORY_SHA" "$WORKER_DEPLOYMENT" "$WORKER_QUEUE"
 
-FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS worker
+FROM mirror.gcr.io/library/node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS worker
 WORKDIR /app
 ARG WORKER_FACTORY_SHA
 LABEL org.opencontainers.image.title="Software Factory Temporal Worker" org.opencontainers.image.revision=$WORKER_FACTORY_SHA
@@ -65,7 +65,7 @@ USER node
 ENTRYPOINT ["node", "dist/runtime/main.js"]
 CMD ["worker", "--file", "/app/package/worker-package.json"]
 
-FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS previous-worker
+FROM mirror.gcr.io/library/node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS previous-worker
 WORKDIR /app
 ARG PREVIOUS_WORKER_FACTORY_SHA
 LABEL org.opencontainers.image.title="Software Factory Temporal Worker (previous release)" org.opencontainers.image.revision=$PREVIOUS_WORKER_FACTORY_SHA
@@ -84,13 +84,13 @@ CMD ["worker", "--file", "/app/package/worker-package.json"]
 # release it retains for runs admitted before the last host rollout.
 # Claude Code for the broker's subscription fallback (llm/claude-code.ts): pinned like the executor's CLAUDE_CODE_VERSION.
 # Its install script fetches the native binary of the image's platform, so it is installed with scripts.
-FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS claude-code
+FROM mirror.gcr.io/library/node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS claude-code
 ARG CLAUDE_CODE_VERSION=2.1.318
 RUN npm install --prefix /opt/claude-code --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
   && HOME=/tmp /opt/claude-code/node_modules/@anthropic-ai/claude-code/bin/claude.exe --version
 
 # The official Codex CLI, in the version of the harness (codex-version 0.167.0), renews the broker's ChatGPT login (runtime/codex-login.ts).
-FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS codex-cli
+FROM mirror.gcr.io/library/node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS codex-cli
 ARG CODEX_VERSION=0.167.0
 RUN npm install --prefix /opt/codex --no-audit --no-fund "@openai/codex@${CODEX_VERSION}" \
   && HOME=/tmp /opt/codex/node_modules/.bin/codex --version
