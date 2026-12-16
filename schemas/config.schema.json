@@ -1628,6 +1628,10 @@
           "minLength": 1,
           "maxLength": 200
         },
+        "privateRepository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,100}\\/[A-Za-z0-9_.-]{1,100}$"
+        },
         "api": {
           "type": "object",
           "properties": {
