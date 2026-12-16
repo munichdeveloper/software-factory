@@ -19,7 +19,7 @@ export const findingRecordSchema = z.strictObject({
   title: z.string(), security: z.boolean(), severity: findingSeverity,
   steps: z.array(z.string()), observed: z.string(), expected: z.string(),
   files: z.array(z.string()), acceptanceCriteria: z.array(z.string()),
-  published: z.enum(['pending', 'issue', 'advisory', 'monitor', 'duplicate']),
+  published: z.enum(['pending', 'issue', 'advisory', 'private-issue', 'monitor', 'duplicate']),
   reference: z.string().optional(),
   /** Role ui-review: engine and width (px) of a defect. */
   browser: z.enum(['chromium', 'firefox', 'webkit']).optional(), width: z.number().int().optional()
@@ -54,6 +54,8 @@ export const runRecordSchema = z.strictObject({
   chain: z.array(z.number().int().positive()).max(20).optional(),
   /** Bug-hunt run: the findings and what became of each. */
   findings: z.array(findingRecordSchema).max(20).optional(),
+  /** Bug-hunt run: the re-check of closed findings of the private repository (software-factory#796); `done` once the comment (and the reopening) is written. */
+  rechecks: z.array(z.strictObject({ number: z.number().int().positive(), fixed: z.boolean(), observed: z.string(), done: z.boolean() })).max(20).optional(),
   /** Ui-review run: the design suggestions and what became of each (the defects are `findings`). */
   suggestions: z.array(suggestionRecordSchema).max(20).optional(),
   /** The GitHub steps already done, so a crash between them never repeats one. */

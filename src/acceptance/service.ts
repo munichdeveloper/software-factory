@@ -96,6 +96,7 @@ Rules:
 - Every finding needs a reproducible proof: the exact steps, what you observed and what you expected, and a screenshot (browser_take_screenshot with a filename) or the stored API response; name these files in "evidenceFiles". No guesses and no findings from reading the source alone: if you could not reproduce it in the instance, do not report it.
 - At most ${maxFindings} findings per run, the most serious first. Do not report anything listed under known findings again (the same problem in other words counts as the same). An empty list of findings is a valid answer.
 - security: true for anything that exposes data or permissions, lets an account do what it must not, allows injection or takes over a session; false for ordinary errors. When in doubt: true. severity: low, medium, high or critical.
+- If closed findings to check again are listed in the task, try to reproduce each one in the instance and answer it in "rechecks" (its number, fixed true only when it can no longer be reproduced, what you observed). They do not count against the findings limit and are never reported as new findings.
 - Write the texts of the findings in German. "steps" are the individual steps to reproduce, "acceptanceCriteria" the criteria the fix must meet.
 - When you are done, call browser_close once so that the session video and trace are written completely.
 Answer only with the structured result.`;
@@ -107,6 +108,7 @@ export function buildBugHuntPrompt(request: ServiceRequest, source: boolean): st
   return [`App URL: ${request.url}`, `Accounts (browser placeholders): ${accounts.join('; ')}`,
     source ? 'Source text: available with the source tool (list_dir, read_file, search), read-only.' : 'Source text: not available in this run.',
     ...(request.api ? [`Test API: the http_get tool reads ${new URL(request.api.baseUrl).origin} (GET and HEAD only).`] : []),
+    ...(request.recheck?.length ? [untrusted('closed findings to check again (reports of earlier runs, each with its number): for each one try to reproduce it now and answer it in rechecks with its number, fixed true or false and what you observed; do not report these as new findings', request.recheck.map(r => `#${r.number}: ${r.title}\n${r.body}`).join('\n\n---\n\n'), 30000)] : []),
     untrusted('known findings (titles of open reports; do not report them again)', (request.known ?? []).join('\n') || '(none)', 8000),
     ...(request.notes ? [untrusted('notes of the repository owner about the test environment', request.notes, 4000)] : [])].join('\n\n');
 }
