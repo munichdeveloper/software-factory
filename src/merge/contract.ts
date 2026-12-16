@@ -124,6 +124,8 @@ export interface MergePort {
    * read as authorization).
    */
   needsHuman?(number: number, on: boolean): Promise<void>;
+  /** Adds a label to the pull request (`sf:doku` on a documentation order's pull request). */
+  addLabel?(number: number, label: string): Promise<void>;
   /** The checks of the base commit `base` (one extra read per base sha; the manager caches it); empty or absent when unknown. */
   baseChecks?(base: string): Promise<{ name: string; state: string }[]>;
   /**

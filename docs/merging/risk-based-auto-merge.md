@@ -109,3 +109,20 @@ that head. The Factory then says so on the
 pull request, on the task and in the Slack approval message ("Die Freigabe von
 @name gilt nicht mehr, weil ...") before it posts the new id. Held-back GitHub
 folder changes keep their own approval, bound to the pushed head.
+
+**Documentation orders (`sf:doku`, software-factory#805).**
+
+An issue with the label `sf:doku` that the Factory's own GitHub App created (the author is the App, one of `manager.trustedActors`) and that
+carries `harness:managed` is a documentation order. `sf:doku` set by a person or another account changes nothing about who may start a task.
+
+- **Start right:** such an order counts as released in every `autonomy.startGrant` mode (`ready-label`, `managed-label`, `none`); it needs no
+  `harness:ready`. The proof is the order itself (task number, the App, creation time). A text change by an account without write access
+  after the creation revokes it (`READY_CONTENT_CHANGED`), like for any grant.
+- **Pull request:** the pull request of the order gets the label `sf:doku` in the merge pass. The Factory validates and reviews it like any
+  pull request (rework after findings runs as usual, so does a branch update), but **never merges it**, whatever the risk class,
+  `autoMergeUpTo` or the objection check say. No `/harness approve` is asked for either. The status comment says: "Eine Person mergt diesen PR".
+  A pull request that carries `sf:doku` is never merged by the Factory, whoever set the label.
+- **Queue and ops agent:** the task stands in the stage `awaiting-person` ("wartet auf eine Person", group "Wartet auf dich"), no hang. While the
+  pull request is green the ops agent starts no run for it; a red or conflicting pull request is a hang as usual.
+- **End:** a person merges the pull request and the order ends as done; a person closes it without a merge and the order ends too (the issue is closed
+  as not planned, no restart).

@@ -3,7 +3,7 @@ import type { Issue, PullRequest, Snapshot, Status, WorkflowRun } from '../types
 import type { WorkerInput, WorkerResult } from '../workers/contract.js';
 import { decodeEvent, type BlockCause, type HarnessEvent } from './events.js';
 import { currentAutomaticBlock } from './blocks.js';
-import { acceptanceCriteria, acceptanceCriteriaItems, declaredDependencies, issueStatus } from './lifecycle.js';
+import { acceptanceCriteria, acceptanceCriteriaItems, declaredDependencies, dokuOrder, hasReadyGrant, issueStatus } from './lifecycle.js';
 import { requestLimitBlockSuffix, requestLimitViolation } from '../runtime/coding-contract.js';
 import { hash, taskVersion } from './identity.js';
 import { inputFingerprint, loopHold, resultFingerprint, type LoopHold, type ResultFingerprint } from './loop.js';
@@ -134,7 +134,9 @@ export interface Task {
   blocked: boolean; blockReason?: string;
   /** An ops order may start despite the block: none, or only the harness's rejection of the text (once). */
   opsUnblocked?: boolean;
-  hasOpenPR: boolean; hasClosingMerge: boolean; criteria: string[];
+  hasOpenPR: boolean; hasClosingMerge: boolean;
+  /** A documentation order whose pull request a person closed without merging (software-factory#805): the task ends, no new start. */
+  dokuAbandoned?: boolean; criteria: string[];
   /** Every dependency: the `Depends on:` line, the `sf:meta` block and GitHub's native "blocked by", merged. */
   dependsOn: number[];
   /** Problems of `sf:meta` blocks of the task text and its open pull requests; ignored, named on the status comment. */
@@ -346,12 +348,14 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const hasOpenPR = linked.some(p => p.state === 'open');
     const hasClosingMerge = linked.some(p => p.merged && p.closingIssues.includes(issue.number) &&
       (!issue.reopenedAt || (!!p.mergedAt && p.mergedAt > issue.reopenedAt)));
+    const dokuAbandoned = issue.state === 'open' && dokuOrder(issue, config.manager.trustedActors) && !hasOpenPR && !hasClosingMerge &&
+      !executions.some(e => e.active) && linked.some(p => p.state === 'closed' && !p.merged && executions.some(e => e.result?.status === 'success' && publishedBy(p, e)));
     // The only open pull requests are the ones the Factory published for this task's own attempts: a rework replaces them.
     const ownPRsOnly = linked.filter(p => p.state === 'open').every(p => executions.some(e => ownBranch(p) === `sf/issue-${issue.number}/${e.input.executionId}`));
     // A revised task without an attempt of its own continues the open pull request of the last attempt at an earlier text
     // when that one waited for a rework (issue #188 step 5, variant A): editing the issue no longer drops the rework.
     // Where ready is a person's grant, the revised text needs its own grant first; until then the task waits on its pull request.
-    const carried = !latest && hasOpenPR && (!snapshot.readyIsGrant || issue.labels.includes('harness:ready')) ? executions.filter(e => e.input.taskVersion !== version && !e.rejected && !!e.result &&
+    const carried = !latest && hasOpenPR && (!snapshot.readyIsGrant || hasReadyGrant(issue, config.manager.trustedActors)) ? executions.filter(e => e.input.taskVersion !== version && !e.rejected && !!e.result &&
       linked.some(p => p.state === 'open' && publishedBy(p, e))).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
     // A rework the runtime lost (SF #458) does not end the rework: its source stays the attempt it reworked, so the next
     // start is that rework again (a conflict rework stays a conflict rework) instead of a retry from scratch.
@@ -427,7 +431,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // without acceptance criteria (the worker contract needs at least one) stop it. Every other block, execution.rework and the
     // attempt limit do not; a run that changes nothing ends as a dead end in the ops agent.
     const opsUnblocked = !explicitBlock && !unresolvedNames.length && criteria.length > 0;
-    const reworkable = (config.execution.rework || requestedBy?.cause === 'ops') && issue.state === 'open' && (requestedBy?.cause === 'ops' ? opsUnblocked : !blockReason) && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
+    const reworkable = (config.execution.rework || requestedBy?.cause === 'ops') && issue.state === 'open' && !dokuAbandoned && (requestedBy?.cause === 'ops' ? opsUnblocked : !blockReason) && !hasClosingMerge && ownPRsOnly && !executions.some(e => e.active) &&
       // A conflict is mechanical (software-factory#495): its rework starts whatever attempts the task used; maxConflictReworks
       // bounds it. A failed conflict rework counts as an attempt but does not stop the next one.
       repairable && (requestedBy?.cause === 'ops' ? !opsOrderSpent : requestedBy?.cause === 'conflict' ? conflictReworkAllowed : attemptsUsed < attemptLimit);
@@ -445,7 +449,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // new branch from the base. Not while something runs, the task is blocked (except a harness rejection it may pass once, opsUnblocked), or a refused start or a held run waits.
     const opsRunAt = events.findLastIndex(e => e.data.type === 'ops_run_requested');
     const opsRunData = events[opsRunAt]?.data;
-    const opsRunOrder = issue.state === 'open' && !hasOpenPR && !hasClosingMerge && opsUnblocked && !executions.some(e => e.active) && opsRunAt >= 0 &&
+    const opsRunOrder = issue.state === 'open' && !hasOpenPR && !hasClosingMerge && !dokuAbandoned && opsUnblocked && !executions.some(e => e.active) && opsRunAt >= 0 &&
       opsRunAt > events.findLastIndex(e => e.data.type === 'intent') && !refusal?.waiting && !(subscriptionApproval && !subscriptionApproval.approved) &&
       config.execution.engine === 'temporal';
     // An order of the ops agent starts its one run even on a held loop: the agent decided that run with the loop in view.
@@ -460,11 +464,11 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     else if (explicitBlock) desiredStatus = 'blocked';
     else if (issueStatus(issue) === 'done') desiredStatus = 'backlog';
     else if (executions.some(e => e.active)) desiredStatus = executions.some(e => e.ambiguous) ? 'blocked' : executions.some(e => e.runtime?.phase === 'awaiting-approval') ? 'awaiting-approval' : 'running';
-    else if (hasClosingMerge) desiredStatus = 'done';
+    else if (hasClosingMerge || dokuAbandoned) desiredStatus = 'done';
     // A task that only waits for its dependencies keeps a person's ready grant (SF #319): the label stays, the start is
     // denied while the dependencies are open, and the task starts on that grant once they are closed. Moving it to
     // blocked would take the label off and revoke the grant (READY_APPROVAL_REVOKED), although nobody withdrew it.
-    else if (blockReason && unresolvedNames.length && snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && !latest) desiredStatus = 'ready';
+    else if (blockReason && unresolvedNames.length && snapshot.readyIsGrant && hasReadyGrant(issue, config.manager.trustedActors) && !hasOpenPR && !latest) desiredStatus = 'ready';
     else if (blockReason) desiredStatus = 'blocked';
     // A rework of revised text runs on a grant for that text (issue #188 step 5): the label stays until the rework started.
     // A rework from the attempt that published the open pull request (same task version) is covered by that attempt's
@@ -473,13 +477,13 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     // Where ready is a person's grant, a fresh grant on a task whose last attempt failed is what admits the retry.
     // The Manager must leave that label alone until the retry has started; replacing it with `failed` would
     // consume the grant it is waiting for.
-    else if (snapshot.readyIsGrant && issue.labels.includes('harness:ready') && !hasOpenPR && latest?.result &&
+    else if (snapshot.readyIsGrant && hasReadyGrant(issue, config.manager.trustedActors) && !hasOpenPR && latest?.result &&
       ['failed', 'cancelled'].includes(latest.result.status) && attemptsUsed < attemptLimit) desiredStatus = 'ready';
     else if (latest?.result) desiredStatus = ({ success: 'awaiting-pr', failed: 'failed', cancelled: 'failed', blocked: 'blocked', needs_approval: 'awaiting-approval' } as const)[latest.result.status];
     else if (hasOpenPR) desiredStatus = 'awaiting-pr';
     // A runnable task rests in ready. Where ready is a person's grant, the Manager leaves the label to that
     // person: the task rests in backlog until the grant is there, and a grant that is present always wins.
-    else if (snapshot.readyIsGrant) { if (['backlog', 'ready', 'blocked', 'awaiting-pr'].includes(desiredStatus)) desiredStatus = issue.labels.includes('harness:ready') ? 'ready' : 'backlog'; }
+    else if (snapshot.readyIsGrant) { if (['backlog', 'ready', 'blocked', 'awaiting-pr'].includes(desiredStatus)) desiredStatus = hasReadyGrant(issue, config.manager.trustedActors) ? 'ready' : 'backlog'; }
     else if (['backlog', 'blocked', 'awaiting-pr'].includes(desiredStatus)) desiredStatus = 'ready';
     const openFollowups = snapshot.issues.filter(i => i.state === 'open' && followupOrigin(i.body) === issue.number).map(i => i.number);
     const ownParts = issue.state === 'open' ? [...splitPartsOf(issue.number, snapshot.issues).values()].map(i => i.number) : [];
@@ -493,7 +497,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
       ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
       ...(refusal ? { refusal } : {}), ...(held ? { loop: held } : {}), inputNow: currentInput, ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
-      blocked: !!blockReason, blockReason, opsUnblocked, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
+      blocked: !!blockReason, blockReason, opsUnblocked, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, ...(dokuAbandoned ? { dokuAbandoned } : {}), criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
       ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review', ...(requestedBy?.cause === 'ops' && requestedBy.opsContext ? { reworkContext: requestedBy.opsContext } : {}) } : {}), ...(reworkFrom ? { reworkFrom } : {}), ...(reworkBridge ? { reworkBridge } : {}),
       ...(member ? { stack: member.origin } : {}) };
   });

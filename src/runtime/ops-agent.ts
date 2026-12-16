@@ -242,9 +242,10 @@ export class StateTracker {
 }
 
 /** Stages that are no hang: done (closed), never granted by a person, a run at the approval gate, or the subscription quota (the limit pause). */
-const waitsForPerson: ReadonlySet<QueueStage> = new Set(['awaiting-grant', 'awaiting-approval', 'awaiting-subscription-approval', 'closed']);
+const waitsForPerson: ReadonlySet<QueueStage> = new Set(['awaiting-grant', 'awaiting-person', 'awaiting-approval', 'awaiting-subscription-approval', 'closed']);
 /** Stages in which a task is expected to change; a task that stays in one for 30 minutes (stuckAfterMs) is stuck. awaiting-pr is judged through its pull request. */
 const movingStages: ReadonlySet<QueueStage> = new Set(['starting', 'running', 'queued', 'retry', 'refused']);
+const passingCheckStates: ReadonlySet<string> = new Set(['success', 'neutral', 'skipped']);
 const lineOf = (text: string, max = 200) => [...text].map(c => c < ' ' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\s+/g, ' ').trim().slice(0, max);
 /** What a check of the observation reports is kept as an inert excerpt of at most this many characters. */
 export const checkExcerptMax = 600;
@@ -352,7 +353,9 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     // The base commit is no part of it: a moved base alone is no progress.
     const fingerprint = JSON.stringify([p.head, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep]);
     const since = tracker.since(`${obs.repository}#pr${p.number}:state`, fingerprint, now);
-    if (age(since, now) >= stuckAfterMs) add({ ...base, kinds: ['stalled'], since });
+    // A green documentation pull request (sf:doku) waits for a person to merge it, by design: no hang, no run (software-factory#805).
+    const awaitsMerge = p.labels.includes('sf:doku') && p.mergeState === 'CLEAN' && p.checks.every(c => passingCheckStates.has(c.state));
+    if (age(since, now) >= stuckAfterMs && !awaitsMerge) add({ ...base, kinds: ['stalled'], since });
   }
 
   for (const t of obs.tasks) {

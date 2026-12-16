@@ -70,7 +70,7 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
   }
   // A size split replaces its origin once every part exists (SF #315); a closing merge still wins.
   const replaced = !!task.splitParts && !task.hasOpenPR;
-  if (action.kind === 'close_issue' && (ctx.source !== 'reconcile' || !task.hasClosingMerge && !replaced || task.executions.some(e => e.active))) return deny('Closing requires a verified native closing link to a merged PR, or a complete size split, and no active execution');
+  if (action.kind === 'close_issue' && (ctx.source !== 'reconcile' || !task.hasClosingMerge && !replaced && !task.dokuAbandoned || task.executions.some(e => e.active))) return deny('Closing requires a verified native closing link to a merged PR, or a complete size split, and no active execution');
   if (['start_worker', 'retry_worker'].includes(action.kind)) {
     if (!config.workers.test.enabled && !(config.workers.coding && config.workers.coding.enabled)) return deny('All workers disabled');
     // An ops run (software-factory#579) starts directly: it passes every block reconstruct names as passable for it, the open
