@@ -65947,6 +65947,8 @@ var acceptanceSchema = external_exports.strictObject({
   login: external_exports.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
   maxTasksPerDay: external_exports.number().int().min(1).max(50),
   notes: external_exports.string().min(1).max(2e3).optional(),
+  /** GitHub deployment environment whose successful deployments mark a task as deployed. Without it `production`. */
+  deploymentEnvironment: external_exports.string().min(1).max(200).optional(),
   /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding). */
   api: external_exports.strictObject({ baseUrl: external_exports.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
   /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */
@@ -77207,6 +77209,7 @@ var MergeManager = class {
 };
 
 // src/deploy/github.ts
+var DEPLOYMENT_MARKER = "Software Factory docker-ssh deploy of";
 var GitHubDeployPort = class {
   api;
   target;
@@ -77229,6 +77232,23 @@ var GitHubDeployPort = class {
   async workflowRuns(sha6) {
     const rows = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: sha6, per_page: 100 });
     return rows.map((r) => ({ name: r.name ?? "", event: r.event, status: r.status ?? "unknown", conclusion: r.conclusion, createdAt: r.created_at }));
+  }
+  async commitTree(sha6) {
+    const { data } = await this.api.git.getCommit({ ...this.target, commit_sha: sha6 });
+    return data.tree.sha;
+  }
+  async mergedPullHeads(sha6) {
+    const pulls = await this.api.paginate(this.api.repos.listPullRequestsAssociatedWithCommit, { ...this.target, commit_sha: sha6, per_page: 100 });
+    return pulls.filter((p) => p.merged_at && p.merge_commit_sha === sha6).map((p) => p.head.sha);
+  }
+  async hasDeployed(sha6) {
+    const deployments = await this.api.paginate(this.api.repos.listDeployments, { ...this.target, sha: sha6, per_page: 100 });
+    for (const d of deployments) {
+      if (!d.description?.startsWith(DEPLOYMENT_MARKER)) continue;
+      const { data } = await this.api.repos.listDeploymentStatuses({ ...this.target, deployment_id: d.id, per_page: 100 });
+      if (data.some((status) => status.state === "success")) return true;
+    }
+    return false;
   }
   async createDeployment(sha6, environment, description) {
     const { data } = await this.api.repos.createDeployment({
@@ -77526,6 +77546,21 @@ async function readEvent(env = process.env) {
   }
   return { name: env.GITHUB_EVENT_NAME ?? "", ref: env.GITHUB_REF ?? "", payload };
 }
+async function mergeEqualsCheckedPull(workflows, sha6, port) {
+  const heads = await port.mergedPullHeads(sha6);
+  if (!heads.length) return false;
+  const tree = await port.commitTree(sha6);
+  for (const head of heads) {
+    if (await port.commitTree(head) !== tree) continue;
+    const runs = await port.workflowRuns(head);
+    const green = workflows.every((name) => {
+      const latest = runs.filter((r) => r.name === name && r.event === "pull_request").sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+      return latest?.status === "completed" && latest.conclusion === "success";
+    });
+    if (green) return true;
+  }
+  return false;
+}
 async function planDeploy(config2, event2, port) {
   const deploy = config2.deploy;
   if (!deploy.enabled) return { deploy: false, reason: "disabled" };
@@ -77534,9 +77569,14 @@ async function planDeploy(config2, event2, port) {
   let source = event2.name;
   if (event2.name === "workflow_dispatch") sha6 = branch.sha;
   else if (event2.name === "push") {
-    if (deploy.trigger !== "push") return { deploy: false, reason: "waiting-for-checks" };
     if (event2.ref !== `refs/heads/${branch.name}`) return { deploy: false, reason: "not-default-branch" };
     sha6 = String(event2.payload.after ?? "");
+    if (deploy.trigger === "checks") {
+      if (!SHA.test(sha6)) return { deploy: false, reason: "invalid-commit" };
+      if (sha6 !== branch.sha) return { deploy: false, reason: "superseded", sha: sha6 };
+      if (!await mergeEqualsCheckedPull(deploy.workflows, sha6, port)) return { deploy: false, reason: "waiting-for-checks", sha: sha6 };
+      return { deploy: true, sha: sha6, source: "push:checked-pull-request" };
+    }
   } else if (event2.name === "workflow_run") {
     if (deploy.trigger !== "checks") return { deploy: false, reason: "push-trigger-configured" };
     const run = event2.payload.workflow_run ?? {};
@@ -77545,6 +77585,7 @@ async function planDeploy(config2, event2, port) {
     if (run.conclusion !== "success") return { deploy: false, reason: "checks-failed", sha: String(run.head_sha ?? "") };
     sha6 = String(run.head_sha ?? "");
     source = `workflow_run:${String(run.name)}`;
+    if (SHA.test(sha6) && sha6 === branch.sha && await port.hasDeployed(sha6)) return { deploy: false, reason: "already-deployed", sha: sha6 };
   } else return { deploy: false, reason: "unsupported-event" };
   if (!SHA.test(sha6)) return { deploy: false, reason: "invalid-commit" };
   if (sha6 !== branch.sha) return { deploy: false, reason: "superseded", sha: sha6 };
@@ -77615,7 +77656,7 @@ async function executeDeploy(context2) {
     if (deploymentId !== null) await port.setDeploymentStatus(deploymentId, state, description, logUrl).catch(() => log("Deployment status could not be recorded"));
   };
   if (deploy.githubDeployment) {
-    deploymentId = await port.createDeployment(sha6, deploy.environment, `Software Factory docker-ssh deploy of ${sha6.slice(0, 12)}`);
+    deploymentId = await port.createDeployment(sha6, deploy.environment, `${DEPLOYMENT_MARKER} ${sha6.slice(0, 12)}`);
     await status("in_progress", "Uploading release");
   }
   const began = Date.now();
