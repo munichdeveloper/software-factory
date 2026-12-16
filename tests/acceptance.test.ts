@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config/index.js';
-import { AcceptanceRunner, berlinTime, selectAcceptanceTasks, type AcceptanceCandidate, type AcceptancePort } from '../src/runtime/acceptance.js';
+import { AcceptanceRunner, berlinTime, selectAcceptanceTasks, type AcceptanceCandidate, type AcceptancePort, type PrivateRepositoryPort } from '../src/runtime/acceptance.js';
 import { githubAcceptancePort } from '../src/runtime/acceptance-github.js';
 import type { Octokit } from '@octokit/rest';
 import type { Config } from '../src/config/index.js';
@@ -860,7 +860,7 @@ const huntConfig = (extra: Record<string, unknown> = {}) => ({ ...acceptance, lo
   roles: [{ kind: 'bug-hunt' as const, weekday: 'wednesday' as const, maxMinutes: 30, maxCostUsd: 5 }], ...extra });
 const huntFinding = (over: Record<string, unknown> = {}) => ({ title: 'Speichern ohne Titel möglich', security: false, severity: 'medium' as const, steps: ['Formular öffnen', 'Speichern klicken'], observed: 'Leerer Eintrag gespeichert',
   expected: 'Fehlermeldung', evidenceFiles: ['shot-1.png'], acceptanceCriteria: ['Leerer Titel wird abgelehnt'], ...over });
-const huntAnswer = (findings: ReturnType<typeof huntFinding>[], costUsd = 1.5): ServiceResponse => ({ status: 'findings', costUsd, files: ['shot-1.png', 'quelltext.txt'], answer: { summary: 'Lauf', findings } });
+const huntAnswer = (findings: ReturnType<typeof huntFinding>[], costUsd = 1.5, rechecks: { number: number; fixed: boolean; observed: string }[] = []): ServiceResponse => ({ status: 'findings', costUsd, files: ['shot-1.png', 'quelltext.txt'], answer: { summary: 'Lauf', findings, rechecks } });
 function huntPort(over: Partial<AcceptancePort> = {}, hunt: Partial<NonNullable<AcceptancePort['bugHunt']>> = {}, config: unknown = huntConfig()) {
   const { port, calls } = fakePort([]);
   const advisories: { summary: string; description: string; severity: string }[] = [], notices: string[] = [];
@@ -1106,6 +1106,75 @@ describe('bug hunt: publication', () => {
       for (const detail of [secret, 'IDOR', 'invoices', 'fremde Rechnung', 'Konto B']) expect(publicText).not.toContain(detail);
     });
   }
+  describe('private companion repository (software-factory#796)', () => {
+    const securityFinding = () => huntFinding({ title: 'Konto B liest Daten von Konto A', security: true, severity: 'high', steps: ['Mit B anmelden'] });
+    const companion = (over: Partial<PrivateRepositoryPort> = {}) => {
+      const created: { title: string; body: string; labels: string[] }[] = [], comments: { issue: number; body: string }[] = [], reopened: number[] = [];
+      const port: PrivateRepositoryPort = { isPrivate: async () => true, openIssueTitles: async () => [], closedFindings: async () => [],
+        createIssue: async (title, body, labels) => { created.push({ title, body, labels }); return 7; },
+        comment: async (issue, body) => { comments.push({ issue, body }); }, reopen: async issue => { reopened.push(issue); }, ...over };
+      return { port, created, comments, reopened };
+    };
+    const run = async (c: ReturnType<typeof companion>, findings: ReturnType<typeof huntFinding>[], opts: { config?: unknown; answer?: ServiceResponse; hunt?: Parameters<typeof huntPort>[1]; requests?: unknown[] } = {}) => {
+      const h = huntPort({}, { privateRepository: () => c.port, ...opts.hunt }, opts.config ?? huntConfig({ privateRepository: 'acme/app-private' }));
+      const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-'))), logs: Record<string, unknown>[] = [];
+      const r = new AcceptanceRunner({ ports: () => [h.port], store, service: async req => { opts.requests?.push(req); return opts.answer ?? huntAnswer(findings); }, now: () => wednesday, log: e => { logs.push(e); }, monitorUrl: 'https://monitor.example.test/abnahmen' });
+      await r.runDaily();
+      return { ...h, store, logs };
+    };
+    it('creates a security finding as an issue in the private repository and writes nothing public', async () => {
+      const c = companion();
+      const { calls, advisories, notices, store } = await run(c, [securityFinding()]);
+      expect(c.created).toHaveLength(1);
+      expect(c.created[0]!.labels).toEqual(['sf:fehlersuche']);
+      expect(c.created[0]!.title).toBe('Fehlersuche: Konto B liest Daten von Konto A');
+      expect(c.created[0]!.body).toContain('https://monitor.example.test/abnahmen/');
+      expect(c.created[0]!.body).toContain('1. Mit B anmelden');
+      expect(calls.issues).toEqual([]); expect(calls.comments).toEqual([]); expect(advisories).toEqual([]); expect(notices).toEqual([]);
+      expect((await store.list(1, wednesday))[0]!.findings![0]).toMatchObject({ published: 'private-issue', reference: 'acme/app-private#7' });
+    });
+    for (const [name, isPrivate, reason] of [['public', async () => false, 'not-private'], ['unreachable', async () => { throw Object.assign(new Error('Not Found'), { status: 404 }); }, 'unreachable']] as const) {
+      it(`falls back to the advisory when the companion repository is ${name}, and logs the reason`, async () => {
+        const c = companion({ isPrivate });
+        const { advisories, store, logs } = await run(c, [securityFinding()]);
+        expect(c.created).toEqual([]);
+        expect(advisories).toHaveLength(1);
+        expect((await store.list(1, wednesday))[0]!.findings![0]).toMatchObject({ published: 'advisory' });
+        expect(logs).toContainEqual(expect.objectContaining({ outcome: 'private-repository-unavailable', reason }));
+      });
+    }
+    it('falls back to the monitor without a companion repository and an advisory permission', async () => {
+      const c = companion({ isPrivate: async () => false });
+      const { store, notices } = await run(c, [securityFinding()], { hunt: { createAdvisory: async () => { throw Object.assign(new Error('no'), { status: 403 }); } } });
+      expect((await store.list(1, wednesday))[0]!.findings![0]).toMatchObject({ published: 'monitor' });
+      expect(notices).toHaveLength(1);
+    });
+    it('uses the advisory without the configuration key', async () => {
+      const c = companion();
+      const { advisories } = await run(c, [securityFinding()], { config: huntConfig() });
+      expect(c.created).toEqual([]);
+      expect(advisories).toHaveLength(1);
+    });
+    it('hands the closed finding issues to the next run and comments the result; a finding that is still present reopens the issue', async () => {
+      const requests: { recheck?: { number: number }[] }[] = [];
+      const c = companion({ closedFindings: async () => [{ number: 3, title: 'Fehlersuche: A', body: 'Text A' }, { number: 4, title: 'Fehlersuche: B', body: 'Text B' }] });
+      const { store, calls } = await run(c, [], { requests, answer: huntAnswer([], 1.5, [{ number: 3, fixed: true, observed: 'Nicht mehr lesbar' }, { number: 4, fixed: false, observed: 'Weiterhin lesbar' }, { number: 99, fixed: true, observed: 'fremd' }]) });
+      expect(requests[0]!.recheck!.map(r => r.number)).toEqual([3, 4]);
+      expect(c.comments.map(x => x.issue)).toEqual([3, 4]);
+      expect(c.comments[0]!.body).toContain('behoben');
+      expect(c.comments[1]!.body).toContain('weiterhin vorhanden');
+      expect(c.reopened).toEqual([4]);
+      expect(calls.comments).toEqual([]);
+      expect((await store.list(1, wednesday))[0]!.rechecks!.every(r => r.done)).toBe(true);
+    });
+    it('does not check again or write anything when the companion repository is public', async () => {
+      const requests: { recheck?: unknown }[] = [];
+      const c = companion({ isPrivate: async () => false, closedFindings: async () => { throw new Error('must not read'); } });
+      await run(c, [], { requests, answer: huntAnswer([], 1.5, [{ number: 3, fixed: false, observed: 'x' }]) });
+      expect(requests[0]!.recheck).toBeUndefined();
+      expect(c.comments).toEqual([]); expect(c.reopened).toEqual([]);
+    });
+  });
   it('does not repeat a published finding when the run is published again, and retries one that failed', async () => {
     let failures = 1;
     const h = huntPort({}, { createAdvisory: async draft => { if (failures-- > 0) throw new Error('GitHub down'); h.advisories.push(draft); return 'GHSA-x'; } });

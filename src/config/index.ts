@@ -119,6 +119,8 @@ export const acceptanceSchema = z.strictObject({
   notes: z.string().min(1).max(2000).optional(),
   /** GitHub deployment environment whose successful deployments mark a task as deployed. Without it `production`. */
   deploymentEnvironment: z.string().min(1).max(200).optional(),
+  /** Private companion repository (`owner/name`, software-factory#796): security findings of the bug hunt become issues there. Without it nothing changes. */
+  privateRepository: z.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/).optional(),
   /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding). */
   api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
   /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */

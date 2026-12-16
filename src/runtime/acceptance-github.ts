@@ -24,6 +24,22 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
       }
     },
     bugHunt: {
+      privateRepository(slug) {
+        const [pOwner, pRepo] = slug.split('/') as [string, string];
+        const target = { owner: pOwner, repo: pRepo };
+        const findings = (state: 'open' | 'closed', since?: string) => a.api.paginate(a.api.issues.listForRepo, { ...target, state, labels: 'sf:fehlersuche', ...(since ? { since } : {}), per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; });
+        return {
+          async isPrivate() { return (await a.api.repos.get(target)).data.private === true; },
+          async openIssueTitles() { return (await findings('open')).filter(i => !i.pull_request).map(i => i.title); },
+          async closedFindings(since) {
+            // `since` filters by update time: a closing after the last run is an update, so the issue is listed; the closing time decides.
+            return (await findings('closed', since.toISOString())).filter(i => !i.pull_request && i.closed_at && Date.parse(i.closed_at) >= since.getTime()).map(i => ({ number: i.number, title: i.title, body: i.body ?? '' }));
+          },
+          async createIssue(title, body, labels) { return (await a.api.issues.create({ ...target, title, body, labels })).data.number; },
+          async comment(issue, body) { await a.api.issues.createComment({ ...target, issue_number: issue, body }); },
+          async reopen(issue) { await a.api.issues.update({ ...target, issue_number: issue, state: 'open' }); }
+        };
+      },
       async isPublic() { return (await a.api.repos.get({ owner, repo })).data.private === false; },
       async deployedCommit() {
         // The same rule as `deployed`: the newest successful production deployment whose commit is on the default branch.
