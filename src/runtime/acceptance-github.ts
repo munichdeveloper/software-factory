@@ -1,6 +1,7 @@
 import type { Octokit } from '@octokit/rest';
 import type { AcceptanceCandidate, AcceptanceIssue, AcceptancePort } from './acceptance.js';
-import { followUpLabel, maxFollowUpChain, uiDefectLabel, uiSuggestionLabel } from '../acceptance/contract.js';
+import { unpackArchive } from '../acceptance/source.js';
+import { docLabel, followUpLabel, maxFollowUpChain, uiDefectLabel, uiSuggestionLabel } from '../acceptance/contract.js';
 import type { Config } from '../config/index.js';
 
 /** The acceptance run's GitHub access for one repository (software-factory#602). Only the broker holds these credentials. */
@@ -8,11 +9,55 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
   /** Login of the Factory's GitHub App bot; only issues it created count as chain members. Without it, no chain is read. */
   factoryLogin?: () => Promise<string>;
   /** Posts a neutral notice to the repository's attention channel (Slack); absent where no channel is configured. */
-  notice?: (text: string) => Promise<void> }): AcceptancePort {
+  notice?: (text: string) => Promise<void>;
+  /** The GitHub client for another repository (the documentation repository of a `docs` asset); without it the client of this repository is used. */
+  apiFor?: (repository: string) => Octokit }): AcceptancePort {
   const [owner, repo] = a.repository.split('/') as [string, string];
   return {
     repository: a.repository, repositoryId: a.repositoryId, config: a.config,
     ...(a.notice ? { notify: a.notice } : {}),
+    docs: {
+      async head(repository) {
+        const [o, r] = repository.split('/') as [string, string], client = (a.apiFor ?? (() => a.api))(repository);
+        const { data: info } = await client.repos.get({ owner: o, repo: r });
+        return (await client.repos.getBranch({ owner: o, repo: r, branch: info.default_branch })).data.commit.sha;
+      },
+      async archive(repository, sha, dest) {
+        // GET /repos/{owner}/{repo}/tarball/{ref} with the App's token (also for private repositories); the stream is unpacked with the limits of the source text.
+        const [o, r] = repository.split('/') as [string, string], client = (a.apiFor ?? (() => a.api))(repository);
+        try {
+          const response = await client.request('GET /repos/{owner}/{repo}/tarball/{ref}', { owner: o, repo: r, ref: sha, request: { parseSuccessResponseBody: false } });
+          const body = response.data as unknown;
+          if (!body || typeof (body as ReadableStream).getReader !== 'function') return { status: 'failed', reason: 'no-stream' };
+          return await unpackArchive(body as ReadableStream<Uint8Array>, dest);
+        } catch (error) {
+          const status = (error as { status?: number }).status;
+          return { status: 'failed', reason: status ? `http-${status}` : 'download-failed' };
+        }
+      },
+      async openIssues(repository) {
+        const [o, r] = repository.split('/') as [string, string], client = (a.apiFor ?? (() => a.api))(repository);
+        const botLogin = await a.factoryLogin?.().catch(() => undefined);
+        // Only issues the Factory's App created count as work in progress: a person's issue with the label never hides a deviation.
+        if (!botLogin) return [];
+        const issues = await client.paginate(client.issues.listForRepo, { owner: o, repo: r, state: 'open', labels: docLabel, per_page: 100 }, (res, done) => { if (res.data.length < 100) done(); return res.data; });
+        return issues.filter(i => !i.pull_request && i.user?.login === botLogin).map(i => ({ number: i.number, title: i.title, body: i.body ?? '' }));
+      },
+      async openPullRequests(repository) {
+        const [o, r] = repository.split('/') as [string, string], client = (a.apiFor ?? (() => a.api))(repository);
+        const issues = await client.paginate(client.issues.listForRepo, { owner: o, repo: r, state: 'open', labels: docLabel, per_page: 100 }, (res, done) => { if (res.data.length < 100) done(); return res.data; });
+        const out: { number: number; title: string; body: string; diff: string }[] = [];
+        for (const i of issues.filter(x => x.pull_request).slice(0, 20)) {
+          const diff = await client.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner: o, repo: r, pull_number: i.number, mediaType: { format: 'diff' } }).then(res => String(res.data), () => '');
+          out.push({ number: i.number, title: i.title, body: i.body ?? '', diff });
+        }
+        return out;
+      },
+      async createIssue(repository, title, body, labels) {
+        const [o, r] = repository.split('/') as [string, string], client = (a.apiFor ?? (() => a.api))(repository);
+        return (await client.issues.create({ owner: o, repo: r, title, body, labels })).data.number;
+      }
+    },
     uiReview: {
       async openIssueTitles() {
         const titles: string[] = [];

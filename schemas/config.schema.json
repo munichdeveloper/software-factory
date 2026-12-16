@@ -1850,6 +1850,81 @@
         "maxTasksPerDay"
       ],
       "additionalProperties": false
+    },
+    "docs": {
+      "type": "object",
+      "properties": {
+        "onMerge": {
+          "type": "boolean"
+        },
+        "nightly": {
+          "type": "boolean"
+        },
+        "maxCostUsd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 5
+        },
+        "assets": {
+          "minItems": 1,
+          "maxItems": 10,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "manual",
+                  "spec",
+                  "reference",
+                  "readme"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300
+              },
+              "repository": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,100}\\/[A-Za-z0-9_.-]{1,100}$"
+              },
+              "audience": {
+                "type": "string",
+                "minLength": 1
+              },
+              "covers": {
+                "minItems": 1,
+                "maxItems": 50,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                }
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "audience"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "onMerge",
+        "nightly",
+        "maxCostUsd",
+        "assets"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [

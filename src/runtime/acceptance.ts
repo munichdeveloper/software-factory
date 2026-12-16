@@ -1,7 +1,11 @@
 import { randomBytes } from 'node:crypto';
-import type { AcceptanceConfig } from '../config/index.js';
-import { acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, weekdays, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
-import type { AcceptanceStore, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
+import { join } from 'node:path';
+import type { AcceptanceConfig, DocsAsset, DocsConfig } from '../config/index.js';
+import { removeTree } from '../acceptance/source.js';
+import type { SourceResult } from '../acceptance/source.js';
+import type { DocCheckRequest } from '../acceptance/contract.js';
+import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, weekdays, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import type { AcceptanceStore, DocRunRecord, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
 /**
@@ -49,15 +53,29 @@ export interface UiReviewPort {
   /** Titles of the open issues with the labels sf:ui-pruefung or sf:ui-vorschlag. */
   openIssueTitles(): Promise<string[]>;
 }
+/** What the doc-check role (software-factory#804) needs from GitHub; the broker holds the token, the service only gets directories. */
+export interface DocsPort {
+  /** The head commit of the default branch of `owner/name`. */
+  head(repository: string): Promise<string>;
+  /** Loads the archive of the commit (GET /repos/{owner}/{repo}/tarball/{ref} with the App's token) into `dest`, with the limits of the source text. */
+  archive(repository: string, sha: string, dest: string): Promise<SourceResult>;
+  /** Open issues with the label sf:doku that the Factory's App created. */
+  openIssues(repository: string): Promise<{ number: number; title: string; body: string }[]>;
+  /** Open pull requests with the label sf:doku, with their diff. */
+  openPullRequests(repository: string): Promise<{ number: number; title: string; body: string; diff: string }[]>;
+  createIssue(repository: string, title: string, body: string, labels: string[]): Promise<number>;
+}
 export interface AcceptancePort {
   repository: string; repositoryId: number;
+  /** Role doc-check; without it that role does not run. */
+  docs?: DocsPort;
   /** Role ui-review; without it that role does not run. */
   uiReview?: UiReviewPort;
   /** Role bug-hunt; without it that role does not run. */
   bugHunt?: BugHuntPort;
   /** A neutral notice to the channel of the attention_required messages (Slack); never with details of a finding. */
   notify?(text: string): Promise<void>;
-  config(): Promise<{ acceptance?: AcceptanceConfig | undefined }>;
+  config(): Promise<{ acceptance?: AcceptanceConfig | undefined; docs?: DocsConfig | undefined }>;
   /** Closed `harness:done` tasks whose factory pull request was merged, and closed `sf:abnahme` follow-up issues (with or without pull request); selection filters age, labels and deploy. */
   candidates(now: Date): Promise<AcceptanceCandidate[]>;
   /** A successful deployment of this commit or of a later one on the default branch. */
@@ -128,6 +146,7 @@ const defaultMonitorUrl = 'https://sf-monitor.srv2127002.hstgr.cloud/abnahmen';
 
 export class AcceptanceRunner {
   private busy = false;
+  private docsBusy = false;
   constructor(private readonly deps: AcceptanceDeps) {}
   private now() { return (this.deps.now ?? (() => new Date()))(); }
   private log(event: Record<string, unknown>) { (this.deps.log ?? (e => console.log(JSON.stringify({ event: 'factory-acceptance', ...e }))))(event); }
@@ -180,7 +199,8 @@ export class AcceptanceRunner {
   }
 
   private async spentToday(day: string) {
-    return (await this.deps.store.list(3, this.now())).filter(r => r.day === day).reduce((sum, r) => sum + r.costUsd, 0);
+    // The doc-check role has its own daily cap (docLimits.dayUsd).
+    return (await this.deps.store.list(3, this.now())).filter(r => r.day === day && r.role !== 'doc-check').reduce((sum, r) => sum + r.costUsd, 0);
   }
 
   async runRepository(port: AcceptancePort): Promise<'done' | 'stop'> {
@@ -547,6 +567,169 @@ export class AcceptanceRunner {
     return null;
   }
 
+  /**
+   * The nightly documentation check (software-factory#804): for each repository with `docs.nightly` and each document at most one attempt per Berlin day, and only
+   * when the default branch of the code or of the documentation changed since the last valid check of that document. The attempt is on the volume before the
+   * service is called, so a restart never starts a second run. Never throws; one pass at a time.
+   */
+  async runDocsNightly(): Promise<void> {
+    if (this.docsBusy) return;
+    this.docsBusy = true;
+    try {
+      for (const port of this.deps.ports()) {
+        try { if (await this.runDocs(port) === 'stop') break; }
+        catch (error) { this.log({ repository: port.repository, role: 'doc-check', outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
+      }
+      await removeTree(join(this.deps.store.dir, '.archive')).catch(() => undefined);
+    } finally { this.docsBusy = false; }
+  }
+
+  private async docSpentToday(day: string) {
+    return (await this.deps.store.list(3, this.now())).filter(r => r.day === day && r.role === 'doc-check').reduce((sum, r) => sum + r.costUsd, 0);
+  }
+
+  async runDocs(port: AcceptancePort): Promise<'done' | 'stop'> {
+    const docs = (await port.config()).docs;
+    if (!docs?.nightly) return 'done';
+    const docsPort = port.docs;
+    if (!docsPort) { this.log({ repository: port.repository, role: 'doc-check', outcome: 'not-supported' }); return 'done'; }
+    const now = this.now(), { day } = berlinTime(now);
+    const records = (await this.deps.store.list(acceptanceLimits.retentionDays, now, port.repository)).filter(r => r.role === 'doc-check' && r.docCheck);
+    // Issues that a crash left unwritten are finished first, without a new run.
+    for (const r of records) if (r.status === 'completed' && !r.published.followUp) await this.publishDoc(port, r).catch(() => undefined);
+    for (const asset of docs.assets) {
+      const of = (r: RunRecord) => r.docCheck?.document === asset.id;
+      // One attempt per document and Berlin day, whatever became of it.
+      if (records.some(r => of(r) && r.day === day)) continue;
+      const docRepository = asset.repository ?? port.repository;
+      let codeSha: string, docSha: string;
+      try { codeSha = await docsPort.head(port.repository); docSha = docRepository === port.repository ? codeSha : await docsPort.head(docRepository); }
+      catch { this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'head-unavailable' }); continue; }
+      const lastValid = records.filter(r => of(r) && r.status === 'completed').sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0]?.docCheck;
+      if (lastValid && lastValid.codeSha === codeSha && lastValid.docSha === docSha && lastValid.docRepository === docRepository && lastValid.codeRepository === port.repository) {
+        this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'unchanged' }); continue;
+      }
+      const spent = await this.docSpentToday(day), remaining = docLimits.dayUsd - spent;
+      if (remaining <= 0.01) { this.log({ repository: port.repository, role: 'doc-check', outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
+      const budget = Math.round(Math.min(docs.maxCostUsd, remaining) * 100) / 100;
+      const state = await this.runDocCheck(port, docsPort, docs, asset, { docRepository, codeSha, docSha, budget, earlier: records.filter(of) });
+      if (state === 'stop') return 'stop';
+    }
+    return 'done';
+  }
+
+  private async runDocCheck(port: AcceptancePort, docsPort: DocsPort, docs: DocsConfig, asset: DocsAsset, a: { docRepository: string; codeSha: string; docSha: string; budget: number; earlier: RunRecord[] }): Promise<'ok' | 'stop'> {
+    const now = this.now(), { day } = berlinTime(now);
+    const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-doku-${randomBytes(4).toString('hex')}`;
+    const docCheck: DocRunRecord = { document: asset.id, kind: asset.kind, ...(asset.path ? { path: asset.path } : {}), target: a.docRepository, codeRepository: port.repository, codeSha: a.codeSha, docRepository: a.docRepository, docSha: a.docSha, deviations: [] };
+    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: 'doc-check', issue: 0, issueTitle: `Doku-Prüfung: ${asset.id}`, pullRequest: 0, status: 'running', outcome: null,
+      day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, docCheck, published: { followUp: true, comment: true, label: true } };
+    // The attempt is on the volume before anything is loaded or called.
+    await this.deps.store.create(id);
+    await this.deps.store.write(record);
+    const finish = (patch: Partial<RunRecord>): RunRecord => ({ ...record, finishedAt: this.now().toISOString(), ...patch });
+    const base = join(this.deps.store.dir, '.archive', id), codeDir = join(base, 'code'), docDir = a.docRepository === port.repository && a.docSha === a.codeSha ? codeDir : join(base, 'doc');
+    let response: ServiceResponse | null = null, unavailable = false, inProgress: NonNullable<DocCheckRequest['inProgress']> = { issues: [], pullRequests: [] };
+    try {
+      const loaded = await docsPort.archive(port.repository, a.codeSha, codeDir);
+      const loadedDoc = loaded.status === 'loaded' && docDir !== codeDir ? await docsPort.archive(a.docRepository, a.docSha, docDir) : loaded;
+      if (loaded.status !== 'loaded' || loadedDoc.status !== 'loaded') {
+        // No archive, no check: nothing is spent and tomorrow is another attempt.
+        await this.deps.store.write(finish({ status: 'deferred', reason: 'archive-failed' }));
+        this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'archive-failed', reason: loaded.status === 'loaded' ? (loadedDoc.status === 'failed' ? loadedDoc.reason : loadedDoc.status) : loaded.status === 'failed' ? loaded.reason : loaded.status });
+        return 'ok';
+      }
+      inProgress = await this.docsInProgress(docsPort, a.docRepository, asset);
+      let request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, role: 'doc-check', maxCostUsd: a.budget, timeoutMs: docLimits.runMs,
+        docCheck: { document: { id: asset.id, kind: asset.kind, path: asset.path ?? '.', audience: asset.audience.trim().slice(0, 500) }, codeDir, docDir, inProgress } };
+      // The service takes bodies up to docCheckMaxBytes: shorten the pull request diffs, then drop them.
+      for (const limit of [6000, 1500, 0]) {
+        if (JSON.stringify(request.docCheck).length <= docCheckMaxBytes) break;
+        inProgress = { ...inProgress, pullRequests: inProgress.pullRequests.map(p => ({ ...p, diff: p.diff.slice(0, limit) })) };
+        request = { ...request, docCheck: { ...request.docCheck!, inProgress } };
+      }
+      const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));
+      response = parsed.success ? parsed.data : null;
+    } catch { unavailable = true; }
+    finally { await removeTree(base); }
+    if (unavailable) { await this.deps.store.write(finish({ status: 'deferred', reason: 'service-unavailable', costUsd: a.budget })); this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'service-unavailable' }); return 'stop'; }
+    const cost = response ? Math.min(response.costUsd, a.budget * 1.5) : a.budget;
+    if (response?.status === 'limit') {
+      // A limit is no result: the next night checks again.
+      await this.deps.store.write(finish({ status: 'deferred', reason: response.reason, costUsd: cost }));
+      this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'limit', reason: response.reason });
+      return response.reason === 'usage' ? 'stop' : 'ok';
+    }
+    if (!response || response.status !== 'doc-check') {
+      // Count the days without a valid answer since the last valid or escalated one.
+      const streak: string[] = [];
+      for (const r of [...a.earlier].sort((x, y) => y.startedAt.localeCompare(x.startedAt))) { if (r.status === 'completed' || r.status === 'escalated') break; if (r.status === 'invalid') streak.push(r.day); }
+      const invalidDays = new Set([...streak, day]).size;
+      if (invalidDays >= docLimits.maxInvalidDays) {
+        const number = await port.createIssue(`Doku-Prüfung nicht auswertbar: ${asset.id}`.slice(0, 250),
+          `Die automatische Doku-Prüfung des Dokuments \`${asset.id}\` (Repository ${a.docRepository}) lieferte an ${invalidDays} Tagen keine gültige Antwort des Agenten. Bitte die Doku-Prüfung prüfen.`, [opsLabel]);
+        await this.deps.store.write(finish({ status: 'escalated', reason: 'invalid-answer', costUsd: cost, followUpIssue: number }));
+      } else await this.deps.store.write(finish({ status: 'invalid', reason: 'invalid-answer', costUsd: cost }));
+      this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'invalid', invalidDays });
+      return 'ok';
+    }
+    const answer = response.answer;
+    // Deviations that an open sf:doku issue of the Factory already names are dropped (duplicate), as are repeats within the answer.
+    const known = new Set(inProgress.issues.flatMap(i => [...i.deviations, i.title]).map(titleKey));
+    const openForDocument = inProgress.issues.length > 0;
+    const deviations = answer.deviations.map(d => {
+      const key = titleKey(d.title), duplicate = known.has(key);
+      known.add(key);
+      return { ...d, published: duplicate ? 'duplicate' as const : 'pending' as const };
+    });
+    // A missing document has no deviations to compare: it is a duplicate when an issue for the document is open.
+    const nothing = answer.status === 'up-to-date' || (answer.status === 'missing' ? openForDocument : deviations.every(d => d.published === 'duplicate'));
+    const completed: RunRecord = finish({ status: 'completed', costUsd: cost, summary: answer.summary,
+      docCheck: { ...docCheck, verdict: answer.status, deviations, ...(answer.outline ? { outline: answer.outline } : {}), ...(answer.split ? { split: answer.split } : {}) },
+      published: { followUp: nothing, comment: true, label: true } });
+    await this.deps.store.write(completed);
+    await this.publishDoc(port, completed).catch(error => this.log({ repository: port.repository, role: 'doc-check', outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
+    this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: answer.status, deviations: deviations.length, costUsd: cost });
+    return 'ok';
+  }
+
+  /** The open sf:doku issues of the Factory and the open sf:doku pull requests that concern the document. */
+  private async docsInProgress(docsPort: DocsPort, repository: string, asset: DocsAsset): Promise<NonNullable<DocCheckRequest['inProgress']>> {
+    const prefix = `Doku-Abgleich: ${asset.id}:`.toLowerCase();
+    const issues = (await docsPort.openIssues(repository).catch(() => []))
+      .filter(i => i.title.toLowerCase().startsWith(prefix))
+      .map(i => ({ number: i.number, title: i.title.slice(0, 300), deviations: [...i.body.matchAll(/^### (.+)$/gm)].map(m => m[1]!.trim().slice(0, 300)).slice(0, 50) })).slice(0, 50);
+    const concerns = (text: string) => text.includes(asset.id) || (!!asset.path && asset.path !== '.' && text.includes(asset.path));
+    const pullRequests = (await docsPort.openPullRequests(repository).catch(() => []))
+      .filter(p => concerns(`${p.title}\n${p.body}\n${p.diff}`))
+      .map(p => ({ number: p.number, title: p.title.slice(0, 300), diff: p.diff.slice(0, 20000) })).slice(0, 20);
+    return { issues, pullRequests };
+  }
+
+  /** The issue of a completed doc-check run in the target repository: once per run, `drift` and `missing` only. */
+  async publishDoc(port: AcceptancePort, record: RunRecord): Promise<void> {
+    const check = record.docCheck;
+    if (record.status !== 'completed' || !check || record.published.followUp) return;
+    const docsPort = port.docs;
+    if (!docsPort || (check.verdict !== 'drift' && check.verdict !== 'missing')) { await this.deps.store.write({ ...record, published: { ...record.published, followUp: true } }); return; }
+    const open = check.deviations.filter(d => d.published !== 'duplicate');
+    const text = (s: string, max: number) => line(s, max);
+    const where = check.path ? `\`${check.path}\`` : 'das Doku-Repository';
+    const criteria = [
+      ...(check.verdict === 'missing' ? [`Das Dokument wird unter ${where} angelegt.`, 'Das Dokument ist nach der oben genannten Gliederung befüllt.'] : []),
+      ...open.map(d => `${text(d.title, 200)}: ${text(d.expected, 280)}`)
+    ];
+    const sections = open.map(d => `### ${text(d.title, 300)}\n\n- Fundstelle Code: ${text(d.codeRef, 500)}\n- Fundstelle Dokument: ${text(d.docRef, 500)}\n- Beobachtet: ${text(d.observed, 2000)}\n- Erwartet: ${text(d.expected, 2000)}\n`);
+    const body = `Die Doku-Prüfung des Dokuments \`${check.document}\` (${check.kind}, Repository ${check.docRepository}) ${check.verdict === 'missing' ? 'fand kein Dokument' : 'fand Abweichungen vom Code'}.\n\n${text(record.summary, 3000)}\n\n` +
+      (check.verdict === 'missing' ? `## Gliederung\n\n${(check.outline ?? []).map(o => `- ${text(o, 300)}`).join('\n')}\n\n` : '') +
+      (open.length ? `## Abweichungen\n\n${sections.join('\n')}\n` : '') +
+      (check.split ? `Vorschlag zur Aufteilung: ${text(check.split, 2000)}\n\n` : '') +
+      `Nachweise: ${this.link(record.id)}\n\n## Acceptance criteria\n\n${criteria.map(c => `- ${c}`).join('\n')}\n\nDoku-Prüfung: ${record.id}\nCode-Stand: ${check.codeRepository}@${check.codeSha}\n`;
+    const summary = line(record.summary, 100);
+    const number = record.followUpIssue ?? await docsPort.createIssue(check.target, `Doku-Abgleich: ${check.document}: ${summary}`.slice(0, 250), body, [docLabel, 'harness:managed']);
+    await this.deps.store.write({ ...record, followUpIssue: number, docCheck: { ...check, deviations: check.deviations.map(d => d.published === 'pending' ? { ...d, published: 'issue' as const, reference: String(number) } : d) }, published: { ...record.published, followUp: true } });
+  }
+
   /** The GitHub side of a completed run: the follow-up (at most one per run), the comment, the label. Each step once. */
   async publish(port: AcceptancePort, record: RunRecord, task?: AcceptanceCandidate): Promise<void> {
     if (record.status !== 'completed' || !record.outcome) return;
@@ -619,16 +802,18 @@ export class AcceptanceRunner {
       criteria: r.criteria.map(c => ({ criterion: c.criterion, result: c.result, observed: c.observed, files: c.screenshots })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue,
       ...(r.role === 'ui-review' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, browser: f.browser, width: f.width, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })),
         suggestions: (r.suggestions ?? []).map(s => ({ title: s.title, rationale: s.rationale, files: s.files, published: s.published, ...(s.reference ? { reference: s.reference } : {}) })) } : {}),
+      ...(r.role === 'doc-check' && r.docCheck ? { document: { id: r.docCheck.document, kind: r.docCheck.kind, ...(r.docCheck.path ? { path: r.docCheck.path } : {}), repository: r.docCheck.docRepository }, docStatus: r.docCheck.verdict ?? null,
+        codeSha: r.docCheck.codeSha, docSha: r.docCheck.docSha, deviations: r.docCheck.deviations.map(d => ({ title: d.title, codeRef: d.codeRef, docRef: d.docRef, observed: d.observed, expected: d.expected, published: d.published, ...(d.reference ? { reference: d.reference } : {}) })) } : {}),
       ...(r.role === 'bug-hunt' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, security: f.security, severity: f.severity, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })) } : {}) }));
   }
 }
 
 /** Starts the daily timer: every minute, from `at` (HH:MM, Berlin) on, once per Berlin day. */
-export function startAcceptanceSchedule(runner: AcceptanceRunner, at: string, now: () => Date = () => new Date()): () => void {
+export function startAcceptanceSchedule(runner: AcceptanceRunner, at: string, now: () => Date = () => new Date(), job: 'acceptance' | 'docs' = 'acceptance'): () => void {
   let last = '';
   const tick = () => {
     const t = berlinTime(now());
-    if (t.time >= at && last !== t.day) { last = t.day; void runner.runDaily(); }
+    if (t.time >= at && last !== t.day) { last = t.day; void (job === 'docs' ? runner.runDocsNightly() : runner.runDaily()); }
   };
   const timer = setInterval(tick, 60000);
   timer.unref();

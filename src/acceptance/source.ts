@@ -142,17 +142,28 @@ export async function loadSource(a: { repository: string; sha: string; dest: str
     if (response.status === 404 || response.status === 401 || response.status === 403) { void response.body?.cancel().catch(() => undefined); return { status: 'private' }; }
     if (!response.ok || !response.body) return { status: 'failed', reason: `http-${response.status}` };
     if (response.url && new URL(response.url).hostname !== 'codeload.github.com') return { status: 'failed', reason: 'unexpected-host' };
-    await mkdir(a.dest, { recursive: true, mode: 0o755 });
-    let received = 0;
-    const counted = Readable.fromWeb(response.body as never).on('data', (chunk: Buffer) => { received += chunk.length; if (received > limits.archiveBytes) counted.destroy(new Error('SOURCE_ARCHIVE_TOO_LARGE')); });
-    const gunzip = createGunzip();
-    let result: { files: number; bytes: number } | undefined;
-    await pipeline(counted, gunzip, async (unpacked: AsyncIterable<Buffer>) => { result = await extractTar(unpacked, a.dest, limits); });
-    if (!result?.files) { await removeTree(a.dest); return { status: 'failed', reason: 'empty-archive' }; }
-    await lockTree(a.dest);
-    return { status: 'loaded', ...result };
+    return await unpackArchive(response.body, a.dest, limits);
   } catch (error) {
     await removeTree(a.dest);
+    const message = error instanceof Error ? error.message : '';
+    return { status: 'failed', reason: /^SOURCE_[A-Z_]+$/.test(message) ? message.toLowerCase() : 'download-failed' };
+  }
+}
+
+/** Unpacks a gzipped tar stream into `dest` with the limits of the source text and makes it read-only; on any failure `dest` is removed. */
+export async function unpackArchive(body: ReadableStream<Uint8Array>, dest: string, limits: typeof sourceLimits = sourceLimits): Promise<SourceResult> {
+  try {
+    await mkdir(dest, { recursive: true, mode: 0o755 });
+    let received = 0;
+    const counted = Readable.fromWeb(body as never).on('data', (chunk: Buffer) => { received += chunk.length; if (received > limits.archiveBytes) counted.destroy(new Error('SOURCE_ARCHIVE_TOO_LARGE')); });
+    const gunzip = createGunzip();
+    let result: { files: number; bytes: number } | undefined;
+    await pipeline(counted, gunzip, async (unpacked: AsyncIterable<Buffer>) => { result = await extractTar(unpacked, dest, limits); });
+    if (!result?.files) { await removeTree(dest); return { status: 'failed', reason: 'empty-archive' }; }
+    await lockTree(dest);
+    return { status: 'loaded', ...result };
+  } catch (error) {
+    await removeTree(dest);
     const message = error instanceof Error ? error.message : '';
     return { status: 'failed', reason: /^SOURCE_[A-Z_]+$/.test(message) ? message.toLowerCase() : 'download-failed' };
   }

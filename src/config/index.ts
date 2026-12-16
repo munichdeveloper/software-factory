@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { parseDocument } from 'yaml';
 import { globPattern, riskClassSchema } from '../merge/risk.js';
-import { acceptanceDatabaseSchema, acceptanceEnvName, acceptanceExtraLoginsSchema, acceptanceRolesSchema } from '../acceptance/contract.js';
+import { acceptanceDatabaseSchema, acceptanceEnvName, acceptanceExtraLoginsSchema, acceptanceRolesSchema, docKind } from '../acceptance/contract.js';
 
 export const actionKinds = ['transition', 'close_issue', 'create_followup', 'prioritize', 'approve_task',
   'start_worker', 'retry_worker', 'cancel_worker', 'expand_scope', 'merge_pr'] as const;
@@ -131,6 +131,30 @@ export const acceptanceSchema = z.strictObject({
   roles: acceptanceRolesSchema.optional()
 });
 export type AcceptanceConfig = z.infer<typeof acceptanceSchema>;
+/**
+ * Documentation check (software-factory#804): which documents are compared with the code, and when. Optional without any default: without this
+ * section nothing happens, and configurations that leave it out keep their hash. `onMerge` is only stored here (the trigger is a separate task).
+ */
+export const docsAssetSchema = z.strictObject({
+  id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/),
+  kind: docKind,
+  /** A file or a directory of the documentation repository; without it the document does not exist yet or the whole repository is meant. */
+  path: z.string().min(1).max(300).optional(),
+  /** `owner/name` of the repository that holds the document; without it the repository of the configuration. */
+  repository: z.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/).optional(),
+  /** Free text; shortened to 500 characters when it is handed to the agent. */
+  audience: z.string().min(1),
+  /** Globs of the code the document covers. */
+  covers: z.array(z.string().min(1).max(200)).min(1).max(50).optional()
+});
+export const docsSchema = z.strictObject({
+  onMerge: z.boolean(),
+  nightly: z.boolean(),
+  maxCostUsd: z.number().positive().max(5),
+  assets: z.array(docsAssetSchema).min(1).max(10).refine(list => new Set(list.map(a => a.id)).size === list.length, { message: 'asset ids must be unique' })
+});
+export type DocsConfig = z.infer<typeof docsSchema>;
+export type DocsAsset = z.infer<typeof docsAssetSchema>;
 export const configSchema = z.strictObject({
   version: z.literal(1),
   factory: z.strictObject({ enabled: z.boolean().default(true), scope: z.string().min(1).max(4000) }),
@@ -388,7 +412,8 @@ export const configSchema = z.strictObject({
   })).max(5).optional() }).prefault({}),
   monitoring: monitoringSchema.partial().extend(removedMonitoringKeys).optional(),
   router: routerSchema.optional(),
-  acceptance: acceptanceSchema.optional()
+  acceptance: acceptanceSchema.optional(),
+  docs: docsSchema.optional()
 }).superRefine((config, context) => {
   if (config.router?.coding && config.execution.engine !== 'temporal') context.addIssue({ code: 'custom', path: ['router', 'coding'], message: 'router.coding requires execution.engine temporal' });
   // The Claude worker and the agent priority list exist only in the Temporal executor; the legacy Actions coding workflow runs Codex.

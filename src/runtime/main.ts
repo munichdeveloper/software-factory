@@ -407,6 +407,12 @@ export async function main(args = process.argv.slice(2)) {
       // The ops agent reads the repository from the queue view, which exists once the schedule runs: built on demand.
       const ops = (queue: QueueBoard) => githubOpsRepository({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config, queue, merge, store, mergePort });
       const acceptance = () => githubAcceptancePort({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config,
+        // The documentation repository of a `docs` asset: the App's token for that repository (another registered repository of the same installation), otherwise this repository's client.
+        apiFor: repository => {
+          const other = repository === item.repository ? undefined : registry.repositories.find(r => r.repository === repository && r.githubInstallationId);
+          return other?.githubInstallationId ? scopedRuntimeGitHub({ appId: z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID), privateKey: z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY),
+            installationId: other.githubInstallationId, repositoryId: other.repositoryId }) : api;
+        },
         factoryLogin: async () => (await appCommitIdentity(z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID), z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY), api)).name,
         // The neutral notice of a security finding that could not become an advisory: the channel of the attention_required messages, never with details.
         notice: async text => {
@@ -477,6 +483,8 @@ export async function main(args = process.argv.slice(2)) {
         if (response.status !== 200) throw new Error('ACCEPTANCE_SERVICE_UNAVAILABLE');
         return serviceResponseSchema.safeParse(response.json()).data ?? { status: 'invalid', costUsd: 0 };
       } });
+    // The nightly documentation check (software-factory#804): needs FACTORY_DOCS_AT (HH:MM, Europe/Berlin) and the service's address; without them nothing runs.
+    const docsAt = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional().parse(process.env.FACTORY_DOCS_AT || undefined);
     const serverOptions = { acceptance: { runner: acceptance, store: acceptanceStore }, limits: { reactivate: (account: Account, actor: string) => providerHolds.reactivate(account, actor) }, monitor, queue, analytics, events, incidents, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
       monitorToken: process.env.FACTORY_MONITOR_TOKEN ?? '', ...(notifications ? { notifications } : {}), ...(runnerFallback?.runnerPool ? { runnerPool: runnerFallback.runnerPool } : {}) };
     let serving: Promise<{ port: number; addresses: string[]; servers: ReturnType<typeof runtimeServer>[] }> | undefined;
@@ -528,8 +536,9 @@ export async function main(args = process.argv.slice(2)) {
       repositories: () => bindings.flatMap(b => b.ops ? [b.ops(queue)] : []) });
     opsAgent?.start();
     const stopAcceptance = acceptanceAt && acceptanceService ? startAcceptanceSchedule(acceptance, acceptanceAt) : () => {};
+    const stopDocs = docsAt && acceptanceService ? startAcceptanceSchedule(acceptance, docsAt, () => new Date(), 'docs') : () => {};
     const stopCodexLogin = codexLogin ? startCodexLogin(codexLogin) : () => {};
-    const stopSchedule = () => { opsAgent?.stop(); stopAcceptance(); stopCodexLogin(); return schedule.stop(); };
+    const stopSchedule = () => { opsAgent?.stop(); stopAcceptance(); stopDocs(); stopCodexLogin(); return schedule.stop(); };
     // Own interval (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.
     const runnerInterval = z.coerce.number().int().min(60).max(3600).parse(process.env.FACTORY_RUNNER_INTERVAL_SECONDS ?? '180');
     const stopRunners = runnerFallback ? startRunnerFallback(runnerFallback.fallback, runnerFallback.dispenser, runnerInterval * 1000) : () => {};

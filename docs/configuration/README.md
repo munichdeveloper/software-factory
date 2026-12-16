@@ -14,3 +14,4 @@ This collection document is split into topic files, so that changes to different
 - [Regenerating generated files (`regenerate`)](regenerating-generated-files-regenerate.md) (4 lines)
 - [Test database for the validation (`services.postgres`)](test-database-for-the-validation-servicespostgres.md) (26 lines)
 - [Acceptance run (`acceptance`)](acceptance-run-acceptance.md) (18 lines)
+- [Documentation check (`docs`)](docs-check.md) (42 lines)
