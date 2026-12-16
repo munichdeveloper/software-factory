@@ -137,6 +137,13 @@ describe('the ops agent and a documentation pull request (#805)', () => {
   const found = (pr: object) => { const tracker = new StateTracker(); detectStuck(obsOf(pr), tracker, clock, true);
     return detectStuck(obsOf(pr), tracker, new Date(clock.getTime() + 31 * 60_000), true).map(s => [s.key, s.kinds]); };
   it('is no hang while the pull request is green', () => expect(found({})).toEqual([]));
+  it('is a hang as usual for an awaiting-person task without a known pull request', () => {
+    const run = (pullRequests: number[]) => { const o = obsOf({}); o.tasks[0].pullRequests = pullRequests; o.tasks[0].labels.push('harness:failed'); const tracker = new StateTracker(); detectStuck(o, tracker, clock, true);
+      return detectStuck(o, tracker, new Date(clock.getTime() + 31 * 60_000), true).map(s => s.task); };
+    expect(run([9])).toEqual([]);
+    expect(run([])).toEqual([7]);
+    expect(run([99])).toEqual([7]);
+  });
   it('is a hang as usual when the pull request is red or conflicting', () => {
     expect(found({ checks: [{ name: 'ci', state: 'failure' }] })).toEqual([['o/r#pr9', ['stalled']]]);
     expect(found({ mergeState: 'DIRTY' })).toEqual([['o/r#pr9', ['conflict', 'stalled']]]);

@@ -252,8 +252,9 @@ const awaitsMerge = (p: OpsPull) => p.labels.includes('sf:doku') && p.mergeState
 /** A documentation order whose open pull requests are all green: waits for a person, no hang, no run. */
 const docWaits = (t: OpsTask, obs: OpsObservation) => {
   if (t.stage !== 'awaiting-person') return false;
-  const pulls = obs.pulls.filter(p => t.pullRequests.includes(p.number));
-  return pulls.every(awaitsMerge);
+  // Every pull request of the task must be known and green: no pull request, or an unknown one, is no reason to wait (an ordinary hang).
+  const pulls = t.pullRequests.map(n => obs.pulls.find(p => p.number === n));
+  return pulls.length > 0 && pulls.every(p => p !== undefined && awaitsMerge(p));
 };
 const lineOf = (text: string, max = 200) => [...text].map(c => c < ' ' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\s+/g, ' ').trim().slice(0, max);
 /** What a check of the observation reports is kept as an inert excerpt of at most this many characters. */
