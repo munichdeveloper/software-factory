@@ -4,18 +4,20 @@ import type { MergeFacts } from './contract.js';
 import type { MergeManager } from './manager.js';
 import type { Ownership } from './shared.js';
 
-/** Red check names of a base commit, read once per repository and base sha (shared by the passes of this process). */
-const baseRedCache = new Map<string, Promise<Set<string>>>();
-/** Names of the checks that are red (failure) on the base commit; one read per base sha. An unreadable base counts as green. */
-export function baseRed(this: MergeManager, base: string): Promise<Set<string>> {
-  const id = `${this.api.repository.toLowerCase()}@${base}`;
-  let known = baseRedCache.get(id);
-  if (!known) {
-    known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then(list => new Set(list.filter(c => c.state === 'failure').map(c => c.name)), () => { baseRedCache.delete(id); return new Set<string>(); });
-    baseRedCache.set(id, known);
-    if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value!);
-  }
-  return known;
+/** How long a red base result is trusted: a re-run may turn the base green without a new base sha. */
+export const baseRedTtlMs = 5 * 60_000;
+/** Red check names of a base commit on the base branch, read once per repository, base sha and branch (a red result for at most 5 minutes). */
+const baseRedCache = new Map<string, { at: number; red: Promise<Set<string>> }>();
+/** Names of the checks that are red (failure) on the base commit of the base branch; an unreadable base counts as green. */
+export function baseRed(this: MergeManager, base: string, branch?: string): Promise<Set<string>> {
+  const id = `${this.api.repository.toLowerCase()}@${base}@${branch ?? ''}`;
+  const now = Date.now();
+  const hit = baseRedCache.get(id);
+  if (hit && now - hit.at < baseRedTtlMs) return hit.red;
+  const red = (this.api.baseChecks?.(base, branch) ?? Promise.resolve([])).then(list => new Set(list.filter(c => c.state === 'failure').map(c => c.name)), () => { baseRedCache.delete(id); return new Set<string>(); });
+  baseRedCache.set(id, { at: now, red });
+  if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value!);
+  return red;
 }
 /**
  * Commits pushed onto a Factory pull request after it was published (a person fixed review findings, or updated the
