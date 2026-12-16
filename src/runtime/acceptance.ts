@@ -27,8 +27,22 @@ export interface BugHuntPort {
   openIssueTitles(): Promise<string[]>;
   /** Titles of the open drafts of repository security advisories; empty when the App may not read them. */
   openAdvisoryTitles(): Promise<string[]>;
+  /** The private companion repository `owner/name` from the configuration; absent where it cannot be reached. */
+  privateRepository?(slug: string): PrivateRepositoryPort;
   /** A private draft of a repository security advisory; returns its id. A missing permission (403/404) is an error with `status`. */
   createAdvisory(draft: { summary: string; description: string; severity: 'low' | 'medium' | 'high' | 'critical' }): Promise<string>;
+}
+/** The private companion repository of a repository (`acceptance.privateRepository`, software-factory#796). */
+export interface PrivateRepositoryPort {
+  /** True only for a private repository; an unreachable repository is an error. Checked before anything is read or written. */
+  isPrivate(): Promise<boolean>;
+  /** Titles of the open issues with the label sf:fehlersuche. */
+  openIssueTitles(): Promise<string[]>;
+  /** Issues with the label sf:fehlersuche closed since the given time. */
+  closedFindings(since: Date): Promise<{ number: number; title: string; body: string }[]>;
+  createIssue(title: string, body: string, labels: string[]): Promise<number>;
+  comment(issue: number, body: string): Promise<void>;
+  reopen(issue: number): Promise<void>;
 }
 /** What the ui-review role (software-factory#717) needs from GitHub. */
 export interface UiReviewPort {
@@ -287,17 +301,22 @@ export class AcceptanceRunner {
       day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], published: { followUp: true, comment: true, label: true } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
-    let response: ServiceResponse | null = null, unavailable = false;
+    let response: ServiceResponse | null = null, unavailable = false, recheck: { number: number; title: string; body: string }[] = [];
     try {
       // The source text only of a public repository, and only of the commit that is deployed on the test instance.
       const isPublic = await hunt.isPublic().catch(() => false), sha = isPublic ? await hunt.deployedCommit().catch(() => null) : null;
       if (!sha) this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'no-source', reason: isPublic ? 'no-deployed-commit' : 'private-repository' });
-      const known = [...await hunt.openIssueTitles().catch(() => []), ...await hunt.openAdvisoryTitles().catch(() => [])].map(t => t.slice(0, 300)).slice(0, 200);
+      const priv = await this.privateRepository(port, acceptance);
+      const known = [...await hunt.openIssueTitles().catch(() => []), ...await hunt.openAdvisoryTitles().catch(() => []), ...await priv?.openIssueTitles().catch(() => []) ?? []].map(t => t.slice(0, 300)).slice(0, 200);
+      // Closed findings of the private repository since the last run are checked again.
+      const lastRun = records.map(r => Date.parse(r.startedAt)).filter(Number.isFinite).sort((a, b) => b - a)[0];
+      const closed = priv ? (await priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000)).catch(() => [])).slice(0, 10) : [];
+      recheck = closed.map(c => ({ number: c.number, title: c.title.slice(0, 300), body: c.body.slice(0, 6000) }));
       const notes = [acceptance.notes, role.notes].filter((n): n is string => !!n).join('\n\n').slice(0, 2000);
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, role: 'bug-hunt',
         ...(acceptance.logins?.length ? { logins: acceptance.logins } : {}), ...(notes ? { notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
         ...(role.model ? { model: role.model } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
-        ...(sha ? { source: { repository: port.repository, sha } } : {}), known,
+        ...(sha ? { source: { repository: port.repository, sha } } : {}), known, ...(recheck.length ? { recheck } : {}),
         maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: role.maxMinutes * 60000 };
       const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));
       response = parsed.success ? parsed.data : null;
@@ -327,7 +346,9 @@ export class AcceptanceRunner {
       findings.push({ title: f.title, security: f.security || securityHint.test(`${f.title} ${f.observed} ${f.expected}`), severity: f.severity, steps: f.steps, observed: f.observed, expected: f.expected,
         files: f.evidenceFiles.flatMap(n => byBase(n) ?? []), acceptanceCriteria: f.acceptanceCriteria, published: duplicate ? 'duplicate' : 'pending' });
     }
-    const completed: RunRecord = { ...finished, status: 'completed', costUsd: cost, summary: response.answer.summary, files: evidence, findings };
+    const asked = new Set(recheck.map(r => r.number));
+    const rechecks = [...new Map(response.answer.rechecks.filter(r => asked.has(r.number)).map(r => [r.number, { number: r.number, fixed: r.fixed, observed: r.observed, done: false }] as const)).values()];
+    const completed: RunRecord = { ...finished, status: 'completed', costUsd: cost, summary: response.answer.summary, files: evidence, findings, ...(rechecks.length ? { rechecks } : {}) };
     await this.deps.store.write(completed);
     await this.publishFindings(port, completed).catch(error => this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
     this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'findings', findings: findings.length, costUsd: cost });
@@ -453,6 +474,9 @@ export class AcceptanceRunner {
     };
     const monitor = this.link(record.id);
     let failure: unknown, withheld = false;
+    // The private companion repository (software-factory#796) is checked once, and only when a security finding or a re-check needs it.
+    let priv: PrivateRepositoryPort | null | undefined;
+    const privateRepo = async () => priv !== undefined ? priv : priv = await this.privateRepository(port, (await port.config()).acceptance);
     for (const [index, f] of record.findings.entries()) {
       if (f.published !== 'pending') continue;
       try {
@@ -466,6 +490,18 @@ export class AcceptanceRunner {
         const hunt = port.bugHunt;
         const description = `Gefunden von: Fehlersuche ${record.id}\n\nSchwere: ${f.severity}\n\n## Schritte\n\n${f.steps.map((s, i) => `${i + 1}. ${line(s, 500)}`).join('\n')}\n\n## Beobachtung und Erwartung\n\nBeobachtet: ${line(f.observed, 2000)}\n\nErwartet: ${line(f.expected, 2000)}\n\n` +
           `Nachweise im Monitor: ${monitor}\n\n## Acceptance criteria\n\n${f.acceptanceCriteria.map(c => `- ${line(c, 500)}`).join('\n')}\n`;
+        const companion = await privateRepo();
+        if (companion) {
+          try {
+            const number = await companion.createIssue(`Fehlersuche: ${line(f.title, 200)}`.slice(0, 250), description, ['sf:fehlersuche']);
+            await save(index, { published: 'private-issue', reference: `${(await port.config()).acceptance?.privateRepository}#${number}` });
+            continue;
+          } catch (error) {
+            const status = (error as { status?: number }).status;
+            if (status !== 403 && status !== 404) throw error;
+            this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'private-repository-unavailable', reason: 'issue-not-permitted' });
+          }
+        }
         try {
           if (!hunt) throw Object.assign(new Error('no advisory port'), { status: 404 });
           const id = await hunt.createAdvisory({ summary: line(f.title, 1024), description, severity: f.severity });
@@ -479,8 +515,36 @@ export class AcceptanceRunner {
         }
       } catch (error) { failure ??= error; }
     }
+    // The re-check of closed findings: the result as a comment at the private issue; a finding that is still present reopens it.
+    const pending = (current.rechecks ?? []).filter(r => !r.done);
+    if (pending.length) {
+      const companion = await privateRepo().catch(() => null);
+      for (const r of pending) {
+        if (!companion) break;
+        try {
+          if (!r.fixed) await companion.reopen(r.number);
+          await companion.comment(r.number, `${r.fixed ? 'Erneute Prüfung: behoben.' : 'Erneute Prüfung: weiterhin vorhanden. Das Issue wird wieder geöffnet.'}\n\nBeobachtet: ${line(r.observed, 1000)}\n\nGeprüft von: Fehlersuche ${record.id}\nNachweise im Monitor: ${monitor}\n`);
+          current = { ...current, rechecks: current.rechecks!.map(x => x.number === r.number ? { ...x, done: true } : x) };
+          await this.deps.store.write(current);
+        } catch (error) { failure ??= error; }
+      }
+    }
     if (withheld) await port.notify?.(`Fehlersuche ${record.repository}: Ein Befund liegt nur im Monitor vor (keine private Security Advisory möglich). Bitte dort prüfen: ${monitor}`).catch(() => undefined);
     if (failure) throw failure;
+  }
+
+  /** The verified private companion repository of the configuration, else null with the reason in the log (the earlier behavior then applies). */
+  private async privateRepository(port: AcceptancePort, acceptance: AcceptanceConfig | undefined): Promise<PrivateRepositoryPort | null> {
+    const slug = acceptance?.privateRepository;
+    if (!slug) return null;
+    const log = (reason: string) => this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'private-repository-unavailable', reason });
+    const repo = port.bugHunt?.privateRepository?.(slug);
+    if (!repo) { log('not-supported'); return null; }
+    try {
+      if (await repo.isPrivate()) return repo;
+      log('not-private');
+    } catch { log('unreachable'); }
+    return null;
   }
 
   /** The GitHub side of a completed run: the follow-up (at most one per run), the comment, the label. Each step once. */

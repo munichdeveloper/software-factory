@@ -175,6 +175,8 @@ const requestBase = z.strictObject({
   source: z.strictObject({ repository: z.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/), sha: z.string().regex(/^[0-9a-f]{40}$/) }).optional(),
   /** Role bug-hunt: titles of the open sf:fehlersuche issues and advisory drafts (untrusted data); the agent reports none of them again. */
   known: z.array(z.string().max(300)).max(200).optional(),
+  /** Role bug-hunt: closed finding issues of the private repository to check again (untrusted data). */
+  recheck: z.array(z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(6000) })).max(10).optional(),
   /** Role ui-review: the engines (one browser server each) and the widths in px the agent goes through. Absent: all engines, 390/768/1280. Model and effort default to Sonnet, medium. */
   browsers: browsersList.optional(),
   viewports: viewportsList.optional(),
@@ -195,7 +197,7 @@ export const serviceRequestSchema = requestBase.superRefine((request, context) =
   const bugHunt = request.role === 'bug-hunt', uiReview = request.role === 'ui-review';
   if (!bugHunt && !uiReview && !request.task) context.addIssue({ code: 'custom', path: ['task'], message: 'the acceptance role needs a task' });
   if ((bugHunt || uiReview) && (request.task || request.origin || request.database)) context.addIssue({ code: 'custom', path: ['role'], message: 'bug-hunt and ui-review take neither task, origin nor database' });
-  if (!bugHunt && !uiReview && (request.logins || request.source || request.known || request.model || request.reasoningEffort)) context.addIssue({ code: 'custom', path: ['role'], message: 'logins, source, known and model belong to the bug-hunt and ui-review roles' });
+  if (!bugHunt && !uiReview && (request.logins || request.source || request.known || request.recheck || request.model || request.reasoningEffort)) context.addIssue({ code: 'custom', path: ['role'], message: 'logins, source, known and model belong to the bug-hunt and ui-review roles' });
   if (uiReview && (request.logins || request.source)) context.addIssue({ code: 'custom', path: ['role'], message: 'ui-review takes neither logins nor source' });
   if (!uiReview && (request.browsers || request.viewports)) context.addIssue({ code: 'custom', path: ['role'], message: 'browsers and viewports belong to the ui-review role' });
 });
@@ -216,7 +218,9 @@ export const bugHuntAnswerSchema = z.strictObject({
     observed: text(2000), expected: text(2000),
     evidenceFiles: z.array(fileName).max(20).default([]),
     acceptanceCriteria: z.array(text(500)).min(1).max(10)
-  })).max(maxFindings)
+  })).max(maxFindings),
+  /** One entry per issue of `recheck`: fixed or still present. */
+  rechecks: z.array(z.strictObject({ number: z.number().int().positive(), fixed: z.boolean(), observed: text(1000) })).max(10).default([])
 });
 /** The most a doc-check run may cost, USD. */
 export const docCheckMaxUsd = 5;
