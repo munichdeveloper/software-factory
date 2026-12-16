@@ -14,7 +14,8 @@ import { executorWrapperMatches, type CodingExecutionPort } from './coding-execu
 import type { CodingArtifact } from '../workers/coding.js';
 import type { ReadyApproval } from './contract.js';
 import { bindValidation, type ValidationPlan, type ValidationReport } from './validation-contract.js';
-import { opsRunOfTask, retryOf, reworkOf } from './coding-context.js';
+import { opsOrdered, opsReworkMarker, opsRunMarker, opsRunOfTask, retryOf, reworkOf } from './coding-context.js';
+import { recordOpsAudit, untrustedSummary } from './ops-audit.js';
 import { subscriptionApprovalCode, subscriptionApprovalSummary } from '../state/subscription-approval.js';
 import { dependenciesFailureCode, dependenciesFailureSummary, harnessRejectedCode, harnessRejectedSummary, infrastructureFailureCode, infrastructureFailureSummary, lostRunCode, providerExhaustedCode, providerExhaustedSummary } from '../state/reconstruct.js';
 import { blockedOnProtectedPath } from '../state/protected-paths.js';
@@ -47,8 +48,10 @@ export interface RuntimeRepository {
   providerHold?(accounts: AccountMark[]): Promise<HoldDecision>;
   /** Whether the Factory's own daily cap of subscription runs is reached (FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY). */
   subscriptionCapped?(): Promise<boolean>;
-  coding?: { executor: CodingExecutionPort; publish(snapshot: RunSnapshot, binding: string, artifact: CodingArtifact, createdAt: string, validation?: ValidationReport): Promise<{ url: string }> };
+  coding?: { executor: CodingExecutionPort; publish(snapshot: RunSnapshot, binding: string, artifact: CodingArtifact, createdAt: string, validation?: ValidationReport): Promise<{ url: string; number?: number; head?: string; audit?: PublicationAudit }> };
 }
+/** How a publication went, for the ops audit log: the branch and whether it continued the pull request, opened a new one or replaced another. */
+export interface PublicationAudit { branch: string; mode: 'continued' | 'opened' | 'replaced'; replacedPullRequest: number | null }
 export const retainedExpired = 'RETAINED_RELEASE_EXPIRED';
 /**
  * Worker releases whose strict input schema predates the issue title (software-factory#484): 0.34.0 (pinned) and 0.33.0
@@ -340,6 +343,9 @@ export class RuntimeController implements WorkerRuntimePort {
       if (status === 'running') state = await handle.query<RuntimeState>('factoryState');
       if (state.binding !== row.binding) throw new Error('WORKFLOW_BINDING_CONFLICT');
       if (status !== 'running') await this.store.terminal(this.repo.repositoryId, id);
+      // A run the ops agent ordered that ended without a result (lost, timed out, cancelled): its entry in the ops audit log.
+      if (status !== 'running' && status !== 'completed' && !row.result && opsOrdered(row.snapshot.admission.input))
+        await this.auditOpsResult(row.snapshot, row.createdAt, { status: status === 'timed_out' ? 'timed_out' : status === 'cancelled' ? 'cancelled' : 'lost', summary: null });
       // Only a blocked result needs explaining; its small validation report says which checks failed.
       const report = row.result?.status === 'blocked' && row.snapshot.validationPlan ? await this.store.validation(this.repo.repositoryId, id) : null;
       // A run that failed without committing a result says why, instead of the Manager's generic failure (software-factory#93).
@@ -498,6 +504,7 @@ export class RuntimeController implements WorkerRuntimePort {
     this.scope(snapshot.admission.input.issueNumber);
     if (result.executionId !== id || result.issueNumber !== snapshot.admission.input.issueNumber) throw new Error('RESULT_MISMATCH');
     return this.store.locked(this.repo.repositoryId, id, async client => {
+      let publication: { pr: { url: string; number?: number; head?: string; audit?: PublicationAudit }; files: string[] } | null = null;
       const row = await this.store.get(this.repo.repositoryId, id);
       if (!row || row.binding !== binding || hash(snapshot) !== binding) throw new Error('UNKNOWN_RUN');
       const artifact = snapshot.admission.input.worker === 'codex' ? await this.store.artifact(this.repo.repositoryId, id) : null;
@@ -508,6 +515,7 @@ export class RuntimeController implements WorkerRuntimePort {
       if (snapshot.admission.input.worker === 'codex' && (result.status === 'success' || snapshot.validationPlan && artifact?.changes.length && ['success', 'blocked'].includes(artifact.result.status))) {
         if (!artifact || !this.repo.coding) throw new Error('MISSING_CODING_ARTIFACT');
         const pr = await this.repo.coding.publish(snapshot, binding, artifact, row.createdAt, validation ?? undefined);
+        publication = { pr, files: artifact.changes.map(c => c.path).slice(0, 200) };
         result = { ...result, artifacts: [pr.url, ...(validation ? [`urn:sf-validation:${hash(validation)}`] : [])] };
       }
       const config = await this.repo.config(), digest = hash(result);
@@ -524,7 +532,26 @@ export class RuntimeController implements WorkerRuntimePort {
       }
       await client.query('UPDATE factory_runtime_effects SET phase=$3 WHERE repository_id=$1 AND execution_id=$2 AND effect=$4', [this.repo.repositoryId, id, 'confirmed', 'result-journal']);
       await this.store.complete(this.repo.repositoryId, id, result);
+      if (opsOrdered(snapshot.admission.input)) await this.auditOpsResult(snapshot, row.createdAt, { status: publication ? 'published' : result.status, summary: result.summary, publication });
       return result;
     });
+  }
+  /**
+   * The result of a run the ops agent ordered (marker urn:sf-ops-run or urn:sf-ops-rework) for the ops audit log: once per execution,
+   * never failing the publication. The run's summary is untrusted text.
+   */
+  private async auditOpsResult(snapshot: RunSnapshot, createdAt: string, ended: { status: string; summary: string | null; publication?: { pr: { url: string; number?: number; head?: string; audit?: PublicationAudit }; files: string[] } | null }) {
+    const input = snapshot.admission.input, id = input.executionId, log = (line: Record<string, unknown>) => console.log(JSON.stringify(line));
+    try {
+      const usage = await this.usage(id), publication = ended.publication ?? null, a = publication?.pr.audit;
+      const minutes = Math.max(0, Math.round((Date.now() - Date.parse(createdAt)) / 6000) / 10);
+      await recordOpsAudit(this.store, { at: new Date().toISOString(), repository: snapshot.repository, issueNumber: input.issueNumber, prNumber: publication?.pr.number ?? null,
+        action: 'ops-run-result', itemKey: null, executionId: id,
+        summary: publication ? `Ops-Lauf hat ${a?.mode === 'replaced' ? `PR #${publication.pr.number ?? '?'} als Ersatz für PR #${a.replacedPullRequest ?? '?'}` : a?.mode === 'continued' ? `den PR #${publication.pr.number ?? '?'} fortgesetzt` : `PR #${publication.pr.number ?? '?'} neu geöffnet`} veröffentlicht.`
+          : `Ops-Lauf endete mit Status ${ended.status}.`,
+        details: { status: ended.status, marker: input.contextReferences.includes(opsReworkMarker) ? opsReworkMarker : opsRunMarker, runSummary: ended.summary === null ? null : untrustedSummary(ended.summary),
+          newHead: publication?.pr.head ?? null, files: publication?.files ?? [], branch: a?.branch ?? null, pullRequest: publication ? { mode: a?.mode ?? null, number: publication.pr.number ?? null, url: publication.pr.url,
+            replacedNumber: a?.replacedPullRequest ?? null } : null, minutes, model: usage?.record.model ?? null, costUsd: usage?.record.costUsd ?? null, billing: usage?.billing ?? null } }, log);
+    } catch { try { console.log(JSON.stringify({ event: 'factory-ops-audit-failed', code: 'AUDIT_NOT_WRITTEN', repository: snapshot.repository, action: 'ops-run-result' })); } catch { /* the audit log must not fail the run */ } }
   }
 }
