@@ -5,9 +5,9 @@ import subprocess as sp,json,time,secrets,os,hashlib,sys
 root=Path(__file__).resolve().parent.parent
 directory=root/'.runtime/runtime-acceptance';directory.mkdir(parents=True,exist_ok=True)
 name='sf-factory-acceptance';pg=name+'-db';server=name+'-temporal';runner=name+'-runner';label='sf.runtime.acceptance=1'
-pg_image='postgres@sha256:5264710be20f409750ac6dc4e5706dcef929c87e241605463f0f9aefa932a8d9'
-server_image='temporalio/server@sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670'
-tools_image='temporalio/admin-tools@sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754'
+pg_image='mirror.gcr.io/library/postgres@sha256:5264710be20f409750ac6dc4e5706dcef929c87e241605463f0f9aefa932a8d9'
+server_image='mirror.gcr.io/temporalio/server@sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670'
+tools_image='mirror.gcr.io/temporalio/admin-tools@sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754'
 real_github=sys.argv[1:] in (['--github'],['--publisher'],['--coding'],['--versions'])
 publisher_fixture=sys.argv[1:]==['--publisher']
 actual_coding=sys.argv[1:]==['--coding']
