@@ -126,7 +126,7 @@ export function buildTimeline(input: TimelineInput): Timeline {
       deployed.add(pull.mergeSha);
       const after: TimelineLane = { id: `deploy-${pull.mergeSha}`, label: `Nach Merge #${pull.number}`, bars: [], markers: [] };
       // A workflow a person starts by hand on the merge commit later (a promotion, say) is not the task's work.
-      for (const r of input.runs.filter(r => r.event !== 'pull_request' && r.headSha === pull.mergeSha && !r.executionId && r.conclusion !== 'skipped' && !r.byPerson))
+      for (const r of input.runs.filter(r => r.event !== 'pull_request' && r.event !== 'dynamic' && r.event !== 'schedule' && r.headSha === pull.mergeSha && !r.executionId && r.conclusion !== 'skipped' && !r.byPerson))
         after.bars.push(...bar(r.name, /deploy/i.test(r.name) ? 'deploy' : 'ci', r.startedAt ?? r.createdAt, r.completedAt, { outcome: r.conclusion, url: r.url }));
       if (after.bars.length) lanes.push(after);
     }

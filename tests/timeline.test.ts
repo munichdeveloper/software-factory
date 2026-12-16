@@ -83,6 +83,15 @@ describe('task timeline', () => {
     expect(t.end).toBe(at(78));
   });
 
+  it('leaves out foreign runs on the merge commit (dynamic, schedule) so they do not stretch the timeline', () => {
+    const base = input();
+    const t = buildTimeline(input({ runs: [...base.runs,
+      { id: 7, url: 'u7', name: 'github_actions in /. - Update x', event: 'dynamic', headSha: merge, createdAt: at(185), startedAt: at(185), completedAt: at(188), conclusion: 'success', executionId: null, jobs: [] },
+      { id: 8, url: 'u8', name: 'Nightly', event: 'schedule', headSha: merge, createdAt: at(200), startedAt: at(200), completedAt: at(202), conclusion: 'success', executionId: null, jobs: [] }] }));
+    expect(bars(t, `deploy-${merge}`)).toEqual([['Test', 'ci', 5], ['Software Factory Deploy', 'deploy', 7]]);
+    expect(t.end).toBe(at(78));
+  });
+
   it('leaves out pull requests opened after the task was closed, like a release PR that only mentions it', () => {
     const base = input();
     const release = { number: 12, url: 'https://github.com/owner/repo/pull/12', createdAt: at(1500), mergedAt: at(1510), closedAt: at(1510), mergeSha: 'd'.repeat(40), heads: ['e'.repeat(40)], journal: [] };
