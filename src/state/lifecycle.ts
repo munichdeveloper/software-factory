@@ -10,7 +10,9 @@ export const dokuLabel = 'sf:doku';
  */
 export function dokuOrder(issue: Pick<Issue, 'labels' | 'authorType' | 'authorLogin' | 'dokuLabelActors'>, trustedActors: string[]): boolean {
   return issue.labels.includes(dokuLabel) && issue.labels.includes(managedLabel) && issue.authorType === 'Bot' && !!issue.authorLogin &&
-    trustedActors.includes(issue.authorLogin) && (issue.dokuLabelActors ?? []).every(a => trustedActors.includes(a));
+    trustedActors.includes(issue.authorLogin) &&
+    // No evidence of who set the label (nothing read, or no labeled event) releases nothing.
+    !!issue.dokuLabelActors?.length && issue.dokuLabelActors.every(a => trustedActors.includes(a));
 }
 /** The start grant of a ready-label repository is present: a person's `harness:ready`, or a documentation order. */
 export const hasReadyGrant = (issue: Pick<Issue, 'labels' | 'authorType' | 'authorLogin' | 'dokuLabelActors'>, trustedActors: string[]): boolean =>

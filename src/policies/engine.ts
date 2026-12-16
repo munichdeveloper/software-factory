@@ -2,7 +2,7 @@ import type { Config } from '../config/index.js';
 import { riskSplitKeyPrefix, sizeSplitKeyPrefix, type Action, type Decision } from '../types.js';
 import type { Task } from '../state/reconstruct.js';
 import { actionId, hash } from '../state/identity.js';
-import { canTransition } from '../state/lifecycle.js';
+import { canTransition, hasReadyGrant } from '../state/lifecycle.js';
 import { untrustedEdit, untrustedEditReason } from '../state/content-trust.js';
 
 type Permission = 'allow' | 'deny' | 'approval';
@@ -66,7 +66,7 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
     if (ctx.source === 'reconcile' && action.status !== task.desiredStatus) return deny('Transition does not match reconstructed facts');
     if (action.status === 'ready' && task.blocked) return deny('Task has unresolved dependencies or missing acceptance criteria');
     // The label would carry the Factory's own identity, which the runtime refuses as a grant (READY_ACTOR_NOT_AUTHORIZED, software-factory#109).
-    if (action.status === 'ready' && ctx.readyIsGrant && !task.issue.labels.includes('harness:ready')) return deny('harness:ready is a person\'s grant in this repository; only an authorized person applies it');
+    if (action.status === 'ready' && ctx.readyIsGrant && !hasReadyGrant(task.issue, config.manager.trustedActors)) return deny('harness:ready is a person\'s grant in this repository; only an authorized person applies it');
   }
   // A size split replaces its origin once every part exists (SF #315); a closing merge still wins.
   const replaced = !!task.splitParts && !task.hasOpenPR;
@@ -108,7 +108,7 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
       if (task.latest) return deny('Current task version already executed; use retry for failures or revise the task');
       // Where ready is a person's grant, a start without the label is refused by the runtime every time (SF #319): don't propose it.
       // An approved run beyond the subscription cap continues the held execution, whose grant carries over (SF #330).
-      if (ctx.readyIsGrant && !task.subscriptionApproval?.approved && !task.issue.labels.includes('harness:ready')) return deny('Awaiting a person\'s grant: harness:ready is missing');
+      if (ctx.readyIsGrant && !task.subscriptionApproval?.approved && !hasReadyGrant(task.issue, config.manager.trustedActors)) return deny('Awaiting a person\'s grant: harness:ready is missing');
       // Zero, unless starts of this task version were refused before: their numbers stay taken.
       if (action.attempt !== task.nextAttempt) return deny('Initial execution must use the next free attempt number');
     }

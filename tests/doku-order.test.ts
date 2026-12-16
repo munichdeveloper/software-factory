@@ -8,6 +8,9 @@ import { MergeManager } from '../src/merge/manager.js';
 import { clock, config, issue, MemoryGitHub } from './helpers.js';
 import { reconciliationPlan } from '../src/manager/plan.js';
 import { addIntent, addResult, temporal } from './merge-helpers.js';
+import { evaluate } from '../src/policies/engine.js';
+import { proposal } from '../src/llm/provider.js';
+import { detectStuck, StateTracker, type OpsObservation } from '../src/runtime/ops-agent.js';
 import type { Issue } from '../src/types.js';
 
 const app = 'factory-app[bot]', trusted = [app];
@@ -29,6 +32,8 @@ describe('documentation order start grant (#805)', () => {
     ['a person', { authorType: 'User', authorLogin: 'maintainer' }],
     ['another account', { authorType: 'Bot', authorLogin: 'other-app[bot]' }],
     ['a label set by a person afterwards', { dokuLabelActors: ['maintainer'] }],
+    ['no evidence of who set the label', { dokuLabelActors: undefined }],
+    ['no labeled event', { dokuLabelActors: [] }],
     ['no managed label', { labels: ['sf:doku', 'harness:backlog'] }],
   ])('changes nothing when sf:doku comes from %s', async (_name, over) => {
     const task = doku(over as Partial<Issue>);
@@ -103,5 +108,37 @@ describe('the merge pass never merges a documentation pull request (#805)', () =
   it('does not merge a pull request labelled sf:doku either', async () => {
     const { x, addLabel } = await run(['sf:doku', 'sf:automerge'], issue(7));
     expect(x.api.merge).not.toHaveBeenCalled(); expect(addLabel).not.toHaveBeenCalled();
+  });
+});
+
+describe('the start policy accepts a documentation order without harness:ready (#805)', () => {
+  const ctxOf = (task: Issue) => {
+    const cfg = config(); cfg.manager.trustedActors = ['github-actions[bot]', app];
+    const github = new MemoryGitHub(); github.state.issues.push(task); github.state.readyIsGrant = true;
+    return { config: cfg, task: reconstruct(github.state, cfg, clock)[0]!, budget: { actions: 0, newIssues: 0, activeWorkers: 0 }, source: 'reconcile' as const, readyIsGrant: true };
+  };
+  it('lets a start and the transition to ready pass in the ready-label mode', () => {
+    const ctx = ctxOf(doku());
+    expect(evaluate(proposal(ctx.task, 'start_worker', 'go'), ctx).reason).not.toContain('grant');
+    expect(evaluate({ kind: 'transition', issueNumber: 7, status: 'ready', reason: 'grant' } as never, ctx).reason).not.toContain('grant');
+  });
+  it('still refuses the same start for sf:doku a person set', () => {
+    const ctx = ctxOf(doku({ dokuLabelActors: ['maintainer'] }));
+    expect(evaluate(proposal(ctx.task, 'start_worker', 'go'), ctx)).toMatchObject({ outcome: 'deny', reason: expect.stringContaining('grant') });
+  });
+});
+
+describe('the ops agent and a documentation pull request (#805)', () => {
+  const at = new Date(clock.getTime() - 3 * 3600_000).toISOString();
+  const obsOf = (pr: object): OpsObservation => ({ repository: 'o/r', repositoryId: 1, findings: [], failure: null, maxCostUsd: 5,
+    tasks: [{ number: 7, title: 'Doku', stage: 'awaiting-person', status: 'in-review', labels: ['harness:managed', 'sf:doku'], since: at, reason: null, pullRequests: [9] }],
+    pulls: [{ number: 9, title: 'PR', headBranch: 'sf/issue-7/' + 'a'.repeat(32), head: 'a'.repeat(40), base: 'b'.repeat(40), baseBranch: 'main', draft: false, sameRepository: true,
+      labels: ['sf:doku'], mergeState: 'CLEAN', checks: [{ name: 'ci', state: 'success' }], mergeStep: null, mergeDetail: null, adopted: false, ...pr } as never] });
+  const found = (pr: object) => { const tracker = new StateTracker(); detectStuck(obsOf(pr), tracker, clock, true);
+    return detectStuck(obsOf(pr), tracker, new Date(clock.getTime() + 31 * 60_000), true).map(s => [s.key, s.kinds]); };
+  it('is no hang while the pull request is green', () => expect(found({})).toEqual([]));
+  it('is a hang as usual when the pull request is red or conflicting', () => {
+    expect(found({ checks: [{ name: 'ci', state: 'failure' }] })).toEqual([['o/r#pr9', ['stalled']]]);
+    expect(found({ mergeState: 'DIRTY' })).toEqual([['o/r#pr9', ['conflict', 'stalled']]]);
   });
 });

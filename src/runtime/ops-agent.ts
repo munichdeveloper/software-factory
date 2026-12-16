@@ -242,10 +242,18 @@ export class StateTracker {
 }
 
 /** Stages that are no hang: done (closed), never granted by a person, a run at the approval gate, or the subscription quota (the limit pause). */
-const waitsForPerson: ReadonlySet<QueueStage> = new Set(['awaiting-grant', 'awaiting-person', 'awaiting-approval', 'awaiting-subscription-approval', 'closed']);
+const waitsForPerson: ReadonlySet<QueueStage> = new Set(['awaiting-grant', 'awaiting-approval', 'awaiting-subscription-approval', 'closed']);
 /** Stages in which a task is expected to change; a task that stays in one for 30 minutes (stuckAfterMs) is stuck. awaiting-pr is judged through its pull request. */
 const movingStages: ReadonlySet<QueueStage> = new Set(['starting', 'running', 'queued', 'retry', 'refused']);
 const passingCheckStates: ReadonlySet<string> = new Set(['success', 'neutral', 'skipped']);
+/** A green documentation pull request (sf:doku) waits for a person to merge it, by design (software-factory#805). A red or conflicting one is a hang as usual. */
+const awaitsMerge = (p: OpsPull) => p.labels.includes('sf:doku') && p.mergeState === 'CLEAN' && p.checks.every(c => passingCheckStates.has(c.state));
+/** A documentation order whose open pull requests are all green: waits for a person, no hang, no run. */
+const docWaits = (t: OpsTask, obs: OpsObservation) => {
+  if (t.stage !== 'awaiting-person') return false;
+  const pulls = obs.pulls.filter(p => t.pullRequests.includes(p.number));
+  return pulls.every(awaitsMerge);
+};
 const lineOf = (text: string, max = 200) => [...text].map(c => c < ' ' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\s+/g, ' ').trim().slice(0, max);
 /** What a check of the observation reports is kept as an inert excerpt of at most this many characters. */
 export const checkExcerptMax = 600;
@@ -354,12 +362,11 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     const fingerprint = JSON.stringify([p.head, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep]);
     const since = tracker.since(`${obs.repository}#pr${p.number}:state`, fingerprint, now);
     // A green documentation pull request (sf:doku) waits for a person to merge it, by design: no hang, no run (software-factory#805).
-    const awaitsMerge = p.labels.includes('sf:doku') && p.mergeState === 'CLEAN' && p.checks.every(c => passingCheckStates.has(c.state));
-    if (age(since, now) >= stuckAfterMs && !awaitsMerge) add({ ...base, kinds: ['stalled'], since });
+    if (age(since, now) >= stuckAfterMs && !awaitsMerge(p)) add({ ...base, kinds: ['stalled'], since });
   }
 
   for (const t of obs.tasks) {
-    if (waitsForPerson.has(t.stage)) continue;
+    if (waitsForPerson.has(t.stage) || docWaits(t, obs)) continue;
     const ownerless = ownerlessDependencies(t, obs);
     if (waitsForOthers(t) && !ownerless.length) continue;
     const kinds: StuckKind[] = [];
@@ -386,7 +393,7 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     if (f.kind === 'approval_waiting') continue;
     if (f.kind === 'reconcile_failing') { add({ scope: 'repository', task: null, pullRequest: null, kinds: ['reconcile-failing'], since: f.firstSeen, reasons: [lineOf(f.detail, 300)], title: obs.repository }); continue; }
     const task = f.issueNumber === null ? undefined : tasks.get(f.issueNumber);
-    if (f.issueNumber === null || (task && waitsForPerson.has(task.stage))) continue;
+    if (f.issueNumber === null || (task && (waitsForPerson.has(task.stage) || docWaits(task, obs)))) continue;
     const pull = task?.pullRequests.map(n => stuck.get(`${obs.repository}#pr${n}`)).find(Boolean);
     if (pull) { pull.reasons = [...new Set([...pull.reasons, lineOf(`${f.kind}: ${f.detail}`, 300)])]; if (!pull.kinds.includes('sanity')) pull.kinds.push('sanity'); continue; }
     add({ scope: 'task', task: f.issueNumber, pullRequest: null, kinds: ['sanity'], since: f.firstSeen, reasons: [lineOf(`${f.kind}: ${f.detail}`, 300)], title: lineOf(task?.title ?? `#${f.issueNumber}`) });
@@ -420,7 +427,7 @@ const reasonKinds: Record<string, StuckKind> = { retries_exhausted: 'failed', re
 export function eventKind(obs: OpsObservation, e: RuntimeEvent): StuckKind | null {
   const kind = e.type === 'attention_required' ? reasonKinds[String(e.data.reason)] : undefined;
   const task = obs.tasks.find(t => t.number === e.issueNumber);
-  if (!kind || !task || waitsForPerson.has(task.stage)) return null;
+  if (!kind || !task || waitsForPerson.has(task.stage) || docWaits(task, obs)) return null;
   if (kind === 'review-rejected') return obs.pulls.some(p => task.pullRequests.includes(p.number) && p.head === e.data.head) ? kind : null;
   const label = kind === 'failed' ? 'harness:failed' : 'harness:blocked';
   return ['failed', 'blocked'].includes(task.stage) || ['failed', 'blocked'].includes(task.status) || task.labels.includes(label) ? kind : null;
@@ -905,7 +912,7 @@ export class OpsAgent {
         `Sackgasse: Ops-Lauf ${blocked.executionId.slice(0, 7)} meldet blocked (Grund gegen den Merge laut Lauf, Zitat): ${explanation ? `\`${explanation}\`` : 'ohne Erklärung'}. Eine Person muss entscheiden, wie es weitergeht (die Erklärung nennt, was zu entscheiden oder einzurichten ist).`, 'ops-run-blocked');
     }
     // A task that is done, never granted, at the approval gate or held by the subscription quota is no hang (the same stages detectStuck skips).
-    if (task && waitsForPerson.has(task.stage)) return waiting('waits-for-person');
+    if (task && (waitsForPerson.has(task.stage) || docWaits(task, obs))) return waiting('waits-for-person');
     if (!(p ? port.rework : port.run)) return none('no-port', 'Kein Ops-Lauf: der Broker kann in diesem Repository keinen Lauf anordnen.');
     if (p && !context?.executionId) return none('attempt-unknown', 'Kein Ops-Lauf: der Broker findet den Versuch nicht, der den Branch des PR veröffentlicht hat.');
     // The cost ceiling of the task version, over all its runs: a dead end that names the cost, never a silent stop.
