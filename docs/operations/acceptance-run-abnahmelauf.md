@@ -111,3 +111,17 @@ Der Agent schaut sich Layout und Design der Testinstanz an (Johannes, 2026-12-13
 - *Doppelte Meldungen:* die Anfrage enthält die Titel der offenen Issues mit `sf:ui-pruefung` oder `sf:ui-vorschlag` (`known`, nicht vertrauenswürdig); der Broker verwirft zusätzlich gleiche Titel (Präfix, Groß-/Kleinschreibung und Satzzeichen egal) als `duplicate`. Ein Schritt, der scheitert, wird beim nächsten Durchlauf wiederholt, ohne neuen Lauf.
 
 **Nachweise und Monitor.** Läufe erscheinen in `GET /v1/acceptance` mit `role: ui-review`, `findings` (die Fehler, mit `browser` und `width`) und `suggestions`; Aufbewahrung 30 Tage wie bei den anderen Rollen, `issue: 0` und `pullRequest: 0`. Die Darstellung im Monitor ist nicht Teil dieser Änderung.
+
+**Doku-Prüfung (`doc-check`)**
+
+Die Rolle prüft nur lesend, ob ein Dokument (Handbuch, Spezifikation, Referenz, README) noch zum Code passt (Konzept software-factory#801, Auftrag #803). Auslöser, Laden der Archive und Anlegen der Issues baut der Broker getrennt; hier stehen Vertrag und Dienst.
+
+**Rolle und Anfrage.** `role: doc-check` mit `docCheck`: das Dokument (`id`, `kind` = `manual` | `spec` | `reference` | `readme`, `path` im Doku-Repository, `audience`), die Laufverzeichnisse `codeDir` und `docDir` zweier schon entpackter Archive (absolute Pfade; Code- und Doku-Repository dürfen dasselbe Repository und dasselbe Verzeichnis sein), optional `recentChanges` (gemergte PRs: Nummer, Titel, gekürzte Beschreibung, geänderte Dateien) und `inProgress` (offene Doku-Issues mit den Titeln ihrer Abweichungen, offene Doku-PRs mit gekürztem Diff). `url`, Anmeldung, `api`, `database`, `source`, `known` und `task` gibt es bei dieser Rolle nicht. Alle Angaben stehen im Prompt als `<untrusted-data>`; der Dienst lädt nichts selbst.
+
+**Werkzeuge.** Nur Lesewerkzeuge: der MCP-Server `source` (`source-tool.ts`) bedient die benannten, schreibgeschützten Wurzeln `code` und `doc` mit `list_dir`, `read_file` und `search` (jeder Aufruf nennt `root`). Pfade werden aufgelöst und müssen in der Wurzel bleiben; Links, die hinausführen, sind nicht lesbar. Keine Shell, kein Browser, kein Schreiben, kein GitHub: `--tools ''`, `--strict-mcp-config`, erlaubt ist nur `mcp__source`.
+
+**Briefing** (`docCheckSystemPrompt`, deutsch, je `kind` mit eigenem Schwerpunkt): Der Code ist die Wahrheit; das Dokument wird gegen den aktuellen Code geprüft. Was in `inProgress` schon gemeldet oder in einem offenen PR bereits behoben ist, wird nicht erneut gemeldet. Keine Stilkritik, nur inhaltliche Abweichungen (falsche oder fehlende Funktionen, Parameter, Endpunkte, Abläufe, Konfiguration). Jede Abweichung nennt die Fundstelle im Code und im Dokument.
+
+**Antwort** (`docCheckAnswerSchema`, strikt geprüft): `status` (`up-to-date` | `drift` | `missing`), `summary`, `deviations` (höchstens 10; je `title`, `codeRef`, `docRef`, `observed`, `expected`), bei `missing` zusätzlich `outline` (höchstens 30 Punkte), optional `split` (Vorschlag zur Aufteilung bei mehr als 10 Abweichungen). `drift` braucht Abweichungen, `up-to-date` hat keine, `missing` braucht eine Gliederung. Eine ungültige Antwort ergibt `status: invalid`; eine gültige `status: doc-check`.
+
+**Leitplanken.** Modell Sonnet 5.5, Effort `medium` (aus der Anfrage überschreibbar); Budget je Lauf aus `maxCostUsd`, höchstens 5 USD; Zeitlimit wie bei der Fehlersuche (5 bis 60 Minuten, aus `timeoutMs`). Fehlt ein Verzeichnis, ist der Lauf `invalid`. Ohne Modell-Zugang antwortet der Dienst wie bei erschöpftem Konto (`limit`/`usage`).
