@@ -140,6 +140,10 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const summary = `\n\n### Software Factory – Ops-Lauf\n\nDer Ops-Agent hat für diese Aufgabe einen Ops-Lauf angeordnet: einen Lauf auf einem neuen Branch von der Basis, der klärt, wo und warum die Aufgabe hängt, und die Schritte einleitet, die es lösen (oder \`blocked\` mit einer Erklärung meldet). Er bekommt die Begründung der Factory, die fehlgeschlagene Validierung und die Ausgaben der Prüfungen und verbraucht keinen Versuch der Aufgabe.`;
       await a.api.issues.createComment({ owner, repo, issue_number: task, body: journal + summary });
     },
+    /** The ops run proposed `update_branch` (#838): the merge flow's own branch update (GitHub update-branch with the head as expected sha). */
+    async updateBranch({ pullRequest, head }) { return a.mergePort(await a.config()).update(pullRequest, head); },
+    /** The ops run proposed `ready_for_review` (#838): the merge flow's own release of a draft. */
+    async markReady({ pullRequest, head }) { await a.mergePort(await a.config()).ready!(pullRequest, head); },
     /** The ops run proposed `rerun_failed_checks` (#817): the failed jobs of the head's workflow runs that hold a named check are restarted; no commit. */
     async rerunFailedChecks({ pullRequest, head, checks }) {
       const runs = await a.api.paginate(a.api.actions.listWorkflowRunsForRepo, { owner, repo, head_sha: head, event: 'pull_request', per_page: 100 });
@@ -196,7 +200,8 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         if (!adopted && !factoryPullRequest({ headRefName: p.head.ref, foreignHead: p.head.repo?.full_name.toLowerCase() !== a.repository.toLowerCase() })) continue;
         const f = await port.facts(p.number), step = progress?.get(p.number), required = new Set([...config.merge.requiredChecks ?? [], ...f.nativeRequiredChecks ?? []]);
         pulls.push({ number: f.number, title: f.title, headBranch: f.headBranch, head: f.head, base: f.base, baseBranch: f.baseBranch, draft: f.draft, sameRepository: f.sameRepository,
-          labels: f.labels, mergeState: f.mergeState, checks: f.checks.map(c => ({ name: c.name, state: c.state, required: required.has(c.name), ...(c.summary ? { summary: inert(c.summary, checkExcerptMax) } : {}) })), mergeStep: step?.step ?? null, mergeDetail: step?.detail ?? null, adopted });
+          labels: f.labels, mergeState: f.mergeState, checks: f.checks.map(c => ({ name: c.name, state: c.state, required: required.has(c.name), ...(c.summary ? { summary: inert(c.summary, checkExcerptMax) } : {}) })), mergeStep: step?.step ?? null, mergeDetail: step?.detail ?? null, adopted,
+          behindBy: f.behindBy ?? null, unresolvedThreads: f.unresolvedThreads?.length });
       }
       // Required checks that are red on the base commit as well (the merge pass waits for the base): one entry per base commit.
       const redBases: { branch: string; base: string; checks: string[] }[] = [];

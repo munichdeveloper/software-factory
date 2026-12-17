@@ -612,7 +612,7 @@ describe('ops agent ops run', () => {
   });
   describe('actions an ops run proposes instead of a change (#817)', () => {
     const ops = 'c'.repeat(32);
-    const proposed = (kind: 'rerun_failed_checks' | 'wait') => ({ ...redHead().context, latestAttempt: { executionId: ops, status: 'blocked', infrastructure: false, opsRun: true }, branchStatus: 'blocked', opsAction: { executionId: ops, kind } });
+    const proposed = (kind: 'rerun_failed_checks' | 'wait' | 'update_branch' | 'ready_for_review') => ({ ...redHead().context, latestAttempt: { executionId: ops, status: 'blocked', infrastructure: false, opsRun: true }, branchStatus: 'blocked', opsAction: { executionId: ops, kind } });
     it('reads the action from the first line of the run summary, and the context names both possibilities', () => {
       expect(opsActionOf('Action: rerun_failed_checks\nMaven Central 429')).toBe('rerun_failed_checks');
       expect(opsActionOf('  action: wait')).toBe('wait'); expect(opsActionOf('Action: merge')).toBeNull(); expect(opsActionOf('Replace: x')).toBeNull();
@@ -636,6 +636,31 @@ describe('ops agent ops run', () => {
       // A changed state (a check ran again) ends the wait.
       w.obs.pulls[0]!.checks = [{ name: 'test-backend', state: 'failure', required: true, summary: 'other' }, { name: 'lint', state: 'failure' }];
       expect(await w.pass()).toMatchObject({ opsRuns: 1 });
+    });
+    it('the context names the merge reason: mergeable_state, merge flow explanation, open required checks, behind, draft, threads', () => {
+      const p = pull({ mergeState: 'BEHIND', mergeStep: 'waiting', mergeDetail: 'Pflichtprüfungen müssen für die aktuelle Basis laufen', draft: true, behindBy: 3, unresolvedThreads: 2,
+        checks: [{ name: 'ci', state: 'pending', required: true }] });
+      const s = { key: 'o/r#pr5', repository: 'o/r', scope: 'pull-request' as const, task: 1, pullRequest: 5, kinds: ['stalled' as const], since: at(40), reasons: [], title: 'PR', maxCostUsd: null };
+      const text = opsRunContext(s, p, null, []);
+      expect(text).toContain('mergeable_state): BEHIND'); expect(text).toContain('phase waiting'); expect(text).toContain('Pflichtprüfungen müssen für die aktuelle Basis laufen');
+      expect(text).toContain('Open required checks (not yet green): ci (pending)'); expect(text).toContain('behind the base: yes, by 3'); expect(text).toContain('Draft: yes'); expect(text).toContain('Open review threads: 2');
+      expect(opsInstruction).toContain('Action: update_branch'); expect(opsInstruction).toContain('Action: ready_for_review');
+    });
+    it('update_branch calls the branch update exactly once per head', async () => {
+      const w = runWorld({ ...redHead(), context: proposed('update_branch') });
+      const updateBranch = vi.fn(async () => 'f'.repeat(40)); Object.assign(w.repo, { updateBranch });
+      expect(await w.pass()).toMatchObject({ opsRuns: 0, actions: 1 });
+      expect(updateBranch).toHaveBeenCalledWith({ pullRequest: 5, head: 'a'.repeat(40) });
+      expect(w.st.audit.map(a => a.action)).toContain('ops-action');
+      await w.pass(); expect(updateBranch).toHaveBeenCalledTimes(1);
+    });
+    it('ready_for_review only for pull requests of the Factory or with sf:automerge', async () => {
+      const run = async (over: Partial<OpsPull>) => {
+        const w = runWorld({ ...redHead(undefined, { draft: true, ...over }), context: proposed('ready_for_review') });
+        const markReady = vi.fn(async () => undefined); Object.assign(w.repo, { markReady }); await w.pass(); return markReady;
+      };
+      expect(await run({})).toHaveBeenCalledTimes(1);
+      expect(await run({ headBranch: 'feature/x', adopted: false })).not.toHaveBeenCalled();
     });
     it('names a held-back change that waits for approval, with its ID and files', () => {
       const p = pull({ mergeStep: 'approval-required', mergeDetail: 'Sensible Änderung im GitHub-Ordner, wartet auf Freigabe: `.github/workflows/ci.yml`, `.github/dependabot.yml`. Sie sind noch nicht auf dem Branch. Freigeben: /harness approve abc123def456' });
