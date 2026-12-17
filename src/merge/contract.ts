@@ -66,6 +66,8 @@ export interface ReviewInput { facts: MergeFacts; trustedScope: string; trustedI
   changes: ReviewChange[];
   /** Trusted note from the broker about the validation the PR text describes (a repaired blocked run, issue #188). */
   validationNote?: string;
+  /** Trusted note: held-back GitHub folder files are part of the change but deliberately not on the branch until a person approves (#807). */
+  heldBackNote?: string;
   /**
    * Set for the review of a rework attempt: the findings of the task's earlier `merge_changes_requested` review and the diff
    * from the head that review judged to the current head (null where GitHub cannot compare the two).

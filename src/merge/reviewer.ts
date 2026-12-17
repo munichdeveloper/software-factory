@@ -23,6 +23,7 @@ function reviewInput(input: ReviewInput, config: Config): string {
   const facts = { ...rest, ...(labels ? { labels: labels.filter(l => !l.startsWith('sf:risk-') && l !== needsHumanLabel) } : {}) };
   return JSON.stringify({ trustedScope: input.trustedScope, trustedInstructions: input.trustedInstructions,
     ...(input.validationNote ? { trustedValidationNote: input.validationNote } : {}),
+    ...(input.heldBackNote ? { trustedHeldBackNote: input.heldBackNote } : {}),
     trustedMergeRequirements: { requiredChecks: config.merge.requiredChecks, updateBranch: config.merge.updateBranch,
       method: config.merge.method, requireResolvedThreads: true, requireStrictUpToDate: true, protection: config.merge.protection },
     ...(input.rework ? { untrustedRework: { reviewedHead: input.rework.reviewedHead, earlierFindings: input.rework.findings, changesSince: input.rework.changesSince } } : {}),
