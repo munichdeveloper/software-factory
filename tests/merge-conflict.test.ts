@@ -1,7 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { clock } from './helpers.js';
 import { MergeManager } from '../src/merge/manager.js';
-import type { MergeIntervention } from '../src/merge/contract.js';
 import { decodeEvent } from '../src/state/events.js';
 import { maxConflictReworks } from '../src/state/reconstruct.js';
 import { conflictReworkMarker, reworkMarker } from '../src/runtime/coding-context.js';
@@ -24,11 +23,11 @@ it('hands a conflicting Factory pull request over to a person without execution.
   expect(x.f.comments.some(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data.type === 'merge_handover')).toBe(true);
   expect(x.f.comments.at(-1)!.body).toContain('execution.rework');
 });
-it('reports a conflict hand-over to the intervention log as an escalation of the merge conflict (#437)', async () => {
+it('sets no sf:needs-human and shows the ops step for a conflict without possible rework (#837)', async () => {
   const x = temporal(); x.f.draft = false; x.f.mergeState = 'DIRTY'; x.cfg.execution.rework = false;
   const needsHuman = vi.fn(async () => {}); Object.assign(x.api, { needsHuman });
-  const seen: MergeIntervention[] = [];
-  await new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, intervention: i => { seen.push(i); } }).run(structuredClone(x.snapshot));
-  expect(needsHuman).toHaveBeenCalledWith(52, true);
-  expect(seen.filter(i => i.kind === 'escalation')).toEqual([expect.objectContaining({ kind: 'escalation', pullRequest: 52, step: 'conflict' })]);
+  const steps: string[] = [];
+  await new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, observe: (_n, s) => { steps.push(s); } }).run(structuredClone(x.snapshot));
+  expect(needsHuman).not.toHaveBeenCalledWith(52, true);
+  expect(steps).toContain('ops'); expect(x.f.comments.at(-1)!.body).not.toContain('selbst auflösen');
 });

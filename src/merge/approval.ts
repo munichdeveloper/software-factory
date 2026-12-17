@@ -108,7 +108,7 @@ export async function verdictStep(this: MergeManager, c: Judged): Promise<Verdic
     return by;
   };
   const overruledBy = overridable ? await approverIn(f.comments) : null;
-  // Hand over to a person what nothing in the Factory will continue: changes without automatic rework, or a deferral.
+  // What nothing in the Factory will continue becomes a hang for the ops agent: changes without automatic rework, or a deferral.
   if (owner && !adopted && blocked) {
     at.phase = 'Nacharbeit an der Aufgabe vermerken';
     await this.changesRequested(f, owner, snapshot, reviewKey, review);
@@ -118,9 +118,9 @@ export async function verdictStep(this: MergeManager, c: Judged): Promise<Verdic
   const handOver = !!owner && !adopted && ((blocked && !this.config.execution.rework) || (review.decision === 'defer' && !overruledBy));
   if (handOver) await this.event(f, `merge-handover:${reviewKey}`, { type: 'merge_handover', prNumber: number, head: f.head, base: f.base,
     reviewKey, decision: review.decision === 'defer' ? 'defer' : 'request_changes' });
-  // sf:needs-human marks what waits for a person: a hand-over, or an approval (below). Another rejection takes it off;
-  // the approval and merge path decides it for a review that lets the change through.
-  if (handOver || (rejects(review) && !overruledBy)) { at.phase = 'Übergabe-Label setzen'; await this.needsHuman(f, handOver); }
+  // A rejection sets no sf:needs-human (software-factory#837): what no rework continues is a hang for the ops agent (step 'ops'), which
+  // only escalates to a person with its dead end. The label marks an approval (below); the approval and merge path decides it for a review that lets the change through.
+  if (rejects(review) && !overruledBy) { at.phase = 'Label zurücksetzen'; await this.needsHuman(f, false); }
   if (rejects(review) && !overruledBy) {
     let detail = `KI-Entscheidung: ${review.decision}.`;
     if (overridable) {
@@ -132,7 +132,7 @@ export async function verdictStep(this: MergeManager, c: Judged): Promise<Verdic
     }
     // The button for a deferral without blocking finding; never for critical, which a person merges themselves.
     const button = overridable && riskRecord?.class !== 'critical' ? { id: approvalFor(), overrule: true } : undefined;
-    this.note(number, handOver ? 'handover' : 'review-rejected', detail, null, button); return null;
+    this.note(number, handOver ? 'ops' : 'review-rejected', detail, null, button); return null;
   }
   if (overruledBy) {
     await this.event(f, `merge-defer-overridden:${approvalFor()}`, { type: 'merge_defer_overridden', prNumber: number, head: f.head, base: f.base,
@@ -282,14 +282,14 @@ export async function approvalStep(this: MergeManager, c: Rechecked): Promise<{ 
         const handOver = !!owner && !adopted && !this.config.execution.rework;
         if (handOver) await this.event(live, `merge-handover:${objectionKey}`, { type: 'merge_handover', prNumber: number, head: f.head, base: f.base,
           reviewKey: objectionKey, decision: 'request_changes' });
-        await this.needsHuman(live, handOver, liveOwner);
+        await this.needsHuman(live, false, liveOwner);
         // Like reworkOrHandOver: a rework starts only while attempts are left and for the task's latest attempt.
         const executionId = owner && !adopted ? this.attemptOf(f, snapshot) : undefined;
         const taskState = executionId ? reconstruct(snapshot, this.config).find(t => t.issue.number === owner!.number) : undefined;
         const reworks = !!owner && !adopted && this.config.execution.rework && !!taskState && taskState.attemptsUsed <= this.config.execution.maxRetries
           && taskState.latest?.input.executionId === executionId;
         const status = reworks ? 'Einwandprüfung: Einwand, Nacharbeit läuft' : 'Die Einwandprüfung hat einen Einwand gefunden und keine Nacharbeit ist übrig; das KI-Review gilt als abgelehnt';
-        this.note(number, handOver ? 'handover' : 'review-rejected', status);
+        this.note(number, handOver ? 'ops' : 'review-rejected', status);
         await this.explain(live, `${status}: ${rejection.findings.map(x => `${x.path}: ${x.explanation}`).join(' | ')}`.slice(0, 3000)); return null;
       }
     }

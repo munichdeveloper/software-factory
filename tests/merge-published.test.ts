@@ -79,7 +79,7 @@ it.each([
   ['request_changes without rework', 'request_changes', false, true],
   ['request_changes with rework', 'request_changes', true, false],
   ['defer, even with rework', 'defer', true, true]
-] as const)('hands a Factory pull request over to a person on %s', async (_case, decision, rework, handOver) => {
+] as const)('hands a Factory pull request over to the ops agent, without sf:needs-human, on %s', async (_case, decision, rework, handOver) => {
   const x = temporal(); x.f.draft = false; x.review.decision = decision; x.cfg.execution.rework = rework;
   const needsHuman = vi.fn(async (_n: number, on: boolean) => { x.f.labels = on ? [...x.f.labels, 'sf:needs-human'] : x.f.labels.filter(l => l !== 'sf:needs-human'); });
   Object.assign(x.api, { needsHuman });
@@ -87,12 +87,12 @@ it.each([
   const handovers = x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).filter(d => d?.type === 'merge_handover');
   expect(handovers).toHaveLength(handOver ? 1 : 0);
   if (handOver) expect(handovers[0]).toMatchObject({ prNumber: 52, head: 'a'.repeat(40), decision });
-  expect(needsHuman.mock.calls).toEqual(handOver ? [[52, true]] : []);
+  expect(needsHuman.mock.calls).toEqual([]); expect(x.f.labels).not.toContain('sf:needs-human');
   // The label is display only: it does not invalidate the cached review, and a later approving review removes it.
   await x.owned(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
   if (handOver) {
     x.f.head = 'f'.repeat(40); x.own.patch = '-old\n+fixed'; Object.assign(x.api, { pushedSince: vi.fn(async () => ['maintainer']) }); x.review.decision = 'merge';
-    expect((await x.owned()).merged).toBe(1); expect(needsHuman).toHaveBeenLastCalledWith(52, false);
+    expect((await x.owned()).merged).toBe(1);
   }
 });
 it('waits while a rework publication on the ready pull request has no journaled result, then takes status and head from that attempt', async () => {
