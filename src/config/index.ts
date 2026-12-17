@@ -280,6 +280,9 @@ export const configSchema = z.strictObject({
   merge: z.strictObject({
     enabled: z.boolean().default(false), includeFactoryPRs: z.boolean().default(true),
     adoptLabel: z.string().min(1).max(100).default('sf:automerge'),
+    // Side branches besides the default branch whose pull requests the merge pass handles like those on the default branch
+    // (e.g. a promotion branch). Optional without a default: configurations that leave it out keep their hash.
+    additionalBaseBranches: z.array(z.string().min(1).max(200)).min(1).max(10).optional(),
     method: z.enum(['squash', 'merge', 'rebase']).default('squash'), updateBranch: z.boolean().default(true),
     // 'github': server-side branch rules with strict required checks are mandatory. 'factory': for repositories whose
     // plan has no branch rules, the Factory itself requires requiredChecks on the exact head and a head containing the

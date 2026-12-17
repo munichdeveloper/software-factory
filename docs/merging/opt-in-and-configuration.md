@@ -9,6 +9,7 @@ merge:
   enabled: true # false by default, preserving existing installations.
   includeFactoryPRs: true
   adoptLabel: sf:automerge
+  # additionalBaseBranches: [premium/backend]   # optional: PRs with sf:automerge on these side branches are merged like those on the default branch
   method: squash
   updateBranch: true
   requiredChecks: [test-backend, test-frontend, test-docker]

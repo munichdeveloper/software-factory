@@ -1,4 +1,4 @@
-## Maven toolchain in coding runs
+**Maven toolchain in coding runs**
 
 Coding and ops runs in a repository with a `pom.xml` need `java` and `mvn`. Before the agent starts, the coding
 executor workflow (`temporal-coding-executor.yml`) prepares them:
@@ -16,7 +16,7 @@ executor workflow (`temporal-coding-executor.yml`) prepares them:
 
 Only Maven is covered; Gradle and npm repositories are unchanged.
 
-### Why runs differed (n8n-instance-manager-premium #143 against controla #286)
+**Why runs differed (n8n-instance-manager-premium #143 against controla #286)**
 
 The runs did not differ in the agent or the repository, but in the runner. `ubuntu-latest` (GitHub-hosted) ships
 JDKs and Maven; the Factory's runner pool (`SF_RUNNER=sf-self-hosted`) does not. Until #738 only the validator
