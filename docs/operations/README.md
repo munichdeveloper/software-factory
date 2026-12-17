@@ -19,3 +19,4 @@ This collection document is split into topic files, so that changes to different
 - [Ops audit log](ops-audit-log.md) (22 lines)
 - [Ops run actions: rerun failed checks or wait](ops-run-actions.md) (15 lines)
 - [Acceptance run (Abnahmelauf)](acceptance-run-abnahmelauf.md) (21 lines)
+- [Weekly review (Wochenauswertung)](weekly-review-wochenauswertung.md) (18 lines)

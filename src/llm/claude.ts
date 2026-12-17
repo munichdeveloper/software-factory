@@ -80,6 +80,6 @@ export function claudeStructured(key: string, client?: Anthropic): ClaudeCall {
  */
 export type FallbackTarget = 'openai' | 'subscription';
 /** One log line when a provider failed and the next one was asked instead: fixed codes only. */
-export function logFallback(role: 'planner' | 'review' | 'risk' | 'size-split', error: unknown, to: FallbackTarget = 'openai') {
+export function logFallback(role: 'planner' | 'review' | 'risk' | 'size-split' | 'ops-review', error: unknown, to: FallbackTarget = 'openai') {
   console.warn(JSON.stringify({ event: 'factory-llm-fallback', role, from: to === 'openai' ? 'claude' : 'chain', to, code: claudeCode(error) }));
 }
