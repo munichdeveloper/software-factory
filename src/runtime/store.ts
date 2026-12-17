@@ -14,6 +14,7 @@ import { costJudgementSchema, costReportSchema, type CostEvalInput, type CostEva
 import { outcomeClasses, type Outcome, type OutcomeResult, type PendingOutcome, type WaitKind, type WaitPhase } from './outcomes.js';
 import { escalationMarker, opsReworkMarker } from './coding-context.js';
 import type { Incident, IncidentApproval, IncidentStore } from './incidents.js';
+import type { ReviewAuditRow, ReviewCompletedRow, ReviewRunRow } from './ops-review.js';
 import type { NewOpsAuditEntry, OpsAuditAction, OpsAuditEntry, OpsAuditQuery } from './ops-audit.js';
 import type { OpsInboxEvent, RuntimeEvent, RuntimeEventStore, RuntimeEventType, StoredRuntimeEvent } from './events.js';
 
@@ -666,6 +667,23 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
         AND ($5::bigint IS NULL OR id < $5) ORDER BY id DESC LIMIT $6`, [q.since, q.repository, q.issue, q.action, q.before, q.limit]);
     return rows.map(r => ({ id: Number(r.id), at: r.at.toISOString(), repository: r.repository, issueNumber: r.issue_number, prNumber: r.pr_number, action: r.action, summary: r.summary,
       details: r.details, itemKey: r.item_key, executionId: r.execution_id }));
+  }
+  /** The records of one week for the weekly review (ops-review.ts): the week's runs, the ops audit entries it counts and the tasks closed in it. */
+  async opsReviewData(from: Date, to: Date): Promise<{ runs: ReviewRunRow[]; audit: ReviewAuditRow[]; completed: ReviewCompletedRow[] }> {
+    const runs = await this.db().query<{ repository: string; issue_number: number; execution_id: string; created_at: Date; refs: string[]; terminal: boolean; cancelled: boolean; status: string | null }>(
+      `SELECT snapshot->>'repository' AS repository, (snapshot->'admission'->'input'->>'issueNumber')::int AS issue_number, execution_id, created_at,
+        snapshot->'admission'->'input'->'contextReferences' AS refs, terminal, cancelled, result->>'status' AS status
+      FROM factory_runtime_runs WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at`, [from, to]);
+    const audit = await this.db().query<{ repository: string; issue_number: number | null; action: string; execution_id: string | null; details: Record<string, unknown> }>(
+      `SELECT repository, issue_number, action, execution_id, details FROM factory_ops_audit WHERE at >= $1 AND at < $2 AND action IN ('ops-run-result','ops-action','dead-end') ORDER BY id`, [from, to]);
+    const completed = await this.db().query<{ repository: string; issue_number: number; runs: string }>(
+      `SELECT i.repository, i.issue_number, (SELECT count(*) FROM factory_runtime_runs r WHERE lower(r.snapshot->>'repository')=lower(i.repository)
+          AND (r.snapshot->'admission'->'input'->>'issueNumber')::int=i.issue_number) AS runs
+      FROM factory_analytics_issues i WHERE (i.closed_at >= $1 AND i.closed_at < $2) OR (i.closed_at IS NULL AND i.merged_at >= $1 AND i.merged_at < $2) ORDER BY i.repository, i.issue_number`, [from, to]);
+    return { runs: runs.rows.map(r => ({ repository: r.repository, issueNumber: r.issue_number, executionId: r.execution_id, at: r.created_at.toISOString(), contextReferences: r.refs ?? [],
+        terminal: r.terminal, cancelled: r.cancelled, resultStatus: r.status })),
+      audit: audit.rows.map(r => ({ repository: r.repository, issueNumber: r.issue_number, action: r.action, executionId: r.execution_id, details: r.details })),
+      completed: completed.rows.map(r => ({ repository: r.repository, issueNumber: r.issue_number, runs: Number(r.runs) })) };
   }
   async opsAuditPrune(before: Date): Promise<void> { await this.db().query('DELETE FROM factory_ops_audit WHERE at < $1', [before]); }
   /** Open findings and those resolved in the last week, newest first. */

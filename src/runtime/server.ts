@@ -22,6 +22,7 @@ import { loadMetrics } from './metrics.js';
 import type { AcceptancePort, AcceptanceRunner } from './acceptance.js';
 import type { AcceptanceStore } from './acceptance-store.js';
 import { loadOpsAudit, parseOpsAuditQuery } from './ops-audit.js';
+import { loadOpsReview, previousWeek } from './ops-review.js';
 import { loadIncidents, loadInterventionRate, type IncidentLog } from './incidents.js';
 import type { RemoteRunnerPool } from './runners.js';
 import { rateLimitReset } from './quota.js';
@@ -304,6 +305,16 @@ export function runtimeServer(options: ServerOptions) {
         const parsed = parseOpsAuditQuery(new URL(request.url ?? '/', 'http://localhost').searchParams);
         if (!parsed.ok) { send(response, 400, { code: parsed.code }); return; }
         send(response, 200, await loadOpsAudit(options.store, parsed.query)); return;
+      }
+      if (path === '/v1/ops-review') {
+        // The weekly review's numbers (ops-review.ts), computed on demand; rights as for the ops audit.
+        if (!(monitorToken && secureEqual(token, monitorToken)) && !secureEqual(token, options.managerToken)) { send(response, 401, { code: 'UNAUTHORIZED' }); return; }
+        if (request.method !== 'GET') throw new Error('METHOD');
+        const query = new URL(request.url ?? '/', 'http://localhost').searchParams;
+        const week = query.has('week') ? query.get('week')! : previousWeek(new Date());
+        const review = await loadOpsReview(options.store, week);
+        if (!review) { send(response, 400, { code: 'INVALID_WEEK' }); return; }
+        send(response, 200, { generatedAt: new Date().toISOString(), ...review }); return;
       }
       if (path.startsWith('/v1/runner-pool/')) {
         // The remote runner pool: its token claims one-job runner configurations and nothing else.

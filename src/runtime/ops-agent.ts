@@ -209,6 +209,8 @@ export interface OpsIssuePort {
   update(number: number, body: string): Promise<void>;
   comment(number: number, body: string): Promise<void>;
   close(number: number): Promise<void>;
+  /** An issue (open or closed) with `label` whose text contains `marker`; the weekly review (ops-review.ts) uses it to stay idempotent. */
+  find?(label: string, marker: string): Promise<OpsIssue | null>;
 }
 export interface ConflictRunRequest { repository: string; pullRequest: number; task: number | null; headBranch: string; head: string; baseBranch: string; base: string; instruction: string; maxCostUsd: number | null }
 export interface ConflictRunUsage { provider: 'claude' | 'openai'; model: string; effort?: string | null; tokens: LlmTokens | null }
