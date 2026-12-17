@@ -66224,6 +66224,9 @@ var configSchema = external_exports.strictObject({
     enabled: external_exports.boolean().default(false),
     includeFactoryPRs: external_exports.boolean().default(true),
     adoptLabel: external_exports.string().min(1).max(100).default("sf:automerge"),
+    // Side branches besides the default branch whose pull requests the merge pass handles like those on the default branch
+    // (e.g. a promotion branch). Optional without a default: configurations that leave it out keep their hash.
+    additionalBaseBranches: external_exports.array(external_exports.string().min(1).max(200)).min(1).max(10).optional(),
     method: external_exports.enum(["squash", "merge", "rebase"]).default("squash"),
     updateBranch: external_exports.boolean().default(true),
     // 'github': server-side branch rules with strict required checks are mandatory. 'factory': for repositories whose
@@ -70887,7 +70890,12 @@ function withStatus(issue2, to) {
 }
 function dependencies(body) {
   const lines2 = body.match(/^Depends on:\s*.+$/gim) ?? [];
-  return [...new Set(lines2.flatMap((line) => [...line.matchAll(/#(\d+)/g)].map((m) => Number(m[1]))))];
+  return [...new Set(lines2.flatMap((line) => [...line.matchAll(/(?<![\w./-])#(\d+)/g)].map((m) => Number(m[1]))))];
+}
+function externalDependencies(body) {
+  const lines2 = body.match(/^Depends on:\s*.+$/gim) ?? [];
+  const refs = lines2.flatMap((line) => [...line.matchAll(/(?<![\w.-])([A-Za-z0-9][\w.-]*)\/([\w.-]+)#(\d+)/g)]).filter((m) => m[2] !== "." && m[2] !== "..").map((m) => `${m[1]}/${m[2]}#${m[3]}`.toLowerCase());
+  return [...new Set(refs)];
 }
 function declaredDependencies(issue2) {
   return [.../* @__PURE__ */ new Set([...dependencies(issue2.body), ...issueMeta(issue2).meta.dependsOn ?? []])];
@@ -72332,6 +72340,23 @@ var GitHubClient = class {
         dependencyStates.set(n, false);
       }
     }
+    const external = new Map(native.external), foreignStates = /* @__PURE__ */ new Map();
+    for (const issue2 of issues.filter((i) => i.state === "open")) {
+      for (const ref of externalDependencies(issue2.body)) {
+        const [repoName, num] = ref.split("#"), [owner, name] = repoName.split("/");
+        if (!foreignStates.has(ref)) {
+          try {
+            foreignStates.set(ref, (await this.api.issues.get({ owner, repo: name, issue_number: Number(num) })).data.state === "closed" ? "closed" : "open");
+          } catch {
+            foreignStates.set(ref, "unreadable");
+          }
+        }
+        const state = foreignStates.get(ref);
+        if (state === "closed") continue;
+        const label2 = state === "unreadable" ? `${ref} (not readable: repository or issue not accessible to the installation)` : ref;
+        external.set(issue2.number, [.../* @__PURE__ */ new Set([...external.get(issue2.number) ?? [], label2])]);
+      }
+    }
     const baseCommit = await this.api.repos.getBranch({ ...this.target, branch: repo.default_branch }).then((r) => r.data.commit?.sha).catch(() => void 0);
     return {
       issues,
@@ -72342,7 +72367,7 @@ var GitHubClient = class {
       dependencyStates,
       nativeDependencies: native.blockers,
       ...baseCommit ? { baseCommit } : {},
-      ...native.external.size ? { externalBlockers: native.external } : {}
+      ...external.size ? { externalBlockers: external } : {}
     };
   }
   async writeEvent(issue2, event2) {
@@ -74950,7 +74975,7 @@ var GitHubMergePort = class {
    * `settledAfterMs`: closed pull requests last updated longer ago are no candidates; only needed while a merge's
    * follow-up work may still be open. Without it every listed pull request is a candidate (the Actions merge job).
    */
-  constructor(repository, token, scope, adoptLabel = "sf:automerge", fetcher = fetch, settledAfterMs2, now = Date.now, ownAuthors = [], workflowsApi) {
+  constructor(repository, token, scope, adoptLabel = "sf:automerge", fetcher = fetch, settledAfterMs2, now = Date.now, ownAuthors = [], workflowsApi, additionalBaseBranches = []) {
     this.repository = repository;
     this.scope = scope;
     this.adoptLabel = adoptLabel;
@@ -74958,6 +74983,7 @@ var GitHubMergePort = class {
     this.now = now;
     this.ownAuthors = ownAuthors;
     this.workflowsApi = workflowsApi;
+    this.additionalBaseBranches = additionalBaseBranches;
     const [owner, repo] = repository.split("/");
     this.target = { owner, repo };
     this.api = typeof token === "string" ? new Octokit2({ auth: token, request: { timeout: 3e4, fetch: fetcher }, log: { debug() {
@@ -74973,6 +74999,7 @@ var GitHubMergePort = class {
   now;
   ownAuthors;
   workflowsApi;
+  additionalBaseBranches;
   api;
   /** Per pull request, from the last facts(): whether a ruleset requires resolved conversations before merging. */
   threadResolution = /* @__PURE__ */ new Map();
@@ -74988,10 +75015,12 @@ var GitHubMergePort = class {
       this.api.repos.get(this.target),
       this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number5, per_page: 100 })
     ]);
-    const branchRules = () => this.api.paginate(this.api.repos.getBranchRules, { ...this.target, branch: repo.default_branch, per_page: 100 });
     const stacked = stackBranchOrigin(pr.base.ref) !== null;
+    const side = pr.base.ref !== repo.default_branch && this.additionalBaseBranches.includes(pr.base.ref);
+    const target = stacked || side ? pr.base.ref : repo.default_branch;
+    const branchRules = () => this.api.paginate(this.api.repos.getBranchRules, { ...this.target, branch: side ? target : repo.default_branch, per_page: 100 });
     const [ref, rules, checks, statuses2, runs, graph] = await Promise.all([
-      this.api.git.getRef({ ...this.target, ref: `heads/${stacked ? pr.base.ref : repo.default_branch}` }),
+      this.api.git.getRef({ ...this.target, ref: `heads/${target}` }),
       // Branch rules are unavailable on some plans for private repositories (403); they then count as absent.
       branchRules().catch((error62) => {
         if (error62 && typeof error62 === "object" && "status" in error62 && error62.status === 403) return [];
@@ -75043,7 +75072,7 @@ var GitHubMergePort = class {
       baseBranch: pr.base.ref,
       state: pr.state,
       draft: pr.draft ?? false,
-      sameRepository: pr.head.repo?.full_name.toLowerCase() === this.repository.toLowerCase() && (pr.base.ref === repo.default_branch || stacked),
+      sameRepository: pr.head.repo?.full_name.toLowerCase() === this.repository.toLowerCase() && (pr.base.ref === repo.default_branch || stacked || side),
       labels: pr.labels.map((l) => l.name ?? ""),
       mergeState: native.mergeStateStatus,
       reviewDecision: native.reviewDecision,
@@ -78911,7 +78940,7 @@ sha=${decision.deploy ? decision.sha : ""}
         return;
       }
       const report2 = await new MergeManager(
-        new GitHubMergePort(repository, process.env.GITHUB_TOKEN ?? "", config2.factory.scope, config2.merge.adoptLabel, fetch, void 0, Date.now, config2.manager.trustedActors),
+        new GitHubMergePort(repository, process.env.GITHUB_TOKEN ?? "", config2.factory.scope, config2.merge.adoptLabel, fetch, void 0, Date.now, config2.manager.trustedActors, void 0, config2.merge.additionalBaseBranches),
         config2,
         new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? "", config2),
         correlationId,
