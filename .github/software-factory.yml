@@ -141,3 +141,24 @@ deploy:
   keepReleases: 5
   timeoutMinutes: 30
   githubDeployment: false # The wrapper's GitHub environment already records each deployment.
+
+# Documentation check (Johannes 2026-12-17, SF #808): the Factory documents itself. Drift or missing documents become
+# sf:doku issues; their pull requests are never merged by the Factory, Johannes merges them.
+docs:
+  onMerge: true
+  nightly: true
+  maxCostUsd: 2
+  assets:
+    - id: factory-docs
+      kind: reference
+      path: docs
+      audience: "Operators and agents of the Software Factory; English like the existing
+        docs, German sections stay German."
+      covers: ["src/**", "operations/**", "schemas/**", "templates/**"]
+    - id: readme
+      kind: readme
+      path: README.md
+      audience: "Newcomers to the Software Factory: what it is, how it is built today
+        (broker, Temporal runtime, ops agent, acceptance service, SF Manager, monitor)
+        and where to read on."
+      covers: ["src/**", "operations/**", "docs/**"]
