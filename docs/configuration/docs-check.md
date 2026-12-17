@@ -28,7 +28,7 @@ The broker starts the check from the time in the broker variable `FACTORY_DOCS_A
 
 The broker loads the archive of the code commit and of the documentation commit with the token of the GitHub App (`GET /repos/{owner}/{repo}/tarball/{ref}`, also for private repositories) onto the shared volume, unpacks them read-only (same limits for archive and file size as the source text of the bug hunt) and hands the directories to the service. The service gets no token. The request also names the open `sf:doku` issues that the Factory App created for this document (title `Doku-Abgleich: <id>: …`) and the open `sf:doku` pull requests that concern it (title, shortened diff).
 
-### Event mode (`docs.onMerge`)
+**Event mode (`docs.onMerge`)**
 
 With `docs.onMerge: true` the broker also checks after merges on the default branch of the code repository (it polls every five minutes; no extra variable, but the service address `FACTORY_ACCEPTANCE_SERVICE_URL` is needed). `nightly` and `onMerge` are independent.
 
