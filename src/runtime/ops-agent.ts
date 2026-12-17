@@ -361,7 +361,7 @@ const waitsForOthers = (t: OpsTask) => !!t.reason && (t.reason.startsWith('Unres
 export function ownerlessDependencies(t: OpsTask, obs: OpsObservation): number[] {
   const prefix = 'Unresolved dependencies:';
   if (!t.reason?.startsWith(prefix)) return [];
-  const numbers = [...t.reason.slice(prefix.length).matchAll(/#(\d+)/g)].map(m => Number(m[1]));
+  const numbers = [...t.reason.slice(prefix.length).matchAll(/(?<![\w./-])#(\d+)/g)].map(m => Number(m[1]));
   return [...new Set(numbers)].filter(n => {
     const dep = obs.tasks.find(x => x.number === n);
     if (dep?.stage === 'closed') return false;

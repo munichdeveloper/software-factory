@@ -38,7 +38,14 @@ export function withStatus(issue: Issue, to: Status): string[] {
 }
 export function dependencies(body: string): number[] {
   const lines = body.match(/^Depends on:\s*.+$/gim) ?? [];
-  return [...new Set(lines.flatMap(line => [...line.matchAll(/#(\d+)/g)].map(m => Number(m[1]))))];
+  return [...new Set(lines.flatMap(line => [...line.matchAll(/(?<![\w./-])#(\d+)/g)].map(m => Number(m[1]))))];
+}
+/** The `owner/repo#n` references of a task's `Depends on:` lines: dependencies in other repositories (lower-cased, unique). */
+export function externalDependencies(body: string): string[] {
+  const lines = body.match(/^Depends on:\s*.+$/gim) ?? [];
+  const refs = lines.flatMap(line => [...line.matchAll(/(?<![\w.-])([A-Za-z0-9][\w.-]*)\/([\w.-]+)#(\d+)/g)])
+    .filter(m => m[2] !== '.' && m[2] !== '..').map(m => `${m[1]}/${m[2]}#${m[3]}`.toLowerCase());
+  return [...new Set(refs)];
 }
 /** The dependencies a task names itself: its `Depends on:` lines and, as a fallback, its `sf:meta` block. */
 export function declaredDependencies(issue: Pick<Issue, 'body' | 'contentEdits' | 'managedAt' | 'createdAt'>): number[] {
