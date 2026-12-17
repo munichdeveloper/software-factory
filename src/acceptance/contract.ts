@@ -38,7 +38,7 @@ export type AcceptanceExtraLogin = z.infer<typeof acceptanceExtraLoginSchema>;
 export const acceptanceExtraLoginsSchema = z.array(acceptanceExtraLoginSchema).max(10).refine(list => new Set(list.map(l => l.name)).size === list.length, { message: 'login names must be unique' });
 
 /** Roles of the acceptance service (software-factory#716): a role is a briefing, tools, a trigger and a budget. `acceptance` is the original role. */
-export const acceptanceRoleName = z.enum(['acceptance', 'bug-hunt', 'ui-review', 'doc-check']);
+export const acceptanceRoleName = z.enum(['acceptance', 'bug-hunt', 'ui-review', 'doc-check', 'pentest']);
 export type AcceptanceRoleName = z.infer<typeof acceptanceRoleName>;
 export const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'] as const;
 export const weekdayName = z.enum(weekdays);
@@ -74,8 +74,29 @@ export const uiReviewRoleSchema = z.strictObject({
   viewports: viewportsList.optional()
 });
 export type UiReviewRole = z.infer<typeof uiReviewRoleSchema>;
+/**
+ * The areas of the pentest role (software-factory#822), loosely after OWASP WSTG/ASVS. A fixed list in code: the configuration (`focus`), the broker's rotation and the
+ * answer's coverage all use exactly these names.
+ */
+export const pentestAreas = ['authentication', 'session', 'access-control', 'input-validation', 'xss', 'csrf-cors', 'headers-tls', 'error-handling', 'file-upload', 'ssrf', 'business-logic', 'dependencies'] as const;
+export const pentestArea = z.enum(pentestAreas);
+export type PentestArea = z.infer<typeof pentestArea>;
+export const pentestRoleSchema = z.strictObject({
+  kind: z.literal('pentest'),
+  weekday: weekdayName,
+  maxMinutes: z.number().int().min(5).max(90),
+  maxCostUsd: z.number().positive().max(15),
+  model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
+  reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+  notes: z.string().max(2000).optional(),
+  /** Areas the run concentrates on; without it the broker rotates through all of them. */
+  focus: z.array(pentestArea).min(1).refine(list => new Set(list).size === list.length, { message: 'focus areas must be unique' }).optional(),
+  /** Required and only `test`: the role attacks the team's test instance, never production. The broker also refuses the run when the URL is the production deployment's. */
+  target: z.literal('test')
+});
+export type PentestRole = z.infer<typeof pentestRoleSchema>;
 /** A list of roles; each kind at most once per repository. */
-export const acceptanceRolesSchema = z.array(z.discriminatedUnion('kind', [bugHuntRoleSchema, uiReviewRoleSchema])).max(5)
+export const acceptanceRolesSchema = z.array(z.discriminatedUnion('kind', [bugHuntRoleSchema, uiReviewRoleSchema, pentestRoleSchema])).max(5)
   .refine(list => new Set(list.map(r => r.kind)).size === list.length, { message: 'each role kind may appear once' });
 /** The default model and effort of the bug hunt (Opus, high). */
 export const bugHuntModel = 'claude-opus-5-5', bugHuntEffort = 'high';
@@ -143,6 +164,9 @@ export const docCheckRequestSchema = z.strictObject({
 });
 export type DocCheckRequest = z.infer<typeof docCheckRequestSchema>;
 
+/** The pentest may run longer and cost more than the other roles (90 minutes, 15 USD); the request schema allows these upper limits and checks the lower ones of the other roles. */
+const pentestMaxMs = 90 * 60000, pentestMaxUsd = 15;
+const bugHuntLimits = { maxUsd: 10, maxMs: 60 * 60000 } as const;
 const requestBase = z.strictObject({
   runId: z.string().regex(/^[a-z0-9-]{8,80}$/),
   /** GitHub id of the repository the run is for; the login names must be exactly its names (acceptanceLoginNames). */
@@ -155,8 +179,8 @@ const requestBase = z.strictObject({
   api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
   database: acceptanceDatabaseSchema.optional(),
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
-  maxCostUsd: z.number().positive().max(10),
-  timeoutMs: z.number().int().min(10000).max(60 * 60000),
+  maxCostUsd: z.number().positive().max(pentestMaxUsd),
+  timeoutMs: z.number().int().min(10000).max(pentestMaxMs),
   /** The original ticket of a follow-up issue (untrusted data): the agent also judges the criteria of it that are still open. */
   origin: z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(20000) }).optional(),
   /** Without a value: `acceptance`. */
@@ -166,7 +190,9 @@ const requestBase = z.strictObject({
     issue: z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(20000) }),
     pullRequest: z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(10000), files: z.array(z.string().max(300)).max(200) })
   }).optional(),
-  /** Role bug-hunt: the additional test accounts (`acceptance.logins`), typed into the browser as `<NAME>_USERNAME` / `<NAME>_PASSWORD`. */
+  /** Role pentest: the areas the run starts with (chosen by the broker). */
+  focus: z.array(pentestArea).min(1).max(pentestAreas.length).optional(),
+  /** Roles bug-hunt and pentest: the additional test accounts (`acceptance.logins`), typed into the browser as `<NAME>_USERNAME` / `<NAME>_PASSWORD`. */
   logins: acceptanceExtraLoginsSchema.optional(),
   /** Role bug-hunt: model and effort of the role (default Opus, high). */
   model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
@@ -194,34 +220,55 @@ export const serviceRequestSchema = requestBase.superRefine((request, context) =
   }
   if (request.docCheck) context.addIssue({ code: 'custom', path: ['docCheck'], message: 'docCheck belongs to the doc-check role' });
   if (!request.url || !request.usernameEnv || !request.passwordEnv) context.addIssue({ code: 'custom', path: ['url'], message: 'url and login are required' });
-  const bugHunt = request.role === 'bug-hunt', uiReview = request.role === 'ui-review';
-  if (!bugHunt && !uiReview && !request.task) context.addIssue({ code: 'custom', path: ['task'], message: 'the acceptance role needs a task' });
-  if ((bugHunt || uiReview) && (request.task || request.origin || request.database)) context.addIssue({ code: 'custom', path: ['role'], message: 'bug-hunt and ui-review take neither task, origin nor database' });
-  if (!bugHunt && !uiReview && (request.logins || request.source || request.known || request.recheck || request.model || request.reasoningEffort)) context.addIssue({ code: 'custom', path: ['role'], message: 'logins, source, known and model belong to the bug-hunt and ui-review roles' });
+  const bugHunt = request.role === 'bug-hunt', uiReview = request.role === 'ui-review', pentest = request.role === 'pentest', hunting = bugHunt || pentest;
+  if (!hunting && !uiReview && !request.task) context.addIssue({ code: 'custom', path: ['task'], message: 'the acceptance role needs a task' });
+  if ((hunting || uiReview) && (request.task || request.origin || request.database)) context.addIssue({ code: 'custom', path: ['role'], message: 'bug-hunt, pentest and ui-review take neither task, origin nor database' });
+  if (!hunting && !uiReview && (request.logins || request.source || request.known || request.recheck || request.model || request.reasoningEffort)) context.addIssue({ code: 'custom', path: ['role'], message: 'logins, source, known and model belong to the bug-hunt, pentest and ui-review roles' });
   if (uiReview && (request.logins || request.source)) context.addIssue({ code: 'custom', path: ['role'], message: 'ui-review takes neither logins nor source' });
   if (!uiReview && (request.browsers || request.viewports)) context.addIssue({ code: 'custom', path: ['role'], message: 'browsers and viewports belong to the ui-review role' });
+  if (!pentest && request.focus) context.addIssue({ code: 'custom', path: ['focus'], message: 'focus belongs to the pentest role' });
+  // Only the pentest may run up to 90 minutes and 15 USD; every other role keeps its limits.
+  if (!pentest && request.maxCostUsd > bugHuntLimits.maxUsd) context.addIssue({ code: 'custom', path: ['maxCostUsd'], message: `this role costs at most ${bugHuntLimits.maxUsd} USD` });
+  if (!pentest && request.timeoutMs > bugHuntLimits.maxMs) context.addIssue({ code: 'custom', path: ['timeoutMs'], message: `this role runs at most ${bugHuntLimits.maxMs} ms` });
 });
 export type ServiceRequest = z.infer<typeof serviceRequestSchema>;
 
 export const findingSeverity = z.enum(['low', 'medium', 'high', 'critical']);
 /** At most this many findings per bug-hunt run. */
 export const maxFindings = 5;
+const findingFields = {
+  title: text(200),
+  /** yes: a vulnerability or anything that exposes data or permissions; such a finding never becomes a public issue. */
+  security: z.boolean(),
+  severity: findingSeverity,
+  steps: z.array(text(500)).min(1).max(20),
+  observed: text(2000), expected: text(2000),
+  evidenceFiles: z.array(fileName).max(20).default([]),
+  acceptanceCriteria: z.array(text(500)).min(1).max(10)
+};
+/** One entry per issue of `recheck`: fixed or still present. */
+const rechecksSchema = z.array(z.strictObject({ number: z.number().int().positive(), fixed: z.boolean(), observed: text(1000) })).max(10).default([]);
 /** What the bug-hunt agent answers (also the --json-schema of the Claude Code call). */
 export const bugHuntAnswerSchema = z.strictObject({
   summary: text(3000),
-  findings: z.array(z.strictObject({
-    title: text(200),
-    /** yes: a vulnerability or anything that exposes data or permissions; such a finding never becomes a public issue. */
-    security: z.boolean(),
-    severity: findingSeverity,
-    steps: z.array(text(500)).min(1).max(20),
-    observed: text(2000), expected: text(2000),
-    evidenceFiles: z.array(fileName).max(20).default([]),
-    acceptanceCriteria: z.array(text(500)).min(1).max(10)
-  })).max(maxFindings),
-  /** One entry per issue of `recheck`: fixed or still present. */
-  rechecks: z.array(z.strictObject({ number: z.number().int().positive(), fixed: z.boolean(), observed: text(1000) })).max(10).default([])
+  findings: z.array(z.strictObject(findingFields)).max(maxFindings),
+  rechecks: rechecksSchema
 });
+/** `CWE-<number>`, e.g. CWE-79. */
+export const cweId = z.string().regex(/^CWE-[1-9][0-9]{0,5}$/);
+/** A CVSS 3.1 base vector with all eight metrics in the official order, e.g. CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N. */
+export const cvss31Vector = z.string().regex(/^CVSS:3\.1\/AV:[NALP]\/AC:[LH]\/PR:[NLH]\/UI:[NR]\/S:[UC]\/C:[NLH]\/I:[NLH]\/A:[NLH]$/);
+export const pentestCoverageStatus = z.enum(['tested', 'not-applicable', 'not-tested']);
+export type PentestCoverageStatus = z.infer<typeof pentestCoverageStatus>;
+/** What the pentest agent answers (also the --json-schema of the Claude Code call): findings like the bug hunt's plus CWE and CVSS, and exactly one coverage entry per area. */
+export const pentestAnswerSchema = z.strictObject({
+  summary: text(3000),
+  findings: z.array(z.strictObject({ ...findingFields, cwe: cweId, cvss: cvss31Vector })).max(maxFindings),
+  coverage: z.array(z.strictObject({ area: pentestArea, status: pentestCoverageStatus, note: text(300) })).length(pentestAreas.length)
+    .refine(list => pentestAreas.every(area => list.filter(c => c.area === area).length === 1), { message: 'coverage needs exactly one entry per area' }),
+  rechecks: rechecksSchema
+});
+export type PentestAnswer = z.infer<typeof pentestAnswerSchema>;
 /** The most a doc-check run may cost, USD. */
 export const docCheckMaxUsd = 5;
 export const maxDocDeviations = 10, maxDocOutline = 30;
@@ -275,6 +322,8 @@ export const serviceResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('findings'), answer: bugHuntAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
   /** Role doc-check: the verdict on one document. */
   z.strictObject({ status: z.literal('doc-check'), answer: docCheckAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
+  /** Role pentest: valid findings (possibly none) and the coverage of every area. */
+  z.strictObject({ status: z.literal('pentest'), answer: pentestAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
   /** Role ui-review: valid lists of defects and suggestions (possibly empty). */
   z.strictObject({ status: z.literal('ui-review'), answer: uiReviewAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
   /** A limit ended the run without a result: cost (budget), timeout, or the model account (usage). The task is chosen again the next day. */
@@ -285,12 +334,14 @@ export const serviceResponseSchema = z.discriminatedUnion('status', [
 export type ServiceResponse = z.infer<typeof serviceResponseSchema>;
 
 /** The limits, enforced in code on both sides. */
-export const acceptanceLimits = { runMs: 15 * 60000, runUsd: 2, /** For all roles together. */ dayUsd: 15, bugHuntMaxMs: 60 * 60000, bugHuntMaxUsd: 10, retentionDays: 30, maxInvalidDays: 3, mergedWithinDays: 7 } as const;
+export const acceptanceLimits = { runMs: 15 * 60000, runUsd: 2, /** For all roles together. */ dayUsd: 15, bugHuntMaxMs: 60 * 60000, bugHuntMaxUsd: 10, pentestMaxMs, pentestMaxUsd, retentionDays: 30, maxInvalidDays: 3, mergedWithinDays: 7 } as const;
 export const acceptanceModel = 'claude-sonnet-5-5', acceptanceEffort = 'medium';
 /** Labels of the ui-review role: defects (with harness:managed) and design suggestions (a person decides). */
 export const uiDefectLabel = 'sf:ui-pruefung', uiSuggestionLabel = 'sf:ui-vorschlag';
 export const acceptanceLabels = { passed: 'sf:abgenommen', failed: 'sf:abnahme-fehlgeschlagen', not_testable: 'sf:abnahme-nicht-pruefbar' } as const;
 export const followUpLabel = 'sf:abnahme';
+/** Label of the private pentest findings (software-factory#822); they never become public issues. */
+export const pentestLabel = 'sf:pentest';
 /** The longest chain of follow-up issues counted from the original task; after it an sf:ops issue is opened. */
 export const maxFollowUpChain = 5;
 /** Set by a person: check the task again although its merge is older than the 7-day window (still within the 30 days the GitHub port reads). Remove the result label as well. */

@@ -17,7 +17,7 @@ acceptance:
 - `maxTasksPerDay`: the most tasks one daily run checks in this repository (required).
 - `notes`: hints for the agent (at most 2000 characters), handed over as untrusted data.
 - `deploymentEnvironment` (optional, 1 to 200 characters, no default): the GitHub deployment environment whose deployments the acceptance run and the bug hunt read (`deployed` and the deployed commit). Without it `production`. For a repository deployed through e.g. Coolify, set the environment name its deployments carry. Still only status `success`, only commits on the default branch, at most 10 deployments checked.
-- `privateRepository` (optional, `owner/name`, no default): a private companion repository (software-factory#796). When set, the bug hunt creates every security finding as an issue there (label `sf:fehlersuche`, same text as a public finding, with the link to the monitor run) instead of a security advisory; `published` becomes `private-issue`, `reference` is `<owner>/<name>#<number>`; nothing is written to the public repository. Before reading or writing anything the Factory checks that the repository really is private; if it is public or cannot be reached, the earlier behavior applies (draft advisory, otherwise monitor only) and the `factory-acceptance` log names the reason (`private-repository-unavailable`: `not-private`, `unreachable`, `not-supported`). The next bug hunt gets the finding issues closed in the private repository since the last run and checks them again: the result is a comment at the issue (fixed, or still present); a finding that is still present reopens the issue. A person creates the repository and installs the GitHub App on it. Without the key nothing changes.
+- `privateRepository` (optional, `owner/name`, no default): a private companion repository (software-factory#796). When set, the bug hunt creates every security finding as an issue there (label `sf:fehlersuche`, same text as a public finding, with the link to the monitor run); the pentest does the same for every one of its findings (label `sf:pentest`, title `Pentest: …`, with CWE and CVSS) instead of a security advisory; `published` becomes `private-issue`, `reference` is `<owner>/<name>#<number>`; nothing is written to the public repository. Before reading or writing anything the Factory checks that the repository really is private; if it is public or cannot be reached, the earlier behavior applies (draft advisory, otherwise monitor only) and the `factory-acceptance` log names the reason (`private-repository-unavailable`: `not-private`, `unreachable`, `not-supported`). The next bug hunt gets the finding issues closed in the private repository since the last run and checks them again: the result is a comment at the issue (fixed, or still present); a finding that is still present reopens the issue. A person creates the repository and installs the GitHub App on it. Without the key nothing changes.
 
 **`acceptance.api` (optional): API-Aufrufe für Backend-Tickets**
 
@@ -52,7 +52,7 @@ acceptance:
 
 **`acceptance.logins` (optional): zusätzliche Testkonten für die Rollen**
 
-Ohne diesen Unterabschnitt ändert sich nichts. Die Konten verwendet die Rolle `bug-hunt` (Berechtigungsfehler zwischen Konten oder Mandanten); die Abnahme nutzt weiter nur `login`.
+Ohne diesen Unterabschnitt ändert sich nichts. Die Konten verwenden die Rollen `bug-hunt` und `pentest` (Berechtigungsfehler zwischen Konten oder Mandanten); die Abnahme nutzt weiter nur `login`.
 
 ```yaml
 acceptance:
@@ -71,7 +71,7 @@ acceptance:
 
 **`acceptance.roles` (optional): weitere Rollen des Abnahme-Dienstes**
 
-Eine Liste, **ohne Default**; ohne sie läuft nur die Abnahme, bestehende Konfigurationen bleiben unverändert. Jede Rollenart höchstens einmal, unbekannte Felder und Arten werden abgelehnt. Siehe [Rollen im Betrieb](../operations/acceptance-run-abnahmelauf.md#rollen-roles-des-abnahme-dienstes).
+Eine Liste, **ohne Default**; ohne sie läuft nur die Abnahme, bestehende Konfigurationen bleiben unverändert. Jede Rollenart (`bug-hunt`, `ui-review`, `pentest`) höchstens einmal, unbekannte Felder und Arten werden abgelehnt. Siehe [Rollen im Betrieb](../operations/acceptance-run-abnahmelauf.md#rollen-roles-des-abnahme-dienstes).
 
 ```yaml
 acceptance:
@@ -90,10 +90,20 @@ acceptance:
       browsers: [chromium, firefox, webkit]   # optional, Teilmenge, Standard alle drei (je aktuelle Version)
       viewports: [390, 768, 1280]             # optional, Breiten in px (200 bis 3840, höchstens 6), Standard 390, 768, 1280
       # model / reasoningEffort / notes wie bei bug-hunt; Standard Sonnet (claude-sonnet-5-5), medium
+    - kind: pentest           # fest: der Penetrationstest (software-factory#822)
+      weekday: sunday
+      maxMinutes: 60          # 5 bis 90
+      maxCostUsd: 10          # bis 15; zusätzlich gilt der gemeinsame Tagesdeckel von 15 USD
+      target: test            # Pflicht, nur der Wert test erlaubt (Testinstanz, nie Produktion)
+      focus: [access-control, xss]   # optional, Prüfbereiche; ohne Angabe wechselt der Broker die Bereiche durch
+      # model / reasoningEffort / notes wie bei bug-hunt; Standard Opus (claude-opus-5-5), high
 ```
 
 - `kind: bug-hunt`: die wöchentliche Fehlersuche mit Quelltext (öffentliche Repositories) und den Konten aus `acceptance.logins`. Sie braucht `acceptance.url`, `login` und `maxTasksPerDay` wie die Abnahme; `acceptance.api` (Test-API) wird mitgenutzt, `acceptance.database` nicht.
 - `kind: ui-review`: die wöchentliche UI-Prüfung: Layout und Design der Testinstanz je Browser und Bildschirmbreite. Gleiche Felder wie `bug-hunt` (Standard-Modell hier Sonnet, medium), zusätzlich `browsers` (Teilmenge von `chromium`, `firefox`, `webkit`, ohne Doppelte, mindestens einer) und `viewports` (Breiten in px, ohne Doppelte). Sie nutzt nur `login` (keine `acceptance.logins`, kein Quelltext); `acceptance.api` wird mitgenutzt. Darstellungsfehler werden Factory-Aufgaben (`harness:managed`, `sf:ui-pruefung`), Design-Vorschläge Issues ohne Automatik (`sf:ui-vorschlag`).
+- `kind: pentest`: der wöchentliche Penetrationstest der Testinstanz ([Betrieb](../operations/acceptance-run-abnahmelauf.md#rollen-roles-des-abnahme-dienstes)): der Agent arbeitet wie ein Angreifer eine Prüfliste ab und hält je Prüfbereich fest, was er geprüft hat. Gleiche Felder wie `bug-hunt` (Standard Opus, high), aber `maxMinutes` 5 bis 90 und `maxCostUsd` bis 15, zusätzlich das **Pflichtfeld `target`** (nur `test`; ohne es oder mit einem anderen Wert ist die Konfiguration ungültig) und das optionale `focus`. Es gibt keinen Default: ohne den Eintrag läuft kein Pentest. Er nutzt `login`, `logins`, `api` und `privateRepository` wie die Fehlersuche, aber nur den privaten Befundweg (Label `sf:pentest`). Der Broker startet ihn nicht, wenn die Origin von `url` die der URL des letzten erfolgreichen Deployments der Umgebung `production` ist (Log `production-target`).
+- `focus` (nur `pentest`, optional, mindestens ein Bereich, ohne Doppelte): Prüfbereiche, mit denen der Lauf beginnt. Erlaubt sind `authentication`, `session`, `access-control`, `input-validation`, `xss`, `csrf-cors`, `headers-tls`, `error-handling`, `file-upload`, `ssrf`, `business-logic`, `dependencies`. Ohne `focus` wählt der Broker je Lauf die vier Bereiche, die am längsten nicht getestet wurden.
+- `target` (nur `pentest`, Pflicht): ausschließlich `test`.
 - `weekday`: der Wochentag, an dem der Broker ab `FACTORY_ACCEPTANCE_AT` nach der Abnahme startet.
 - `maxMinutes`, `maxCostUsd`: Laufzeit- und Kostengrenze des Laufs; der Broker kürzt das Budget auf den Rest des Tagesdeckels.
 - `notes` der Rolle werden an `acceptance.notes` angehängt und wie diese als nicht vertrauenswürdige Daten übergeben.

@@ -1839,6 +1839,88 @@
                   "maxCostUsd"
                 ],
                 "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pentest"
+                  },
+                  "weekday": {
+                    "type": "string",
+                    "enum": [
+                      "sunday",
+                      "monday",
+                      "tuesday",
+                      "wednesday",
+                      "thursday",
+                      "friday",
+                      "saturday"
+                    ]
+                  },
+                  "maxMinutes": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "maximum": 90
+                  },
+                  "maxCostUsd": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 15
+                  },
+                  "model": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+                  },
+                  "reasoningEffort": {
+                    "type": "string",
+                    "enum": [
+                      "low",
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max"
+                    ]
+                  },
+                  "notes": {
+                    "type": "string",
+                    "maxLength": 2000
+                  },
+                  "focus": {
+                    "minItems": 1,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "authentication",
+                        "session",
+                        "access-control",
+                        "input-validation",
+                        "xss",
+                        "csrf-cors",
+                        "headers-tls",
+                        "error-handling",
+                        "file-upload",
+                        "ssrf",
+                        "business-logic",
+                        "dependencies"
+                      ]
+                    }
+                  },
+                  "target": {
+                    "type": "string",
+                    "const": "test"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "weekday",
+                  "maxMinutes",
+                  "maxCostUsd",
+                  "target"
+                ],
+                "additionalProperties": false
               }
             ]
           }
