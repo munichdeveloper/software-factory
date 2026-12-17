@@ -47,8 +47,8 @@ it.each(['DIRTY', 'update'] as const)('hands an adopted pull request with a merg
   expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
   const handovers = x.f.comments.map(c => decodeEvent(c, x.cfg.manager.trustedActors)?.data).filter(d => d?.type === 'merge_handover');
   expect(handovers).toEqual([expect.objectContaining({ decision: 'conflict', head: 'a'.repeat(40) })]);
-  expect(needsHuman).toHaveBeenCalledWith(52, true);
-  expect(x.f.comments.at(-1)!.body).toContain('Merge-Konflikte');
+  expect(needsHuman).not.toHaveBeenCalledWith(52, true);
+  expect(x.f.comments.at(-1)!.body).toContain('Merge-Konflikte'); expect(x.f.comments.at(-1)!.body).not.toContain('selbst auflösen');
 });
 it('with Factory protection requires the head to contain the current base and updates a stale branch through a new review', async () => {
   const x = temporal(); x.f.draft = false; x.f.behindBy = 2; x.review.decision = 'update_branch';
@@ -88,18 +88,19 @@ describe('a changed base is re-evaluated before a red check counts as a defect (
     x.api.update = vi.fn(async () => { x.f.head = 'c'.repeat(40); x.f.behindBy = 0; x.f.checks[0]!.state = 'failure'; return x.f.head; });
     await x.owned(); expect(x.api.update).toHaveBeenCalledTimes(1);
     await x.owned();
-    expect(x.api.update).toHaveBeenCalledTimes(1); expect(x.rerunFailed).toHaveBeenCalled();
+    expect(x.api.update).toHaveBeenCalledTimes(1); expect(x.rerunFailed).not.toHaveBeenCalled();
     // The red required check is no rework of the merge pass (#817): the ops agent picks the pull request up.
     expect(kinds(x)).not.toContain('merge_changes_requested'); expect(x.f.comments.at(-1)!.body).toContain('Ops-Agent');
   });
-  it('waits without rework while the base is red in the same check, and updates once the base changed', async () => {
+  it('leaves a PR red on a red base as a hang for the ops agent (no waiting), naming the base, and updates once the base changed', async () => {
     const x = red(); x.f.behindBy = 0;
     const baseChecks = vi.fn(async () => [{ name: 'test-backend', state: 'failure' }]);
     Object.assign(x.api, { baseChecks });
     await x.owned(); await x.owned();
     expect(baseChecks).toHaveBeenCalledTimes(1); expect(x.api.update).not.toHaveBeenCalled();
     expect(kinds(x)).not.toContain('merge_changes_requested'); expect(kinds(x)).not.toContain('merge_handover'); expect(x.rerunFailed).not.toHaveBeenCalled();
-    expect(x.f.comments.at(-1)!.body).toContain('Basis ist ebenfalls rot (Prüfung test-backend); wartet auf Korrektur der Basis');
+    expect(x.f.comments.at(-1)!.body).toContain('Dieselbe Prüfung ist auf der Basis ebenfalls rot (test-backend; base-red)');
+    expect(x.f.comments.at(-1)!.body).toContain('Ops-Agent'); expect(x.f.comments.at(-1)!.body).not.toContain('wartet auf Korrektur');
     x.f.base = 'e'.repeat(40); x.f.behindBy = 1; baseChecks.mockResolvedValue([{ name: 'test-backend', state: 'success' }]);
     await x.owned(); expect(x.api.update).toHaveBeenCalledTimes(1);
   });
@@ -109,12 +110,12 @@ describe('a changed base is re-evaluated before a red check counts as a defect (
       const x = red(); x.f.base = 'f'.repeat(40); x.f.behindBy = 0;
       const baseChecks = vi.fn(async () => [{ name: 'test-backend', state: 'failure' }]);
       Object.assign(x.api, { baseChecks });
-      await x.owned(); expect(x.f.comments.at(-1)!.body).toContain('Basis ist ebenfalls rot');
+      await x.owned(); expect(x.f.comments.at(-1)!.body).toContain('auf der Basis ebenfalls rot');
       baseChecks.mockResolvedValue([{ name: 'test-backend', state: 'success' }]);
       vi.advanceTimersByTime(4 * 60_000); await x.owned(); expect(baseChecks).toHaveBeenCalledTimes(1);
       vi.advanceTimersByTime(2 * 60_000); await x.owned(); expect(baseChecks).toHaveBeenCalledTimes(2);
       expect(baseChecks).toHaveBeenCalledWith('f'.repeat(40), x.f.baseBranch);
-      expect(x.rerunFailed).toHaveBeenCalled();
+      expect(x.rerunFailed).not.toHaveBeenCalled();
     } finally { vi.useRealTimers(); }
   });
   it('leaves other hand-overs alone when the base moved', async () => {

@@ -56,6 +56,18 @@ const observation = (over: Partial<OpsObservation> = {}): OpsObservation => ({ r
 const kindsOf = (obs: OpsObservation, when = new Date(clock), owned = true) => detectStuck(obs, new StateTracker(), when, owned).map(s => [s.key, s.kinds]);
 
 describe('detection of stuck work', () => {
+  it('makes a pull request the merge pass left to the ops agent (step ops, no sf:needs-human) a hang at once, with the reason (#837)', () => {
+    const obs = observation({ tasks: [task({ stage: 'awaiting-pr', pullRequests: [5] })], pulls: [pull({ mergeStep: 'ops', mergeDetail: 'KI-Entscheidung: defer.' })] });
+    const found = detectStuck(obs, new StateTracker(), new Date(clock), false);
+    expect(found.map(x => x.kinds)).toEqual([['review-rejected']]); expect(found[0]!.reasons).toContain('KI-Entscheidung: defer.');
+  });
+  it('makes a red required check on a red base an ordinary stalled hang whose context names the base', () => {
+    const detail = 'Pflichtprüfung test-backend ist fehlgeschlagen. Dieselbe Prüfung ist auf der Basis ebenfalls rot (test-backend; base-red).';
+    const obs = observation({ tasks: [task({ stage: 'awaiting-pr', pullRequests: [5] })], pulls: [pull({ mergeStep: 'checks-failed', mergeDetail: detail })] });
+    const tracker = new StateTracker(); detectStuck(obs, tracker, new Date(clock), false);
+    const found = detectStuck(obs, tracker, new Date(clock + 31 * 60000), false);
+    expect(found.map(x => x.kinds)).toEqual([['stalled']]); expect(found[0]!.reasons.join(' ')).toContain('base-red');
+  });
   it('does not treat a task waiting for its predecessors or for a person\'s own block as stuck', () => {
     const blocked = (reason: string) => task({ stage: 'blocked', status: 'blocked', labels: ['harness:managed', 'harness:blocked'], reason });
     const owned = [task({ number: 233, labels: ['harness:managed'] }), task({ number: 210, labels: [], pullRequests: [9] })];

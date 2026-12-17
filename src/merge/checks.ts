@@ -26,32 +26,18 @@ export async function checksStep(this: MergeManager, c: Candidate): Promise<bool
       if (await this.updateBranch(f, snapshot, ownership, adopted, `${baseChanged}. Pflichtprüfungen, Validierung und KI-Review folgen für den neuen Stand.`)) report.updated++;
       return true;
     }
-    // A required check that is red on the base as well is no defect of this change: wait for the base to be fixed.
-    if (failed.length && this.api.baseChecks) {
-      const onBase = await this.baseRed(f.base, f.baseBranch);
-      const same = failed.filter(c => onBase.has(c.name));
-      if (same.length === failed.length) {
-        at.phase = 'Basis ebenfalls rot';
-        const names = same.map(c => c.name).join(', ');
-        this.note(number, 'checks', `Basis ist ebenfalls rot (Prüfung ${names}); wartet auf Korrektur der Basis`);
-        await this.explain(f, `Basis ist ebenfalls rot (Prüfung ${names}); wartet auf Korrektur der Basis. Kein Rework und keine Übergabe, bis sich die Basis ändert.`); return true;
-      }
-    }
-    if (failed.length) {
-      at.phase = 'Fehlgeschlagene Pflichtprüfung wiederholen';
-      // At most once per workflow run (only first attempts are re-run): a failure of the re-run stands.
-      if (this.api.rerunFailed && await this.api.rerunFailed(number, f.head, required)) {
-        this.note(number, 'checks', `Pflichtprüfung ${failed.map(c => c.name).join(', ')} wird einmal wiederholt.`);
-        await this.explain(f, 'Eine Pflichtprüfung ist fehlgeschlagen und wird einmal wiederholt, falls die Ursache die Ausführungsumgebung war (z. B. Netzwerk bei der Installation).'); return true;
-      }
-    }
     const actionRequired = f.checks.some(c => c.state === 'action_required');
     const canRework = f.sameRepository && !blockedLabel(f);
     // A red required check starts no rework here (software-factory#817): whether code, a restart of the jobs or waiting helps is the
     // ops agent's decision. The pull request stays as it is; the agent picks it up.
     if (failed.length) {
-      this.note(number, 'checks-failed', `Pflichtprüfung ${failed.map(c => c.name).join(', ')} ist fehlgeschlagen.`);
-      await this.explain(f, `Pflichtprüfung ${failed.map(c => c.name).join(', ')} ist fehlgeschlagen; kein Review und kein Merge für diesen Stand. Die Factory startet hier keine Nacharbeit: der Ops-Agent entscheidet, ob der Code nachgearbeitet, die Jobs neu gestartet werden oder gewartet wird.`); return true;
+      // Neither a blind restart nor a wait for the base (software-factory#837): the ops agent gets the pull request as a hang, with
+      // the fact that the same check is red on the base as well (the detection of base-red).
+      const onBase = this.api.baseChecks ? await this.baseRed(f.base, f.baseBranch) : new Set<string>();
+      const sameOnBase = failed.filter(c => onBase.has(c.name)).map(c => c.name);
+      const baseText = sameOnBase.length ? ` Dieselbe Prüfung ist auf der Basis ebenfalls rot (${sameOnBase.join(', ')}; base-red).` : '';
+      this.note(number, 'checks-failed', `Pflichtprüfung ${failed.map(c => c.name).join(', ')} ist fehlgeschlagen.${baseText}`);
+      await this.explain(f, `Pflichtprüfung ${failed.map(c => c.name).join(', ')} ist fehlgeschlagen; kein Review und kein Merge für diesen Stand.${baseText} Die Factory startet hier keine Nacharbeit und keinen Neustart: der Ops-Agent entscheidet, ob der Code nachgearbeitet, die Jobs neu gestartet werden oder gewartet wird.`); return true;
     }
     // Any other red check goes back to rework with what it reports (issue #251); the Factory never dismisses a scanner finding.
     const red = f.checks.filter(c => failedCheck(c.state));

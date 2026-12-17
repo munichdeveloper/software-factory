@@ -28,6 +28,7 @@ const views: Record<MergeStep, { status: CheckRunView['status']; conclusion?: Ch
   merging: { status: 'in_progress', title: 'Wird gemergt', summary: 'Die Factory mergt diesen Stand.' },
   merged: { status: 'completed', conclusion: 'success', title: 'Gemergt', summary: 'Der PR ist gemergt.' },
   handover: { status: 'completed', conclusion: 'action_required', title: 'An einen Menschen übergeben', summary: 'Die Factory mergt diesen PR nicht selbst.' },
+  ops: { status: 'completed', conclusion: 'action_required', title: 'Beim Ops-Agenten', summary: 'Die Factory setzt diesen PR nicht selbst fort; der Ops-Agent entscheidet über den nächsten Schritt.' },
   stopped: { status: 'completed', conclusion: 'neutral', title: 'Angehalten', summary: 'Die Factory bearbeitet diesen PR nicht weiter.' },
   waiting: { status: 'completed', conclusion: 'neutral', title: 'Wartet auf Vorgänger', summary: 'Der PR wartet auf einen Vorgänger (Depends on:); Review und Merge folgen danach.' },
   error: { status: 'completed', conclusion: 'neutral', title: 'Fehler im Merge-Durchlauf', summary: 'Der Merge-Durchlauf konnte einen Schritt nicht bestätigen; der nächste Durchlauf versucht es erneut.' }

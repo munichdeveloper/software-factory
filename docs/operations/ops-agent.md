@@ -11,9 +11,15 @@ shows "Hänger ohne Lauf: <reason>" in the monitor. There is no daily budget (so
 
 **Stuck** is: an open Factory pull request or one taken over with `sf:automerge` that conflicts with its base; a task or pull
 request with `sf:needs-human`, `harness:failed` or `harness:blocked` (draft pull requests included); a task or pull request whose
-state did not change for 30 minutes; an open sanity finding. A merge approval above `autoMergeUpTo` or a deferred review is a hang
+state did not change for 30 minutes; a pull request the merge pass left to the agent (merge step `ops`: review `request_changes` without possible rework, `defer`, a conflict or red checks without possible rework, software-factory#837), at once and without `sf:needs-human`; an open sanity finding. A merge approval above `autoMergeUpTo` or a deferred review is a hang
 like any other and gets its run. Not stuck: a closed task, a task no person granted, a run at the approval gate, a run approval
 above the subscription limit (the quota pause).
+
+The merge pass no longer reacts to a hang itself (software-factory#837): it neither restarts a red required check once nor waits on a red base,
+and it sets no `sf:needs-human` or "Bitte selbst beheben" for a rejected or deferred review or an impossible conflict rework. A restart
+happens only through the agent's result `rerun_failed_checks`. A red check that is also red on the base stays an ordinary red pull request (a `stalled` hang
+after 30 minutes) whose context names the base (`base-red`). `sf:needs-human` is set only by the agent's dead end (the `sf:ops` issue)
+and by an approval pending above the risk threshold; the `/harness approve <id>` line of a `defer` stays on the pull request.
 
 **Inbox and wake-up** (software-factory#482). The core modules still never call the agent. After every reconciliation the broker
 derives its task events (`src/runtime/events.ts`); the newly recorded `attention_required` events (reasons `retries_exhausted`,

@@ -5,12 +5,13 @@ import { decodeEvent } from '../src/state/events.js';
 import { reconstruct } from '../src/state/reconstruct.js';
 import { temporal, blockedRuntime, addIntent, reworking } from './merge-helpers.js';
 
-it('re-runs a failed required check once before review, and lets the failure stand after that', async () => {
+it('starts no restart of a red required check in the merge pass (#837): the ops agent decides', async () => {
   const x = temporal(); x.f.draft = false; x.f.checks[0]!.state = 'failure';
-  x.rerunFailed.mockResolvedValueOnce(1);
-  await x.owned(); expect(x.rerunFailed).toHaveBeenCalledWith(52, 'a'.repeat(40), x.cfg.merge.requiredChecks);
-  expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('einmal wiederholt');
-  await x.owned(); expect(x.api.merge).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('test-backend');
+  x.rerunFailed.mockResolvedValue(1);
+  await x.owned(); await x.owned();
+  expect(x.rerunFailed).not.toHaveBeenCalled();
+  expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+  expect(x.f.comments.at(-1)!.body).toContain('test-backend'); expect(x.f.comments.at(-1)!.body).toContain('Ops-Agent');
 });
 it('waits for a pending check without a review or handover, then reviews the head once when it is green', async () => {
   const x = reworking(); x.f.checks.push({ name: 'lint', state: 'in_progress' });
@@ -68,11 +69,12 @@ it('asks for an obvious placeholder on a secret-scanner alert and never dismisse
   expect(journal.cause).toBe('checks'); expect(journal.review.reason).toContain('Platzhalter'); expect(journal.review.reason).toContain('nicht selbst');
   expect(Object.keys(x.api).join()).not.toMatch(/dismiss|resolve/i); expect(x.api.merge).not.toHaveBeenCalled();
 });
-it('hands a red check over, naming it, when no rework is possible', async () => {
+it('hands a red check to the ops agent without sf:needs-human, naming it, when no rework is possible', async () => {
   const x = reworking(); x.cfg.execution.rework = false; x.f.checks.push({ name: 'lint', state: 'failure' });
   await x.owned();
   expect(x.tasks).toEqual([]); expect(x.handovers()).toEqual([expect.objectContaining({ decision: 'request_changes' })]);
-  expect(x.needsHuman).toHaveBeenCalledWith(52, true); expect(x.f.comments.at(-1)!.body).toContain('lint');
+  expect(x.needsHuman).not.toHaveBeenCalledWith(52, true); expect(x.f.comments.at(-1)!.body).toContain('lint');
+  expect(x.f.comments.at(-1)!.body).not.toContain('Bitte selbst beheben');
 });
 it('sends open review threads back to rework with their texts, then reviews the new head again', async () => {
   const x = reworking(); x.f.unresolvedThreads = ['Bitte den Null-Fall behandeln'];

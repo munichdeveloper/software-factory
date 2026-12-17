@@ -9,7 +9,9 @@ request, head, base, review key, review and risk. The status comment, the check
 the current id from a person who may approve (same identity check as the risk
 gate) lets the normal flow continue: required checks, merge gate, merge. If the
 risk is also above `autoMergeUpTo`, the same approval covers the risk gate (one
-id, one comment). The override is journaled (`merge_defer_overridden`), noted on
+id, one comment). A `defer` (like `request_changes` without possible rework) sets no `sf:needs-human`: the PR is
+at once a hang for the ops agent, and the `/harness approve <id>` line stays on the PR so a person can still release it
+directly. The override is journaled (`merge_defer_overridden`), noted on
 the pull request as "Zurückstellung überstimmt von @login", and `sf:needs-human`
 is removed.
 

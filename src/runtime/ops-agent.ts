@@ -383,7 +383,7 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     // (conflictsOwned) every conflict is the agent's at once.
     if (p.mergeState === 'DIRTY') {
       const since = seenAt('conflict', `${p.head}:${p.base}`);
-      if (conflictsOwned || p.labels.includes(needsHumanLabel) || age(since, now) >= stuckAfterMs) add({ ...base, kinds: ['conflict'], since, reasons: ['Konflikt mit der Basis', ...base.reasons] });
+      if (conflictsOwned || p.mergeStep === 'ops' || p.labels.includes(needsHumanLabel) || age(since, now) >= stuckAfterMs) add({ ...base, kinds: ['conflict'], since, reasons: ['Konflikt mit der Basis', ...base.reasons] });
     }
     for (const label of p.labels) {
       const kind: StuckKind | null = label === needsHumanLabel ? 'needs-human' : label === 'harness:failed' ? 'failed' : label === 'harness:blocked' ? 'blocked' : null;
@@ -393,6 +393,9 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     for (const { event } of live.filter(l => l.kind === 'review-rejected' && l.event.issueNumber === task?.number && l.event.data.head === p.head)) {
       add({ ...base, kinds: ['review-rejected'], since: event.at, reasons: [eventReason(event), ...base.reasons] });
     }
+    // The merge pass found nothing that continues this pull request (a rejected or deferred review without rework, checks or threads
+    // without rework; software-factory#837): no sf:needs-human, the item exists at once. A conflict is the item above.
+    if (p.mergeStep === 'ops' && p.mergeState !== 'DIRTY') add({ ...base, kinds: ['review-rejected'], since: seenAt('ops', p.head) });
     // The base commit is no part of it: a moved base alone is no progress.
     const fingerprint = JSON.stringify([p.head, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep]);
     const since = tracker.since(`${obs.repository}#pr${p.number}:state`, fingerprint, now);
