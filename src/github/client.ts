@@ -4,7 +4,7 @@ import { type BlockLabelEvent, type Comment, type ContentEdit, type Issue, type 
 import { authorizeManagedLabel, readyApprovalOf } from '../runtime/ready-approval.js';
 import { followupOrigin } from '../state/reconstruct.js';
 import type { ReadyApproval } from '../runtime/contract.js';
-import { allLabels, declaredDependencies, dokuLabel, managedLabel } from '../state/lifecycle.js';
+import { allLabels, declaredDependencies, dokuLabel, externalDependencies, managedLabel } from '../state/lifecycle.js';
 import { parseMeta } from '../state/meta.js';
 import { encodeEvent, type HarnessEvent } from '../state/events.js';
 
@@ -246,10 +246,27 @@ export class GitHubClient implements GitHubPort {
       try { dependencyStates.set(n, (await this.api.issues.get({ ...this.target, issue_number: n })).data.state === 'closed'); }
       catch { dependencyStates.set(n, false); }
     }
+    // `Depends on: owner/repo#n` in another repository: held while open; a repository the installation cannot read is named, never
+    // counted as open or done silently. The state of a pull request is its merge/close state, like for a same-repository one.
+    const external = new Map(native.external), foreignStates = new Map<string, string>();
+    for (const issue of issues.filter(i => i.state === 'open')) {
+      for (const ref of externalDependencies(issue.body)) {
+        const [repoName, num] = ref.split('#') as [string, string], [owner, name] = repoName.split('/') as [string, string];
+        if (repoName.toLowerCase() === this.repository.toLowerCase()) continue;
+        if (!foreignStates.has(ref)) {
+          try { foreignStates.set(ref, (await this.api.issues.get({ owner, repo: name, issue_number: Number(num) })).data.state === 'closed' ? 'closed' : 'open'); }
+          catch { foreignStates.set(ref, 'unreadable'); }
+        }
+        const state = foreignStates.get(ref);
+        if (state === 'closed') continue;
+        const label = state === 'unreadable' ? `${ref} (not readable: repository or issue not accessible to the installation)` : ref;
+        external.set(issue.number, [...new Set([...external.get(issue.number) ?? [], label])]);
+      }
+    }
     // The base commit is part of a run's input fingerprint; without it a change of the base cannot release a loop hold.
     const baseCommit = await this.api.repos.getBranch({ ...this.target, branch: repo.default_branch }).then(r => r.data.commit?.sha as string | undefined).catch(() => undefined);
     return { issues, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates, nativeDependencies: native.blockers, ...(baseCommit ? { baseCommit } : {}),
-      ...(native.external.size ? { externalBlockers: native.external } : {}) };
+      ...(external.size ? { externalBlockers: external } : {}) };
   }
   async writeEvent(issue: number, event: HarnessEvent): Promise<void> {
     await this.api.issues.createComment({ ...this.target, issue_number: issue, body: encodeEvent(event) });

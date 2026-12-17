@@ -89,6 +89,25 @@ describe('Octokit adapter against simulated REST and GraphQL HTTP responses', ()
     const forked = await snapshot('mallory');
     expect(forked.prs[0]!.metaTask).toBeUndefined(); expect(forked.prs[0]!.foreignHead).toBe(true);
   });
+  it('holds a task on `Depends on: owner/repo#n` in another repository: open holds, closed frees, unreadable is named', async () => {
+    const snapshot = () => new GitHubClient('owner/target', 'token', 1000, transport((url, _method, body) => {
+      if (isHistory(url, body)) return history();
+      if (url.pathname === '/graphql') return json({ data: { repository: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: '' } }, pullRequests: { nodes: [], pageInfo: { hasNextPage: false, endCursor: '' } } } } });
+      if (url.pathname === '/repos/other/lib/issues/291') return json({ number: 291, state: 'open' });
+      if (url.pathname === '/repos/other/lib/issues/292') return json({ number: 292, state: 'closed' });
+      if (url.pathname.startsWith('/repos/secret/')) return new Response('{"message":"Not Found"}', { status: 404, headers: { 'content-type': 'application/json' } });
+      if (url.pathname.endsWith('/comments') || url.pathname.endsWith('/timeline')) return json([]);
+      if (url.pathname.endsWith('/issues')) return json([{ number: 1, title: 'task', body: 'Depends on: other/lib#291, other/lib#292', state: 'open', labels: [{ name: 'harness:managed' }], updated_at: '2026-11-06T10:00:00Z' },
+        { number: 2, title: 'task', body: 'Depends on: other/lib#292', state: 'open', labels: [{ name: 'harness:managed' }], updated_at: '2026-11-06T10:00:00Z' },
+        { number: 3, title: 'task', body: 'Depends on: secret/repo#5', state: 'open', labels: [{ name: 'harness:managed' }], updated_at: '2026-11-06T10:00:00Z' }]);
+      return json({ default_branch: 'main', has_issues: true });
+    })).snapshot(null);
+    const state = await snapshot();
+    expect(state.externalBlockers?.get(1)).toEqual(['other/lib#291']);
+    expect(state.externalBlockers?.has(2)).toBe(false);
+    expect(state.externalBlockers?.get(3)?.[0]).toMatch(/^secret\/repo#5 \(not readable/);
+    expect(state.dependencyStates.has(291)).toBe(false);
+  });
   it('observes Temporal repositories without requiring a legacy Actions workflow', async () => {
     const gh = new GitHubClient('owner/target', 'token', 1000, transport(url => {
       if (url.pathname === '/graphql') return json({ data: { repository: { pullRequests: { nodes: [], pageInfo: { hasNextPage: false } } } } });

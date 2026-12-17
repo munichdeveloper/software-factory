@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config/index.js';
-import { acceptanceCriteria, canTransition, dependencies } from '../src/state/lifecycle.js';
+import { acceptanceCriteria, canTransition, dependencies, externalDependencies } from '../src/state/lifecycle.js';
 import { compactContext, OpenAIPlanner, planningCode, smallPullRequestRule } from '../src/llm/provider.js';
 import { reconstruct } from '../src/state/reconstruct.js';
 import { workerInputSchema, workerResultSchema } from '../src/workers/contract.js';
@@ -17,6 +17,8 @@ describe('configuration, protocol and OpenAI transport', () => {
     expect(acceptanceCriteria('## Acceptance criteria\n- [ ] A\n- B\n\n## Other\nC')).toEqual(['A', 'B']);
     expect(acceptanceCriteria('## Abnahmekriterien\n- Foto aufnehmen\n- Datei weiterhin auswählen\n\n## Nachweise\n- Smartphone prüfen')).toEqual(['Foto aufnehmen', 'Datei weiterhin auswählen']);
     expect(dependencies('References #123\nDepends on: #4, #5\nDepends on: #4')).toEqual([4, 5]);
+    expect(dependencies('Depends on: #4, other/lib#291')).toEqual([4]);
+    expect(externalDependencies('Depends on: #4, other/lib#291\nDepends on: other/lib#291')).toEqual(['other/lib#291']);
     expect(canTransition('done', 'running')).toBe(false); expect(canTransition('running', 'awaiting-pr')).toBe(true);
   });
   it('validates the SF delegation and durable result envelopes', () => {
