@@ -255,6 +255,45 @@ describe('ops agent', () => {
     await w.pass();
     expect(w.closed).toEqual([100]); expect(w.comments.at(-1)![1]).toContain('besteht nicht mehr');
   });
+  it('comments once when the hang flips between kinds it already reported, and again for a new kind, reason or result', async () => {
+    const w = world({ tasks: [task({ labels: ['sf:needs-human'], reason: 'A_CODE', stage: 'failed' })] });
+    await w.pass(); expect(w.created).toHaveLength(1); expect(w.comments).toHaveLength(0);
+    // A second kind appears: reported once.
+    w.obs.tasks[0]!.labels = ['sf:needs-human', 'harness:blocked'];
+    await w.pass(); expect(w.comments).toHaveLength(1); expect(w.comments[0]![1]).toContain('harness:blocked');
+    // It flips back and forth between the two kinds already reported: no comment, the issue text follows silently.
+    for (const labels of [['sf:needs-human'], ['sf:needs-human', 'harness:blocked'], ['sf:needs-human'], ['sf:needs-human', 'harness:blocked']]) {
+      w.obs.tasks[0]!.labels = labels; await w.pass();
+      expect(w.comments).toHaveLength(1);
+      expect(w.issues[0]!.body.includes('harness:blocked')).toBe(labels.includes('harness:blocked'));
+    }
+    // A new reason is news again.
+    w.obs.tasks[0]!.reason = 'ANOTHER_CODE';
+    await w.pass(); expect(w.comments).toHaveLength(2); expect(w.comments[1]![1]).toContain('ANOTHER_CODE');
+    // A flip back to the reason already reported is not.
+    w.obs.tasks[0]!.reason = 'A_CODE';
+    await w.pass(); expect(w.comments).toHaveLength(2);
+    // A new kind is news again.
+    w.obs.tasks[0]!.labels = ['sf:needs-human', 'harness:failed'];
+    await w.pass(); expect(w.comments).toHaveLength(3);
+  });
+  it('comments for a new attempt or run result of a conflict, but not when it flips back to a state already reported', async () => {
+    const w = world(conflict(), { status: 'failed', reason: 'FIRST' } as ConflictRunResult);
+    await w.pass(); const first = w.comments.length;
+    w.obs.pulls[0]!.head = 'f'.repeat(40);
+    await w.pass(); expect(w.comments.length).toBeGreaterThan(first);
+    const second = w.comments.length;
+    w.obs.pulls[0]!.head = 'a'.repeat(40);
+    await w.pass(); await w.pass(); expect(w.comments.length).toBe(second);
+  });
+  it('comments once on an issue without the record of reported facts, then writes it', async () => {
+    const w = world({ tasks: [task({ labels: ['sf:needs-human'], reason: 'A_CODE', stage: 'failed' })] });
+    await w.pass();
+    w.issues[0]!.body = w.issues[0]!.body.replace(/ seen=\S+/, '');
+    w.obs.tasks[0]!.reason = 'ANOTHER_CODE'; await w.pass(); expect(w.comments).toHaveLength(1);
+    expect(w.issues[0]!.body).toMatch(/ seen=\S+ -->/);
+    await w.pass(); expect(w.comments).toHaveLength(1);
+  });
   it('keeps an issue open when its repository could not be read', async () => {
     const w = world({ tasks: [task({ labels: ['sf:needs-human'], stage: 'failed' })] });
     await w.pass();
