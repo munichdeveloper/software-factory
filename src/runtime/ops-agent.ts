@@ -55,6 +55,10 @@ export const opsLabel = 'sf:ops';
 export type OpsActionName = 'resolve-conflict' | 'ops-run';
 /** The cost ceiling of a task version is this many times workers.coding.maxCostUsd, summed over all its runs. Reaching it is a dead end. */
 export const opsCostCeilingFactor = 3;
+/** The run-minute ceiling of a task version, summed over all its ops runs (subscription and API alike, so it holds at 0 $). Reaching it is a dead end. */
+export const opsMinutesCeiling = 180;
+/** At most this many earlier ops runs of the task version go into the hang context (newest first). */
+export const opsRunHistoryMax = 12;
 /** What the agent puts into an ops run's request: the tail of a job log, the output of another check, of a failed validation; at most this many checks. */
 export const opsRunContextLimits = { jobLogTail: 12000, checkOutput: 4000, validationOutput: 3000, checks: 5 } as const;
 /** The approved actions. `resolve-conflict` needs a runner on the coding executor first. */
@@ -94,6 +98,8 @@ export const opsInstruction = 'This task did not reach done: it is stuck. 1. Fin
   + 'against the merge that cannot be solved without a person (a decision only a person can make, a token, secret or setting that must be '
   + 'configured before the merge, missing credit, contradictory requirements). Report it with a one-paragraph explanation and what a person has '
   + 'to decide, for example a proposed split of a task that is too large. A timeout, an infrastructure failure or a red check is no dead end: work on it. '
+  + 'Earlier ops runs of this task version are listed in the hang context (newest first). If your finding is the same as that of an earlier run (the cause lies in the '
+  + 'infrastructure, there is nothing to do, the same check is red again), do not try the same again: report `blocked` with the reason and what a person must decide. '
   + actionInstruction + replaceInstruction;
 
 export type StuckKind = 'conflict' | 'needs-human' | 'review-rejected' | 'failed' | 'blocked' | 'stalled' | 'sanity' | 'starts-refused' | 'reconcile-failing' | 'dependency' | 'base-red';
@@ -185,6 +191,10 @@ export interface OpsContext {
   loop?: { repeated: string; results: { executionId: string; status: string; summary: string }[]; opsRunSpent: boolean } | null;
   /** The recorded cost in USD of all runs of the current task version (the cost ceiling sums it); absent where unknown. */
   costUsd?: number;
+  /** The earlier ops runs of the current task version, newest first (at most opsRunHistoryMax); `at` is when the run was ordered, the summary is untrusted. */
+  opsRuns?: { at: string; status: string; error?: string; summary: string }[];
+  /** The run minutes of all ops runs of the current task version (subscription and API); absent where unknown. */
+  opsMinutes?: number;
   /** Starts of the current task version the runtime refused or held: each one is a change of state (the next run is not a repeat). */
   refusedStarts?: number;
 }
@@ -593,6 +603,8 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
     untrustedBlock(`review (${context.review.cause})`, lineOf(context.review.reason, 1000)));
   if (context?.loop) head.push('### Detected loop', '', 'The last two runs ended the same way on an input that has not changed. This is your one run on this loop: find what repeats and change the approach; if the same result comes again the task stays held.', '',
     untrustedBlock('loop', [`repeated: ${lineOf(context.loop.repeated, 300)}`, ...context.loop.results.map(r => `${r.executionId.slice(0, 7)} ${blockLabel(r.status)}: ${lineOf(r.summary, 400)}`)].join('\n')));
+  if (context?.opsRuns?.length) head.push('### Earlier ops runs of this task version (newest first)', '',
+    untrustedBlock('ops-runs', context.opsRuns.slice(0, opsRunHistoryMax).map(r => `${r.at} ${blockLabel(r.status)}${r.error ? ` ${blockLabel(r.error)}` : ''}: ${lineOf(r.summary, 200)}`).join('\n')));
   if (context?.attempts.length) head.push('### Earlier attempts', '', untrustedBlock('attempts', context.attempts.map(a => `${a.attempt}: ${blockLabel(a.status)}: ${lineOf(a.summary, 200)}`).join('\n')));
   const sections = [
     ...(context?.failedValidation?.checks ?? []).map(c => ({ title: `Failed validation check ${blockLabel(c.name)} of the latest attempt (tail of its output)`, source: `validation: ${c.name}`, text: c.excerpt, cap: opsRunContextLimits.validationOutput })),
@@ -1050,6 +1062,13 @@ export class OpsAgent {
         `Sackgasse: die Kosten der Läufe dieser Aufgabe haben die Grenze erreicht: ${costText}. Eine Person muss entscheiden, ob die Aufgabe geteilt, anders beschrieben oder abgebrochen wird oder ob die Grenze angehoben wird.`, 'cost-ceiling',
         'Kostengrenze', { costUsd: context.costUsd, ceilingUsd: ceiling, maxCostUsd: stuck.maxCostUsd ?? defaultCodingBudgetUsd, factor: opsCostCeilingFactor });
     }
+    // The run-minute ceiling of the task version: the cost ceiling is 0 $ under the subscription, so minutes bound the runs as well.
+    if (context?.opsMinutes !== undefined && context.opsMinutes >= opsMinutesCeiling) {
+      const minutesText = `${Math.round(context.opsMinutes)} Minuten von höchstens ${opsMinutesCeiling} Minuten Laufzeit aller Ops-Läufe`;
+      return deadEnd(`ops-minutes:${port.repository}:${stuck.task}@${context.taskVersion ?? '-'}`, `Minutengrenze der Aufgabe erreicht: ${minutesText}`, `Minutengrenze der Aufgabe erreicht (${minutesText}), Sackgasse, eskaliert`,
+        `Sackgasse: die Ops-Läufe dieser Aufgabe haben die Minutengrenze erreicht: ${minutesText}. Eine Person muss entscheiden, ob die Aufgabe geteilt, anders beschrieben oder abgebrochen wird oder ob die Ursache außerhalb des Codes behoben wird.`, 'minutes-ceiling',
+        'Minutengrenze', { opsMinutes: context.opsMinutes, ceilingMinutes: opsMinutesCeiling });
+    }
     // One run per held loop (#676): the run the agent ordered on it ended the same way again, the task stays held for a person.
     if (context?.loop?.opsRunSpent) {
       const l = context.loop;
@@ -1090,7 +1109,7 @@ export class OpsAgent {
     const budget = harnessRequestLimits.descriptionChars - (context?.taskText.length ?? 0) - 400;
     const opsContext = opsRunContext(stuck, p ?? null, context, outputs, budget, task);
     // What the order says, for the audit log: the context itself is kept only in part (opsAuditContextMax).
-    const sources = ['factory-status', ...(context?.review ? [`review (${context.review.cause})`] : []), ...(context?.loop ? ['loop'] : []), ...(context?.attempts.length ? ['attempts'] : []),
+    const sources = ['factory-status', ...(context?.review ? [`review (${context.review.cause})`] : []), ...(context?.loop ? ['loop'] : []), ...(context?.attempts.length ? ['attempts'] : []), ...(context?.opsRuns?.length ? ['ops-runs'] : []),
       ...(context?.failedValidation?.checks ?? []).map(c => `validation: ${c.name}`), ...outputs.map(o => `${o.source === 'actions-log' ? 'job-log' : 'check-output'}: ${o.name}`)];
     const orderDetails: Record<string, unknown> = { kinds: stuck.kinds, factoryReasons: stuck.reasons, head: p?.head ?? null, base: p?.base ?? null, headBranch: p?.headBranch ?? null,
       sourceExecutionId: context?.executionId ?? null, stateKey: key, contextSources: sources, contextLength: opsContext.length, context: cut(opsContext, opsAuditContextMax) };
