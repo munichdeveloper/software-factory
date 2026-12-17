@@ -5,7 +5,7 @@ import { removeTree } from '../acceptance/source.js';
 import type { SourceResult } from '../acceptance/source.js';
 import { docPathsInRepository, isDocLoop, touchesDocument, type MergedPullRequest } from './docs-prefilter.js';
 import type { DocCheckRequest } from '../acceptance/contract.js';
-import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestLabel, weekdays, type AcceptanceResult, type PentestArea, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type PentestArea, type PentestHints, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, DocRunRecord, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
@@ -53,6 +53,12 @@ export interface PrivateRepositoryPort {
 export interface PentestPort {
   /** The URL of the latest successful deployment of the environment `production`; null when there is none. An error means: not known (the pentest then does not start). */
   productionUrl(): Promise<string | null>;
+  /** Open Dependabot alerts (at most 30). A missing permission (403/404) is an error with `status`. */
+  dependabotAlerts?(): Promise<PentestHints['dependabot']>;
+  /** Open code scanning alerts (at most 30). A missing permission (403/404) is an error with `status`. */
+  codeScanningAlerts?(): Promise<PentestHints['codeScanning']>;
+  /** Pull requests merged since `since` whose stored risk assessment names security-relevant reasons (at most 20). */
+  securityPullRequests?(since: Date): Promise<PentestHints['pullRequests']>;
 }
 /** What the ui-review role (software-factory#717) needs from GitHub. */
 export interface UiReviewPort {
@@ -372,11 +378,13 @@ export class AcceptanceRunner {
       const lastRun = records.map(r => Date.parse(r.startedAt)).filter(Number.isFinite).sort((a, b) => b - a)[0];
       const closed = priv ? (await (pentest ? priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000), pentestLabel) : priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000))).catch(() => [])).slice(0, 10) : [];
       recheck = closed.map(c => ({ number: c.number, title: c.title.slice(0, 300), body: c.body.slice(0, 6000) }));
+      const hints = pentest ? await this.pentestHints(port, new Date(lastRun ?? now.getTime() - 8 * 86400000)) : null;
       const notes = [acceptance.notes, role.notes].filter((n): n is string => !!n).join('\n\n').slice(0, 2000);
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, role: kind,
         ...(acceptance.logins?.length ? { logins: acceptance.logins } : {}), ...(notes ? { notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
         ...(role.model ? { model: role.model } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
         ...(pentest ? { focus: this.pentestFocus(role as { focus?: PentestArea[] }, records) } : {}),
+        ...(hints ? { hints } : {}),
         ...(sha ? { source: { repository: port.repository, sha } } : {}), known, ...(recheck.length ? { recheck } : {}),
         maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: role.maxMinutes * 60000 };
       const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));
@@ -421,6 +429,24 @@ export class AcceptanceRunner {
     await this.publishFindings(port, completed).catch(error => this.log({ repository: port.repository, role: kind, outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
     this.log({ repository: port.repository, role: kind, outcome: 'findings', findings: findings.length, costUsd: cost });
     return 'done';
+  }
+
+  /**
+   * The GitHub hints of a pentest run (software-factory#824): open Dependabot and code scanning alerts and merged security-relevant pull requests, all untrusted data.
+   * What cannot be read (403/404 or any error) is left out and the log names the reason once per run; the pentest runs anyway.
+   */
+  private async pentestHints(port: AcceptancePort, since: Date): Promise<PentestHints | null> {
+    const p = port.pentest!, reasons: string[] = [];
+    const read = async <T>(name: string, fn: (() => Promise<T[]>) | undefined): Promise<T[]> => {
+      if (!fn) return [];
+      try { return await fn(); }
+      catch (error) { const status = (error as { status?: unknown }).status; reasons.push(`${name}: ${typeof status === 'number' ? status : error instanceof Error ? error.message.slice(0, 100) : 'error'}`); return []; }
+    };
+    const dependabot = await read('dependabot', p.dependabotAlerts?.bind(p)), codeScanning = await read('code-scanning', p.codeScanningAlerts?.bind(p)),
+      pullRequests = await read('pull-requests', p.securityPullRequests ? () => p.securityPullRequests!(since) : undefined);
+    if (reasons.length) this.log({ repository: port.repository, role: 'pentest', outcome: 'hints-unavailable', reason: reasons.join('; ') });
+    if (!dependabot.length && !codeScanning.length && !pullRequests.length) return null;
+    return { dependabot: dependabot.slice(0, pentestHintLimits.alerts), codeScanning: codeScanning.slice(0, pentestHintLimits.alerts), pullRequests: pullRequests.slice(0, pentestHintLimits.pullRequests) };
   }
 
   /**
