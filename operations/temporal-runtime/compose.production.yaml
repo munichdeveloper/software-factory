@@ -131,6 +131,9 @@ services:
       FACTORY_ACCEPTANCE_AT: '06:00'
       FACTORY_ACCEPTANCE_SERVICE_URL: http://runtime-acceptance:8097
       FACTORY_ACCEPTANCE_DIR: /data/acceptance
+      # Nightly documentation check (software-factory#804, #808): at this time (Europe/Berlin) for repositories with a
+      # `docs` section and `docs.nightly`. Without FACTORY_DOCS_AT no nightly check runs (the merge mode still does).
+      FACTORY_DOCS_AT: '02:30'
       # The pool's log lines (dispensed, wait per job) survive a deploy here; lines older than 48 h are dropped.
       FACTORY_RUNNER_LOG_FILE: /data/pool-log/pool.log
       # Private repositories outside the registry whose own CI follows SF_RUNNER (id:owner/name).
