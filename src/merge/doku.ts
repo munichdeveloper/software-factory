@@ -1,0 +1,28 @@
+import type { Snapshot } from '../types.js';
+import { dokuLabel, dokuOrder } from '../state/lifecycle.js';
+import { dokuMergeText } from '../manager/status.js';
+import type { MergeFacts } from './contract.js';
+import type { MergeManager } from './manager.js';
+import type { Rechecked } from './shared.js';
+
+/**
+ * A pull request of a documentation order (software-factory#805): it carries `sf:doku`, or it belongs to a task the Factory's own App
+ * created with `sf:doku`. The Factory validates and reviews it like any pull request but never merges it: a person does.
+ */
+export function dokuPull(this: MergeManager, f: Pick<MergeFacts, 'labels'>, owner?: Snapshot['issues'][number]): boolean {
+  return f.labels.includes(dokuLabel) || !!owner && dokuOrder(owner, this.config.manager.trustedActors);
+}
+/** Labels the pull request `sf:doku` (once) and states that a person merges it; nothing here merges, whatever the risk class or objection check say. */
+export async function dokuHold(this: MergeManager, f: MergeFacts, number: number): Promise<void> {
+  if (!f.labels.includes(dokuLabel) && this.api.addLabel) { await this.api.addLabel(number, dokuLabel); f.labels = [...f.labels, dokuLabel]; }
+  this.note(number, 'waiting', dokuMergeText);
+  await this.explain(f, dokuMergeText);
+}
+/** The step before the approval step: a documentation pull request the review lets through waits for a person, and no approval is asked. */
+export async function dokuStep(this: MergeManager, c: Rechecked): Promise<boolean> {
+  if (!this.dokuPull(c.live, c.liveOwner)) return false;
+  // Rework after findings and branch updates run as for any pull request; only the merge itself is a person's.
+  if (c.review.decision !== 'merge') return false;
+  await this.dokuHold(c.live, c.number);
+  return true;
+}

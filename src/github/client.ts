@@ -4,14 +4,14 @@ import { type BlockLabelEvent, type Comment, type ContentEdit, type Issue, type 
 import { authorizeManagedLabel, readyApprovalOf } from '../runtime/ready-approval.js';
 import { followupOrigin } from '../state/reconstruct.js';
 import type { ReadyApproval } from '../runtime/contract.js';
-import { allLabels, declaredDependencies, managedLabel } from '../state/lifecycle.js';
+import { allLabels, declaredDependencies, dokuLabel, managedLabel } from '../state/lifecycle.js';
 import { parseMeta } from '../state/meta.js';
 import { encodeEvent, type HarnessEvent } from '../state/events.js';
 
-type RawIssue = { number: number; title: string; body?: string | null; state: string; labels: (string | { name?: string })[]; updated_at: string; created_at?: string; user?: { type?: string } | null };
+type RawIssue = { number: number; title: string; body?: string | null; state: string; labels: (string | { name?: string })[]; updated_at: string; created_at?: string; user?: { type?: string; login?: string } | null };
 const normalizeIssue = (i: RawIssue): Issue => ({ number: i.number, title: i.title, body: i.body ?? '',
   state: i.state === 'closed' ? 'closed' : 'open', labels: i.labels.map(l => typeof l === 'string' ? l : l.name ?? ''), updatedAt: i.updated_at,
-  createdAt: i.created_at, authorType: i.user?.type });
+  createdAt: i.created_at, authorType: i.user?.type, authorLogin: i.user?.login });
 type PRNode = { number: number; state: string; merged: boolean; mergedAt: string | null; body: string; title?: string;
   headRefName?: string; headRefOid?: string; baseRefName?: string; headRepository?: { nameWithOwner: string } | null; author?: { login: string } | null; editor?: { login: string } | null; lastEditedAt?: string | null; mergedBy?: { login: string; __typename: string } | null;
   closingIssuesReferences: { nodes: { number: number; repository: { nameWithOwner: string } }[]; pageInfo: { hasNextPage: boolean } } };
@@ -67,6 +67,8 @@ export class GitHubClient implements GitHubPort {
     });
     issue.managedAt = timeline.flatMap(e => e.event === 'labeled' && 'label' in e && e.label?.name === managedLabel &&
       'created_at' in e && typeof e.created_at === 'string' ? [e.created_at] : []).sort().at(-1);
+    issue.dokuLabelActors = timeline.flatMap(e => e.event === 'labeled' && 'label' in e && e.label?.name === dokuLabel
+      ? ['actor' in e ? e.actor?.login ?? '' : ''] : []);
     issue.readyAt = timeline.flatMap(e => e.event === 'labeled' && 'label' in e && e.label?.name === 'harness:ready' &&
       'created_at' in e && typeof e.created_at === 'string' ? [e.created_at] : []).sort().at(-1);
     // Title changes are native timeline events; body changes are only exposed as GraphQL content edits.

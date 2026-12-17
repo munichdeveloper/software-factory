@@ -7,7 +7,7 @@ import { actionId, executionId, hash, taskVersion } from '../state/identity.js';
 import { decodeEvent, type HarnessEvent, type TimeoutPhase } from '../state/events.js';
 import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailure, providerExhaustedCode, reconstruct, overallLimitMinutes, type Execution, type Task } from '../state/reconstruct.js';
 import { lastBlockLabelEventId } from '../state/blocks.js';
-import { managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
+import { hasReadyGrant, managedLabel, priorityLabels, withStatus } from '../state/lifecycle.js';
 import { findBlocker, overlapReason, overlapReasonPrefix, taskClaim } from '../policies/overlap.js';
 import { evaluate, openFactoryPullRequests, openPullRequestsReason, policyVersion, type Budget } from '../policies/engine.js';
 import { workerInputSchema, type WorkerInput } from '../workers/contract.js';
@@ -281,7 +281,7 @@ export class Manager {
           }
         }
         // Where the label is a person's grant, the Factory never applies it itself (software-factory#109).
-        if (action.status === 'ready' && snapshot.readyIsGrant && !live.labels.includes('harness:ready')) return journaled;
+        if (action.status === 'ready' && snapshot.readyIsGrant && !hasReadyGrant(live, this.config.manager.trustedActors)) return journaled;
         // A person's grant that arrived after the state the action was decided on (software-factory#358): the planner chose
         // `transition → backlog` from the run's observed snapshot, read before `harness:ready` existed, and withStatus on the
         // live labels would drop the grant. `decidedLabels` are that observed state, not the re-read before this action,
@@ -311,6 +311,7 @@ export class Manager {
           }
           await this.github.updateIssue(live.number, { state: 'closed', stateReason: 'not_planned', labels: withStatus(live, 'done') }); return true;
         }
+        if (!task.hasClosingMerge && task.dokuAbandoned) { await this.github.updateIssue(live.number, { state: 'closed', stateReason: 'not_planned', labels: withStatus(live, 'done') }); return true; }
         await this.github.updateIssue(live.number, { state: 'closed', labels: withStatus(live, 'done') }); return true;
       }
       case 'approve_task': {
@@ -455,7 +456,7 @@ export class Manager {
     const refused = new Set(this.rejections.map(r => r.issueNumber));
     for (const t of tasks) {
       const n = t.issue.number;
-      if (run.started.has(n) || refused.has(n) || !startable(t, !!snapshot.readyIsGrant)) continue;
+      if (run.started.has(n) || refused.has(n) || !startable(t, !!snapshot.readyIsGrant, this.config.manager.trustedActors)) continue;
       // Replaced by its size split, or a part waiting for the part it builds on: expected, not a hold (SF #315).
       if (t.splitParts || t.splitPending || t.waitsForPart || t.stackWaits) continue;
       const proposed = proposals.filter(a => a.issueNumber === n);
@@ -612,9 +613,9 @@ export class Manager {
 }
 
 /** A first start the Factory would make now: open, unblocked, not run in this version, nothing pending, grant present. */
-function startable(t: Task, readyIsGrant: boolean): boolean {
+function startable(t: Task, readyIsGrant: boolean, trustedActors: string[]): boolean {
   return t.issue.state === 'open' && !t.blocked && !t.latest && !t.hasOpenPR && !t.hasClosingMerge && !t.executions.some(e => e.active) &&
-    !t.refusal?.waiting && !t.loop?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes('harness:ready'));
+    !t.refusal?.waiting && !t.loop?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || hasReadyGrant(t.issue, trustedActors));
 }
 /** The fixed code of a start the policy did not allow; a full slot is a normal wait, not a hold. */
 function deniedCode(reason: string): string {

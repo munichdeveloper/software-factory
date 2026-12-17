@@ -3,7 +3,19 @@ import { followupOrigin } from '../state/reconstruct.js';
 import { sizeSplitPart } from '../state/size-split.js';
 import { readyApprovalSchema, type ReadyApproval } from './contract.js';
 import { hash } from '../state/identity.js';
+import { dokuOrder } from '../state/lifecycle.js';
 import { untrustedEdit } from '../state/content-trust.js';
+
+/**
+ * The grant of a documentation order (software-factory#805): the Factory's own App created it with `sf:doku` and `harness:managed`,
+ * so it needs no person's label. The proof is stable (task number, the App, creation time) and covers the text as created.
+ */
+export function dokuGrant(issue: Issue, trustedActors: string[]): ReadyApproval | null {
+  if (issue.state !== 'open' || !dokuOrder(issue, trustedActors) || !issue.createdAt) return null;
+  if (issue.contentEdits?.some(e => !e.trusted && !trustedActors.includes(e.actor))) throw new Error('READY_CONTENT_CHANGED');
+  const parsed = readyApprovalSchema.safeParse({ eventId: issue.number, actor: issue.authorLogin!.replace(/\[bot\]$/, ''), createdAt: issue.createdAt });
+  return parsed.success ? parsed.data : null;
+}
 
 /** Native GitHub timeline evidence; neither a comment nor the reconcile caller grants execution. */
 export async function authorizeReadyLabel(issue: Issue, events: BlockLabelEvent[], canApprove: (actor: string) => Promise<boolean>,
@@ -75,6 +87,8 @@ export interface ReadySource {
 /** The ready-label grant of a task; a split part's grant is its origin's, up the chain of splits. */
 export async function readyApprovalOf(number: number, source: ReadySource, trustedActors: string[], expected?: ReadyApproval, rework?: ReadyApproval): Promise<ReadyApproval> {
   const issue = await source.getIssue(number);
+  const doku = dokuGrant(issue, trustedActors);
+  if (doku) return doku;
   const canApprove = (actor: string) => source.canApprove(actor);
   const originGrant = (n: number, depth: number): () => Promise<ReadyApproval> => async () => {
     const origin = await source.getIssue(n), above = inheritedFrom(origin);
@@ -94,6 +108,8 @@ export async function readyApprovalOf(number: number, source: ReadySource, trust
  */
 export async function authorizeManagedLabel(issue: Issue, events: BlockLabelEvent[], canApprove: (actor: string) => Promise<boolean>,
   trustedActors: string[], origin?: () => Promise<ReadyApproval>, asOrigin = false): Promise<ReadyApproval> {
+  const doku = dokuGrant(issue, trustedActors);
+  if (doku) return doku;
   // A size split closes the task it replaces (SF #315); as the origin of a part it still holds the grant.
   if (issue.state !== 'open' && !asOrigin || !issue.labels.includes('harness:managed')) throw new Error('MANAGED_GRANT_REQUIRED');
   const grant = [...events].sort((a, b) => a.id - b.id).filter(e => e.event === 'labeled').at(-1);
