@@ -1,7 +1,7 @@
 **Maven toolchain in coding runs**
 
 Coding and ops runs in a repository with a `pom.xml` need `java` and `mvn`. Before the agent starts, the `code` job of
-the coding executor workflow (`temporal-coding-executor.yml`, steps for repositories with `target/pom.xml`) prepares them:
+the coding executor workflow (`temporal-coding-executor.yml`, steps for repositories with `target/pom.xml`) prepares them (it first checks out the Factory at `factory-ref` for the bundle, only when `target/pom.xml` exists):
 
 1. `factory.cjs maven-toolchain` reads the JDK from the pom: `maven.compiler.release`, else `java.version` (then
    `maven.compiler.source` / `target`), rounded up to a supported JDK (17, 21, 25; `1.8` and 11 give 17). Without a
