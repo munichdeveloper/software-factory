@@ -32,7 +32,9 @@ export class GitHubMergePort implements MergePort {
     /** Logins whose inline comments with the finding marker are the Factory's own (manager.trustedActors); those threads are no review discussion. */
     private ownAuthors: string[] = [],
     /** A client whose token may also write workflow files; only pushHeldBack uses it (software-factory#320). */
-    private workflowsApi?: Octokit) {
+    private workflowsApi?: Octokit,
+    /** merge.additionalBaseBranches: side branches whose pull requests take the same path as those on the default branch. */
+    private additionalBaseBranches: string[] = []) {
     const [owner, repo] = repository.split('/') as [string, string]; this.target = { owner, repo };
     this.api = typeof token === 'string' ? new Octokit({ auth: token, request: { timeout: 30000, fetch: fetcher }, log: { debug() {}, info() {}, warn() {}, error() {} } }) : token;
   }
@@ -48,11 +50,14 @@ export class GitHubMergePort implements MergePort {
       this.api.pulls.get({ ...this.target, pull_number: number }), this.api.repos.get(this.target),
       this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number, per_page: 100 })
     ]);
-    const branchRules = () => this.api.paginate(this.api.repos.getBranchRules, { ...this.target, branch: repo.default_branch, per_page: 100 });
-    // A part of a stack is merged into its stack branch (state/stack.ts); every other pull request into the default branch.
+    // A part of a stack is merged into its stack branch (state/stack.ts), one on a configured side branch into that branch
+    // (its rules and required checks apply); every other pull request into the default branch.
     const stacked = stackBranchOrigin(pr.base.ref) !== null;
+    const side = pr.base.ref !== repo.default_branch && this.additionalBaseBranches.includes(pr.base.ref);
+    const target = stacked || side ? pr.base.ref : repo.default_branch;
+    const branchRules = () => this.api.paginate(this.api.repos.getBranchRules, { ...this.target, branch: side ? target : repo.default_branch, per_page: 100 });
     const [ref, rules, checks, statuses, runs, graph] = await Promise.all([
-      this.api.git.getRef({ ...this.target, ref: `heads/${stacked ? pr.base.ref : repo.default_branch}` }),
+      this.api.git.getRef({ ...this.target, ref: `heads/${target}` }),
       // Branch rules are unavailable on some plans for private repositories (403); they then count as absent.
       branchRules().catch((error: unknown) => {
         if (error && typeof error === 'object' && 'status' in error && error.status === 403) return [] as Awaited<ReturnType<typeof branchRules>>; throw error;
@@ -91,7 +96,7 @@ export class GitHubMergePort implements MergePort {
     for (const status of statuses) if (!latestStatuses.has(status.context)) latestStatuses.set(status.context, status.state);
     return { number, title: pr.title, body: pr.body ?? '', head: pr.head.sha, base: ref.data.object.sha,
       headBranch: pr.head.ref, baseBranch: pr.base.ref, state: pr.state, draft: pr.draft ?? false,
-      sameRepository: pr.head.repo?.full_name.toLowerCase() === this.repository.toLowerCase() && (pr.base.ref === repo.default_branch || stacked),
+      sameRepository: pr.head.repo?.full_name.toLowerCase() === this.repository.toLowerCase() && (pr.base.ref === repo.default_branch || stacked || side),
       labels: pr.labels.map(l => l.name ?? ''), mergeState: native.mergeStateStatus, reviewDecision: native.reviewDecision,
       unresolvedThreads: threads.filter(t => !t.isResolved && !this.ownThread(t.comments.nodes)).map(t => t.comments.nodes.map(c => c.body).join('\n')),
       mergeSha: pr.merged ? pr.merge_commit_sha : null, mergeActorType: native.mergedBy?.__typename ?? null,
