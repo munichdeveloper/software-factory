@@ -110,11 +110,6 @@ export interface MergePort {
   /** Marks a draft pull request ready for review, only while its head is still `head`. */
   ready?(number: number, head: string): Promise<void>;
   /**
-   * Re-runs, once, the failed jobs of first-attempt pull-request workflow runs on `head` that contain one of `checks`.
-   * Returns how many runs were re-run.
-   */
-  rerunFailed?(number: number, head: string, checks: string[]): Promise<number>;
-  /**
    * Logins of the authors of the commits `head` adds on top of `from` (the committer where GitHub knows no author account,
    * '' where it knows neither); null when `head` does not contain `from`.
    */

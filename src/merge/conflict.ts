@@ -35,7 +35,7 @@ export function handedOverForChecks(this: MergeManager, f: MergeFacts, red: Merg
 /**
  * The branch conflicts with its base. A Factory pull request goes back to the coding worker as a rework when
  * execution.rework allows one (journaled on the task once per head, like review findings); it resolves the conflict on
- * the current base with the first-attempt agents. Everything else is handed over to a person (sf:needs-human).
+ * the current base with the first-attempt agents. Everything else is a hang for the ops agent (step 'ops', no sf:needs-human; software-factory#837).
  */
 export async function conflict(this: MergeManager, f: MergeFacts, snapshot: Snapshot, ownership: Ownership | undefined, adopted: boolean) {
   const conflictKey = hash({ protocol: 'sf-merge-conflict-v1', repository: this.api.repository.toLowerCase(), head: f.head });
@@ -68,9 +68,10 @@ export async function conflict(this: MergeManager, f: MergeFacts, snapshot: Snap
     : limit ? `Die Factory hat für diese Aufgabe schon ${maxConflictReworks} Konflikte aufgelöst (Sicherheitsgrenze); den nächsten löst ein Mensch.`
     : 'Der PR gehört nicht zu einem Versuch, den die Factory fortsetzen kann (nicht der letzte Versuch der Aufgabe, oder dieser endete ohne fehlgeschlagene Validierung blockiert).';
   await this.event(f, `merge-handover:${conflictKey}`, { type: 'merge_handover', prNumber: f.number, head: f.head, base: f.base, reviewKey: conflictKey, decision: 'conflict' });
-  // Through needsHuman(), so the hand-over reaches the intervention log as an escalation (module merge-conflict).
-  await this.needsHuman(f, true, undefined, 'conflict');
-  await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Bitte die Konflikte selbst auflösen; danach folgen Pflichtprüfungen, Validierung und ein neues KI-Review.`);
+  // No label: the pull request is a hang for the ops agent at once; a person gets only its dead end.
+  await this.needsHuman(f, false);
+  this.note(f.number, 'ops', `Merge-Konflikt mit der Basis; keine Nacharbeit möglich. ${why}`);
+  await this.explain(f, `Der Branch hat Merge-Konflikte mit der Basis. ${why} Der Ops-Agent übernimmt den PR; danach folgen Pflichtprüfungen, Validierung und ein neues KI-Review.`);
 }
 /**
  * Checks or review threads the Factory resolves itself (issue #251): a Factory pull request goes back to the coding worker as
@@ -101,8 +102,8 @@ export async function reworkOrHandOver(this: MergeManager, f: MergeFacts, snapsh
   }
   if (ownership && !adopted) {
     await this.event(f, `merge-handover:${spec.key}`, { type: 'merge_handover', prNumber: f.number, head: f.head, base: f.base, reviewKey: spec.key, decision: 'request_changes' });
-    await this.needsHuman(f, true);
-    this.note(f.number, 'handover', `${spec.what}; ${blocker}`);
+    await this.needsHuman(f, false);
+    this.note(f.number, 'ops', `${spec.what}; ${blocker}`);
   } else this.note(f.number, spec.step, `${spec.what}; ${blocker}`);
-  await this.explain(f, `${spec.what}. ${blocker} Bitte selbst beheben; ein neuer Commit startet die Prüfung neu.`);
+  await this.explain(f, `${spec.what}. ${blocker} Der Ops-Agent übernimmt den PR; ein neuer Commit startet die Prüfung neu.`);
 }

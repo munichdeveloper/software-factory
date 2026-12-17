@@ -339,19 +339,6 @@ export class GitHubMergePort implements MergePort {
       });
     return runs;
   }
-  async rerunFailed(number: number, head: string, checks: string[]) {
-    const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, event: 'pull_request', per_page: 100 });
-    let count = 0;
-    // A first attempt only: the re-run is the one retry, and its failure stands.
-    for (const run of runs.filter(r => r.head_sha === head && r.run_attempt === 1 && r.status === 'completed' &&
-      ['failure', 'timed_out', 'cancelled', 'startup_failure'].includes(r.conclusion ?? '') && r.pull_requests?.some(p => p.number === number))) {
-      const jobs = await this.api.paginate(this.api.actions.listJobsForWorkflowRun, { ...this.target, run_id: run.id, filter: 'latest', per_page: 100 });
-      if (!jobs.some(j => checks.includes(j.name) && j.conclusion !== 'success')) continue;
-      await this.api.actions.reRunWorkflowFailedJobs({ ...this.target, run_id: run.id });
-      count++;
-    }
-    return count;
-  }
   async riskLabel(number: number, label: string) {
     const { data: labels } = await this.api.issues.listLabelsOnIssue({ ...this.target, issue_number: number, per_page: 100 });
     for (const stale of labels.map(l => l.name).filter(name => name.startsWith('sf:risk-') && name !== label)) {

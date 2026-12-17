@@ -78,7 +78,7 @@ it('does not review a head again that only brings base updates after request_cha
   x.f.head = '4'.repeat(40); x.own.patch = '-old\n+reworked'; await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
 });
 it.each([
-  ['defer', true, 'handover'], ['request_changes', false, 'handover'], ['request_changes', true, 'review-rejected']
+  ['defer', true, 'ops'], ['request_changes', false, 'ops'], ['request_changes', true, 'review-rejected']
 ] as const)('shows the same step on the repeat pass for a head rejected with %s (rework %s) as on the first pass', async (decision, rework, step) => {
   const x = temporal(); x.f.draft = false; x.review.decision = decision; x.cfg.execution.rework = rework;
   const steps: string[] = []; const details: (string | null | undefined)[] = [];

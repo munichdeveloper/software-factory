@@ -148,17 +148,6 @@ it('marks a draft ready only while its head is unchanged', async () => {
   await api.ready(52, head); expect(x.calls.filter(c => c.path === '/graphql')).toHaveLength(1);
   sha = 'f'.repeat(40); await expect(api.ready(52, head)).rejects.toThrow('changed'); expect(x.calls.filter(c => c.path === '/graphql')).toHaveLength(1);
 });
-it('re-runs only first attempts of failed pull-request runs on the exact head that contain a required check', async () => {
-  const run = (id: number, extra: Record<string, unknown>) => ({ id, head_sha: head, run_attempt: 1, status: 'completed', conclusion: 'failure', pull_requests: [{ number: 52 }], ...extra });
-  const x = routes({
-    '/actions/runs/1/jobs': () => ({ total_count: 1, jobs: [{ name: 'test-and-build (24)', conclusion: 'failure' }] }),
-    '/actions/runs/4/jobs': () => ({ total_count: 1, jobs: [{ name: 'lint', conclusion: 'failure' }] }),
-    '/rerun-failed-jobs': () => new Response(null, { status: 201 }),
-    '/actions/runs': () => ({ total_count: 5, workflow_runs: [run(1, {}), run(2, { run_attempt: 2 }), run(3, { head_sha: base }), run(4, {}), run(5, { conclusion: 'success' })] }) });
-  const api = new GitHubMergePort('owner/target', 'token', 'C', 'sf:automerge', x.fetcher);
-  expect(await api.rerunFailed(52, head, ['test-and-build (24)'])).toBe(1);
-  expect(x.calls.filter(c => c.path.endsWith('/rerun-failed-jobs')).map(c => c.path)).toEqual(['/repos/owner/target/actions/runs/1/rerun-failed-jobs']);
-});
 it('reads check states from the Actions jobs of the exact head where the token has no checks or statuses access', async () => {
   const denied = () => new Response('{"message":"Resource not accessible by integration"}', { status: 403, headers: { 'content-type': 'application/json' } });
   const x = routes({

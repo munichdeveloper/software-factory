@@ -116,7 +116,7 @@ const factoryBranch = /^sf\/(?:issue-\d+\/|stack-\d+(?:\/|$))/;
 /** The Factory created this pull request: its head branch is one the Factory publishes (a fork's branch name proves nothing). */
 export const factoryPullRequest = (p: { headRefName?: string; foreignHead?: boolean }) => !p.foreignHead && !!p.headRefName && factoryBranch.test(p.headRefName);
 const mergeModules: Record<string, IncidentModule> = { conflict: 'merge-conflict', checks: 'checks', 'checks-failed': 'checks', review: 'merge-review',
-  'review-rejected': 'merge-review', 'approval-required': 'merge-review', handover: 'merge-review', gate: 'merge-review', merging: 'merge-review', 'branch-update': 'checks' };
+  'review-rejected': 'merge-review', 'approval-required': 'merge-review', handover: 'merge-review', ops: 'merge-review', gate: 'merge-review', merging: 'merge-review', 'branch-update': 'checks' };
 /** The module of an intervention, from the last Factory state of the task before it: the merge step, then the run's state. */
 export function moduleOf(task: Task | undefined, step?: string | null): IncidentModule {
   if (step && mergeModules[step]) return mergeModules[step]!;

@@ -10,10 +10,12 @@ after the update. Each head/base pair is updated at most once.
 A red or pending required check does not skip this update: a branch behind its base is
 brought up to date first (note "Basis hat sich geändert; Branch wird aktualisiert und neu
 geprüft"), without a rework attempt, and only an updated head that is still red goes to the
-re-run and rework or hand-over described below. A PR handed over only because of checks is
+rework or hand-over described below (no automatic re-run of the checks; only the ops result
+`rerun_failed_checks` restarts them). A PR handed over only because of checks is
 picked up again when its base moved. A required check that is red on the base head as well
-(same name, one cached read per base sha) is not a defect of the change: the PR waits with
-"Basis ist ebenfalls rot" until the base changes.
+(same name, one cached read per base sha) no longer makes the PR wait (software-factory#837): it stays red like any
+other red PR and becomes a hang for the ops agent, whose context says that the same check is red on the base
+(`base-red`).
 
 A branch that conflicts with its base (GitHub `mergeStateStatus` `DIRTY`, or an update
 GitHub refuses with a merge conflict) gets no pull-request checks, so the Factory does
@@ -45,8 +47,8 @@ not wait for them and does not review it:
   `urn:sf-conflict-rework`; only that marker, never the wording of a review, makes it a conflict rework. The
   rework's pull request replaces the old one and goes through checks, validation and review.
 - Everything else (rework off, the conflict limit reached, a pull request adopted with
-  `sf:automerge`, an attempt the Manager cannot continue): a `merge_handover` event with `decision: conflict` and the label
-  `sf:needs-human` hand it over to a person; with
+  `sf:automerge`, an attempt the Manager cannot continue): a `merge_handover` event with `decision: conflict` and the merge step `ops` make it a hang for the ops
+  agent at once (no `sf:needs-human`, no "Bitte selbst beheben"; a person gets only the agent's dead end); with
   `notifications.slack.events.handover_required` that is announced on Slack. Commits a
   person with write access pushes to resolve it are adopted.
 
