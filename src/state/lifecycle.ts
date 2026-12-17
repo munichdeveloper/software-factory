@@ -3,6 +3,20 @@ import { statuses } from '../types.js';
 import { issueMeta } from './meta.js';
 
 export const managedLabel = 'harness:managed';
+export const dokuLabel = 'sf:doku';
+/**
+ * A documentation order (software-factory#805): `sf:doku` and `harness:managed` on an issue the Factory's own App created.
+ * It counts as released in every start-grant mode; `sf:doku` set by a person or another account changes nothing.
+ */
+export function dokuOrder(issue: Pick<Issue, 'labels' | 'authorType' | 'authorLogin' | 'dokuLabelActors'>, trustedActors: string[]): boolean {
+  return issue.labels.includes(dokuLabel) && issue.labels.includes(managedLabel) && issue.authorType === 'Bot' && !!issue.authorLogin &&
+    trustedActors.includes(issue.authorLogin) &&
+    // No evidence of who set the label (nothing read, or no labeled event) releases nothing.
+    !!issue.dokuLabelActors?.length && issue.dokuLabelActors.every(a => trustedActors.includes(a));
+}
+/** The start grant of a ready-label repository is present: a person's `harness:ready`, or a documentation order. */
+export const hasReadyGrant = (issue: Pick<Issue, 'labels' | 'authorType' | 'authorLogin' | 'dokuLabelActors'>, trustedActors: string[]): boolean =>
+  issue.labels.includes('harness:ready') || dokuOrder(issue, trustedActors);
 export const lifecycleLabels = statuses.map(s => `harness:${s}`);
 export const priorityLabels = ['harness:priority-high', 'harness:priority-normal', 'harness:priority-low'];
 export const allLabels = [managedLabel, ...lifecycleLabels, ...priorityLabels, 'sf:automerge', 'sf:blocked'];

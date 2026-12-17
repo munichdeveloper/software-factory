@@ -125,6 +125,8 @@ export async function finishStep(this: MergeManager, c: Finishing): Promise<void
     if (await this.updateBranch(live, snapshot, ownership, adopted, 'KI hat eine Branch-Aktualisierung veranlasst. Neue Tests und eine neue KI-Entscheidung sind vor dem Merge erforderlich.')) report.updated++;
     return;
   }
+  // Whatever got here (a branch update was the only action left), a documentation pull request is never merged by the Factory.
+  if (this.dokuPull(live, liveOwner)) { await this.dokuHold(live, number); return; }
   const gate = mergeGate(live, this.config);
   if (gate) { this.note(number, 'gate', gate); await this.explain(live, gate); return; }
   // One merge moves the base: further merges wait for the next pass, which checks them against the new base (#381).

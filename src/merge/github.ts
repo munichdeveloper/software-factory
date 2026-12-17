@@ -410,6 +410,7 @@ export class GitHubMergePort implements MergePort {
     await api.git.updateRef({ ...this.target, ref: `heads/${facts.headBranch}`, sha: commit, force: false });
     return commit;
   }
+  async addLabel(number: number, label: string) { await this.api.issues.addLabels({ ...this.target, issue_number: number, labels: [label] }); }
   async needsHuman(number: number, on: boolean) {
     if (on) { await this.api.issues.addLabels({ ...this.target, issue_number: number, labels: [needsHumanLabel] }); return; }
     await this.api.issues.removeLabel({ ...this.target, issue_number: number, name: needsHumanLabel }).catch((error: unknown) => {

@@ -17,6 +17,7 @@ import { checksStep } from './checks.js';
 import { reviewCache, reviewAndAssess } from './review.js';
 import { checkApproval, approvalOnTask, objectionCheck, approverOf, verdictStep, recheckStep, approvalStep } from './approval.js';
 import { failure } from './failure.js';
+import { dokuPull, dokuHold, dokuStep } from './doku.js';
 
 export { mergeGate } from './gate.js';
 export type { MergeOptions, ReviewHoldPort } from './shared.js';
@@ -74,6 +75,9 @@ export class MergeManager {
   recheckStep = recheckStep;
   approvalStep = approvalStep;
   failure = failure;
+  dokuPull = dokuPull;
+  dokuHold = dokuHold;
+  dokuStep = dokuStep;
   /** The head each pull request had when this pass last read it, and the risk class seen for a head (check runs). */
   heads = new Map<number, string>();
   risks = new Map<string, string>();
@@ -140,6 +144,7 @@ export class MergeManager {
         const live = await this.recheckStep(verdicted);
         if (!live) continue;
         const rechecked = { ...verdicted, ...live };
+        if (await this.dokuStep(rechecked)) continue;
         const approved = await this.approvalStep(rechecked);
         if (!approved) continue;
         await this.finishStep({ ...rechecked, ...approved });
