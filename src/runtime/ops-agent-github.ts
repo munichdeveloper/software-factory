@@ -11,7 +11,7 @@ import { admissionRejectedSummary, infrastructureFailure } from '../state/recons
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
 import { opsOrdered } from './coding-context.js';
 import { describeResult, resultFingerprint } from '../state/loop.js';
-import { activeRunMaxAgeMs, checkExcerptMax, opsActionOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
+import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
   type OpsRepository } from './ops-agent.js';
 
 /**
@@ -104,9 +104,17 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const loop: OpsContext['loop'] = older && newer && newer.r.status !== 'success' && older.f.fingerprint === newer.f.fingerprint
         ? { repeated: describeResult(newer.f), results: [older, newer].map(x => ({ executionId: x.i.input.executionId, status: x.r.status, summary: untrustedText(x.r.summary, 600, false) })),
           opsRunSpent: opsOrdered(newer.i.input) } : null;
+      // The ops runs of this task version: ordered at (intent) and run minutes until their result, newest first.
+      const resultAt = new Map(events.flatMap(e => e.data.type === 'result' ? [[e.data.result.executionId, e.at] as const] : []));
+      const opsIntents = intents.filter(i => i.input.taskVersion === version && opsOrdered(i.input) && !refused(i));
+      const opsEvents = new Map(events.flatMap(e => e.data.type === 'intent' ? [[e.data.input.executionId, e.at] as const] : []));
+      const opsRuns = opsIntents.map(i => { const r = results.get(i.input.executionId); return { at: opsEvents.get(i.input.executionId) ?? '', status: r?.status ?? 'running', ...(r?.error ? { error: r.error } : {}), summary: untrustedText(r?.summary ?? '', 300, false) }; })
+        .reverse().slice(0, opsRunHistoryMax);
+      const opsMinutes = opsIntents.reduce((sum, i) => { const from = Date.parse(opsEvents.get(i.input.executionId) ?? ''), to = Date.parse(resultAt.get(i.input.executionId) ?? '');
+        return Number.isFinite(from) && Number.isFinite(to) && to > from ? sum + (to - from) / 60000 : sum; }, 0);
       let costUsd: number | undefined;
       if (task !== null && versionIds.length) try { costUsd = await a.store.usageCost(a.repositoryId, task, versionIds); } catch { costUsd = undefined; }
-      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, opsRuns, opsMinutes, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
         review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null };
     },
     /**

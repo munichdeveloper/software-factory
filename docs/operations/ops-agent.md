@@ -87,10 +87,19 @@ or `failed`, or when its state did not change for 30 minutes.
   requirements). Configuration that must exist before the merge is no state of its own, it is such a reason. A refused start, a
   timeout, an infrastructure failure or a red check is **not** a dead end: it is a hang and gets the next ops run. A dead end comes
   from (a) a run that reports `blocked` (read back from the task's log, its explanation goes into the issue as a quote), (b) a run
-  that changed nothing (the same state once the ordered run has ended and nothing runs: the next pass), or (c) the cost ceiling:
-  `workers.coding.maxCostUsd` (default 10 $) times 3 (`opsCostCeilingFactor`), summed over all runs of the task version. Each
+  that changed nothing (the same state once the ordered run has ended and nothing runs: the next pass), (c) the cost ceiling:
+  `workers.coding.maxCostUsd` (default 10 $) times 3 (`opsCostCeilingFactor`), summed over all runs of the task version, or (d) the
+  minute ceiling (below). Each
   opens or updates the item's `sf:ops` issue (escalation) with the reason against the merge and what a person must decide, and
   writes an escalated incident. Reaching the ceiling names the cost; it is never a silent stop.
+- **Run history and minute ceiling** (software-factory#781). The hang context lists the earlier ops runs of the same task version,
+  newest first (at most 12): time of the order, result status, error code and the start of the summary, in an `<untrusted-data>`
+  block within `opsContextMax`. The instruction tells the run: if its finding is the same as that of an earlier run (cause in the
+  infrastructure, nothing to do, the same red check), it reports `blocked` with the reason instead of trying again; that becomes
+  the dead end (a) with the `sf:ops` issue as before. Because subscription runs cost 0 $ and never reach the cost ceiling, the
+  run minutes of all ops runs of the task version (order until result, subscription and API) are summed as well. At
+  `opsMinutesCeiling` (180 minutes, a constant in `ops-agent.ts` next to `opsCostCeilingFactor`, no setting) the task ends as a dead
+  end with an `sf:ops` issue and an escalated incident that name the minutes.
 - **No budget** (software-factory#579): no daily limit and no limit per task version; the cost ceiling above ends a task visibly,
   and the global limit pause (credit, subscription quota, GitHub quota) holds every run. A run whose order could not be written is
   ordered again on the next pass (three times per state).
