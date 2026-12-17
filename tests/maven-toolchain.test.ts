@@ -25,3 +25,18 @@ it('fails with the infrastructure error code when java or mvn is missing', async
   const both = await verifyMavenToolchain(async () => { throw new Error('ENOENT'); }).catch(e => e);
   expect(both.missing).toEqual(['java', 'mvn']);
 });
+it('is wired into the coding executor before the agent starts', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { parse } = await import('yaml');
+  const workflow = parse(await readFile('.github/workflows/temporal-coding-executor.yml', 'utf8')) as { jobs: { code: { steps: { id?: string; uses?: string; run?: string }[] } } };
+  const steps = workflow.jobs.code.steps;
+  const at = (match: (s: { id?: string; uses?: string; run?: string }) => boolean) => steps.findIndex(match);
+  const detect = at(s => s.run?.includes('factory.cjs maven-toolchain') ?? false);
+  const java = at(s => s.uses?.startsWith('actions/setup-java@') ?? false);
+  const verify = at(s => s.run?.includes('factory.cjs verify-maven-toolchain') ?? false);
+  const agent = at(s => s.id === 'agent');
+  expect(detect).toBeGreaterThan(-1);
+  expect(detect).toBeLessThan(java);
+  expect(java).toBeLessThan(verify);
+  expect(verify).toBeLessThan(agent);
+});

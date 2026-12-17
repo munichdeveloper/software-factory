@@ -1,7 +1,7 @@
 **Maven toolchain in coding runs**
 
-Coding and ops runs in a repository with a `pom.xml` need `java` and `mvn`. Before the agent starts, the coding
-executor workflow (`temporal-coding-executor.yml`) prepares them:
+Coding and ops runs in a repository with a `pom.xml` need `java` and `mvn`. Before the agent starts, the `code` job of
+the coding executor workflow (`temporal-coding-executor.yml`, steps for repositories with `target/pom.xml`) prepares them:
 
 1. `factory.cjs maven-toolchain` reads the JDK from the pom: `maven.compiler.release`, else `java.version` (then
    `maven.compiler.source` / `target`), rounded up to a supported JDK (17, 21, 25; `1.8` and 11 give 17). Without a
@@ -15,6 +15,16 @@ executor workflow (`temporal-coding-executor.yml`) prepares them:
    verifiable". Look at the runner and rerun.
 
 Only Maven is covered; Gradle and npm repositories are unchanged.
+
+Limits: only the `pom.xml` in the repository root is read. A version that stands only in a parent POM or in the
+`maven-compiler-plugin` configuration is not seen (JDK 21 then); a repository whose `pom.xml` is in a subdirectory is
+not treated as a Maven repository. Set `maven.compiler.release` or `java.version` in the root pom, or `javaVersion` in
+the validation plan.
+
+Release order: `maven-toolchain` and `verify-maven-toolchain` are commands of `bundle/factory.cjs`, which only a
+release rebuilds. The workflow runs the bundle of the `factory-ref` it is called with, so the workflow change and the
+rebuilt bundle must ship in the same release; a `factory-ref` with the new workflow but an older bundle fails in the
+detection step with "Supported commands".
 
 **Why runs differed (n8n-instance-manager-premium #143 against controla #286)**
 
