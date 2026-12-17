@@ -65686,7 +65686,7 @@ var acceptanceEnvName = external_exports.string().regex(/^SF_ACCEPTANCE_[A-Z0-9_
 var acceptanceLoginLabel = external_exports.string().regex(/^[A-Z0-9]{1,20}$/);
 var acceptanceExtraLoginSchema = external_exports.strictObject({ name: acceptanceLoginLabel, usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName });
 var acceptanceExtraLoginsSchema = external_exports.array(acceptanceExtraLoginSchema).max(10).refine((list2) => new Set(list2.map((l) => l.name)).size === list2.length, { message: "login names must be unique" });
-var acceptanceRoleName = external_exports.enum(["acceptance", "bug-hunt", "ui-review"]);
+var acceptanceRoleName = external_exports.enum(["acceptance", "bug-hunt", "ui-review", "doc-check", "pentest"]);
 var weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 var weekdayName = external_exports.enum(weekdays);
 var bugHuntRoleSchema = external_exports.strictObject({
@@ -65715,7 +65715,22 @@ var uiReviewRoleSchema = external_exports.strictObject({
   /** Widths in px; without it: 390, 768, 1280. */
   viewports: viewportsList.optional()
 });
-var acceptanceRolesSchema = external_exports.array(external_exports.discriminatedUnion("kind", [bugHuntRoleSchema, uiReviewRoleSchema])).max(5).refine((list2) => new Set(list2.map((r) => r.kind)).size === list2.length, { message: "each role kind may appear once" });
+var pentestAreas = ["authentication", "session", "access-control", "input-validation", "xss", "csrf-cors", "headers-tls", "error-handling", "file-upload", "ssrf", "business-logic", "dependencies"];
+var pentestArea = external_exports.enum(pentestAreas);
+var pentestRoleSchema = external_exports.strictObject({
+  kind: external_exports.literal("pentest"),
+  weekday: weekdayName,
+  maxMinutes: external_exports.number().int().min(5).max(90),
+  maxCostUsd: external_exports.number().positive().max(15),
+  model: external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
+  reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
+  notes: external_exports.string().max(2e3).optional(),
+  /** Areas the run concentrates on; without it the broker rotates through all of them. */
+  focus: external_exports.array(pentestArea).min(1).refine((list2) => new Set(list2).size === list2.length, { message: "focus areas must be unique" }).optional(),
+  /** Required and only `test`: the role attacks the team's test instance, never production. The broker also refuses the run when the URL is the production deployment's. */
+  target: external_exports.literal("test")
+});
+var acceptanceRolesSchema = external_exports.array(external_exports.discriminatedUnion("kind", [bugHuntRoleSchema, uiReviewRoleSchema, pentestRoleSchema])).max(5).refine((list2) => new Set(list2.map((r) => r.kind)).size === list2.length, { message: "each role kind may appear once" });
 var acceptanceDatabaseSchema = external_exports.strictObject({
   urlEnv: acceptanceEnvName,
   schemas: external_exports.array(external_exports.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,62}$/)).min(1).max(20)
@@ -65739,20 +65754,57 @@ var agentAnswerSchema = external_exports.strictObject({
   if (answer.outcome === "passed" && answer.criteria.some((c) => c.result !== "passed")) context2.addIssue({ code: "custom", path: ["outcome"], message: "passed needs every criterion passed" });
   if (answer.outcome === "failed" && !answer.criteria.some((c) => c.result === "failed")) context2.addIssue({ code: "custom", path: ["outcome"], message: "failed needs a failed criterion" });
 });
+var docCheckMaxBytes = 15e4;
+var docKinds = ["manual", "spec", "reference", "readme"];
+var docKind = external_exports.enum(docKinds);
+var runDirectory = external_exports.string().min(1).max(500).refine((p) => p.startsWith("/") && !p.includes("\0") && !p.split("/").includes(".."), { message: "an absolute directory without .." });
+var docCheckRequestSchema = external_exports.strictObject({
+  document: external_exports.strictObject({
+    id: external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/),
+    kind: docKind,
+    path: external_exports.string().min(1).max(300),
+    audience: external_exports.string().min(1).max(500)
+  }),
+  /** Run directories of the two unpacked archives; they may be the same repository (and the same directory). */
+  codeDir: runDirectory,
+  docDir: runDirectory,
+  /** Merged pull requests since the last check, shortened. */
+  recentChanges: external_exports.array(external_exports.strictObject({
+    number: external_exports.number().int().positive(),
+    title: external_exports.string().max(300),
+    body: external_exports.string().max(4e3),
+    files: external_exports.array(external_exports.string().max(300)).max(100)
+  })).max(50).optional(),
+  /** Already in work: open documentation issues (with the titles of their deviations) and open documentation pull requests (shortened diff). */
+  inProgress: external_exports.strictObject({
+    issues: external_exports.array(external_exports.strictObject({ number: external_exports.number().int().positive(), title: external_exports.string().max(300), deviations: external_exports.array(external_exports.string().max(300)).max(50) })).max(50),
+    pullRequests: external_exports.array(external_exports.strictObject({ number: external_exports.number().int().positive(), title: external_exports.string().max(300), diff: external_exports.string().max(2e4) })).max(20)
+  }).optional()
+});
+var pentestMaxMs = 90 * 6e4;
+var pentestMaxUsd = 15;
+var bugHuntLimits = { maxUsd: 10, maxMs: 60 * 6e4 };
+var pentestHintLimits = { alerts: 30, pullRequests: 20, chars: 2e4 };
+var pentestHintsSchema = external_exports.strictObject({
+  dependabot: external_exports.array(external_exports.strictObject({ package: external_exports.string().max(200), version: external_exports.string().max(200), advisory: external_exports.string().max(100), severity: external_exports.string().max(40), summary: external_exports.string().max(500) })).max(pentestHintLimits.alerts).default([]),
+  codeScanning: external_exports.array(external_exports.strictObject({ rule: external_exports.string().max(200), file: external_exports.string().max(500), line: external_exports.number().int().nonnegative().nullable(), severity: external_exports.string().max(40) })).max(pentestHintLimits.alerts).default([]),
+  pullRequests: external_exports.array(external_exports.strictObject({ number: external_exports.number().int().positive(), title: external_exports.string().max(300), files: external_exports.array(external_exports.string().max(500)).max(50), reasons: external_exports.array(external_exports.string().max(100)).max(10) })).max(pentestHintLimits.pullRequests).default([])
+});
 var requestBase = external_exports.strictObject({
   runId: external_exports.string().regex(/^[a-z0-9-]{8,80}$/),
   /** GitHub id of the repository the run is for; the login names must be exactly its names (acceptanceLoginNames). */
   repositoryId: external_exports.number().int().positive(),
-  url: external_exports.url({ protocol: /^https?$/ }).max(500),
-  usernameEnv: acceptanceEnvName,
-  passwordEnv: acceptanceEnvName,
+  /** Required for every role but doc-check (no app, no login). */
+  url: external_exports.url({ protocol: /^https?$/ }).max(500).optional(),
+  usernameEnv: acceptanceEnvName.optional(),
+  passwordEnv: acceptanceEnvName.optional(),
   notes: external_exports.string().max(2e3).optional(),
   /** Test API of the repository (`acceptance.api`): the agent gets the read-only http_get tool for it. */
   api: external_exports.strictObject({ baseUrl: external_exports.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
   database: acceptanceDatabaseSchema.optional(),
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
-  maxCostUsd: external_exports.number().positive().max(10),
-  timeoutMs: external_exports.number().int().min(1e4).max(60 * 6e4),
+  maxCostUsd: external_exports.number().positive().max(pentestMaxUsd),
+  timeoutMs: external_exports.number().int().min(1e4).max(pentestMaxMs),
   /** The original ticket of a follow-up issue (untrusted data): the agent also judges the criteria of it that are still open. */
   origin: external_exports.strictObject({ number: external_exports.number().int().positive(), title: external_exports.string().max(300), body: external_exports.string().max(2e4) }).optional(),
   /** Without a value: `acceptance`. */
@@ -65762,7 +65814,9 @@ var requestBase = external_exports.strictObject({
     issue: external_exports.strictObject({ number: external_exports.number().int().positive(), title: external_exports.string().max(300), body: external_exports.string().max(2e4) }),
     pullRequest: external_exports.strictObject({ number: external_exports.number().int().positive(), title: external_exports.string().max(300), body: external_exports.string().max(1e4), files: external_exports.array(external_exports.string().max(300)).max(200) })
   }).optional(),
-  /** Role bug-hunt: the additional test accounts (`acceptance.logins`), typed into the browser as `<NAME>_USERNAME` / `<NAME>_PASSWORD`. */
+  /** Role pentest: the areas the run starts with (chosen by the broker). */
+  focus: external_exports.array(pentestArea).min(1).max(pentestAreas.length).optional(),
+  /** Roles bug-hunt and pentest: the additional test accounts (`acceptance.logins`), typed into the browser as `<NAME>_USERNAME` / `<NAME>_PASSWORD`. */
   logins: acceptanceExtraLoginsSchema.optional(),
   /** Role bug-hunt: model and effort of the role (default Opus, high). */
   model: external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
@@ -65771,33 +65825,82 @@ var requestBase = external_exports.strictObject({
   source: external_exports.strictObject({ repository: external_exports.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/), sha: external_exports.string().regex(/^[0-9a-f]{40}$/) }).optional(),
   /** Role bug-hunt: titles of the open sf:fehlersuche issues and advisory drafts (untrusted data); the agent reports none of them again. */
   known: external_exports.array(external_exports.string().max(300)).max(200).optional(),
+  /** Role bug-hunt: closed finding issues of the private repository to check again (untrusted data). */
+  recheck: external_exports.array(external_exports.strictObject({ number: external_exports.number().int().positive(), title: external_exports.string().max(300), body: external_exports.string().max(6e3) })).max(10).optional(),
+  /** Role pentest: hints from GitHub (open Dependabot and code scanning alerts, merged security-relevant pull requests); untrusted data, never findings by themselves. */
+  hints: pentestHintsSchema.optional(),
   /** Role ui-review: the engines (one browser server each) and the widths in px the agent goes through. Absent: all engines, 390/768/1280. Model and effort default to Sonnet, medium. */
   browsers: browsersList.optional(),
-  viewports: viewportsList.optional()
+  viewports: viewportsList.optional(),
+  /** Role doc-check: the document, the unpacked archives and what changed lately (all untrusted data in the prompt). */
+  docCheck: docCheckRequestSchema.optional()
 });
 var serviceRequestSchema = requestBase.superRefine((request2, context2) => {
-  const bugHunt = request2.role === "bug-hunt", uiReview = request2.role === "ui-review";
-  if (!bugHunt && !uiReview && !request2.task) context2.addIssue({ code: "custom", path: ["task"], message: "the acceptance role needs a task" });
-  if ((bugHunt || uiReview) && (request2.task || request2.origin || request2.database)) context2.addIssue({ code: "custom", path: ["role"], message: "bug-hunt and ui-review take neither task, origin nor database" });
-  if (!bugHunt && !uiReview && (request2.logins || request2.source || request2.known || request2.model || request2.reasoningEffort)) context2.addIssue({ code: "custom", path: ["role"], message: "logins, source, known and model belong to the bug-hunt and ui-review roles" });
+  if (request2.role === "doc-check") {
+    if (!request2.docCheck) context2.addIssue({ code: "custom", path: ["docCheck"], message: "doc-check needs docCheck" });
+    if (request2.docCheck && JSON.stringify(request2.docCheck).length > docCheckMaxBytes) context2.addIssue({ code: "custom", path: ["docCheck"], message: `docCheck is at most ${docCheckMaxBytes} characters` });
+    if (request2.maxCostUsd > docCheckMaxUsd) context2.addIssue({ code: "custom", path: ["maxCostUsd"], message: `doc-check costs at most ${docCheckMaxUsd} USD` });
+    if (request2.task || request2.origin || request2.database || request2.api || request2.logins || request2.source || request2.known || request2.browsers || request2.viewports || request2.url || request2.usernameEnv || request2.passwordEnv || request2.notes) context2.addIssue({ code: "custom", path: ["role"], message: "doc-check takes only the document, the directories and the changes" });
+    return;
+  }
+  if (request2.docCheck) context2.addIssue({ code: "custom", path: ["docCheck"], message: "docCheck belongs to the doc-check role" });
+  if (!request2.url || !request2.usernameEnv || !request2.passwordEnv) context2.addIssue({ code: "custom", path: ["url"], message: "url and login are required" });
+  const bugHunt = request2.role === "bug-hunt", uiReview = request2.role === "ui-review", pentest = request2.role === "pentest", hunting = bugHunt || pentest;
+  if (!hunting && !uiReview && !request2.task) context2.addIssue({ code: "custom", path: ["task"], message: "the acceptance role needs a task" });
+  if ((hunting || uiReview) && (request2.task || request2.origin || request2.database)) context2.addIssue({ code: "custom", path: ["role"], message: "bug-hunt, pentest and ui-review take neither task, origin nor database" });
+  if (!hunting && !uiReview && (request2.logins || request2.source || request2.known || request2.recheck || request2.model || request2.reasoningEffort)) context2.addIssue({ code: "custom", path: ["role"], message: "logins, source, known and model belong to the bug-hunt, pentest and ui-review roles" });
   if (uiReview && (request2.logins || request2.source)) context2.addIssue({ code: "custom", path: ["role"], message: "ui-review takes neither logins nor source" });
   if (!uiReview && (request2.browsers || request2.viewports)) context2.addIssue({ code: "custom", path: ["role"], message: "browsers and viewports belong to the ui-review role" });
+  if (!pentest && request2.hints) context2.addIssue({ code: "custom", path: ["hints"], message: "hints belong to the pentest role" });
+  if (!pentest && request2.focus) context2.addIssue({ code: "custom", path: ["focus"], message: "focus belongs to the pentest role" });
+  if (!pentest && request2.maxCostUsd > bugHuntLimits.maxUsd) context2.addIssue({ code: "custom", path: ["maxCostUsd"], message: `this role costs at most ${bugHuntLimits.maxUsd} USD` });
+  if (!pentest && request2.timeoutMs > bugHuntLimits.maxMs) context2.addIssue({ code: "custom", path: ["timeoutMs"], message: `this role runs at most ${bugHuntLimits.maxMs} ms` });
 });
 var findingSeverity = external_exports.enum(["low", "medium", "high", "critical"]);
 var maxFindings = 5;
+var findingFields = {
+  title: text(200),
+  /** yes: a vulnerability or anything that exposes data or permissions; such a finding never becomes a public issue. */
+  security: external_exports.boolean(),
+  severity: findingSeverity,
+  steps: external_exports.array(text(500)).min(1).max(20),
+  observed: text(2e3),
+  expected: text(2e3),
+  evidenceFiles: external_exports.array(fileName).max(20).default([]),
+  acceptanceCriteria: external_exports.array(text(500)).min(1).max(10)
+};
+var rechecksSchema = external_exports.array(external_exports.strictObject({ number: external_exports.number().int().positive(), fixed: external_exports.boolean(), observed: text(1e3) })).max(10).default([]);
 var bugHuntAnswerSchema = external_exports.strictObject({
   summary: text(3e3),
-  findings: external_exports.array(external_exports.strictObject({
-    title: text(200),
-    /** yes: a vulnerability or anything that exposes data or permissions; such a finding never becomes a public issue. */
-    security: external_exports.boolean(),
-    severity: findingSeverity,
-    steps: external_exports.array(text(500)).min(1).max(20),
-    observed: text(2e3),
-    expected: text(2e3),
-    evidenceFiles: external_exports.array(fileName).max(20).default([]),
-    acceptanceCriteria: external_exports.array(text(500)).min(1).max(10)
-  })).max(maxFindings)
+  findings: external_exports.array(external_exports.strictObject(findingFields)).max(maxFindings),
+  rechecks: rechecksSchema
+});
+var cweId = external_exports.string().regex(/^CWE-[1-9][0-9]{0,5}$/);
+var cvss31Vector = external_exports.string().regex(/^CVSS:3\.1\/AV:[NALP]\/AC:[LH]\/PR:[NLH]\/UI:[NR]\/S:[UC]\/C:[NLH]\/I:[NLH]\/A:[NLH]$/);
+var pentestCoverageStatus = external_exports.enum(["tested", "not-applicable", "not-tested"]);
+var pentestAnswerSchema = external_exports.strictObject({
+  summary: text(3e3),
+  findings: external_exports.array(external_exports.strictObject({ ...findingFields, cwe: cweId, cvss: cvss31Vector })).max(maxFindings),
+  coverage: external_exports.array(external_exports.strictObject({ area: pentestArea, status: pentestCoverageStatus, note: text(300) })).length(pentestAreas.length).refine((list2) => pentestAreas.every((area) => list2.filter((c) => c.area === area).length === 1), { message: "coverage needs exactly one entry per area" }),
+  rechecks: rechecksSchema
+});
+var docCheckMaxUsd = 5;
+var maxDocDeviations = 10;
+var maxDocOutline = 30;
+var docLimits = { dayUsd: 5, runMs: 20 * 6e4, maxInvalidDays: 3 };
+var docCheckAnswerSchema = external_exports.strictObject({
+  status: external_exports.enum(["up-to-date", "drift", "missing"]),
+  summary: text(3e3),
+  deviations: external_exports.array(external_exports.strictObject({ title: text(200), codeRef: text(500), docRef: text(500), observed: text(2e3), expected: text(2e3) })).max(maxDocDeviations),
+  /** Status missing: the proposed outline of the document. */
+  outline: external_exports.array(text(300)).max(maxDocOutline).optional(),
+  /** More than 10 deviations: a proposal how to split the work. */
+  split: text(2e3).optional()
+}).superRefine((answer, context2) => {
+  if (answer.status === "missing" && !answer.outline?.length) context2.addIssue({ code: "custom", path: ["outline"], message: "missing needs an outline" });
+  if (answer.status !== "missing" && answer.outline) context2.addIssue({ code: "custom", path: ["outline"], message: "only missing has an outline" });
+  if (answer.status === "drift" && !answer.deviations.length) context2.addIssue({ code: "custom", path: ["deviations"], message: "drift needs deviations" });
+  if (answer.status === "up-to-date" && answer.deviations.length) context2.addIssue({ code: "custom", path: ["deviations"], message: "up-to-date has no deviations" });
 });
 var maxUiDefects = 5;
 var maxUiSuggestions = 5;
@@ -65824,6 +65927,10 @@ var serviceResponseSchema = external_exports.discriminatedUnion("status", [
   external_exports.strictObject({ status: external_exports.literal("ok"), answer: agentAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
   /** Role bug-hunt: a valid list of findings (possibly empty). */
   external_exports.strictObject({ status: external_exports.literal("findings"), answer: bugHuntAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
+  /** Role doc-check: the verdict on one document. */
+  external_exports.strictObject({ status: external_exports.literal("doc-check"), answer: docCheckAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
+  /** Role pentest: valid findings (possibly none) and the coverage of every area. */
+  external_exports.strictObject({ status: external_exports.literal("pentest"), answer: pentestAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
   /** Role ui-review: valid lists of defects and suggestions (possibly empty). */
   external_exports.strictObject({ status: external_exports.literal("ui-review"), answer: uiReviewAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
   /** A limit ended the run without a result: cost (budget), timeout, or the model account (usage). The task is chosen again the next day. */
@@ -65838,6 +65945,8 @@ var acceptanceLimits = {
   dayUsd: 15,
   bugHuntMaxMs: 60 * 6e4,
   bugHuntMaxUsd: 10,
+  pentestMaxMs,
+  pentestMaxUsd,
   retentionDays: 30,
   maxInvalidDays: 3,
   mergedWithinDays: 7
@@ -65949,6 +66058,8 @@ var acceptanceSchema = external_exports.strictObject({
   notes: external_exports.string().min(1).max(2e3).optional(),
   /** GitHub deployment environment whose successful deployments mark a task as deployed. Without it `production`. */
   deploymentEnvironment: external_exports.string().min(1).max(200).optional(),
+  /** Private companion repository (`owner/name`, software-factory#796): security findings of the bug hunt become issues there. Without it nothing changes. */
+  privateRepository: external_exports.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/).optional(),
   /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding). */
   api: external_exports.strictObject({ baseUrl: external_exports.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
   /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */
@@ -65957,6 +66068,24 @@ var acceptanceSchema = external_exports.strictObject({
   logins: acceptanceExtraLoginsSchema.optional(),
   /** Further roles of the acceptance service (the first: bug-hunt, weekly). Without it only the acceptance runs. */
   roles: acceptanceRolesSchema.optional()
+});
+var docsAssetSchema = external_exports.strictObject({
+  id: external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/),
+  kind: docKind,
+  /** A file or a directory of the documentation repository; without it the document does not exist yet or the whole repository is meant. */
+  path: external_exports.string().min(1).max(300).optional(),
+  /** `owner/name` of the repository that holds the document; without it the repository of the configuration. */
+  repository: external_exports.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/).optional(),
+  /** Free text; shortened to 500 characters when it is handed to the agent. */
+  audience: external_exports.string().min(1),
+  /** Globs of the code the document covers. */
+  covers: external_exports.array(external_exports.string().min(1).max(200)).min(1).max(50).optional()
+});
+var docsSchema = external_exports.strictObject({
+  onMerge: external_exports.boolean(),
+  nightly: external_exports.boolean(),
+  maxCostUsd: external_exports.number().positive().max(5),
+  assets: external_exports.array(docsAssetSchema).min(1).max(10).refine((list2) => new Set(list2.map((a) => a.id)).size === list2.length, { message: "asset ids must be unique" })
 });
 var configSchema = external_exports.strictObject({
   version: external_exports.literal(1),
@@ -66236,7 +66365,8 @@ var configSchema = external_exports.strictObject({
   }).prefault({}),
   monitoring: monitoringSchema.partial().extend(removedMonitoringKeys).optional(),
   router: routerSchema.optional(),
-  acceptance: acceptanceSchema.optional()
+  acceptance: acceptanceSchema.optional(),
+  docs: docsSchema.optional()
 }).superRefine((config2, context2) => {
   if (config2.router?.coding && config2.execution.engine !== "temporal") context2.addIssue({ code: "custom", path: ["router", "coding"], message: "router.coding requires execution.engine temporal" });
   if (config2.workers.coding && config2.execution.engine !== "temporal") {
@@ -70730,6 +70860,12 @@ function issueMeta(issue2) {
 
 // src/state/lifecycle.ts
 var managedLabel = "harness:managed";
+var dokuLabel = "sf:doku";
+function dokuOrder(issue2, trustedActors) {
+  return issue2.labels.includes(dokuLabel) && issue2.labels.includes(managedLabel) && issue2.authorType === "Bot" && !!issue2.authorLogin && trustedActors.includes(issue2.authorLogin) && // No evidence of who set the label (nothing read, or no labeled event) releases nothing.
+  !!issue2.dokuLabelActors?.length && issue2.dokuLabelActors.every((a) => trustedActors.includes(a));
+}
+var hasReadyGrant = (issue2, trustedActors) => issue2.labels.includes("harness:ready") || dokuOrder(issue2, trustedActors);
 var lifecycleLabels = statuses.map((s) => `harness:${s}`);
 var priorityLabels = ["harness:priority-high", "harness:priority-normal", "harness:priority-low"];
 var allLabels = [managedLabel, ...lifecycleLabels, ...priorityLabels, "sf:automerge", "sf:blocked"];
@@ -70979,10 +71115,10 @@ function evaluate(action, ctx) {
     if (ctx.source !== "reconcile" && (["running", "done", "failed", "awaiting-pr"].includes(action.status) || task.executions.some((e) => e.active))) return deny("Planner cannot assert execution or completion facts");
     if (ctx.source === "reconcile" && action.status !== task.desiredStatus) return deny("Transition does not match reconstructed facts");
     if (action.status === "ready" && task.blocked) return deny("Task has unresolved dependencies or missing acceptance criteria");
-    if (action.status === "ready" && ctx.readyIsGrant && !task.issue.labels.includes("harness:ready")) return deny("harness:ready is a person's grant in this repository; only an authorized person applies it");
+    if (action.status === "ready" && ctx.readyIsGrant && !hasReadyGrant(task.issue, config2.manager.trustedActors)) return deny("harness:ready is a person's grant in this repository; only an authorized person applies it");
   }
   const replaced = !!task.splitParts && !task.hasOpenPR;
-  if (action.kind === "close_issue" && (ctx.source !== "reconcile" || !task.hasClosingMerge && !replaced || task.executions.some((e) => e.active))) return deny("Closing requires a verified native closing link to a merged PR, or a complete size split, and no active execution");
+  if (action.kind === "close_issue" && (ctx.source !== "reconcile" || !task.hasClosingMerge && !replaced && !task.dokuAbandoned || task.executions.some((e) => e.active))) return deny("Closing requires a verified native closing link to a merged PR, or a complete size split, and no active execution");
   if (["start_worker", "retry_worker"].includes(action.kind)) {
     if (!config2.workers.test.enabled && !(config2.workers.coding && config2.workers.coding.enabled)) return deny("All workers disabled");
     const ops = (!!task.opsRun || task.reworkable && task.reworkCause === "ops") && !!task.opsUnblocked;
@@ -71007,7 +71143,7 @@ function evaluate(action, ctx) {
       if (action.attempt !== task.nextAttempt) return deny("Retry proposal is not bound to the next concrete attempt");
     } else {
       if (task.latest) return deny("Current task version already executed; use retry for failures or revise the task");
-      if (ctx.readyIsGrant && !task.subscriptionApproval?.approved && !task.issue.labels.includes("harness:ready")) return deny("Awaiting a person's grant: harness:ready is missing");
+      if (ctx.readyIsGrant && !task.subscriptionApproval?.approved && !hasReadyGrant(task.issue, config2.manager.trustedActors)) return deny("Awaiting a person's grant: harness:ready is missing");
       if (action.attempt !== task.nextAttempt) return deny("Initial execution must use the next free attempt number");
     }
   }
@@ -71232,8 +71368,9 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const prProblems = issue2.state === "open" ? linked.filter((p) => p.state === "open").flatMap((p) => (p.metaProblems ?? []).map((m) => `pull request #${p.number}: ${m}`)) : [];
     const hasOpenPR = linked.some((p) => p.state === "open");
     const hasClosingMerge = linked.some((p) => p.merged && p.closingIssues.includes(issue2.number) && (!issue2.reopenedAt || !!p.mergedAt && p.mergedAt > issue2.reopenedAt));
+    const dokuAbandoned = issue2.state === "open" && dokuOrder(issue2, config2.manager.trustedActors) && !hasOpenPR && !hasClosingMerge && !executions.some((e) => e.active) && linked.some((p) => p.state === "closed" && !p.merged && executions.some((e) => e.result?.status === "success" && publishedBy(p, e)));
     const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`));
-    const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || issue2.labels.includes("harness:ready")) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && publishedBy(p, e))).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
+    const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || hasReadyGrant(issue2, config2.manager.trustedActors)) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && publishedBy(p, e))).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
     const lostReworkOf = latest?.infrastructure && latest.result?.error === lostRunCode ? reworkOf(latest.input) : null;
     const lostReworkSource = lostReworkOf ? executions.find((e) => e.input.executionId === lostReworkOf && e.result?.status === "success") : void 0;
     const failedLatest = !!latest?.result && ["failed", "cancelled"].includes(latest.result.status) && !latest.infrastructure && !infrastructureFailure(latest.result.error);
@@ -71276,7 +71413,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const progressExtra = extraUsed + (extraDue ? 1 : 0);
     const attemptLimit = baseLimit + progressExtra;
     const opsUnblocked = !explicitBlock && !unresolvedNames.length && criteria.length > 0;
-    const reworkable = (config2.execution.rework || requestedBy?.cause === "ops") && issue2.state === "open" && (requestedBy?.cause === "ops" ? opsUnblocked : !blockReason) && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && // A conflict is mechanical (software-factory#495): its rework starts whatever attempts the task used; maxConflictReworks
+    const reworkable = (config2.execution.rework || requestedBy?.cause === "ops") && issue2.state === "open" && !dokuAbandoned && (requestedBy?.cause === "ops" ? opsUnblocked : !blockReason) && !hasClosingMerge && ownPRsOnly && !executions.some((e) => e.active) && // A conflict is mechanical (software-factory#495): its rework starts whatever attempts the task used; maxConflictReworks
     // bounds it. A failed conflict rework counts as an attempt but does not stop the next one.
     repairable && (requestedBy?.cause === "ops" ? !opsOrderSpent : requestedBy?.cause === "conflict" ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     const rejectedNoRework = issue2.state === "open" && !!requested && ["review", "ops"].includes(requestedBy?.cause ?? "review") && requestedFor?.result?.status !== "blocked" && !reworkable && !blockReason && !executions.some((e) => e.active);
@@ -71285,7 +71422,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const reworkBridge = reworkFrom && reworkFrom === publisher && latest && reworkFrom.input.taskVersion !== version2 ? latest : void 0;
     const opsRunAt = events2.findLastIndex((e) => e.data.type === "ops_run_requested");
     const opsRunData = events2[opsRunAt]?.data;
-    const opsRunOrder = issue2.state === "open" && !hasOpenPR && !hasClosingMerge && opsUnblocked && !executions.some((e) => e.active) && opsRunAt >= 0 && opsRunAt > events2.findLastIndex((e) => e.data.type === "intent") && !refusal?.waiting && !(subscriptionApproval && !subscriptionApproval.approved) && config2.execution.engine === "temporal";
+    const opsRunOrder = issue2.state === "open" && !hasOpenPR && !hasClosingMerge && !dokuAbandoned && opsUnblocked && !executions.some((e) => e.active) && opsRunAt >= 0 && opsRunAt > events2.findLastIndex((e) => e.data.type === "intent") && !refusal?.waiting && !(subscriptionApproval && !subscriptionApproval.approved) && config2.execution.engine === "temporal";
     const opsOrdered = (!!opsRunOrder || !!reworkReview && requestedBy?.cause === "ops") && !(loop && completed.at(-1)?.opsRework);
     const budgetSpent = !reworkable && !rescueAvailable && !!latest?.result && !infrastructureFailure(latest.result.error) && attemptsUsed >= attemptLimit;
     const held = loop && !opsOrdered && !budgetSpent ? loop : void 0;
@@ -71294,15 +71431,15 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     else if (explicitBlock) desiredStatus = "blocked";
     else if (issueStatus(issue2) === "done") desiredStatus = "backlog";
     else if (executions.some((e) => e.active)) desiredStatus = executions.some((e) => e.ambiguous) ? "blocked" : executions.some((e) => e.runtime?.phase === "awaiting-approval") ? "awaiting-approval" : "running";
-    else if (hasClosingMerge) desiredStatus = "done";
-    else if (blockReason && unresolvedNames.length && snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && !latest) desiredStatus = "ready";
+    else if (hasClosingMerge || dokuAbandoned) desiredStatus = "done";
+    else if (blockReason && unresolvedNames.length && snapshot2.readyIsGrant && hasReadyGrant(issue2, config2.manager.trustedActors) && !hasOpenPR && !latest) desiredStatus = "ready";
     else if (blockReason) desiredStatus = "blocked";
     else if (reworkable) desiredStatus = reworkFrom && reworkFrom !== publisher && reworkFrom !== opsSource && snapshot2.readyIsGrant ? "ready" : "failed";
-    else if (snapshot2.readyIsGrant && issue2.labels.includes("harness:ready") && !hasOpenPR && latest?.result && ["failed", "cancelled"].includes(latest.result.status) && attemptsUsed < attemptLimit) desiredStatus = "ready";
+    else if (snapshot2.readyIsGrant && hasReadyGrant(issue2, config2.manager.trustedActors) && !hasOpenPR && latest?.result && ["failed", "cancelled"].includes(latest.result.status) && attemptsUsed < attemptLimit) desiredStatus = "ready";
     else if (latest?.result) desiredStatus = { success: "awaiting-pr", failed: "failed", cancelled: "failed", blocked: "blocked", needs_approval: "awaiting-approval" }[latest.result.status];
     else if (hasOpenPR) desiredStatus = "awaiting-pr";
     else if (snapshot2.readyIsGrant) {
-      if (["backlog", "ready", "blocked", "awaiting-pr"].includes(desiredStatus)) desiredStatus = issue2.labels.includes("harness:ready") ? "ready" : "backlog";
+      if (["backlog", "ready", "blocked", "awaiting-pr"].includes(desiredStatus)) desiredStatus = hasReadyGrant(issue2, config2.manager.trustedActors) ? "ready" : "backlog";
     } else if (["backlog", "blocked", "awaiting-pr"].includes(desiredStatus)) desiredStatus = "ready";
     const openFollowups = snapshot2.issues.filter((i) => i.state === "open" && followupOrigin(i.body) === issue2.number).map((i) => i.number);
     const ownParts = issue2.state === "open" ? [...splitPartsOf(issue2.number, snapshot2.issues).values()].map((i) => i.number) : [];
@@ -71343,6 +71480,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       automaticBlockCause: reworkable && automaticBlockCause === "worker" ? void 0 : automaticBlockCause,
       hasOpenPR,
       hasClosingMerge,
+      ...dokuAbandoned ? { dokuAbandoned } : {},
       criteria,
       dependsOn: deps,
       metaProblems: [...metaProblems, ...prProblems],
@@ -71840,6 +71978,12 @@ var RuntimeAdmissionRejected = class extends Error {
 var admissionCode = (error62) => error62 instanceof Error && /^[A-Z][A-Z_]+$/.test(error62.message) ? error62.message : null;
 
 // src/runtime/ready-approval.ts
+function dokuGrant(issue2, trustedActors) {
+  if (issue2.state !== "open" || !dokuOrder(issue2, trustedActors) || !issue2.createdAt) return null;
+  if (issue2.contentEdits?.some((e) => !e.trusted && !trustedActors.includes(e.actor))) throw new Error("READY_CONTENT_CHANGED");
+  const parsed = readyApprovalSchema.safeParse({ eventId: issue2.number, actor: issue2.authorLogin.replace(/\[bot\]$/, ""), createdAt: issue2.createdAt });
+  return parsed.success ? parsed.data : null;
+}
 async function authorizeReadyLabel(issue2, events2, canApprove, trustedActors, expected, rework, origin) {
   if (issue2.state !== "open" || !issue2.labels.includes("harness:managed")) throw new Error("READY_APPROVAL_REQUIRED");
   const ordered = [...events2].sort((a, b) => a.id - b.id);
@@ -71884,6 +72028,8 @@ function inheritedFrom(issue2) {
 var maxInheritance = 3;
 async function readyApprovalOf(number5, source, trustedActors, expected, rework) {
   const issue2 = await source.getIssue(number5);
+  const doku = dokuGrant(issue2, trustedActors);
+  if (doku) return doku;
   const canApprove = (actor) => source.canApprove(actor);
   const originGrant = (n, depth) => async () => {
     const origin2 = await source.getIssue(n), above = inheritedFrom(origin2);
@@ -71907,6 +72053,8 @@ async function readyApprovalOf(number5, source, trustedActors, expected, rework)
   );
 }
 async function authorizeManagedLabel(issue2, events2, canApprove, trustedActors, origin, asOrigin = false) {
+  const doku = dokuGrant(issue2, trustedActors);
+  if (doku) return doku;
   if (issue2.state !== "open" && !asOrigin || !issue2.labels.includes("harness:managed")) throw new Error("MANAGED_GRANT_REQUIRED");
   const grant = [...events2].sort((a, b) => a.id - b.id).filter((e) => e.event === "labeled").at(-1);
   if (!grant) throw new Error("MANAGED_GRANT_REQUIRED");
@@ -71929,7 +72077,8 @@ var normalizeIssue = (i) => ({
   labels: i.labels.map((l) => typeof l === "string" ? l : l.name ?? ""),
   updatedAt: i.updated_at,
   createdAt: i.created_at,
-  authorType: i.user?.type
+  authorType: i.user?.type,
+  authorLogin: i.user?.login
 });
 var settledAfterMs = 48 * 60 * 60 * 1e3;
 var GitHubClient = class {
@@ -71990,6 +72139,7 @@ var GitHubClient = class {
       return [{ id: e.id, event: e.event, actor: "actor" in e ? e.actor?.login ?? "" : "", createdAt: e.created_at }];
     });
     issue2.managedAt = timeline.flatMap((e) => e.event === "labeled" && "label" in e && e.label?.name === managedLabel && "created_at" in e && typeof e.created_at === "string" ? [e.created_at] : []).sort().at(-1);
+    issue2.dokuLabelActors = timeline.flatMap((e) => e.event === "labeled" && "label" in e && e.label?.name === dokuLabel ? ["actor" in e ? e.actor?.login ?? "" : ""] : []);
     issue2.readyAt = timeline.flatMap((e) => e.event === "labeled" && "label" in e && e.label?.name === "harness:ready" && "created_at" in e && typeof e.created_at === "string" ? [e.created_at] : []).sort().at(-1);
     const renames = timeline.flatMap((e) => e.event === "renamed" && "created_at" in e && typeof e.created_at === "string" ? [{ actor: "actor" in e ? e.actor?.login ?? "" : "", at: e.created_at }] : []);
     const edits = [...renames, ...await this.bodyEdits(issue2.number)];
@@ -72489,6 +72639,8 @@ function reconciliationPlan(tasks) {
     else if (t.executions.some((e) => e.orphaned)) actions.push(proposal(t, "cancel_worker", "Task was closed or revised while its worker was running"));
     if (t.issue.state === "open" && t.hasClosingMerge && !t.executions.some((e) => e.active)) {
       actions.push(proposal(t, "close_issue", "Verified native closing reference to a merged pull request"));
+    } else if (t.issue.state === "open" && t.dokuAbandoned && !t.executions.some((e) => e.active)) {
+      actions.push(proposal(t, "close_issue", "The pull request of this documentation order was closed without a merge by a person"));
     } else if (t.issue.state === "open" && t.splitParts && !t.hasOpenPR && !t.executions.some((e) => e.active)) {
       actions.push(proposal(t, "close_issue", `Size split: the parts ${t.splitParts.map((n) => `#${n}`).join(", ")} replace this task`));
     } else if (!t.issue.labels.includes(`harness:${t.desiredStatus}`) || t.issue.labels.filter((l) => lifecycleLabels.includes(l)).length !== 1 || t.executions.some((e) => e.result && !t.events.some((event2) => event2.data.type === "result" && event2.data.result.executionId === e.input.executionId))) {
@@ -72915,6 +73067,9 @@ var holdReasons = {
   APPROVAL_REQUIRED: "the start needs a maintainer approval of this exact action",
   POLICY_DENIED: "the autonomy policy did not allow the start"
 };
+var dokuMergeText = "Eine Person mergt diesen PR; die Factory mergt Doku-PRs nie, unabh\xE4ngig von Risikoklasse und Einwandpr\xFCfung.";
+var dokuWaiting = ["Implemented and independently validated. **Waiting for a person to merge the documentation pull request** (`sf:doku`): the Factory never merges it."];
+var dokuNeeds = "A person reviews and merges the pull request; closing it ends the order without a restart.";
 function statusView(task, config2, context2) {
   const running = task.executions.find((e) => e.active && e.runtime?.status === "running" && e.runtime.phase !== "awaiting-approval") ?? task.executions.find((e) => e.active && e.run);
   const waiting = task.executions.some((e) => e.active && e.runtime?.phase === "awaiting-approval");
@@ -72984,6 +73139,10 @@ function statusView(task, config2, context2) {
     reason = "REVIEW_REJECTED_NO_REWORK";
     state = ["**The independent merge review rejected the pull request and no rework is left.** It will not be merged as it is."];
     needs = "Nothing is merging. A person decides: rework the pull request by hand, close it, or revise the task text to start over. The ops agent has been notified.";
+  } else if (result?.status === "success" && dokuOrder(task.issue, config2.manager.trustedActors)) {
+    stage = "awaiting-person";
+    state = dokuWaiting;
+    needs = dokuNeeds;
   } else if (result?.status === "success") {
     stage = "awaiting-pr";
     state = ["Implemented and independently validated."];
@@ -73023,11 +73182,15 @@ function statusView(task, config2, context2) {
       state.push("", `The next attempt waits: ${prLimitText(context2.prLimit)}. It starts after one of them is merged or closed.`);
       needs = "Nothing; the Factory retries on its own once an open Factory pull request is merged or closed.";
     }
+  } else if (task.hasOpenPR && dokuOrder(task.issue, config2.manager.trustedActors)) {
+    stage = "awaiting-person";
+    state = dokuWaiting;
+    needs = dokuNeeds;
   } else if (task.hasOpenPR) {
     stage = "awaiting-pr";
     state = ["A pull request for this task is open."];
     needs = "Review and merge the pull request.";
-  } else if (context2.readyIsGrant && !task.issue.labels.includes("harness:ready")) {
+  } else if (context2.readyIsGrant && !hasReadyGrant(task.issue, config2.manager.trustedActors)) {
     state = ["Ready to run. **Waiting only for the grant.**"];
     needs = grant;
     awaitsGrant = true;
@@ -73365,7 +73528,7 @@ var Manager = class {
             journaled = true;
           }
         }
-        if (action.status === "ready" && snapshot2.readyIsGrant && !live2.labels.includes("harness:ready")) return journaled;
+        if (action.status === "ready" && snapshot2.readyIsGrant && !hasReadyGrant(live2, this.config.manager.trustedActors)) return journaled;
         if (snapshot2.readyIsGrant && live2.labels.includes("harness:ready") && (!decidedLabels.includes("harness:ready") || !task.issue.labels.includes("harness:ready"))) return journaled;
         const labels2 = withStatus(live2, action.status);
         if ([...live2.labels].sort().join("\0") === [...labels2].sort().join("\0")) return journaled;
@@ -73395,6 +73558,10 @@ Die Teile werden in dieser Reihenfolge umgesetzt; ein Teil, der auf dem vorherig
 
 ${marker2}`);
           }
+          await this.github.updateIssue(live2.number, { state: "closed", stateReason: "not_planned", labels: withStatus(live2, "done") });
+          return true;
+        }
+        if (!task.hasClosingMerge && task.dokuAbandoned) {
           await this.github.updateIssue(live2.number, { state: "closed", stateReason: "not_planned", labels: withStatus(live2, "done") });
           return true;
         }
@@ -73554,7 +73721,7 @@ ${marker2}`;
     const refused = new Set(this.rejections.map((r) => r.issueNumber));
     for (const t of tasks) {
       const n = t.issue.number;
-      if (run.started.has(n) || refused.has(n) || !startable(t, !!snapshot2.readyIsGrant)) continue;
+      if (run.started.has(n) || refused.has(n) || !startable(t, !!snapshot2.readyIsGrant, this.config.manager.trustedActors)) continue;
       if (t.splitParts || t.splitPending || t.waitsForPart || t.stackWaits) continue;
       const proposed = proposals.filter((a) => a.issueNumber === n);
       const code = run.outcomes.get(n) ?? (proposed.some((a) => a.kind === "transition" && a.status === "blocked") ? "PLANNER_HELD" : proposed.some((a) => ["start_worker", "retry_worker"].includes(a.kind)) ? run.aborted ? "RECONCILIATION_ABORTED" : "START_NOT_EXECUTED" : run.planningFailure ? `PLANNING_${run.planningFailure}`.slice(0, 64) : run.aborted ? "RECONCILIATION_ABORTED" : "PLANNER_NOT_PROPOSED");
@@ -73764,8 +73931,8 @@ ${marker2}`;
     return report;
   }
 };
-function startable(t, readyIsGrant) {
-  return t.issue.state === "open" && !t.blocked && !t.latest && !t.hasOpenPR && !t.hasClosingMerge && !t.executions.some((e) => e.active) && !t.refusal?.waiting && !t.loop?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || t.issue.labels.includes("harness:ready"));
+function startable(t, readyIsGrant, trustedActors) {
+  return t.issue.state === "open" && !t.blocked && !t.latest && !t.hasOpenPR && !t.hasClosingMerge && !t.executions.some((e) => e.active) && !t.refusal?.waiting && !t.loop?.waiting && !(t.subscriptionApproval && !t.subscriptionApproval.approved) && t.issue.labels.includes(managedLabel) && (!readyIsGrant || hasReadyGrant(t.issue, trustedActors));
 }
 function deniedCode(reason) {
   if (reason === "Maximum parallel workers reached") return "WAITS_FOR_SLOT";
@@ -74885,10 +75052,11 @@ var GitHubMergePort = class {
     }
   }
   /** The latest attempt of every Actions job on `head`, named and reported like its check run. */
-  async actionJobs(head) {
-    const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, per_page: 100 });
+  async actionJobs(head, branch) {
+    const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, ...branch ? { branch } : {}, per_page: 100 });
     const checks = [];
-    for (const run of runs.filter((r) => r.head_sha === head)) {
+    const mine = runs.filter((r) => r.head_sha === head && (!branch || r.head_branch === branch)).sort((x, y) => x.id - y.id);
+    for (const run of mine) {
       const jobs = await this.api.paginate(this.api.actions.listJobsForWorkflowRun, { ...this.target, run_id: run.id, filter: "latest", per_page: 100 });
       checks.push(...jobs.map((j) => {
         const steps = (j.steps ?? []).filter((x) => x.conclusion === "failure").map((x) => x.name);
@@ -74899,7 +75067,7 @@ var GitHubMergePort = class {
         };
       }));
     }
-    return checks;
+    return branch ? [...new Map(checks.map((c) => [c.name, c])).values()] : checks;
   }
   /** `maxBytes` bounds the whole loaded context; a context larger than one review part is split by merge/parts.ts. */
   async context(facts, maxFiles, maxBytes) {
@@ -75116,11 +75284,21 @@ var GitHubMergePort = class {
     if (!pr.draft) return;
     await this.api.graphql("mutation($id:ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { isDraft } } }", { id: pr.node_id });
   }
-  /** The checks of a base commit, read like those of a head (check runs, else the Actions jobs). */
-  async baseChecks(base) {
-    const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: "latest", per_page: 100 }).then((list2) => list2.map((c) => ({ name: c.name, state: c.status === "completed" ? c.conclusion ?? "unknown" : c.status }))).catch(async (error62) => {
+  /** The checks of a base commit on the base branch `branch` (runs of other branches at the same commit are ignored); the newest run per name counts. */
+  async baseChecks(base, branch) {
+    const runs = await this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: base, filter: "latest", per_page: 100 }).then((list2) => {
+      const newest = /* @__PURE__ */ new Map();
+      for (const c of list2) {
+        const on = c.check_suite?.head_branch;
+        if (branch && on !== void 0 && on !== null && on !== branch) continue;
+        if (branch && !on) continue;
+        if (newest.has(c.name) && newest.get(c.name).id > c.id) continue;
+        newest.set(c.name, { id: c.id, state: c.status === "completed" ? c.conclusion ?? "unknown" : c.status });
+      }
+      return [...newest].map(([name, c]) => ({ name, state: c.state }));
+    }).catch(async (error62) => {
       if (!forbidden(error62)) throw error62;
-      return (await this.actionJobs(base)).map(({ name, state }) => ({ name, state }));
+      return (await this.actionJobs(base, branch)).map(({ name, state }) => ({ name, state }));
     });
     return runs;
   }
@@ -75203,6 +75381,9 @@ ${heldBackTrailer(data.id)}`;
     await api.git.updateRef({ ...this.target, ref: `heads/${facts.headBranch}`, sha: commit, force: false });
     return commit;
   }
+  async addLabel(number5, label2) {
+    await this.api.issues.addLabels({ ...this.target, issue_number: number5, labels: [label2] });
+  }
   async needsHuman(number5, on) {
     if (on) {
       await this.api.issues.addLabels({ ...this.target, issue_number: number5, labels: [needsHumanLabel] });
@@ -75254,6 +75435,7 @@ function reviewInput(input2, config2) {
     trustedScope: input2.trustedScope,
     trustedInstructions: input2.trustedInstructions,
     ...input2.validationNote ? { trustedValidationNote: input2.validationNote } : {},
+    ...input2.heldBackNote ? { trustedHeldBackNote: input2.heldBackNote } : {},
     trustedMergeRequirements: {
       requiredChecks: config2.merge.requiredChecks,
       updateBranch: config2.merge.updateBranch,
@@ -75602,6 +75784,20 @@ var heldChanges = (data) => data.files.map((x) => {
 ${unifiedDiff(null, text3)}`
   };
 });
+var heldBackNote = (data) => `The files ${data.files.map((x) => x.path).join(", ")} are held back on purpose until a person approves them: the Factory has not pushed them to the branch, so they are missing there by design. They appear in untrustedChanges with status "held-back" or "removed" and are part of this change; judge them like any other changed file. A finding that only complains that these files are not on the branch (or are held back) is no finding: do not report it as blocking and do not request changes for it.`;
+var absence = /nicht\s+(auf|in|an)\s+(dem|der)\s+(branch|head|pr)\b|(fehlt|fehlen|missing|absent)\s+(auf|in|im|from|on)\s+(dem\s+|the\s+)?(branch|head|pr)\b|not\s+(on|in|present on|present in)\s+the\s+(branch|head|pr)\b|(zurückgehalten\w*|held[- ]back|withheld)\b.{0,40}\bnicht\b|nicht\b.{0,40}\bzurückgehalten/i;
+var onlyAbsence = (text3) => {
+  const parts = text3.split(/(?<=[.!?;])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
+  return parts.length > 0 && parts.every((x) => absence.test(x));
+};
+function withoutHeldAbsence(review, data) {
+  const paths = new Set(data.files.map((x) => x.path));
+  const only = (x) => x.severity === "blocking" && paths.has(x.path.replace(/^\.?\//, "")) && onlyAbsence(`${x.explanation}`);
+  if (!review.findings.some(only)) return review;
+  const findings = review.findings.map((x) => only(x) ? { ...x, severity: "warning" } : x);
+  const blocking = findings.some((x) => x.severity === "blocking");
+  return { ...review, findings, decision: review.decision === "request_changes" && !blocking ? "merge" : review.decision };
+}
 function heldBack(f) {
   const id = heldBackIdIn(f.body);
   if (!id) return null;
@@ -75620,7 +75816,14 @@ async function holdBack(f, held, task, snapshot2) {
   const approver = await this.approverOf(f.comments, id, f.number);
   if (!approver) {
     const line = `/harness approve ${id}`;
-    this.note(f.number, "approval-required", `Sensible \xC4nderung im GitHub-Ordner, wartet auf Freigabe. Freigeben mit diesem Kommentar am PR: ${line}`, "critical", { id, overrule: false });
+    const olderIds = [...new Set(f.comments.filter((c) => this.config.manager.trustedActors.includes(c.author)).map((c) => parseHeldBack(c.body)?.id).filter((x) => !!x && x !== id))];
+    const lapsed = [];
+    for (const older of olderIds) {
+      const by = await this.approverOf(f.comments, older, f.number);
+      if (by) lapsed.push({ id: older, approver: by });
+    }
+    const lapseText = lapsed.length ? `Die Freigabe von ${lapsed.map((l) => `@${l.approver} (Kennung \`${l.id.slice(0, 12)}\u2026\`)`).join(", ")} ist verfallen: die zur\xFCckgehaltene \xC4nderung hat sich ge\xE4ndert und tr\xE4gt die neue Kennung \`${id}\`. ` : "";
+    this.note(f.number, "approval-required", `${lapseText}Sensible \xC4nderung im GitHub-Ordner, wartet auf Freigabe. Freigeben mit diesem Kommentar am PR: ${line}`, "critical", { id, overrule: false });
     const request2 = {
       type: "merge_approval_required",
       prNumber: f.number,
@@ -75633,7 +75836,7 @@ async function holdBack(f, held, task, snapshot2) {
     await this.event(f, `merge-approval-required:${id}`, request2);
     await this.needsHuman(f, true, task, "approval");
     if (task) await this.approvalOnTask(task, snapshot2, request2, true);
-    await this.explain(f, `Sensible \xC4nderung im GitHub-Ordner, wartet auf Freigabe: ${data.files.map((x) => `\`${x.path.replaceAll("`", "")}\``).join(", ")}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
+    await this.explain(f, `${lapseText}Sensible \xC4nderung im GitHub-Ordner, wartet auf Freigabe: ${data.files.map((x) => `\`${x.path.replaceAll("`", "")}\``).join(", ")}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
     return false;
   }
   return this.pushHeld(f, id, data, approver, task);
@@ -75787,19 +75990,20 @@ ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weitere
 }
 
 // src/merge/branch-update.ts
+var baseRedTtlMs = 5 * 6e4;
 var baseRedCache = /* @__PURE__ */ new Map();
-function baseRed(base) {
-  const id = `${this.api.repository.toLowerCase()}@${base}`;
-  let known = baseRedCache.get(id);
-  if (!known) {
-    known = (this.api.baseChecks?.(base) ?? Promise.resolve([])).then((list2) => new Set(list2.filter((c) => c.state === "failure").map((c) => c.name)), () => {
-      baseRedCache.delete(id);
-      return /* @__PURE__ */ new Set();
-    });
-    baseRedCache.set(id, known);
-    if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value);
-  }
-  return known;
+function baseRed(base, branch) {
+  const id = `${this.api.repository.toLowerCase()}@${base}@${branch ?? ""}`;
+  const now = Date.now();
+  const hit2 = baseRedCache.get(id);
+  if (hit2 && now - hit2.at < baseRedTtlMs) return hit2.red;
+  const red = (this.api.baseChecks?.(base, branch) ?? Promise.resolve([])).then((list2) => new Set(list2.filter((c) => c.state === "failure").map((c) => c.name)), () => {
+    baseRedCache.delete(id);
+    return /* @__PURE__ */ new Set();
+  });
+  baseRedCache.set(id, { at: now, red });
+  if (baseRedCache.size > 50) baseRedCache.delete(baseRedCache.keys().next().value);
+  return red;
 }
 async function laterCommits(f, publishedHead) {
   const refused = "Der Head entspricht nicht dem ver\xF6ffentlichten, validierten Commit; die Factory mergt keine fremden \xC4nderungen.";
@@ -76067,7 +76271,10 @@ async function reviewAndAssess(c) {
   const { maxFiles, maxContextBytes } = this.config.merge.review, maxParts = this.config.merge.review.maxParts ?? defaultMaxParts;
   const load2 = () => context2 ??= this.api.context(current, maxFiles, maxContextBytes * maxParts).then(async (input2) => {
     if (sourceTask) input2.sourceTask = sourceTask;
-    if (heldCheck && !heldPushed && held?.data) input2.changes = [...input2.changes, ...heldChanges(held.data)];
+    if (heldCheck && !heldPushed && held?.data) {
+      input2.changes = [...input2.changes, ...heldChanges(held.data)];
+      input2.heldBackNote = heldBackNote(held.data);
+    }
     if (earlierRequest) input2.rework = {
       reviewedHead: earlierRequest.head,
       findings: earlierRequest.review.findings,
@@ -76155,6 +76362,7 @@ async function reviewAndAssess(c) {
       }
     }
     located = combine(round.reviews, total);
+    if (heldCheck && !heldPushed && held?.data) located = withoutHeldAbsence(located, held.data);
     const result = mergeReviewSchema.parse(plainReview(located));
     recordLlmVerdict("review", result.decision, rejects(result));
     calls.answered = true;
@@ -76366,6 +76574,10 @@ async function finishStep(c) {
     if (await this.updateBranch(live2, snapshot2, ownership2, adopted, "KI hat eine Branch-Aktualisierung veranlasst. Neue Tests und eine neue KI-Entscheidung sind vor dem Merge erforderlich.")) report.updated++;
     return;
   }
+  if (this.dokuPull(live2, liveOwner)) {
+    await this.dokuHold(live2, number5);
+    return;
+  }
   const gate = mergeGate(live2, this.config);
   if (gate) {
     this.note(number5, "gate", gate);
@@ -76532,7 +76744,7 @@ async function checksStep(c) {
       return true;
     }
     if (failed.length && this.api.baseChecks) {
-      const onBase = await this.baseRed(f.base);
+      const onBase = await this.baseRed(f.base, f.baseBranch);
       const same = failed.filter((c2) => onBase.has(c2.name));
       if (same.length === failed.length) {
         at.phase = "Basis ebenfalls rot";
@@ -76552,6 +76764,11 @@ async function checksStep(c) {
     }
     const actionRequired = f.checks.some((c2) => c2.state === "action_required");
     const canRework = f.sameRepository && !blockedLabel(f);
+    if (failed.length) {
+      this.note(number5, "checks-failed", `Pflichtpr\xFCfung ${failed.map((c2) => c2.name).join(", ")} ist fehlgeschlagen.`);
+      await this.explain(f, `Pflichtpr\xFCfung ${failed.map((c2) => c2.name).join(", ")} ist fehlgeschlagen; kein Review und kein Merge f\xFCr diesen Stand. Die Factory startet hier keine Nacharbeit: der Ops-Agent entscheidet, ob der Code nachgearbeitet, die Jobs neu gestartet werden oder gewartet wird.`);
+      return true;
+    }
     const red = f.checks.filter((c2) => failedCheck(c2.state));
     if (red.length && canRework) {
       at.phase = "Nacharbeit wegen fehlgeschlagener Pr\xFCfung";
@@ -76564,11 +76781,6 @@ async function checksStep(c) {
         step: "checks-failed",
         what: `Pr\xFCfung ${names} ist fehlgeschlagen`
       });
-      return true;
-    }
-    if (failed.length) {
-      this.note(number5, "checks-failed", `Pflichtpr\xFCfung ${failed.map((c2) => c2.name).join(", ")} ist fehlgeschlagen.`);
-      await this.explain(f, `Pflichtpr\xFCfung ${failed.map((c2) => c2.name).join(", ")} ist fehlgeschlagen; kein Review und kein Merge f\xFCr diesen Stand.`);
       return true;
     }
     if (f.unresolvedThreads.length && canRework) {
@@ -77067,6 +77279,25 @@ async function failure2(c, error62) {
   return status === "403" || status === "429";
 }
 
+// src/merge/doku.ts
+function dokuPull(f, owner) {
+  return f.labels.includes(dokuLabel) || !!owner && dokuOrder(owner, this.config.manager.trustedActors);
+}
+async function dokuHold(f, number5) {
+  if (!f.labels.includes(dokuLabel) && this.api.addLabel) {
+    await this.api.addLabel(number5, dokuLabel);
+    f.labels = [...f.labels, dokuLabel];
+  }
+  this.note(number5, "waiting", dokuMergeText);
+  await this.explain(f, dokuMergeText);
+}
+async function dokuStep(c) {
+  if (!this.dokuPull(c.live, c.liveOwner)) return false;
+  if (c.review.decision !== "merge") return false;
+  await this.dokuHold(c.live, c.number);
+  return true;
+}
+
 // src/merge/manager.ts
 var MergeManager = class {
   constructor(api, config2, reviewer, correlationId, tasks, options = {}) {
@@ -77133,6 +77364,9 @@ var MergeManager = class {
   recheckStep = recheckStep;
   approvalStep = approvalStep;
   failure = failure2;
+  dokuPull = dokuPull;
+  dokuHold = dokuHold;
+  dokuStep = dokuStep;
   /** The head each pull request had when this pass last read it, and the risk class seen for a head (check runs). */
   heads = /* @__PURE__ */ new Map();
   risks = /* @__PURE__ */ new Map();
@@ -77197,6 +77431,7 @@ var MergeManager = class {
         const live2 = await this.recheckStep(verdicted);
         if (!live2) continue;
         const rechecked = { ...verdicted, ...live2 };
+        if (await this.dokuStep(rechecked)) continue;
         const approved2 = await this.approvalStep(rechecked);
         if (!approved2) continue;
         await this.finishStep({ ...rechecked, ...approved2 });
