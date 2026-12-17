@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { AcceptanceConfig, DocsAsset, DocsConfig } from '../config/index.js';
 import { removeTree } from '../acceptance/source.js';
 import type { SourceResult } from '../acceptance/source.js';
+import { docPathsInRepository, isDocLoop, touchesDocument, type MergedPullRequest } from './docs-prefilter.js';
 import type { DocCheckRequest } from '../acceptance/contract.js';
 import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, weekdays, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, DocRunRecord, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
@@ -54,6 +55,8 @@ export interface UiReviewPort {
   openIssueTitles(): Promise<string[]>;
 }
 /** What the doc-check role (software-factory#804) needs from GitHub; the broker holds the token, the service only gets directories. */
+/** Event mode of the documentation check: one check per document and hour; the window in which merges are looked at. */
+const docMergeIntervalMs = 3600000, docMergeWindowMs = 7 * 86400000;
 export interface DocsPort {
   /** The head commit of the default branch of `owner/name`. */
   head(repository: string): Promise<string>;
@@ -64,6 +67,8 @@ export interface DocsPort {
   /** Open pull requests with the label sf:doku, with their diff. */
   openPullRequests(repository: string): Promise<{ number: number; title: string; body: string; diff: string }[]>;
   createIssue(repository: string, title: string, body: string, labels: string[]): Promise<number>;
+  /** Pull requests merged into the default branch of the code repository since `since`, newest first, with labels and changed files (software-factory#806). */
+  mergedPullRequests?(since: Date): Promise<MergedPullRequest[]>;
 }
 export interface AcceptancePort {
   repository: string; repositoryId: number;
@@ -600,7 +605,7 @@ export class AcceptanceRunner {
     for (const asset of docs.assets) {
       const of = (r: RunRecord) => r.docCheck?.document === asset.id;
       // One attempt per document and Berlin day, whatever became of it.
-      if (records.some(r => of(r) && r.day === day)) continue;
+      if (records.some(r => of(r) && r.day === day && r.docCheck?.trigger !== 'merge')) continue;
       const docRepository = asset.repository ?? port.repository;
       let codeSha: string, docSha: string;
       try { codeSha = await docsPort.head(port.repository); docSha = docRepository === port.repository ? codeSha : await docsPort.head(docRepository); }
@@ -618,10 +623,74 @@ export class AcceptanceRunner {
     return 'done';
   }
 
-  private async runDocCheck(port: AcceptancePort, docsPort: DocsPort, docs: DocsConfig, asset: DocsAsset, a: { docRepository: string; codeSha: string; docSha: string; budget: number; earlier: RunRecord[] }): Promise<'ok' | 'stop'> {
+  /**
+   * The event mode of the documentation check (software-factory#806): after merges on the default branch of a repository with `docs.onMerge`, each document
+   * whose pre-filter matches (changed files against `covers`; loop protection for `sf:doku` pull requests and pure document changes) is checked, at most once
+   * per hour; merges in between ride along as `recentChanges` at the next run. It shares evaluation, duplicate detection and the daily cap with the nightly
+   * run. An event run that a limit stopped is not made up: it counts as the attempt, the nightly run covers it. Polled; never throws; one pass at a time.
+   */
+  async runDocsOnMerge(): Promise<void> {
+    if (this.docsBusy) return;
+    this.docsBusy = true;
+    try {
+      for (const port of this.deps.ports()) {
+        try { if (await this.runDocsMerge(port) === 'stop') break; }
+        catch (error) { this.log({ repository: port.repository, role: 'doc-check', trigger: 'merge', outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
+      }
+      await removeTree(join(this.deps.store.dir, '.archive')).catch(() => undefined);
+    } finally { this.docsBusy = false; }
+  }
+
+  async runDocsMerge(port: AcceptancePort): Promise<'done' | 'stop'> {
+    const docs = (await port.config()).docs;
+    if (!docs?.onMerge) return 'done';
+    const docsPort = port.docs;
+    if (!docsPort?.mergedPullRequests) { this.log({ repository: port.repository, role: 'doc-check', trigger: 'merge', outcome: 'not-supported' }); return 'done'; }
+    const now = this.now(), { day } = berlinTime(now);
+    const records = (await this.deps.store.list(acceptanceLimits.retentionDays, now, port.repository)).filter(r => r.role === 'doc-check' && r.docCheck);
+    for (const r of records) if (r.status === 'completed' && !r.published.followUp) await this.publishDoc(port, r).catch(() => undefined);
+    const docPaths = docPathsInRepository(docs.assets, port.repository);
+    const windowStart = now.getTime() - docMergeWindowMs;
+    const latest = (list: RunRecord[]) => list.sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
+    const plans: { asset: DocsAsset; recent: MergedPullRequest[]; fresh: MergedPullRequest[] }[] = [];
+    let merged: MergedPullRequest[] | undefined;
+    for (const asset of docs.assets) {
+      const mine = records.filter(r => r.docCheck?.document === asset.id);
+      const lastAttempt = latest(mine.slice()), lastValid = latest(mine.filter(r => r.status === 'completed'));
+      // One check per document and hour, whatever became of the last one.
+      if (lastAttempt && now.getTime() - Date.parse(lastAttempt.startedAt) < docMergeIntervalMs) { this.log({ repository: port.repository, role: 'doc-check', trigger: 'merge', document: asset.id, outcome: 'throttled' }); continue; }
+      const sinceValid = Math.max(windowStart, lastValid ? Date.parse(lastValid.startedAt) : 0), sinceAttempt = Math.max(windowStart, lastAttempt ? Date.parse(lastAttempt.startedAt) : 0);
+      merged ??= await docsPort.mergedPullRequests(new Date(windowStart));
+      const relevant = merged.filter(pr => !isDocLoop(pr, docPaths) && Date.parse(pr.mergedAt) > sinceValid);
+      // Only merges after the last attempt trigger; the earlier ones since the last valid check are handed along.
+      const fresh = relevant.filter(pr => Date.parse(pr.mergedAt) > sinceAttempt && touchesDocument(asset, pr.files, port.repository));
+      if (fresh.length === 0) continue;
+      plans.push({ asset, recent: relevant, fresh });
+    }
+    for (const { asset, recent } of plans) {
+      const docRepository = asset.repository ?? port.repository;
+      let codeSha: string, docSha: string;
+      try { codeSha = await docsPort.head(port.repository); docSha = docRepository === port.repository ? codeSha : await docsPort.head(docRepository); }
+      catch { this.log({ repository: port.repository, role: 'doc-check', trigger: 'merge', document: asset.id, outcome: 'head-unavailable' }); continue; }
+      const mine = records.filter(r => r.docCheck?.document === asset.id);
+      const lastValid = latest(mine.filter(r => r.status === 'completed'))?.docCheck;
+      if (lastValid && lastValid.codeSha === codeSha && lastValid.docSha === docSha && lastValid.docRepository === docRepository && lastValid.codeRepository === port.repository) {
+        this.log({ repository: port.repository, role: 'doc-check', trigger: 'merge', document: asset.id, outcome: 'unchanged' }); continue;
+      }
+      const spent = await this.docSpentToday(day), remaining = docLimits.dayUsd - spent;
+      if (remaining <= 0.01) { this.log({ repository: port.repository, role: 'doc-check', trigger: 'merge', outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
+      const budget = Math.round(Math.min(docs.maxCostUsd, remaining) * 100) / 100;
+      const recentChanges = recent.slice(0, 50).map(pr => ({ number: pr.number, title: pr.title.slice(0, 300), body: pr.body.slice(0, 4000), files: pr.files.slice(0, 100).map(f => f.slice(0, 300)) }));
+      const state = await this.runDocCheck(port, docsPort, docs, asset, { docRepository, codeSha, docSha, budget, earlier: mine, trigger: 'merge', recentChanges });
+      if (state === 'stop') return 'stop';
+    }
+    return 'done';
+  }
+
+  private async runDocCheck(port: AcceptancePort, docsPort: DocsPort, docs: DocsConfig, asset: DocsAsset, a: { docRepository: string; codeSha: string; docSha: string; budget: number; earlier: RunRecord[]; trigger?: 'merge'; recentChanges?: NonNullable<DocCheckRequest['recentChanges']> }): Promise<'ok' | 'stop'> {
     const now = this.now(), { day } = berlinTime(now);
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-doku-${randomBytes(4).toString('hex')}`;
-    const docCheck: DocRunRecord = { document: asset.id, kind: asset.kind, ...(asset.path ? { path: asset.path } : {}), target: a.docRepository, codeRepository: port.repository, codeSha: a.codeSha, docRepository: a.docRepository, docSha: a.docSha, deviations: [] };
+    const docCheck: DocRunRecord = { document: asset.id, kind: asset.kind, ...(asset.path ? { path: asset.path } : {}), target: a.docRepository, codeRepository: port.repository, codeSha: a.codeSha, docRepository: a.docRepository, docSha: a.docSha, deviations: [], ...(a.trigger ? { trigger: a.trigger } : {}) };
     const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: 'doc-check', issue: 0, issueTitle: `Doku-Prüfung: ${asset.id}`, pullRequest: 0, status: 'running', outcome: null,
       day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, docCheck, published: { followUp: true, comment: true, label: true } };
     // The attempt is on the volume before anything is loaded or called.
@@ -641,12 +710,13 @@ export class AcceptanceRunner {
       }
       inProgress = await this.docsInProgress(docsPort, a.docRepository, asset);
       let request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, role: 'doc-check', maxCostUsd: a.budget, timeoutMs: docLimits.runMs,
-        docCheck: { document: { id: asset.id, kind: asset.kind, path: asset.path ?? '.', audience: asset.audience.trim().slice(0, 500) }, codeDir, docDir, inProgress } };
+        docCheck: { document: { id: asset.id, kind: asset.kind, path: asset.path ?? '.', audience: asset.audience.trim().slice(0, 500) }, codeDir, docDir, inProgress, ...(a.recentChanges?.length ? { recentChanges: a.recentChanges } : {}) } };
       // The service takes bodies up to docCheckMaxBytes: shorten the pull request diffs, then drop them.
       for (const limit of [6000, 1500, 0]) {
         if (JSON.stringify(request.docCheck).length <= docCheckMaxBytes) break;
         inProgress = { ...inProgress, pullRequests: inProgress.pullRequests.map(p => ({ ...p, diff: p.diff.slice(0, limit) })) };
-        request = { ...request, docCheck: { ...request.docCheck!, inProgress } };
+        const recentChanges = request.docCheck!.recentChanges?.map(c => ({ ...c, body: c.body.slice(0, limit) }));
+        request = { ...request, docCheck: { ...request.docCheck!, inProgress, ...(recentChanges ? { recentChanges } : {}) } };
       }
       const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));
       response = parsed.success ? parsed.data : null;
@@ -818,5 +888,12 @@ export function startAcceptanceSchedule(runner: AcceptanceRunner, at: string, no
   const timer = setInterval(tick, 60000);
   timer.unref();
   tick();
+  return () => clearInterval(timer);
+}
+
+/** Polls for merges on the default branch for the event mode `docs.onMerge` (software-factory#806). */
+export function startDocsMergeSchedule(runner: AcceptanceRunner, everyMs = 5 * 60000): () => void {
+  const timer = setInterval(() => { void runner.runDocsOnMerge(); }, everyMs);
+  timer.unref();
   return () => clearInterval(timer);
 }

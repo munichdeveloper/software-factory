@@ -6,7 +6,7 @@ Example: code repository `munichdeveloper/controla`, documentation in the privat
 
 ```yaml
 docs:
-  onMerge: false              # reserved for the trigger after a merge (separate task); stored only
+  onMerge: true               # also check after merges on the default branch, see "Event mode"
   nightly: true               # check once per night, see FACTORY_DOCS_AT
   maxCostUsd: 3               # most one run may cost, at most 5
   assets:
@@ -27,6 +27,15 @@ docs:
 The broker starts the check from the time in the broker variable `FACTORY_DOCS_AT` (`HH:MM`, Europe/Berlin; without a value nothing runs; the service address `FACTORY_ACCEPTANCE_SERVICE_URL` is needed as for the acceptance). For each repository with `docs.nightly` and each document at most one attempt per Berlin day, and only if the default branch of the code repository or of the documentation repository changed since the last valid check of that document (the checked commits stand in the `run.json` on the volume). The attempt is written to the volume before the service is called, so a restart starts no second run.
 
 The broker loads the archive of the code commit and of the documentation commit with the token of the GitHub App (`GET /repos/{owner}/{repo}/tarball/{ref}`, also for private repositories) onto the shared volume, unpacks them read-only (same limits for archive and file size as the source text of the bug hunt) and hands the directories to the service. The service gets no token. The request also names the open `sf:doku` issues that the Factory App created for this document (title `Doku-Abgleich: <id>: …`) and the open `sf:doku` pull requests that concern it (title, shortened diff).
+
+**Event mode (`docs.onMerge`)**
+
+With `docs.onMerge: true` the broker also checks after merges on the default branch of the code repository (it polls every five minutes; no extra variable, but the service address `FACTORY_ACCEPTANCE_SERVICE_URL` is needed). `nightly` and `onMerge` are independent.
+
+- **Pre-filter (deterministic, per document):** the files of the merged pull requests are matched against `covers`. Without `covers`, every change outside the document's own `path` counts (for a document in another repository: every change).
+- **Loop protection:** a pull request with the label `sf:doku`, and a pull request that only changes files under document paths (`path` of the documents in this repository), trigger nothing and are not passed on.
+- **Bundling:** at most one check per document and hour (whatever became of the previous attempt). Merges in the meantime are not lost: the next run gets all merged pull requests since the last valid check (at most 7 days, 50 pull requests) as `recentChanges` (number, title, shortened body, files). Open `sf:doku` issues or pull requests never block a check; they go into the request as `inProgress` ("already in work").
+- **Shared with the nightly run:** same evaluation, same duplicate detection, same issues and the same daily cap (see Cost). An event run that stopped at a limit is not made up; the nightly run covers it. Event runs do not count as the nightly attempt of the day. Runs are marked `trigger: merge` in the record.
 
 ### Result
 

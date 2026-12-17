@@ -53,6 +53,20 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
         }
         return out;
       },
+      async mergedPullRequests(since) {
+        const { data: info } = await a.api.repos.get({ owner, repo });
+        const out: { number: number; title: string; body: string; labels: string[]; mergedAt: string; files: string[] }[] = [];
+        for (let page = 1; page <= 3; page++) {
+          const { data } = await a.api.pulls.list({ owner, repo, state: 'closed', base: info.default_branch, sort: 'updated', direction: 'desc', per_page: 50, page });
+          for (const p of data) if (p.merged_at && Date.parse(p.merged_at) > since.getTime()) out.push({ number: p.number, title: p.title, body: p.body ?? '', labels: p.labels.map(l => l.name), mergedAt: p.merged_at, files: [] });
+          if (data.length < 50 || Date.parse(data[data.length - 1]!.updated_at) <= since.getTime()) break;
+        }
+        const newest = out.sort((x, y) => y.mergedAt.localeCompare(x.mergedAt)).slice(0, 50);
+        // The files of pull requests with the label sf:doku are never needed: they trigger nothing.
+        for (const pr of newest.filter(p => !p.labels.includes(docLabel)))
+          pr.files = (await a.api.paginate(a.api.pulls.listFiles, { owner, repo, pull_number: pr.number, per_page: 100 }, (res, done) => { if (res.data.length < 100) done(); return res.data; })).slice(0, 300).map(f => f.filename);
+        return newest;
+      },
       async createIssue(repository, title, body, labels) {
         const [o, r] = repository.split('/') as [string, string], client = (a.apiFor ?? (() => a.api))(repository);
         return (await client.issues.create({ owner: o, repo: r, title, body, labels })).data.number;
