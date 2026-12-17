@@ -11,7 +11,7 @@ import { admissionRejectedSummary, infrastructureFailure } from '../state/recons
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
 import { opsOrdered } from './coding-context.js';
 import { describeResult, resultFingerprint } from '../state/loop.js';
-import { activeRunMaxAgeMs, checkExcerptMax, opsActionOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
+import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
   type OpsRepository } from './ops-agent.js';
 
 /**
@@ -104,9 +104,17 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const loop: OpsContext['loop'] = older && newer && newer.r.status !== 'success' && older.f.fingerprint === newer.f.fingerprint
         ? { repeated: describeResult(newer.f), results: [older, newer].map(x => ({ executionId: x.i.input.executionId, status: x.r.status, summary: untrustedText(x.r.summary, 600, false) })),
           opsRunSpent: opsOrdered(newer.i.input) } : null;
+      // The ops runs of this task version: ordered at (intent) and run minutes until their result, newest first.
+      const resultAt = new Map(events.flatMap(e => e.data.type === 'result' ? [[e.data.result.executionId, e.at] as const] : []));
+      const opsIntents = intents.filter(i => i.input.taskVersion === version && opsOrdered(i.input) && !refused(i));
+      const opsEvents = new Map(events.flatMap(e => e.data.type === 'intent' ? [[e.data.input.executionId, e.at] as const] : []));
+      const opsRuns = opsIntents.map(i => { const r = results.get(i.input.executionId); return { at: opsEvents.get(i.input.executionId) ?? '', status: r?.status ?? 'running', ...(r?.error ? { error: r.error } : {}), summary: untrustedText(r?.summary ?? '', 300, false) }; })
+        .reverse().slice(0, opsRunHistoryMax);
+      const opsMinutes = opsIntents.reduce((sum, i) => { const from = Date.parse(opsEvents.get(i.input.executionId) ?? ''), to = Date.parse(resultAt.get(i.input.executionId) ?? '');
+        return Number.isFinite(from) && Number.isFinite(to) && to > from ? sum + (to - from) / 60000 : sum; }, 0);
       let costUsd: number | undefined;
       if (task !== null && versionIds.length) try { costUsd = await a.store.usageCost(a.repositoryId, task, versionIds); } catch { costUsd = undefined; }
-      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, opsRuns, opsMinutes, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
         review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null };
     },
     /**
@@ -132,6 +140,10 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const summary = `\n\n### Software Factory – Ops-Lauf\n\nDer Ops-Agent hat für diese Aufgabe einen Ops-Lauf angeordnet: einen Lauf auf einem neuen Branch von der Basis, der klärt, wo und warum die Aufgabe hängt, und die Schritte einleitet, die es lösen (oder \`blocked\` mit einer Erklärung meldet). Er bekommt die Begründung der Factory, die fehlgeschlagene Validierung und die Ausgaben der Prüfungen und verbraucht keinen Versuch der Aufgabe.`;
       await a.api.issues.createComment({ owner, repo, issue_number: task, body: journal + summary });
     },
+    /** The ops run proposed `update_branch` (#838): the merge flow's own branch update (GitHub update-branch with the head as expected sha). */
+    async updateBranch({ pullRequest, head }) { return a.mergePort(await a.config()).update(pullRequest, head); },
+    /** The ops run proposed `ready_for_review` (#838): the merge flow's own release of a draft. */
+    async markReady({ pullRequest, head }) { await a.mergePort(await a.config()).ready!(pullRequest, head); },
     /** The ops run proposed `rerun_failed_checks` (#817): the failed jobs of the head's workflow runs that hold a named check are restarted; no commit. */
     async rerunFailedChecks({ pullRequest, head, checks }) {
       const runs = await a.api.paginate(a.api.actions.listWorkflowRunsForRepo, { owner, repo, head_sha: head, event: 'pull_request', per_page: 100 });
@@ -188,7 +200,8 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         if (!adopted && !factoryPullRequest({ headRefName: p.head.ref, foreignHead: p.head.repo?.full_name.toLowerCase() !== a.repository.toLowerCase() })) continue;
         const f = await port.facts(p.number), step = progress?.get(p.number), required = new Set([...config.merge.requiredChecks ?? [], ...f.nativeRequiredChecks ?? []]);
         pulls.push({ number: f.number, title: f.title, headBranch: f.headBranch, head: f.head, base: f.base, baseBranch: f.baseBranch, draft: f.draft, sameRepository: f.sameRepository,
-          labels: f.labels, mergeState: f.mergeState, checks: f.checks.map(c => ({ name: c.name, state: c.state, required: required.has(c.name), ...(c.summary ? { summary: inert(c.summary, checkExcerptMax) } : {}) })), mergeStep: step?.step ?? null, mergeDetail: step?.detail ?? null, adopted });
+          labels: f.labels, mergeState: f.mergeState, checks: f.checks.map(c => ({ name: c.name, state: c.state, required: required.has(c.name), ...(c.summary ? { summary: inert(c.summary, checkExcerptMax) } : {}) })), mergeStep: step?.step ?? null, mergeDetail: step?.detail ?? null, adopted,
+          behindBy: f.behindBy ?? null, unresolvedThreads: f.unresolvedThreads?.length });
       }
       // Required checks that are red on the base commit as well (the merge pass waits for the base): one entry per base commit.
       const redBases: { branch: string; base: string; checks: string[] }[] = [];
