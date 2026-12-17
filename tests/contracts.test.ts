@@ -18,7 +18,8 @@ describe('configuration, protocol and OpenAI transport', () => {
     expect(acceptanceCriteria('## Abnahmekriterien\n- Foto aufnehmen\n- Datei weiterhin auswählen\n\n## Nachweise\n- Smartphone prüfen')).toEqual(['Foto aufnehmen', 'Datei weiterhin auswählen']);
     expect(dependencies('References #123\nDepends on: #4, #5\nDepends on: #4')).toEqual([4, 5]);
     expect(dependencies('Depends on: #4, other/lib#291')).toEqual([4]);
-    expect(externalDependencies('Depends on: #4, other/lib#291\nDepends on: other/lib#291')).toEqual(['other/lib#291']);
+    expect(externalDependencies('Depends on: #4, other/lib#291\nDepends on: Other/Lib#291')).toEqual(['other/lib#291']);
+    expect(externalDependencies('Depends on: x/..#1, x/.#1')).toEqual([]);
     expect(canTransition('done', 'running')).toBe(false); expect(canTransition('running', 'awaiting-pr')).toBe(true);
   });
   it('validates the SF delegation and durable result envelopes', () => {

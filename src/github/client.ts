@@ -246,13 +246,12 @@ export class GitHubClient implements GitHubPort {
       try { dependencyStates.set(n, (await this.api.issues.get({ ...this.target, issue_number: n })).data.state === 'closed'); }
       catch { dependencyStates.set(n, false); }
     }
-    // `Depends on: owner/repo#n` in another repository: held while open; a repository the installation cannot read is named, never
+    // `Depends on: owner/repo#n` (also naming this repository): held while open; a repository the installation cannot read is named, never
     // counted as open or done silently. The state of a pull request is its merge/close state, like for a same-repository one.
     const external = new Map(native.external), foreignStates = new Map<string, string>();
     for (const issue of issues.filter(i => i.state === 'open')) {
       for (const ref of externalDependencies(issue.body)) {
         const [repoName, num] = ref.split('#') as [string, string], [owner, name] = repoName.split('/') as [string, string];
-        if (repoName.toLowerCase() === this.repository.toLowerCase()) continue;
         if (!foreignStates.has(ref)) {
           try { foreignStates.set(ref, (await this.api.issues.get({ owner, repo: name, issue_number: Number(num) })).data.state === 'closed' ? 'closed' : 'open'); }
           catch { foreignStates.set(ref, 'unreadable'); }
