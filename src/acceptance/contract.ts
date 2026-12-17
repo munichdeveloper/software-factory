@@ -167,6 +167,14 @@ export type DocCheckRequest = z.infer<typeof docCheckRequestSchema>;
 /** The pentest may run longer and cost more than the other roles (90 minutes, 15 USD); the request schema allows these upper limits and checks the lower ones of the other roles. */
 const pentestMaxMs = 90 * 60000, pentestMaxUsd = 15;
 const bugHuntLimits = { maxUsd: 10, maxMs: 60 * 60000 } as const;
+/** The GitHub hints of a pentest run (software-factory#824): at most 30 alerts per kind and 20 pull requests; the prompt cuts them to 20000 characters together. */
+export const pentestHintLimits = { alerts: 30, pullRequests: 20, chars: 20000 } as const;
+export const pentestHintsSchema = z.strictObject({
+  dependabot: z.array(z.strictObject({ package: z.string().max(200), version: z.string().max(200), advisory: z.string().max(100), severity: z.string().max(40), summary: z.string().max(500) })).max(pentestHintLimits.alerts).default([]),
+  codeScanning: z.array(z.strictObject({ rule: z.string().max(200), file: z.string().max(500), line: z.number().int().nonnegative().nullable(), severity: z.string().max(40) })).max(pentestHintLimits.alerts).default([]),
+  pullRequests: z.array(z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), files: z.array(z.string().max(500)).max(50), reasons: z.array(z.string().max(100)).max(10) })).max(pentestHintLimits.pullRequests).default([])
+});
+export type PentestHints = z.infer<typeof pentestHintsSchema>;
 const requestBase = z.strictObject({
   runId: z.string().regex(/^[a-z0-9-]{8,80}$/),
   /** GitHub id of the repository the run is for; the login names must be exactly its names (acceptanceLoginNames). */
@@ -203,6 +211,8 @@ const requestBase = z.strictObject({
   known: z.array(z.string().max(300)).max(200).optional(),
   /** Role bug-hunt: closed finding issues of the private repository to check again (untrusted data). */
   recheck: z.array(z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), body: z.string().max(6000) })).max(10).optional(),
+  /** Role pentest: hints from GitHub (open Dependabot and code scanning alerts, merged security-relevant pull requests); untrusted data, never findings by themselves. */
+  hints: pentestHintsSchema.optional(),
   /** Role ui-review: the engines (one browser server each) and the widths in px the agent goes through. Absent: all engines, 390/768/1280. Model and effort default to Sonnet, medium. */
   browsers: browsersList.optional(),
   viewports: viewportsList.optional(),
@@ -226,6 +236,7 @@ export const serviceRequestSchema = requestBase.superRefine((request, context) =
   if (!hunting && !uiReview && (request.logins || request.source || request.known || request.recheck || request.model || request.reasoningEffort)) context.addIssue({ code: 'custom', path: ['role'], message: 'logins, source, known and model belong to the bug-hunt, pentest and ui-review roles' });
   if (uiReview && (request.logins || request.source)) context.addIssue({ code: 'custom', path: ['role'], message: 'ui-review takes neither logins nor source' });
   if (!uiReview && (request.browsers || request.viewports)) context.addIssue({ code: 'custom', path: ['role'], message: 'browsers and viewports belong to the ui-review role' });
+  if (!pentest && request.hints) context.addIssue({ code: 'custom', path: ['hints'], message: 'hints belong to the pentest role' });
   if (!pentest && request.focus) context.addIssue({ code: 'custom', path: ['focus'], message: 'focus belongs to the pentest role' });
   // Only the pentest may run up to 90 minutes and 15 USD; every other role keeps its limits.
   if (!pentest && request.maxCostUsd > bugHuntLimits.maxUsd) context.addIssue({ code: 'custom', path: ['maxCostUsd'], message: `this role costs at most ${bugHuntLimits.maxUsd} USD` });

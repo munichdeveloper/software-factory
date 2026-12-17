@@ -1,8 +1,18 @@
 import type { Octokit } from '@octokit/rest';
 import type { AcceptanceCandidate, AcceptanceIssue, AcceptancePort } from './acceptance.js';
 import { unpackArchive } from '../acceptance/source.js';
-import { docLabel, followUpLabel, maxFollowUpChain, uiDefectLabel, uiSuggestionLabel } from '../acceptance/contract.js';
+import { decodeEvent } from '../state/events.js';
+import type { RiskRecord } from '../merge/risk.js';
+import { pentestHintLimits, type PentestHints, docLabel, followUpLabel, maxFollowUpChain, uiDefectLabel, uiSuggestionLabel } from '../acceptance/contract.js';
 import type { Config } from '../config/index.js';
+
+/** The security-relevant reasons of a stored risk assessment (factors security, auth, permissions; the hard rule auth); empty when there are none. */
+export function securityReasons(record: Pick<RiskRecord, 'factors' | 'ruleHits'>): string[] {
+  const reasons = new Set<string>();
+  for (const f of record.factors) if (f.factor === 'security' || f.factor === 'auth' || f.factor === 'permissions') reasons.add(f.factor);
+  for (const h of record.ruleHits ?? []) if (h.rule === 'auth') reasons.add('auth');
+  return [...reasons];
+}
 
 /** The acceptance run's GitHub access for one repository (software-factory#602). Only the broker holds these credentials. */
 export function githubAcceptancePort(a: { repositoryId: number; repository: string; api: Octokit; config(): Promise<Config>;
@@ -83,6 +93,37 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
       }
     },
     pentest: {
+      async dependabotAlerts() {
+        const { data } = await a.api.dependabot.listAlertsForRepo({ owner, repo, state: 'open', per_page: pentestHintLimits.alerts });
+        return data.slice(0, pentestHintLimits.alerts).map(x => ({ package: x.dependency?.package?.name ?? 'unknown', version: x.security_vulnerability?.vulnerable_version_range ?? 'unknown',
+          advisory: x.security_advisory?.ghsa_id ?? x.security_advisory?.cve_id ?? 'unknown', severity: x.security_vulnerability?.severity ?? x.security_advisory?.severity ?? 'unknown', summary: (x.security_advisory?.summary ?? '').slice(0, 500) }));
+      },
+      async codeScanningAlerts() {
+        const { data } = await a.api.codeScanning.listAlertsForRepo({ owner, repo, state: 'open', per_page: pentestHintLimits.alerts });
+        return data.slice(0, pentestHintLimits.alerts).map(x => ({ rule: (x.rule?.id ?? x.rule?.name ?? 'unknown').slice(0, 200), file: (x.most_recent_instance?.location?.path ?? 'unknown').slice(0, 500),
+          line: x.most_recent_instance?.location?.start_line ?? null, severity: x.rule?.security_severity_level ?? x.rule?.severity ?? 'unknown' }));
+      },
+      async securityPullRequests(since) {
+        const config = await a.config(), trusted = config.manager.trustedActors;
+        const { data: info } = await a.api.repos.get({ owner, repo });
+        const merged: { number: number; title: string; mergedAt: string }[] = [];
+        for (let page = 1; page <= 5; page++) {
+          const { data } = await a.api.pulls.list({ owner, repo, state: 'closed', base: info.default_branch, sort: 'updated', direction: 'desc', per_page: 50, page });
+          for (const p of data) if (p.merged_at && Date.parse(p.merged_at) > since.getTime()) merged.push({ number: p.number, title: p.title, mergedAt: p.merged_at });
+          if (data.length < 50 || Date.parse(data[data.length - 1]!.updated_at) <= since.getTime()) break;
+        }
+        const out: PentestHints['pullRequests'] = [];
+        for (const pr of merged.sort((x, y) => y.mergedAt.localeCompare(x.mergedAt)).slice(0, 50)) {
+          if (out.length >= pentestHintLimits.pullRequests) break;
+          const comments = await a.api.paginate(a.api.issues.listComments, { owner, repo, issue_number: pr.number, per_page: 100 }, (res, done) => { if (res.data.length < 100) done(); return res.data; });
+          const record = comments.flatMap(c => { const e = decodeEvent({ id: c.id, body: c.body ?? '', author: c.user?.login ?? '', createdAt: c.created_at }, trusted); return e?.data.type === 'merge_risk' ? [e.data.risk] : []; }).at(-1);
+          const reasons = record ? securityReasons(record) : [];
+          if (!reasons.length) continue;
+          const files = (await a.api.paginate(a.api.pulls.listFiles, { owner, repo, pull_number: pr.number, per_page: 100 }, (res, done) => { if (res.data.length < 100) done(); return res.data; })).slice(0, 50).map(f => f.filename.slice(0, 500));
+          out.push({ number: pr.number, title: pr.title.slice(0, 300), files, reasons });
+        }
+        return out;
+      },
       async productionUrl() {
         // The latest successful deployment of the environment `production` (not `acceptance.deploymentEnvironment`: the lock is about the real production) that names a URL.
         const deployments = await a.api.repos.listDeployments({ owner, repo, environment: 'production', per_page: 30 });
