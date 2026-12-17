@@ -2,7 +2,7 @@ import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 
 import { createReadStream } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { acceptanceResult, acceptanceLimits, acceptanceRoleName, docKind, findingSeverity } from '../acceptance/contract.js';
+import { acceptanceResult, acceptanceLimits, acceptanceRoleName, cvss31Vector, cweId, docKind, findingSeverity, pentestArea, pentestCoverageStatus } from '../acceptance/contract.js';
 
 /**
  * Acceptance runs on the evidence volume (software-factory#602): one directory per run with the service's files
@@ -22,7 +22,9 @@ export const findingRecordSchema = z.strictObject({
   published: z.enum(['pending', 'issue', 'advisory', 'private-issue', 'monitor', 'duplicate']),
   reference: z.string().optional(),
   /** Role ui-review: engine and width (px) of a defect. */
-  browser: z.enum(['chromium', 'firefox', 'webkit']).optional(), width: z.number().int().optional()
+  browser: z.enum(['chromium', 'firefox', 'webkit']).optional(), width: z.number().int().optional(),
+  /** Role pentest: weakness class and CVSS 3.1 vector of the finding. */
+  cwe: cweId.optional(), cvss: cvss31Vector.optional()
 });
 /** A design suggestion of the ui-review role: pending, issue (sf:ui-vorschlag issue, `reference` = number) or duplicate. */
 export const suggestionRecordSchema = z.strictObject({
@@ -73,6 +75,8 @@ export const runRecordSchema = z.strictObject({
   findings: z.array(findingRecordSchema).max(20).optional(),
   /** Bug-hunt run: the re-check of closed findings of the private repository (software-factory#796); `done` once the comment (and the reopening) is written. */
   rechecks: z.array(z.strictObject({ number: z.number().int().positive(), fixed: z.boolean(), observed: z.string(), done: z.boolean() })).max(20).optional(),
+  /** Pentest run: what was checked per area (exactly one entry per area); the next run's rotation reads it. */
+  coverage: z.array(z.strictObject({ area: pentestArea, status: pentestCoverageStatus, note: z.string() })).max(20).optional(),
   /** Doc-check run: the document, the checked commits and the deviations. */
   docCheck: docRunRecordSchema.optional(),
   /** Ui-review run: the design suggestions and what became of each (the defects are `findings`). */

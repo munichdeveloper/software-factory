@@ -82,17 +82,33 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
         return titles;
       }
     },
+    pentest: {
+      async productionUrl() {
+        // The latest successful deployment of the environment `production` (not `acceptance.deploymentEnvironment`: the lock is about the real production) that names a URL.
+        const deployments = await a.api.repos.listDeployments({ owner, repo, environment: 'production', per_page: 30 });
+        let checked = 0;
+        for (const d of deployments.data) {
+          if (checked >= 10) break;
+          const { data: statuses } = await a.api.repos.listDeploymentStatuses({ owner, repo, deployment_id: d.id, per_page: 1 });
+          if (statuses[0]?.state !== 'success') continue;
+          checked++;
+          const url = statuses[0].environment_url || statuses[0].target_url;
+          if (url) return url;
+        }
+        return null;
+      }
+    },
     bugHunt: {
       privateRepository(slug) {
         const [pOwner, pRepo] = slug.split('/') as [string, string];
         const target = { owner: pOwner, repo: pRepo };
-        const findings = (state: 'open' | 'closed', since?: string) => a.api.paginate(a.api.issues.listForRepo, { ...target, state, labels: 'sf:fehlersuche', ...(since ? { since } : {}), per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; });
+        const findings = (state: 'open' | 'closed', since?: string, labels = 'sf:fehlersuche') => a.api.paginate(a.api.issues.listForRepo, { ...target, state, labels, ...(since ? { since } : {}), per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; });
         return {
           async isPrivate() { return (await a.api.repos.get(target)).data.private === true; },
-          async openIssueTitles() { return (await findings('open')).filter(i => !i.pull_request).map(i => i.title); },
-          async closedFindings(since) {
+          async openIssueTitles(label) { return (await findings('open', undefined, label)).filter(i => !i.pull_request).map(i => i.title); },
+          async closedFindings(since, label) {
             // `since` filters by update time: a closing after the last run is an update, so the issue is listed; the closing time decides.
-            return (await findings('closed', since.toISOString())).filter(i => !i.pull_request && i.closed_at && Date.parse(i.closed_at) >= since.getTime()).map(i => ({ number: i.number, title: i.title, body: i.body ?? '' }));
+            return (await findings('closed', since.toISOString(), label)).filter(i => !i.pull_request && i.closed_at && Date.parse(i.closed_at) >= since.getTime()).map(i => ({ number: i.number, title: i.title, body: i.body ?? '' }));
           },
           async createIssue(title, body, labels) { return (await a.api.issues.create({ ...target, title, body, labels })).data.number; },
           async comment(issue, body) { await a.api.issues.createComment({ ...target, issue_number: issue, body }); },

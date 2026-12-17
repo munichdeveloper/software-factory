@@ -5,7 +5,7 @@ import { removeTree } from '../acceptance/source.js';
 import type { SourceResult } from '../acceptance/source.js';
 import { docPathsInRepository, isDocLoop, touchesDocument, type MergedPullRequest } from './docs-prefilter.js';
 import type { DocCheckRequest } from '../acceptance/contract.js';
-import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, weekdays, type AcceptanceResult, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestLabel, weekdays, type AcceptanceResult, type PentestArea, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, DocRunRecord, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
@@ -41,13 +41,18 @@ export interface BugHuntPort {
 export interface PrivateRepositoryPort {
   /** True only for a private repository; an unreachable repository is an error. Checked before anything is read or written. */
   isPrivate(): Promise<boolean>;
-  /** Titles of the open issues with the label sf:fehlersuche. */
-  openIssueTitles(): Promise<string[]>;
-  /** Issues with the label sf:fehlersuche closed since the given time. */
-  closedFindings(since: Date): Promise<{ number: number; title: string; body: string }[]>;
+  /** Titles of the open issues with the label (default sf:fehlersuche; the pentest asks for sf:pentest). */
+  openIssueTitles(label?: string): Promise<string[]>;
+  /** Issues with the label (default sf:fehlersuche) closed since the given time. */
+  closedFindings(since: Date, label?: string): Promise<{ number: number; title: string; body: string }[]>;
   createIssue(title: string, body: string, labels: string[]): Promise<number>;
   comment(issue: number, body: string): Promise<void>;
   reopen(issue: number): Promise<void>;
+}
+/** What the pentest role (software-factory#822) needs from GitHub beyond the bug-hunt port (source text, advisory, private repository). */
+export interface PentestPort {
+  /** The URL of the latest successful deployment of the environment `production`; null when there is none. An error means: not known (the pentest then does not start). */
+  productionUrl(): Promise<string | null>;
 }
 /** What the ui-review role (software-factory#717) needs from GitHub. */
 export interface UiReviewPort {
@@ -78,6 +83,8 @@ export interface AcceptancePort {
   uiReview?: UiReviewPort;
   /** Role bug-hunt; without it that role does not run. */
   bugHunt?: BugHuntPort;
+  /** Role pentest (it also needs `bugHunt`); without it that role does not run. */
+  pentest?: PentestPort;
   /** A neutral notice to the channel of the attention_required messages (Slack); never with details of a finding. */
   notify?(text: string): Promise<void>;
   config(): Promise<{ acceptance?: AcceptanceConfig | undefined; docs?: DocsConfig | undefined }>;
@@ -147,6 +154,8 @@ export interface AcceptanceDeps {
   /** Time the service gets per run, default 15 minutes. */
   timeoutMs?: number;
 }
+/** How many areas the broker names as the focus of a pentest run when no `focus` is configured. */
+const pentestFocusCount = 4;
 const defaultMonitorUrl = 'https://sf-monitor.srv2127002.hstgr.cloud/abnahmen';
 
 export class AcceptanceRunner {
@@ -163,20 +172,25 @@ export class AcceptanceRunner {
     this.busy = true;
     try {
       await this.deps.store.prune(this.now()).catch(() => []);
-      let stopped = false;
+      let stopped = false, rolesStopped = false;
       for (const port of this.deps.ports()) {
         try { if (await this.runRepository(port) === 'stop') { stopped = true; break; } }
         catch (error) { this.log({ repository: port.repository, outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
       }
       // The bug hunt comes after the acceptance and not when the acceptance stopped for a limit (account, cost, service): it shares the day's budget and the account.
       if (!stopped) for (const port of this.deps.ports()) {
-        try { if (await this.runBugHunt(port) === 'stop') break; }
+        try { if (await this.runBugHunt(port) === 'stop') { rolesStopped = true; break; } }
         catch (error) { this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
       }
-      // The UI review comes last, for the same reasons.
+      // The UI review comes next, for the same reasons.
       if (!stopped) for (const port of this.deps.ports()) {
-        try { if (await this.runUiReview(port) === 'stop') break; }
+        try { if (await this.runUiReview(port) === 'stop') { rolesStopped = true; break; } }
         catch (error) { this.log({ repository: port.repository, role: 'ui-review', outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
+      }
+      // The pentest comes last (software-factory#822): after the acceptance and all other roles, and not when one of them stopped for a limit.
+      if (!stopped && !rolesStopped) for (const port of this.deps.ports()) {
+        try { if (await this.runPentest(port) === 'stop') break; }
+        catch (error) { this.log({ repository: port.repository, role: 'pentest', outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
       }
     } finally { this.busy = false; }
   }
@@ -267,7 +281,7 @@ export class AcceptanceRunner {
     if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); return 'stop'; }
     // A cost that is not credible still counts against the day at the run's budget.
     const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
-    if (!response || response.status === 'invalid' || response.status === 'findings' || response.status === 'ui-review' || response.status === 'doc-check') {
+    if (!response || response.status === 'invalid' || response.status === 'findings' || response.status === 'pentest' || response.status === 'ui-review' || response.status === 'doc-check') {
       const invalidDays = new Set(earlier.filter(r => r.issue === task.issue.number && (r.status === 'invalid' || r.status === 'escalated')).map(r => r.day)).size + 1;
       if (invalidDays >= acceptanceLimits.maxInvalidDays) {
         const number = await port.createIssue(`Abnahme nicht auswertbar: ${task.issue.title}`.slice(0, 250),
@@ -305,42 +319,64 @@ export class AcceptanceRunner {
    * The weekly bug hunt (software-factory#716) of one repository: on the configured weekday, once per Berlin week, after the acceptance. The attempt is
    * recorded on the evidence volume before the service is called, so neither a restart of the broker nor a limit gives a second run in the same week.
    */
-  async runBugHunt(port: AcceptancePort): Promise<'done' | 'stop'> {
+  async runBugHunt(port: AcceptancePort): Promise<'done' | 'stop'> { return this.runHunt(port, 'bug-hunt'); }
+
+  /**
+   * The weekly pentest (software-factory#822) of one repository: the same trigger and the same private finding path as the bug hunt (every finding is a security finding),
+   * after the acceptance and all other roles, and never against the production deployment's URL.
+   */
+  async runPentest(port: AcceptancePort): Promise<'done' | 'stop'> { return this.runHunt(port, 'pentest'); }
+
+  /** The areas a pentest run starts with: the configured `focus`, else those that were `tested` longest ago (never tested first), the fixed order breaks ties. */
+  private pentestFocus(role: { focus?: PentestArea[] | undefined }, records: RunRecord[]): PentestArea[] {
+    if (role.focus?.length) return [...role.focus];
+    const last = new Map<PentestArea, string>();
+    // Newest first: the first record in which an area was tested is its latest test.
+    for (const r of records) for (const c of r.coverage ?? []) if (c.status === 'tested' && !last.has(c.area)) last.set(c.area, r.startedAt);
+    return pentestAreas.map((area, order) => ({ area, order, at: last.get(area) ?? '' })).sort((x, y) => x.at.localeCompare(y.at) || x.order - y.order).slice(0, pentestFocusCount).map(x => x.area);
+  }
+
+  private async runHunt(port: AcceptancePort, kind: 'bug-hunt' | 'pentest'): Promise<'done' | 'stop'> {
+    const pentest = kind === 'pentest', title = pentest ? 'Pentest' : 'Fehlersuche';
     const acceptance = (await port.config()).acceptance;
-    const role = acceptance?.roles?.find(r => r.kind === 'bug-hunt');
+    const role = acceptance?.roles?.find(r => r.kind === kind);
     if (!acceptance || !role) return 'done';
     if (!this.bound(port, acceptance)) return 'done';
     const hunt = port.bugHunt;
-    if (!hunt) { this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'not-supported' }); return 'done'; }
+    if (!hunt || pentest && !port.pentest) { this.log({ repository: port.repository, role: kind, outcome: 'not-supported' }); return 'done'; }
     const now = this.now(), { day } = berlinTime(now);
-    const records = (await this.deps.store.list(8, now, port.repository)).filter(r => r.role === 'bug-hunt');
+    const records = (await this.deps.store.list(pentest ? 30 : 8, now, port.repository)).filter(r => r.role === kind);
     // Findings that a crash left unpublished are finished first, without a new run.
     for (const r of records) if (r.status === 'completed') await this.publishFindings(port, r).catch(() => undefined);
     if (weekdayOf(day) !== role.weekday) return 'done';
-    if (records.some(r => weekStart(r.day) === weekStart(day))) { this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'weekly-done' }); return 'done'; }
+    if (records.some(r => weekStart(r.day) === weekStart(day))) { this.log({ repository: port.repository, role: kind, outcome: 'weekly-done' }); return 'done'; }
+    if (pentest && !(await this.pentestAllowed(port, acceptance.url))) return 'done';
     const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;
-    if (remaining <= 0.01) { this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
+    if (remaining <= 0.01) { this.log({ repository: port.repository, role: kind, outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
     const budget = Math.min(role.maxCostUsd, remaining);
-    const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-fehlersuche-${randomBytes(4).toString('hex')}`;
-    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: 'bug-hunt', issue: 0, issueTitle: 'Fehlersuche', pullRequest: 0, status: 'running', outcome: null,
+    const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-${pentest ? 'pentest' : 'fehlersuche'}-${randomBytes(4).toString('hex')}`;
+    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: kind, issue: 0, issueTitle: title, pullRequest: 0, status: 'running', outcome: null,
       day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], published: { followUp: true, comment: true, label: true } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
-    let response: ServiceResponse | null = null, unavailable = false, recheck: { number: number; title: string; body: string }[] = [];
+    let response: ServiceResponse | null = null, unavailable = false, recheck: { number: number; title: string; body: string }[] = [], priv: PrivateRepositoryPort | null = null;
     try {
       // The source text only of a public repository, and only of the commit that is deployed on the test instance.
       const isPublic = await hunt.isPublic().catch(() => false), sha = isPublic ? await hunt.deployedCommit().catch(() => null) : null;
-      if (!sha) this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'no-source', reason: isPublic ? 'no-deployed-commit' : 'private-repository' });
-      const priv = await this.privateRepository(port, acceptance);
-      const known = [...await hunt.openIssueTitles().catch(() => []), ...await hunt.openAdvisoryTitles().catch(() => []), ...await priv?.openIssueTitles().catch(() => []) ?? []].map(t => t.slice(0, 300)).slice(0, 200);
+      if (!sha) this.log({ repository: port.repository, role: kind, outcome: 'no-source', reason: isPublic ? 'no-deployed-commit' : 'private-repository' });
+      priv = await this.privateRepository(port, acceptance, kind);
+      // The pentest's findings only exist in the private repository, as advisory drafts or in the monitor: its known findings come from there, never from public issues.
+      const known = (pentest ? [...await priv?.openIssueTitles(pentestLabel).catch(() => []) ?? [], ...await hunt.openAdvisoryTitles().catch(() => [])]
+        : [...await hunt.openIssueTitles().catch(() => []), ...await hunt.openAdvisoryTitles().catch(() => []), ...await priv?.openIssueTitles().catch(() => []) ?? []]).map(t => t.slice(0, 300)).slice(0, 200);
       // Closed findings of the private repository since the last run are checked again.
       const lastRun = records.map(r => Date.parse(r.startedAt)).filter(Number.isFinite).sort((a, b) => b - a)[0];
-      const closed = priv ? (await priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000)).catch(() => [])).slice(0, 10) : [];
+      const closed = priv ? (await (pentest ? priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000), pentestLabel) : priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000))).catch(() => [])).slice(0, 10) : [];
       recheck = closed.map(c => ({ number: c.number, title: c.title.slice(0, 300), body: c.body.slice(0, 6000) }));
       const notes = [acceptance.notes, role.notes].filter((n): n is string => !!n).join('\n\n').slice(0, 2000);
-      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, role: 'bug-hunt',
+      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, role: kind,
         ...(acceptance.logins?.length ? { logins: acceptance.logins } : {}), ...(notes ? { notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
         ...(role.model ? { model: role.model } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
+        ...(pentest ? { focus: this.pentestFocus(role as { focus?: PentestArea[] }, records) } : {}),
         ...(sha ? { source: { repository: port.repository, sha } } : {}), known, ...(recheck.length ? { recheck } : {}),
         maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: role.maxMinutes * 60000 };
       const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));
@@ -348,36 +384,59 @@ export class AcceptanceRunner {
     } catch { unavailable = true; }
     const finished = { ...record, finishedAt: this.now().toISOString() };
     // The service may have used its budget before the connection broke, so the run's budget counts against the day.
-    if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'service-unavailable' }); return 'stop'; }
+    if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); this.log({ repository: port.repository, role: kind, outcome: 'service-unavailable' }); return 'stop'; }
     const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
-    if (!response || response.status !== 'findings') {
+    const result = response?.status === 'findings' && !pentest ? response : response?.status === 'pentest' && pentest ? response : null;
+    if (!response || !result) {
       if (response?.status === 'limit') {
         await this.deps.store.write({ ...finished, status: 'deferred', reason: response.reason, costUsd: cost });
-        this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'limit', reason: response.reason });
+        this.log({ repository: port.repository, role: kind, outcome: 'limit', reason: response.reason });
         return response.reason === 'usage' ? 'stop' : 'done';
       }
       await this.deps.store.write({ ...finished, status: 'invalid', reason: 'invalid-answer', costUsd: cost });
-      this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'invalid' });
+      this.log({ repository: port.repository, role: kind, outcome: 'invalid' });
       return 'done';
     }
-    const known = new Set((await Promise.all([hunt.openIssueTitles(), hunt.openAdvisoryTitles()].map(p => p.catch(() => [] as string[])))).flat().map(titleKey));
-    const files = new Map(response.files.map(path => [path.replace(/\//g, '__'), path] as const));
+    const answer = result.answer;
+    const keyOf = (t: string) => titleKey(pentest ? t.replace(/^Pentest:\s*/i, '') : t);
+    const knownNow = pentest ? [await priv?.openIssueTitles(pentestLabel).catch(() => [] as string[]) ?? [], await hunt.openAdvisoryTitles().catch(() => [] as string[])]
+      : await Promise.all([hunt.openIssueTitles(), hunt.openAdvisoryTitles()].map(p => p.catch(() => [] as string[])));
+    const known = new Set(knownNow.flat().map(keyOf));
+    const files = new Map(result.files.map(path => [path.replace(/\//g, '__'), path] as const));
     const byBase = (name: string) => [...files].find(([key, path]) => key === name || path.split('/').pop() === name)?.[0];
     const evidence = [...files].filter(([name]) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,299}$/.test(name)).map(([name, path]) => ({ name, path }));
     const findings: FindingRecord[] = [];
-    for (const f of response.answer.findings.slice(0, maxFindings)) {
-      const key = titleKey(f.title), duplicate = known.has(key);
+    for (const f of answer.findings.slice(0, maxFindings)) {
+      const { cwe, cvss } = f as { cwe?: string; cvss?: string };
+      const key = keyOf(f.title), duplicate = known.has(key);
       known.add(key);
-      findings.push({ title: f.title, security: f.security || securityHint.test(`${f.title} ${f.observed} ${f.expected}`), severity: f.severity, steps: f.steps, observed: f.observed, expected: f.expected,
-        files: f.evidenceFiles.flatMap(n => byBase(n) ?? []), acceptanceCriteria: f.acceptanceCriteria, published: duplicate ? 'duplicate' : 'pending' });
+      // Every pentest finding is a security finding, whatever the agent said: it only ever takes the private way.
+      findings.push({ title: f.title, security: pentest || f.security || securityHint.test(`${f.title} ${f.observed} ${f.expected}`), severity: f.severity, steps: f.steps, observed: f.observed, expected: f.expected,
+        files: f.evidenceFiles.flatMap(n => byBase(n) ?? []), acceptanceCriteria: f.acceptanceCriteria, published: duplicate ? 'duplicate' : 'pending', ...(cwe ? { cwe } : {}), ...(cvss ? { cvss } : {}) });
     }
     const asked = new Set(recheck.map(r => r.number));
-    const rechecks = [...new Map(response.answer.rechecks.filter(r => asked.has(r.number)).map(r => [r.number, { number: r.number, fixed: r.fixed, observed: r.observed, done: false }] as const)).values()];
-    const completed: RunRecord = { ...finished, status: 'completed', costUsd: cost, summary: response.answer.summary, files: evidence, findings, ...(rechecks.length ? { rechecks } : {}) };
+    const rechecks = [...new Map(answer.rechecks.filter(r => asked.has(r.number)).map(r => [r.number, { number: r.number, fixed: r.fixed, observed: r.observed, done: false }] as const)).values()];
+    const completed: RunRecord = { ...finished, status: 'completed', costUsd: cost, summary: answer.summary, files: evidence, findings, ...(rechecks.length ? { rechecks } : {}), ...('coverage' in answer ? { coverage: answer.coverage } : {}) };
     await this.deps.store.write(completed);
-    await this.publishFindings(port, completed).catch(error => this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
-    this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'findings', findings: findings.length, costUsd: cost });
+    await this.publishFindings(port, completed).catch(error => this.log({ repository: port.repository, role: kind, outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
+    this.log({ repository: port.repository, role: kind, outcome: 'findings', findings: findings.length, costUsd: cost });
     return 'done';
+  }
+
+  /**
+   * The production lock of the pentest (software-factory#822): no run when the origin of `acceptance.url` is the origin of the URL of the latest successful deployment of the
+   * environment `production`. When that cannot be read, nothing is started either: a pentest never runs on a guess.
+   */
+  private async pentestAllowed(port: AcceptancePort, url: string): Promise<boolean> {
+    let production: string | null;
+    try { production = await port.pentest!.productionUrl(); }
+    catch { this.log({ repository: port.repository, role: 'pentest', outcome: 'not-started', reason: 'production-unknown' }); return false; }
+    if (production) {
+      let same = false;
+      try { same = new URL(production).origin === new URL(url).origin; } catch { /* a deployment URL that is no URL cannot name the target */ }
+      if (same) { this.log({ repository: port.repository, role: 'pentest', outcome: 'not-started', reason: 'production-target' }); return false; }
+    }
+    return true;
   }
 
   /**
@@ -491,7 +550,9 @@ export class AcceptanceRunner {
    * and Slack gets a neutral notice with the monitor link only. No public text names details of a security finding.
    */
   async publishFindings(port: AcceptancePort, record: RunRecord): Promise<void> {
-    if (record.role !== 'bug-hunt' || record.status !== 'completed' || !record.findings) return;
+    if (record.role !== 'bug-hunt' && record.role !== 'pentest' || record.status !== 'completed' || !record.findings) return;
+    // A pentest finding is always a security finding and only takes the private way (software-factory#822): private repository (label sf:pentest), advisory draft, monitor.
+    const pentest = record.role === 'pentest', title = pentest ? 'Pentest' : 'Fehlersuche', privateLabel = pentest ? pentestLabel : 'sf:fehlersuche';
     let current = record;
     const save = async (index: number, patch: Partial<FindingRecord>) => {
       current = { ...current, findings: current.findings!.map((f, i) => i === index ? { ...f, ...patch } : f) };
@@ -501,11 +562,11 @@ export class AcceptanceRunner {
     let failure: unknown, withheld = false;
     // The private companion repository (software-factory#796) is checked once, and only when a security finding or a re-check needs it.
     let priv: PrivateRepositoryPort | null | undefined;
-    const privateRepo = async () => priv !== undefined ? priv : priv = await this.privateRepository(port, (await port.config()).acceptance);
+    const privateRepo = async () => priv !== undefined ? priv : priv = await this.privateRepository(port, (await port.config()).acceptance, pentest ? 'pentest' : 'bug-hunt');
     for (const [index, f] of record.findings.entries()) {
       if (f.published !== 'pending') continue;
       try {
-        if (!f.security) {
+        if (!f.security && !pentest) {
           const body = `Die Fehlersuche hat auf der Testinstanz einen Fehler gefunden.\n\nGefunden von: Fehlersuche ${record.id}\n\nSchwere: ${f.severity}\n\n## Schritte\n\n${f.steps.map((s, i) => `${i + 1}. ${line(s, 500)}`).join('\n')}\n\n` +
             `## Beobachtung und Erwartung\n\nBeobachtet: ${line(f.observed, 2000)}\n\nErwartet: ${line(f.expected, 2000)}\n\nNachweise (Screenshots, Video, Trace, Antworten): ${monitor}\n\n## Acceptance criteria\n\n${f.acceptanceCriteria.map(c => `- ${line(c, 500)}`).join('\n')}\n`;
           const number = await port.createIssue(`Fehlersuche: ${line(f.title, 200)}`.slice(0, 250), body, ['harness:managed', 'sf:fehlersuche']);
@@ -513,18 +574,18 @@ export class AcceptanceRunner {
           continue;
         }
         const hunt = port.bugHunt;
-        const description = `Gefunden von: Fehlersuche ${record.id}\n\nSchwere: ${f.severity}\n\n## Schritte\n\n${f.steps.map((s, i) => `${i + 1}. ${line(s, 500)}`).join('\n')}\n\n## Beobachtung und Erwartung\n\nBeobachtet: ${line(f.observed, 2000)}\n\nErwartet: ${line(f.expected, 2000)}\n\n` +
+        const description = `Gefunden von: ${title} ${record.id}\n\nSchwere: ${f.severity}\n\n${f.cwe ? `${f.cwe}\n\n` : ''}${f.cvss ? `${f.cvss}\n\n` : ''}## Schritte\n\n${f.steps.map((s, i) => `${i + 1}. ${line(s, 500)}`).join('\n')}\n\n## Beobachtung und Erwartung\n\nBeobachtet: ${line(f.observed, 2000)}\n\nErwartet: ${line(f.expected, 2000)}\n\n` +
           `Nachweise im Monitor: ${monitor}\n\n## Acceptance criteria\n\n${f.acceptanceCriteria.map(c => `- ${line(c, 500)}`).join('\n')}\n`;
         const companion = await privateRepo();
         if (companion) {
           try {
-            const number = await companion.createIssue(`Fehlersuche: ${line(f.title, 200)}`.slice(0, 250), description, ['sf:fehlersuche']);
+            const number = await companion.createIssue(`${title}: ${line(f.title, 200)}`.slice(0, 250), description, [privateLabel]);
             await save(index, { published: 'private-issue', reference: `${(await port.config()).acceptance?.privateRepository}#${number}` });
             continue;
           } catch (error) {
             const status = (error as { status?: number }).status;
             if (status !== 403 && status !== 404) throw error;
-            this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'private-repository-unavailable', reason: 'issue-not-permitted' });
+            this.log({ repository: port.repository, role: record.role, outcome: 'private-repository-unavailable', reason: 'issue-not-permitted' });
           }
         }
         try {
@@ -548,21 +609,21 @@ export class AcceptanceRunner {
         if (!companion) break;
         try {
           if (!r.fixed) await companion.reopen(r.number);
-          await companion.comment(r.number, `${r.fixed ? 'Erneute Prüfung: behoben.' : 'Erneute Prüfung: weiterhin vorhanden. Das Issue wird wieder geöffnet.'}\n\nBeobachtet: ${line(r.observed, 1000)}\n\nGeprüft von: Fehlersuche ${record.id}\nNachweise im Monitor: ${monitor}\n`);
+          await companion.comment(r.number, `${r.fixed ? 'Erneute Prüfung: behoben.' : 'Erneute Prüfung: weiterhin vorhanden. Das Issue wird wieder geöffnet.'}\n\nBeobachtet: ${line(r.observed, 1000)}\n\nGeprüft von: ${title} ${record.id}\nNachweise im Monitor: ${monitor}\n`);
           current = { ...current, rechecks: current.rechecks!.map(x => x.number === r.number ? { ...x, done: true } : x) };
           await this.deps.store.write(current);
         } catch (error) { failure ??= error; }
       }
     }
-    if (withheld) await port.notify?.(`Fehlersuche ${record.repository}: Ein Befund liegt nur im Monitor vor (keine private Security Advisory möglich). Bitte dort prüfen: ${monitor}`).catch(() => undefined);
+    if (withheld) await port.notify?.(`${title} ${record.repository}: Ein Befund liegt nur im Monitor vor (keine private Security Advisory möglich). Bitte dort prüfen: ${monitor}`).catch(() => undefined);
     if (failure) throw failure;
   }
 
   /** The verified private companion repository of the configuration, else null with the reason in the log (the earlier behavior then applies). */
-  private async privateRepository(port: AcceptancePort, acceptance: AcceptanceConfig | undefined): Promise<PrivateRepositoryPort | null> {
+  private async privateRepository(port: AcceptancePort, acceptance: AcceptanceConfig | undefined, role: 'bug-hunt' | 'pentest' = 'bug-hunt'): Promise<PrivateRepositoryPort | null> {
     const slug = acceptance?.privateRepository;
     if (!slug) return null;
-    const log = (reason: string) => this.log({ repository: port.repository, role: 'bug-hunt', outcome: 'private-repository-unavailable', reason });
+    const log = (reason: string) => this.log({ repository: port.repository, role, outcome: 'private-repository-unavailable', reason });
     const repo = port.bugHunt?.privateRepository?.(slug);
     if (!repo) { log('not-supported'); return null; }
     try {
@@ -874,7 +935,9 @@ export class AcceptanceRunner {
         suggestions: (r.suggestions ?? []).map(s => ({ title: s.title, rationale: s.rationale, files: s.files, published: s.published, ...(s.reference ? { reference: s.reference } : {}) })) } : {}),
       ...(r.role === 'doc-check' && r.docCheck ? { document: { id: r.docCheck.document, kind: r.docCheck.kind, ...(r.docCheck.path ? { path: r.docCheck.path } : {}), repository: r.docCheck.docRepository }, docStatus: r.docCheck.verdict ?? null,
         codeSha: r.docCheck.codeSha, docSha: r.docCheck.docSha, deviations: r.docCheck.deviations.map(d => ({ title: d.title, codeRef: d.codeRef, docRef: d.docRef, observed: d.observed, expected: d.expected, published: d.published, ...(d.reference ? { reference: d.reference } : {}) })) } : {}),
-      ...(r.role === 'bug-hunt' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, security: f.security, severity: f.severity, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })) } : {}) }));
+      ...(r.role === 'bug-hunt' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, security: f.security, severity: f.severity, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })) } : {}),
+      ...(r.role === 'pentest' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, security: f.security, severity: f.severity, ...(f.cwe ? { cwe: f.cwe } : {}), ...(f.cvss ? { cvss: f.cvss } : {}), steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })),
+        coverage: r.coverage ?? [] } : {}) }));
   }
 }
 
