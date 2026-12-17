@@ -43,7 +43,9 @@ export const docRunRecordSchema = z.strictObject({
   /** The agent's verdict; absent until the answer was valid. */
   verdict: z.enum(['up-to-date', 'drift', 'missing']).optional(),
   deviations: z.array(z.strictObject({ title: z.string(), codeRef: z.string(), docRef: z.string(), observed: z.string(), expected: z.string(), published: z.enum(['pending', 'issue', 'duplicate']), reference: z.string().optional() })).max(10),
-  outline: z.array(z.string()).optional(), split: z.string().optional()
+  outline: z.array(z.string()).optional(), split: z.string().optional(),
+  /** `merge`: started by a merge on the default branch (software-factory#806); absent: the nightly run. */
+  trigger: z.literal('merge').optional()
 });
 export type DocRunRecord = z.infer<typeof docRunRecordSchema>;
 export const runRecordSchema = z.strictObject({

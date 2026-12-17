@@ -8,6 +8,8 @@ import type { ServiceRequest, ServiceResponse } from '../src/acceptance/contract
 import { AcceptanceRunner } from '../src/runtime/acceptance.js';
 import type { AcceptancePort, DocsPort } from '../src/runtime/acceptance.js';
 import { AcceptanceStore } from '../src/runtime/acceptance-store.js';
+import { isDocLoop, touchesDocument, type MergedPullRequest } from '../src/runtime/docs-prefilter.js';
+import type { DocsAsset } from '../src/config/index.js';
 
 const base = 'version: 1\nfactory:\n  scope: test\n';
 const docsYaml = (extra = '') => `${base}docs:\n  onMerge: true\n  nightly: true\n  maxCostUsd: 3\n  assets:\n    - id: handbuch\n      kind: manual\n      path: docs/handbuch\n      repository: o/code-doku\n      audience: Betreiber\n      covers: ['src/**']\n${extra}`;
@@ -255,5 +257,81 @@ describe('doc-check: archive of the GitHub port', () => {
     expect(await failing.docs!.archive('o/code', 'a'.repeat(40), join(dest, 'x'))).toEqual({ status: 'failed', reason: 'http-404' });
     const { removeTree } = await import('../src/acceptance/source.js');
     await removeTree(dest);
+  });
+});
+
+describe('doc-check on merge', () => {
+  const pr = (number: number, files: string[], over: Partial<MergedPullRequest> = {}): MergedPullRequest => ({ number, title: `PR ${number}`, body: 'b', labels: [], mergedAt: '2026-12-16T01:00:00Z', files, ...over });
+  const asset = (over: Partial<DocsAsset> = {}): DocsAsset => ({ id: 'handbuch', kind: 'manual', path: 'docs', audience: 'x', ...over });
+
+  it('pre-filters by covers, or by everything outside the document path', () => {
+    expect(touchesDocument(asset({ covers: ['src/**'] }), ['src/a/b.ts'], 'o/code')).toBe(true);
+    expect(touchesDocument(asset({ covers: ['src/**'] }), ['README.md', 'docs/a.md'], 'o/code')).toBe(false);
+    expect(touchesDocument(asset(), ['docs/a.md'], 'o/code')).toBe(false);
+    expect(touchesDocument(asset(), ['docs/a.md', 'src/x.ts'], 'o/code')).toBe(true);
+    expect(touchesDocument(asset({ repository: 'o/other' }), ['docs/a.md'], 'o/code')).toBe(true);
+  });
+  it('loop protection: label sf:doku and pure document changes trigger nothing', () => {
+    expect(isDocLoop(pr(1, ['src/a.ts'], { labels: ['sf:doku'] }), ['docs'])).toBe(true);
+    expect(isDocLoop(pr(1, ['docs/a.md', 'docs/b/c.md']), ['docs'])).toBe(true);
+    expect(isDocLoop(pr(1, ['docs/a.md', 'src/a.ts']), ['docs'])).toBe(false);
+  });
+
+  function merge(prs: () => MergedPullRequest[], over: Partial<DocsConfig> = {}) {
+    const s = setup({ docs: docs({ onMerge: true, nightly: false, assets: [{ id: 'handbuch', kind: 'manual', path: 'docs/handbuch', repository: 'o/code-doku', audience: 'Betreiber', covers: ['src/**'] }], ...over }) });
+    s.state.now = new Date('2026-12-16T10:00:00Z');
+    s.port.docs!.mergedPullRequests = async since => prs().filter(p => Date.parse(p.mergedAt) > since.getTime());
+    return s;
+  }
+
+  it('does nothing without onMerge or without a covered change', async () => {
+    const a = setup({ docs: docs({ onMerge: false }) });
+    a.port.docs!.mergedPullRequests = async () => [pr(1, ['src/a.ts'])];
+    const ra = await runnerFor(a.port, a.state, async () => answer('up-to-date'));
+    await ra.runner.runDocsOnMerge(); expect(ra.requests).toHaveLength(0);
+    const b = merge(() => [pr(1, ['README.md']), pr(2, ['src/a.ts'], { labels: ['sf:doku'] })]);
+    const rb = await runnerFor(b.port, b.state, async () => answer('up-to-date'));
+    await rb.runner.runDocsOnMerge(); expect(rb.requests).toHaveLength(0);
+  });
+
+  it('bundles: one run per hour, later merges come along as recentChanges, open doku items do not block', async () => {
+    const list = [pr(1, ['src/a.ts'], { mergedAt: '2026-12-16T09:00:00Z' })];
+    const s = merge(() => list);
+    s.state.now = new Date('2026-12-16T09:30:00Z');
+    const r = await runnerFor(s.port, s.state, async () => answer('up-to-date'));
+    await r.runner.runDocsOnMerge();
+    expect(r.requests).toHaveLength(1);
+    expect(r.requests[0]!.docCheck!.recentChanges).toEqual([{ number: 1, title: 'PR 1', body: 'b', files: ['src/a.ts'] }]);
+    list.push(pr(2, ['src/b.ts'], { mergedAt: '2026-12-16T09:40:00Z' }), pr(3, ['docs/handbuch/a.md', 'src/c.ts'], { mergedAt: '2026-12-16T09:45:00Z', labels: ['sf:doku'] }));
+    s.state.shas.code = 'e'.repeat(40);
+    s.state.now = new Date('2026-12-16T09:50:00Z');
+    await r.runner.runDocsOnMerge(); // within the hour
+    expect(r.requests).toHaveLength(1);
+    s.state.now = new Date('2026-12-16T10:35:00Z');
+    await r.runner.runDocsOnMerge();
+    expect(r.requests).toHaveLength(2);
+    expect(r.requests[1]!.docCheck!.recentChanges?.map(c => c.number)).toEqual([2]);
+    expect(r.requests[1]!.docCheck!.inProgress?.pullRequests.map(p => p.number)).toEqual([7]);
+    const records = await r.store.list(3, s.state.now);
+    expect(records.every(x => x.docCheck?.trigger === 'merge')).toBe(true);
+    await r.runner.runDocsOnMerge(); // nothing new
+    expect(r.requests).toHaveLength(2);
+  });
+
+  it('shares the daily cap and does not make up a run stopped by a limit', async () => {
+    const list = [pr(1, ['src/a.ts'], { mergedAt: '2026-12-16T09:00:00Z' })];
+    const s = merge(() => list);
+    s.state.now = new Date('2026-12-16T09:30:00Z');
+    const r = await runnerFor(s.port, s.state, async () => ({ status: 'limit', reason: 'cost', costUsd: 1 }));
+    await r.runner.runDocsOnMerge();
+    expect(r.requests).toHaveLength(1);
+    s.state.now = new Date('2026-12-16T11:30:00Z');
+    await r.runner.runDocsOnMerge(); // no new merge since the attempt: not repeated
+    expect(r.requests).toHaveLength(1);
+    // the nightly run is not blocked by the event run of the same day
+    const night = setup(); night.state.now = new Date('2026-12-16T20:30:00Z');
+    const n = await runnerFor(night.port, night.state, async () => answer('up-to-date'));
+    await n.runner.runDocsNightly();
+    expect(n.requests).toHaveLength(1);
   });
 });

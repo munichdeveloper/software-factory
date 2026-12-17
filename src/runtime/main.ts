@@ -33,7 +33,7 @@ import { AnalyticsIssueSync } from './analytics.js';
 import { IncidentLog } from './incidents.js';
 import { OpsAgent } from './ops-agent.js';
 import { githubOpsRepository } from './ops-agent-github.js';
-import { AcceptanceRunner, startAcceptanceSchedule } from './acceptance.js';
+import { AcceptanceRunner, startAcceptanceSchedule, startDocsMergeSchedule } from './acceptance.js';
 import { AcceptanceStore } from './acceptance-store.js';
 import { postJson } from './acceptance-client.js';
 import { githubAcceptancePort } from './acceptance-github.js';
@@ -537,8 +537,10 @@ export async function main(args = process.argv.slice(2)) {
     opsAgent?.start();
     const stopAcceptance = acceptanceAt && acceptanceService ? startAcceptanceSchedule(acceptance, acceptanceAt) : () => {};
     const stopDocs = docsAt && acceptanceService ? startAcceptanceSchedule(acceptance, docsAt, () => new Date(), 'docs') : () => {};
+    // The event mode `docs.onMerge` (software-factory#806): polled every five minutes; repositories without it cost one configuration read.
+    const stopDocsMerge = acceptanceService ? startDocsMergeSchedule(acceptance) : () => {};
     const stopCodexLogin = codexLogin ? startCodexLogin(codexLogin) : () => {};
-    const stopSchedule = () => { opsAgent?.stop(); stopAcceptance(); stopDocs(); stopCodexLogin(); return schedule.stop(); };
+    const stopSchedule = () => { opsAgent?.stop(); stopAcceptance(); stopDocs(); stopDocsMerge(); stopCodexLogin(); return schedule.stop(); };
     // Own interval (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.
     const runnerInterval = z.coerce.number().int().min(60).max(3600).parse(process.env.FACTORY_RUNNER_INTERVAL_SECONDS ?? '180');
     const stopRunners = runnerFallback ? startRunnerFallback(runnerFallback.fallback, runnerFallback.dispenser, runnerInterval * 1000) : () => {};
