@@ -73,6 +73,19 @@ export const conflictInstruction = 'Merge the current base branch into this bran
   + 'Regenerate generated files and lockfiles with the repository\'s own commands. Change nothing else.';
 /** What the run may do when the problem lies in the branch's history (software-factory#634). */
 const replaceInstruction = `If the problem lies in earlier commits of the branch and not in the current files (a secret scanner that flags a password an earlier commit held, a huge or binary commit, a broken merge history), do not patch the branch: leave the workspace with the clean, complete change and start your summary with \`${replaceMarker}\`. The Factory then publishes your complete change as a single commit on a new branch from the current base, opens a new pull request that names the old one and closes the old one. Only you decide this.`;
+/**
+ * What an ops run may propose instead of a code change (software-factory#817): the first line of its summary, with the workspace unchanged.
+ * The broker carries it out; the run decides which fits from the context (job-log tails, merge status, held-back changes).
+ */
+export const opsActionMarker = 'Action:';
+export const opsActionKinds = ['rerun_failed_checks', 'wait'] as const;
+export type OpsRunAction = typeof opsActionKinds[number];
+/** The action an ops run's summary proposes, or null. */
+export function opsActionOf(summary: string): OpsRunAction | null {
+  const m = new RegExp(`^\\s*${opsActionMarker}\\s*(${opsActionKinds.join('|')})\\b`, 'i').exec(summary);
+  return m ? m[1]!.toLowerCase() as OpsRunAction : null;
+}
+const actionInstruction = `Besides changing code you have two other possible outcomes, for a hang that no code change solves (the registry or mirror was unreachable, a rate limit, a job that failed for a reason outside the branch, a held-back change that waits for a person's approval): leave the workspace unchanged and start your summary with \`${opsActionMarker} rerun_failed_checks\` (the Factory restarts the failed jobs of the red required checks of the current head, without a new commit) or with \`${opsActionMarker} wait\` (the Factory does nothing and looks again only when the state changes: an approval, a check that ran again, a changed base). You decide which one fits. `;
 /** The one general order of every ops run (software-factory#579); the facts of the hang follow it as untrusted data. */
 export const opsInstruction = 'This task did not reach done: it is stuck. 1. Find out the state of the task and of its pull request, if there is one. '
   + '2. Find where and why it hangs. 3. Take the steps that solve it: change code or tests on this branch, finish the task, or report `blocked`. '
@@ -81,7 +94,7 @@ export const opsInstruction = 'This task did not reach done: it is stuck. 1. Fin
   + 'against the merge that cannot be solved without a person (a decision only a person can make, a token, secret or setting that must be '
   + 'configured before the merge, missing credit, contradictory requirements). Report it with a one-paragraph explanation and what a person has '
   + 'to decide, for example a proposed split of a task that is too large. A timeout, an infrastructure failure or a red check is no dead end: work on it. '
-  + replaceInstruction;
+  + actionInstruction + replaceInstruction;
 
 export type StuckKind = 'conflict' | 'needs-human' | 'review-rejected' | 'failed' | 'blocked' | 'stalled' | 'sanity' | 'starts-refused' | 'reconcile-failing' | 'dependency' | 'base-red';
 const kindOrder: StuckKind[] = ['conflict', 'needs-human', 'review-rejected', 'failed', 'blocked', 'sanity', 'starts-refused', 'reconcile-failing', 'dependency', 'base-red', 'stalled'];
@@ -161,6 +174,8 @@ export interface OpsContext {
    * code. Its explanation (the run's summary, untrusted) goes into the item's issue. Null otherwise.
    */
   opsBlocked?: { executionId: string; explanation: string } | null;
+  /** The latest attempt is an ops run that proposed an action instead of a change (software-factory#817): its summary starts with `Action: <kind>`. */
+  opsAction?: { executionId: string; kind: OpsRunAction } | null;
   /**
    * The last two runs of the task version ended the same way (a loop the Manager holds, #644). The ops agent orders at most one run on
    * it (`opsRunSpent`: the latest run already was that run) and gives it both results. Null without a repeat.
@@ -202,6 +217,11 @@ export interface OpsRepository {
   rework?(request: { task: number; pullRequest: number; head: string; executionId: string; review: MergeReview; key: string; context?: string }): Promise<void>;
   /** The ops run of a task without an open pull request (software-factory#579): a run of the task on a new branch from the base, with the hang context. */
   run?(request: { task: number; key: string; context?: string }): Promise<void>;
+  /**
+   * Restarts the failed jobs of the workflow runs of `head` that contain one of the `checks` (rerun-failed-jobs), without a new commit.
+   * Returns how many workflow runs were restarted.
+   */
+  rerunFailedChecks?(request: { pullRequest: number; head: string; checks: string[] }): Promise<number>;
   /** What the named checks of the head report: Actions job-log tails (secrets masked) or the checks' own output. Read only right before an ops run. */
   checkOutputs?(request: { head: string; checks: string[] }): Promise<CheckOutput[]>;
   /** Stuck tasks (number -> text) that got no ops run in this pass (hang without a run); shown in the monitor, replaced on every pass. */
@@ -254,6 +274,13 @@ const awaitsMerge = (p: OpsPull) => p.labels.includes('sf:doku') && p.mergeState
  * A run would only rework the change into a new approval id; the person's approval is the way forward.
  */
 export const awaitsHeldApproval = (p: OpsPull) => p.mergeStep === 'approval-required' && /GitHub-Ordner/.test(p.mergeDetail ?? '');
+/** The approval id and the files of the held-back change a pull request waits for, read from the merge pass's own status text (#817); null if it waits for none. */
+export function heldApprovalOf(p: OpsPull): { id: string | null; files: string[] } | null {
+  if (!awaitsHeldApproval(p)) return null;
+  const detail = p.mergeDetail ?? '';
+  const files = [...detail.matchAll(/`([^`\s]{1,200})`/g)].map(m => m[1]!).filter(f => f.startsWith('.github/')).slice(0, 20);
+  return { id: /\/harness approve ([A-Za-z0-9_-]{1,64})/.exec(detail)?.[1] ?? null, files };
+}
 /** A documentation order whose open pull requests are all green: waits for a person, no hang, no run. */
 const docWaits = (t: OpsTask, obs: OpsObservation) => {
   if (t.stage !== 'awaiting-person') return false;
@@ -461,7 +488,7 @@ export function conflictCause(files: string[] | undefined): string {
  * `issue`: a new issue of a task or pull request (counted for the daily limit); `repository-issue`: one of a repository-wide item
  * (not counted); `ops-run`: the ops run of one item state; `agent-slot`/`agent-action`: the budget of the ops runs.
  */
-export type OpsActionKind = 'conflict-run' | 'conflict-after' | 'issue' | 'repository-issue' | 'ops-run' | 'agent-action' | 'agent-slot';
+export type OpsActionKind = 'ops-action' | 'ops-wait' | 'conflict-run' | 'conflict-after' | 'issue' | 'repository-issue' | 'ops-run' | 'agent-action' | 'agent-slot';
 export interface OpsStore extends IncidentStore {
   /** The ops audit log (ops-audit.ts); a store without it logs nothing. */
   opsAuditAdd?(entry: NewOpsAuditEntry): Promise<void>;
@@ -545,6 +572,10 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
     '### The Factory\'s last status or failure reason', '',
     untrustedBlock('factory-status', [...s.reasons, ...(p?.mergeDetail && !s.reasons.includes(lineOf(p.mergeDetail, 300)) ? [lineOf(p.mergeDetail, 300)] : [])].map(r => lineOf(r, 300)).join('\n') || 'none'),
   ];
+  const held = p ? heldApprovalOf(p) : null;
+  if (held) head.push('### Waiting for approval of a held-back change', '',
+    `Pull request #${p!.number} reports nothing else that blocks it: it waits for a person to approve a change in the GitHub folder that is held back and not on the branch yet (approval ID ${held.id ? blockLabel(held.id) : 'unknown'}; files: ${held.files.length ? held.files.map(blockLabel).join(', ') : 'see the status above'}). `
+    + 'Do not rework the change: that would create a new approval ID. The fitting outcome is usually `Action: wait`.', '');
   if (context?.review) head.push('### Latest merge review', '', 'Its findings are in the context references (`sf-context review-finding`).', '',
     untrustedBlock(`review (${context.review.cause})`, lineOf(context.review.reason, 1000)));
   if (context?.loop) head.push('### Detected loop', '', 'The last two runs ended the same way on an input that has not changed. This is your one run on this loop: find what repeats and change the approach; if the same result comes again the task stays held.', '',
@@ -581,7 +612,7 @@ export interface PassReport { repositories: number; stuck: number; modelCalls: n
 /** What a pass did with a stuck item: an ops run was ordered, it waits for a stated reason, or it is a reported dead end (an issue for a person). */
 export type OpsOutcome = 'ordered' | 'waiting' | 'dead-end' | 'issue';
 export type OpsOutcomeCounts = Record<OpsOutcome, number>;
-export const waitReasons = ['active-run', 'waits-for-person', 'already-ordered', 'order-failed'] as const;
+export const waitReasons = ['active-run', 'waits-for-person', 'already-ordered', 'order-failed', 'ops-wait', 'ops-action'] as const;
 /** The start of the reason of a task in the monitor that is stuck without an ops run (the monitor counts these as "Hänger ohne Lauf"). */
 export const withoutRunText = 'Hänger ohne Lauf';
 const newReport = (): PassReport => ({ repositories: 0, stuck: 0, modelCalls: 0, opsRuns: 0, actions: 0, issuesCreated: 0, issuesClosed: 0, skipped: false, outcomes: { ordered: 0, waiting: 0, 'dead-end': 0, issue: 0 }, withoutRun: 0 });
@@ -936,8 +967,37 @@ export class OpsAgent {
         details: { reason: why, code: reason, kinds: stuck.kinds, factoryReasons: stuck.reasons, escalated: true, ...numbers } }, now);
       return { handled: false, attempts: [line], quiet: true, outcome: 'dead-end', reason };
     };
+    // The latest ops run proposed an action instead of a change (#817): the broker carries it out once; `wait` holds until the state changes.
+    const proposed = context?.opsAction;
+    if (proposed && p) {
+      const state = createHash('sha256').update(JSON.stringify([stuck.kinds.filter(k => k !== 'stalled'), [p.head, p.base, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep],
+        task ? [task.stage, task.status, [...task.labels].sort()] : null])).digest('hex').slice(0, 16);
+      const waitKey = `${proposed.executionId}@${state}`;
+      if (await store.opsClaim({ repository: port.repository, kind: 'ops-action', key: proposed.executionId, pullRequest: p.number, at: now.toISOString() })) {
+        if (proposed.kind === 'wait') {
+          await store.opsClaim({ repository: port.repository, kind: 'ops-wait', key: waitKey, pullRequest: p.number, at: now.toISOString() });
+          await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p.number, action: 'ops-action', itemKey: stuck.key, executionId: proposed.executionId,
+            summary: `Ops-Lauf ${proposed.executionId.slice(0, 7)} schlägt vor zu warten; die Factory tut nichts, bis sich der Stand ändert.`, details: { kind: proposed.kind, head: p.head } }, now);
+          return waiting('ops-wait');
+        }
+        const names = redRequired(p).map(c => c.name);
+        try {
+          if (!port.rerunFailedChecks || !names.length) throw new Error('NO_RERUN');
+          const runs = await port.rerunFailedChecks({ pullRequest: p.number, head: p.head, checks: names });
+          await store.opsResult(port.repository, 'ops-action', proposed.executionId, `neu gestartet: ${runs}`);
+          await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p.number, action: 'ops-action', itemKey: stuck.key, executionId: proposed.executionId,
+            summary: `Ops-Lauf ${proposed.executionId.slice(0, 7)}: ${runs} Workflow-Lauf/-Läufe mit fehlgeschlagenen Jobs der Pflichtprüfungen neu gestartet (kein neuer Commit).`, details: { kind: proposed.kind, head: p.head, checks: names, runs } }, now);
+          report.actions++;
+          return waiting('ops-action');
+        } catch {
+          await store.opsResult(port.repository, 'ops-action', proposed.executionId, opsRunFailed);
+          await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p.number, action: 'order-failed', itemKey: stuck.key, executionId: proposed.executionId,
+            summary: 'Der Neustart der roten Pflichtprüfungen konnte nicht ausgeführt werden.', details: { kind: proposed.kind, head: p.head, checks: names } }, now);
+        }
+      } else if (proposed.kind === 'wait' && await store.opsFind(port.repository, 'ops-wait', waitKey)) return waiting('ops-wait');
+    }
     // The latest ops run reported `blocked`: a reason against the merge that it cannot solve. Its explanation goes into the issue, no further run.
-    if (context?.opsBlocked) {
+    if (context?.opsBlocked && !proposed) {
       const blocked = context.opsBlocked;
       // The run's text is untrusted: one line as inline code, so it can neither format the issue nor mention anyone.
       const explanation = lineOf(blocked.explanation, 1500).replace(/`/g, "'");
@@ -970,7 +1030,7 @@ export class OpsAgent {
     const fingerprint = createHash('sha256').update(JSON.stringify([stuck.kinds.filter(k => k !== 'stalled'),
       p ? [p.head, p.base, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep] : null,
       task ? [task.stage, task.status, [...task.labels].sort()] : null,
-      latest ? (latest.opsRun && lostStatuses.includes(latest.status) && !latest.infrastructure ? ['ops-lost'] : [latest.status, latest.infrastructure, latest.status === 'success' ? null : latest.executionId]) : null, context?.refusedStarts ?? 0])).digest('hex').slice(0, 16);
+      latest ? (proposed ? ['ops-action'] : latest.opsRun && lostStatuses.includes(latest.status) && !latest.infrastructure ? ['ops-lost'] : [latest.status, latest.infrastructure, latest.status === 'success' ? null : latest.executionId]) : null, context?.refusedStarts ?? 0])).digest('hex').slice(0, 16);
     const stateKey = `${stuck.key}@${fingerprint}`;
     // An order that could not be written is tried again on the next pass (at most three times per state).
     let key = stateKey, tries = 0;

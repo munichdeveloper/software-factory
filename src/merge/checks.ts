@@ -47,7 +47,13 @@ export async function checksStep(this: MergeManager, c: Candidate): Promise<bool
     }
     const actionRequired = f.checks.some(c => c.state === 'action_required');
     const canRework = f.sameRepository && !blockedLabel(f);
-    // A red check goes back to rework with what it reports (issue #251); the Factory never dismisses a scanner finding.
+    // A red required check starts no rework here (software-factory#817): whether code, a restart of the jobs or waiting helps is the
+    // ops agent's decision. The pull request stays as it is; the agent picks it up.
+    if (failed.length) {
+      this.note(number, 'checks-failed', `Pflichtprüfung ${failed.map(c => c.name).join(', ')} ist fehlgeschlagen.`);
+      await this.explain(f, `Pflichtprüfung ${failed.map(c => c.name).join(', ')} ist fehlgeschlagen; kein Review und kein Merge für diesen Stand. Die Factory startet hier keine Nacharbeit: der Ops-Agent entscheidet, ob der Code nachgearbeitet, die Jobs neu gestartet werden oder gewartet wird.`); return true;
+    }
+    // Any other red check goes back to rework with what it reports (issue #251); the Factory never dismisses a scanner finding.
     const red = f.checks.filter(c => failedCheck(c.state));
     if (red.length && canRework) {
       at.phase = 'Nacharbeit wegen fehlgeschlagener Prüfung';
@@ -56,10 +62,6 @@ export async function checksStep(this: MergeManager, c: Candidate): Promise<bool
       await this.reworkOrHandOver(f, snapshot, ownership, adopted, { cause: 'checks', key, review: checksReview(red), step: 'checks-failed',
         what: `Prüfung ${names} ist fehlgeschlagen` });
       return true;
-    }
-    if (failed.length) {
-      this.note(number, 'checks-failed', `Pflichtprüfung ${failed.map(c => c.name).join(', ')} ist fehlgeschlagen.`);
-      await this.explain(f, `Pflichtprüfung ${failed.map(c => c.name).join(', ')} ist fehlgeschlagen; kein Review und kein Merge für diesen Stand.`); return true;
     }
     // Unresolved review comments are worked in by a rework; the Factory resolves no thread itself.
     if (f.unresolvedThreads.length && canRework) {

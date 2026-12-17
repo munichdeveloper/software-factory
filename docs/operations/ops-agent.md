@@ -39,6 +39,8 @@ current head and no rework is left or running, once per task version and head; a
   `factory_ops_seen`, so a broker restart does not start the clock again, and the base commit is no part of the pull request's
   state, so a moved base alone is no progress.
 
+**Actions instead of a change** (software-factory#817): besides code, an ops run may propose `Action: rerun_failed_checks` or `Action: wait`; see [ops-run-actions.md](ops-run-actions.md).
+
 **Nothing while work runs.** An item whose task has an active run gets neither an ops run nor an issue, whether it comes from
 an event, from `stalled` or from any other detection: the task is starting or running, its latest run (an ops run included) has no
 result yet, or a rework ordered by the ops agent or the merge pass (cause `ops` or `conflict`) has not started. An issue it already

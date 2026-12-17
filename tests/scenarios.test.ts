@@ -536,14 +536,26 @@ describe('the broker merges validated pull requests', () => {
     expect(w.factoryMerges.map(m => m.pr)).toEqual([pr]);
     await w.tick(); await healthy(w);
   });
-  it('leaves the branch alone while a checks rework continues it, when the base moves meanwhile, and merges the rework', async () => {
+  it('starts no rework of its own for a red required check: the pull request stays for the ops agent (SF #817)', async () => {
     const w = new World({ merging: true, rework: true }); w.open(1); await w.tick();
     const first = execution(w, 1);
     await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
     const pr = prs(w)[0]!.number;
     await w.mergePass(); expect(w.pulls.get(pr)!.draft).toBe(false);
-    w.completeChecks(pr, 'failure'); await w.mergePass();
-    expect(w.events(1).filter(e => e.type === 'merge_changes_requested')).toEqual([expect.objectContaining({ cause: 'checks', executionId: first })]);
+    w.completeChecks(pr, 'failure'); await w.mergePass(); await w.mergePass();
+    expect(w.events(1).filter(e => e.type === 'merge_changes_requested')).toEqual([]);
+    await w.tick(); await w.tick();
+    expect(w.running().filter(r => r.snapshot.admission.input.issueNumber === 1)).toEqual([]);
+    expect(w.factoryMerges).toEqual([]);
+    expect(prs(w).filter(p => p.state === 'open').map(p => p.number)).toEqual([pr]);
+  });
+  it('leaves the branch alone while a review rework continues it, when the base moves meanwhile, and merges the rework', async () => {
+    const w = new World({ merging: true, rework: true }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number; w.refusedHeads.add(w.pulls.get(pr)!.head);
+    await w.mergePass(); await w.mergePass();
+    expect(w.events(1).filter(e => e.type === 'merge_changes_requested')).toHaveLength(1);
     await w.tick(); await w.tick();
     const second = execution(w, 1); expect(second).not.toBe(first);
     // The rework publishes on this branch only from the head it continued: the Factory must not merge the moved base into it now.
