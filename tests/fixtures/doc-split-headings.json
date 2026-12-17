@@ -58,6 +58,10 @@
   "## Test database for the validation (`services.postgres`)",
   "### Summarising generated output in the merge review (`summarize`)",
   "### Browser tests (`test:e2e`)",
-  "## Acceptance run (`acceptance`)"
+  "## Acceptance run (`acceptance`)",
+  "## Documentation check (`docs`)",
+  "### Nightly run",
+  "### Result",
+  "### Cost"
  ]
 }

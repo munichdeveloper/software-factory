@@ -2,7 +2,7 @@ import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 
 import { createReadStream } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { acceptanceResult, acceptanceLimits, acceptanceRoleName, findingSeverity } from '../acceptance/contract.js';
+import { acceptanceResult, acceptanceLimits, acceptanceRoleName, docKind, findingSeverity } from '../acceptance/contract.js';
 
 /**
  * Acceptance runs on the evidence volume (software-factory#602): one directory per run with the service's files
@@ -31,6 +31,21 @@ export const suggestionRecordSchema = z.strictObject({
 });
 export type SuggestionRecord = z.infer<typeof suggestionRecordSchema>;
 export type FindingRecord = z.infer<typeof findingRecordSchema>;
+/**
+ * A doc-check run (software-factory#804): the document, the checked commits (the next night compares them with the default branches) and what became of each
+ * deviation: pending (nothing written yet), issue (`reference` = number in the target repository) or duplicate (already in an open sf:doku issue).
+ */
+export const docRunRecordSchema = z.strictObject({
+  document: z.string(), kind: docKind, path: z.string().optional(),
+  /** Repository that holds the document and receives the issue. */
+  target: z.string(),
+  codeRepository: z.string(), codeSha: z.string().nullable(), docRepository: z.string(), docSha: z.string().nullable(),
+  /** The agent's verdict; absent until the answer was valid. */
+  verdict: z.enum(['up-to-date', 'drift', 'missing']).optional(),
+  deviations: z.array(z.strictObject({ title: z.string(), codeRef: z.string(), docRef: z.string(), observed: z.string(), expected: z.string(), published: z.enum(['pending', 'issue', 'duplicate']), reference: z.string().optional() })).max(10),
+  outline: z.array(z.string()).optional(), split: z.string().optional()
+});
+export type DocRunRecord = z.infer<typeof docRunRecordSchema>;
 export const runRecordSchema = z.strictObject({
   id: z.string().regex(runIdPattern),
   repository: z.string(), repositoryId: z.number().int(),
@@ -56,6 +71,8 @@ export const runRecordSchema = z.strictObject({
   findings: z.array(findingRecordSchema).max(20).optional(),
   /** Bug-hunt run: the re-check of closed findings of the private repository (software-factory#796); `done` once the comment (and the reopening) is written. */
   rechecks: z.array(z.strictObject({ number: z.number().int().positive(), fixed: z.boolean(), observed: z.string(), done: z.boolean() })).max(20).optional(),
+  /** Doc-check run: the document, the checked commits and the deviations. */
+  docCheck: docRunRecordSchema.optional(),
   /** Ui-review run: the design suggestions and what became of each (the defects are `findings`). */
   suggestions: z.array(suggestionRecordSchema).max(20).optional(),
   /** The GitHub steps already done, so a crash between them never repeats one. */

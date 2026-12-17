@@ -225,6 +225,9 @@ export const bugHuntAnswerSchema = z.strictObject({
 /** The most a doc-check run may cost, USD. */
 export const docCheckMaxUsd = 5;
 export const maxDocDeviations = 10, maxDocOutline = 30;
+/** Label of the documentation issues and pull requests; the daily cap (USD) for all doc-check runs together, separate from `acceptanceLimits.dayUsd`; time per run. */
+export const docLabel = 'sf:doku';
+export const docLimits = { dayUsd: 5, runMs: 20 * 60000, maxInvalidDays: 3 } as const;
 /** What the doc-check agent answers (also the --json-schema of the Claude Code call). */
 export const docCheckAnswerSchema = z.strictObject({
   status: z.enum(['up-to-date', 'drift', 'missing']),
