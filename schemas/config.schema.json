@@ -485,6 +485,16 @@
           "minLength": 1,
           "maxLength": 100
         },
+        "additionalBaseBranches": {
+          "minItems": 1,
+          "maxItems": 10,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
         "method": {
           "default": "squash",
           "type": "string",

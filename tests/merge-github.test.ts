@@ -407,3 +407,21 @@ it('reads the base status from runs of the base branch only, newest run per name
   const port = new GitHubMergePort('owner/target', 'test-token', 'Community', 'sf:automerge', fetcher);
   expect(await port.baseChecks(base, 'main')).toEqual([{ name: 'test-docker', state: 'success' }]);
 });
+it('treats a pull request on a configured side branch like one on the default branch and ignores one on an unconfigured branch', async () => {
+  const side = (baseRef: string, configured: string[]) => {
+    const x = routes({
+      '/graphql': () => ({ data: { repository: { pullRequest: { mergeStateStatus: 'CLEAN', reviewDecision: null, mergedBy: null, reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } } }),
+      '/rules/branches/premium/backend': () => [{ type: 'pull_request' }, { type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: 'test-docker' }] } }],
+      '/rules/branches/main': () => [],
+      '/pulls/52': () => ({ number: 52, title: 'F', body: '', state: 'open', draft: false, labels: [{ name: 'sf:automerge' }], merged: false, head: { sha: head, ref: 'promote/x', repo: { full_name: 'owner/target' } }, base: { ref: baseRef } }),
+      '/comments': () => [], '/git/ref/heads/main': () => ({ object: { sha: base } }), [`/git/ref/heads/${baseRef}`]: () => ({ object: { sha: base } }),
+      '/check-runs': () => ({ total_count: 0, check_runs: [] }), '/statuses': () => [], '/actions/runs': () => ({ total_count: 0, workflow_runs: [] }),
+      [`/compare/${base}...${head}`]: () => ({ behind_by: 0, files: [] }), '/repos/owner/target': () => ({ default_branch: 'main' }) });
+    return new GitHubMergePort('owner/target', 'token', 'Community', 'sf:automerge', x.fetcher, undefined, Date.now, [], undefined, configured).facts(52);
+  };
+  const merged = await side('premium/backend', ['premium/backend']);
+  expect(merged.sameRepository).toBe(true); expect(merged.baseBranch).toBe('premium/backend'); expect(merged.base).toBe(base);
+  expect(merged.nativeRequiredChecks).toEqual(['test-docker']); expect(merged.strictChecks).toBe(true);
+  const ignored = await side('premium/backend', []);
+  expect(ignored.sameRepository).toBe(false);
+});
