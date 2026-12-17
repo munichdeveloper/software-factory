@@ -207,6 +207,39 @@ jobs:
           sudo pkill -KILL -u sf-validator || true
           sudo chown -R "$(id -u):$(id -g)" .
           [[ -z "${status:-}" ]] || exit "$status"
+      # Maven repositories (target/pom.xml): JDK and Maven before the agent starts, whatever the runner image has (SF #842).
+      # The Factory's runner pool has neither, ubuntu-latest has both; without them the agent codes blind and ends blocked.
+      - if: ${{ hashFiles('target/pom.xml') != '' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: munichdeveloper/software-factory
+          ref: ${{ inputs.factory-ref }}
+          path: .runtime/factory
+          persist-credentials: false
+      - id: maven-toolchain
+        if: ${{ hashFiles('target/pom.xml') != '' }}
+        run: node .runtime/factory/bundle/factory.cjs maven-toolchain --source "$GITHUB_WORKSPACE/target"
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        if: steps.maven-toolchain.outputs.maven == 'true'
+        with:
+          distribution: temurin
+          java-version: ${{ steps.maven-toolchain.outputs.java-version }}
+      - name: Make sure mvn exists (same pinned fallback as the validator, #738)
+        if: steps.maven-toolchain.outputs.maven == 'true'
+        run: |
+          if ! command -v mvn >/dev/null; then
+            version=3.9.9
+            sha512=a555254d6b53d267965a3404ecb14e53c3827c09c3b94b5678835887ab404556bfaf78dcfe03ba76fa2508649dca8531c74bca4d5846513522404d48e8c4ac8b
+            archive="$RUNNER_TEMP/apache-maven-$version-bin.tar.gz"
+            curl -fsSL --retry 3 -o "$archive" "https://archive.apache.org/dist/maven/maven-3/$version/binaries/apache-maven-$version-bin.tar.gz"
+            echo "$sha512  $archive" | sha512sum -c -
+            home="$RUNNER_TOOL_CACHE/sf-maven"
+            mkdir -p "$home" && tar -xzf "$archive" -C "$home" && rm -f "$archive"
+            echo "$home/apache-maven-$version/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Verify java and mvn (MAVEN_TOOLCHAIN_UNAVAILABLE ends the run as an infrastructure failure)
+        if: steps.maven-toolchain.outputs.maven == 'true'
+        run: node .runtime/factory/bundle/factory.cjs verify-maven-toolchain
       # Opt-in per repository (workers.coding.loopback), passed on by the broker: local servers and browser tests for the worker.
       # Likewise workers.coding.registries: the hosts of the entry `sf-context sandbox registries <host,...>`; the harness
       # keeps only those on its own allowlist and reaches them through its registry proxy.

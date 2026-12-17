@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { configSchema, loadConfig } from './config/index.js';
 import { GitHubClient } from './github/client.js';
+import { detectJavaVersion, MavenToolchainError, verifyMavenToolchain } from './runtime/maven-toolchain.js';
 import { Manager } from './manager/index.js';
 import { StaticPlanner, OpenAIPlanner } from './llm/provider.js';
 import { summary } from './manager/report.js';
@@ -64,6 +65,21 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     const text = JSON.stringify(request);
     const validation = validationPlanSchema.parse(JSON.parse(process.env.SF_VALIDATION_PLAN || '{}'));
     await appendFile(process.env.GITHUB_OUTPUT, `request=${text}\nexecution-id=${request.executionId}\nbase-sha=${request.baseSha}\nvalidation=${JSON.stringify(validation)}\ncredential=${credential}\n`); return;
+  }
+  // Before the coding agent starts (SF #842): which JDK a Maven repository needs, and whether java and mvn exist.
+  if (command === 'maven-toolchain') {
+    if (!values.source) throw new Error('Invalid Maven toolchain request');
+    const pom = await readFile(resolve(values.source, 'pom.xml'), 'utf8').catch(() => undefined);
+    const javaVersion = pom === undefined ? '' : String(detectJavaVersion(pom));
+    if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `maven=${pom !== undefined}\njava-version=${javaVersion}\n`);
+    console.log(JSON.stringify({ maven: pom !== undefined, javaVersion })); return;
+  }
+  if (command === 'verify-maven-toolchain') {
+    try { await verifyMavenToolchain(); } catch (error) {
+      if (!(error instanceof MavenToolchainError)) throw error;
+      console.log(`::error::${error.message}`); process.exitCode = 1; return;
+    }
+    console.log(JSON.stringify({ mavenToolchain: 'ready' })); return;
   }
   if (command === 'write-maven-settings') {
     if (process.platform !== 'linux' || process.env.GITHUB_ACTIONS !== 'true' || !values.source || !values.output) throw new Error('Invalid Maven settings request');
