@@ -444,6 +444,19 @@ describe('rework after a failed independent validation', () => {
     await expect(w.controller.start({ input, actionId: 'a'.repeat(64), policyHash: source.policyHash })).rejects.toMatchObject({ code: 'REWORK_SOURCE_INVALID' });
     expect(w.store.rows.has(input.executionId)).toBe(false);
   });
+  it('admits an ops rework after a lost run (failed) and still refuses a review rework after it (#855)', async () => {
+    const w = new World({ rework: true }); w.open(1); await w.tick();
+    const first = execution(w, 1), source = w.store.rows.get(first)!.snapshot.admission;
+    await w.finish(first, 'failed', 'WORKFLOW_FAILED');
+    const start = async (id: string, extra: string[]) => {
+      const input = { ...source.input, executionId: id.repeat(32), contextReferences: [...source.input.contextReferences, `urn:sf-rework:${first}`, ...extra] };
+      await w.github.writeEvent(1, { version: 1, key: `intent:${input.executionId}`, at: w.now.toISOString(), correlationId: 'test', data: { type: 'intent', input, actionId: 'a'.repeat(64), attempt: 1 } });
+      return w.controller.start({ input, actionId: 'a'.repeat(64), policyHash: source.policyHash });
+    };
+    await expect(start('d', [])).rejects.toMatchObject({ code: 'REWORK_SOURCE_INVALID' });
+    // The ops rework passes the source check (it is stopped only later, by the hand-built input not matching the Manager's delegation).
+    await expect(start('f', ['urn:sf-ops-rework'])).rejects.not.toMatchObject({ code: 'REWORK_SOURCE_INVALID' });
+  });
   it('leaves a pull request of somebody else alone and does not rework next to it', async () => {
     const w = new World({ rework: true }); w.open(1); await w.tick();
     await w.finishCoding(execution(w, 1), 'failed');

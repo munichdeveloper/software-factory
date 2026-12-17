@@ -198,6 +198,8 @@ export interface OpsContext {
   opsMinutes?: number;
   /** Starts of the current task version the runtime refused or held: each one is a change of state (the next run is not a repeat). */
   refusedStarts?: number;
+  /** Ops orders of the current task version the runtime refused at start (#855): how many and the latest rejection code. */
+  opsRefusals?: { count: number; code: string };
 }
 /** What a red check of the head reports, for the ops run: the tail of an Actions job log, or a non-Actions check's own output. */
 export interface CheckOutput { name: string; source: 'actions-log' | 'check-output'; text: string }
@@ -1094,7 +1096,7 @@ export class OpsAgent {
     const fingerprint = createHash('sha256').update(JSON.stringify([stuck.kinds.filter(k => k !== 'stalled'),
       p ? [p.head, p.base, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep] : null,
       task ? [task.stage, task.status, [...task.labels].sort()] : null,
-      latest ? (proposed ? ['ops-action'] : latest.opsRun && lostStatuses.includes(latest.status) && !latest.infrastructure ? ['ops-lost'] : [latest.status, latest.infrastructure, latest.status === 'success' ? null : latest.executionId]) : null, context?.refusedStarts ?? 0])).digest('hex').slice(0, 16);
+      latest ? (proposed ? ['ops-action'] : latest.opsRun && lostStatuses.includes(latest.status) && !latest.infrastructure ? ['ops-lost'] : [latest.status, latest.infrastructure, latest.status === 'success' ? null : latest.executionId]) : null, context?.refusedStarts ?? 0, Math.min(context?.opsRefusals?.count ?? 0, 1)])).digest('hex').slice(0, 16);
     const stateKey = `${stuck.key}@${fingerprint}`;
     // An order that could not be written is tried again on the next pass (at most three times per state).
     let key = stateKey, tries = 0;
@@ -1103,6 +1105,13 @@ export class OpsAgent {
       const known = await store.opsFind(port.repository, 'ops-run', key);
       if (!known) break;
       if (known.result === opsRunFailed) continue;
+      // The order was refused at start again (#855): its rejection is the outcome of this hang, not a reason to order the same again.
+      if (context?.opsRefusals && context.opsRefusals.count >= 2) {
+        const code = lineOf(context.opsRefusals.code, 80);
+        return deadEnd(`ops-refused:${port.repository}:${key}`, `Ops-Lauf vom Runtime beim Start abgelehnt: ${code}`, `Ops-Bestellung zweimal abgelehnt (${code}), Sackgasse, eskaliert`,
+          `Sackgasse: die Ops-Bestellung für diesen Stand wurde beim Start abgelehnt (Code \`${code}\`, ${context.opsRefusals.count} Ablehnungen) und wird nicht wiederholt. Eine Person muss entscheiden, wie es weitergeht.`, 'ops-order-refused',
+          'Bestellung abgelehnt', { orderedAt: known.at, stateKey: key, code: context.opsRefusals.code });
+      }
       // Ordered for this very state and nothing runs any more (an active run is skipped before): a run that changed nothing, a dead end.
       const last = context?.attempts.at(-1);
       const said = last && last.status !== 'running' && last.summary ? ` Letzte Meldung des Laufs (Zitat): \`${lineOf(last.summary, 600).replace(/`/g, "'")}\`.` : '';

@@ -96,7 +96,10 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const opsAction = real && proposedAction ? { executionId: real.input.executionId, kind: proposedAction } : null;
       // Cost of all runs of the current task version (the ops agent's cost ceiling), and the starts the runtime refused or held.
       const versionIds = intents.filter(i => i.input.taskVersion === version).map(i => i.input.executionId);
-      const refusedStarts = intents.filter(i => i.input.taskVersion === version && refused(i)).length;
+      const refusedStarts = intents.filter(i => i.input.taskVersion === version && refused(i) && !opsOrdered(i.input)).length;
+      // Ops orders the runtime refused at start: their rejection code is the outcome of the hang (#855), not a new state without end.
+      const opsRefused = intents.filter(i => i.input.taskVersion === version && refused(i) && opsOrdered(i.input));
+      const opsRefusals = opsRefused.length ? { count: opsRefused.length, code: results.get(opsRefused.at(-1)!.input.executionId)?.error ?? 'UNKNOWN' } : undefined;
       // A loop (#644): the last two runs ended the same way. The Manager's hold is authoritative (state/loop.ts, it also knows the
       // input); here the ops agent sees the repeat to hand it to its run, and whether its one run on this loop was already spent.
       const done = intents.filter(i => i.input.taskVersion === version && !refused(i) && results.has(i.input.executionId)).sort((x, y) => x.attempt - y.attempt);
@@ -114,7 +117,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         return Number.isFinite(from) && Number.isFinite(to) && to > from ? sum + (to - from) / 60000 : sum; }, 0);
       let costUsd: number | undefined;
       if (task !== null && versionIds.length) try { costUsd = await a.store.usageCost(a.repositoryId, task, versionIds); } catch { costUsd = undefined; }
-      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, opsRuns, opsMinutes, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, opsRuns, opsMinutes, ...(opsRefusals ? { opsRefusals } : {}), ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
         review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null };
     },
     /**
