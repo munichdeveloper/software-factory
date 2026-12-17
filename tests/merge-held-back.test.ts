@@ -43,6 +43,18 @@ describe('held-back GitHub folder files (software-factory#320)', () => {
     const asked = [...x.f.comments].reverse().find(c => c.body.includes('Menschliche Freigabe erforderlich'))!.body;
     expect(asked).not.toContain(x.data.id);
   });
+  it('names the new id and the lapsed approval when a rework holds the change back again (#807)', async () => {
+    const x = held(); x.approve('maintainer');
+    x.f.comments.push({ id: 801, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: 'x' });
+    const next = { path: file.path, mode: file.mode, content: Buffer.from('on: push\n# neu\n').toString('base64') };
+    const data = { version: 1 as const, id: heldBackId([next]), head: x.f.head, files: [next] };
+    x.f.comments.push({ id: 802, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: heldBackComment(data, new Map()) });
+    x.f.body = `Closes #7\n${heldBackBodyMarker(data.id)}`;
+    x.pushHeldBack.mockClear(); await x.run();
+    expect(x.pushHeldBack).not.toHaveBeenCalled();
+    const text = x.f.comments.at(-1)!.body;
+    expect(text).toContain('ist verfallen'); expect(text).toContain('@maintainer'); expect(text).toContain(data.id);
+  });
   it('hands over when the push is refused for missing workflow permission or a changed file, and never merges', async () => {
     for (const [error, text] of [[Object.assign(new Error('Resource not accessible by integration'), { status: 403 }), 'Workflows: Read and write'],
       [new Error('HELD_BACK_STALE'), 'überschreibt nichts']] as const) {
@@ -104,6 +116,33 @@ describe('held-back GitHub folder files (software-factory#320)', () => {
       x.answer.mockResolvedValue({ objection: false, reasons: [] });
       x.f.base = 'e'.repeat(40); await x.run();
       expect(x.pushHeldBack).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+    });
+    it('asks for no rework for a finding that only says the held-back file is not on the branch, and waits for the approval (#807)', async () => {
+      const x = checked(); x.answer.mockRejectedValue(new Error('down'));
+      x.review.decision = 'request_changes'; x.review.reason = 'Die Datei fehlt.';
+      x.review.findings.push({ severity: 'blocking', path: '.github/workflows/test.yml', explanation: 'Die Datei steht weiterhin zurückgehalten nicht auf dem Branch.' } as never);
+      await x.run(); await x.run();
+      expect(x.reviewer.review.mock.calls[0]![0].heldBackNote).toContain('held back on purpose');
+      expect(x.events().some(d => d.type === 'merge_changes_requested' || d.type === 'merge_handover')).toBe(false);
+      expect(x.pushHeldBack).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+      expect(x.f.comments.some(c => c.body.includes(`Freigeben: /harness approve ${x.data.id}`))).toBe(true);
+      expect(x.f.labels).toContain('sf:needs-human');
+    });
+    it('still reworks a blocking finding about the content of the held-back file', async () => {
+      const x = checked(); x.review.decision = 'request_changes';
+      x.review.findings.push({ severity: 'blocking', path: '.github/workflows/test.yml', explanation: 'Der Trigger ist unsicher.' } as never);
+      await x.run();
+      expect(x.events().some(d => d.type === 'merge_changes_requested' || d.type === 'merge_handover')).toBe(true);
+    });
+    it.each([
+      'Der permissions-Block fehlt im Workflow.',
+      'The timeout is missing in the workflow.',
+      'Die Datei steht zurückgehalten nicht auf dem Branch. Außerdem fehlt der permissions-Block.',
+    ])('still reworks a blocking content finding that uses an absence word: %s (#807)', async explanation => {
+      const x = checked(); x.review.decision = 'request_changes';
+      x.review.findings.push({ severity: 'blocking', path: '.github/workflows/test.yml', explanation } as never);
+      await x.run();
+      expect(x.events().some(d => d.type === 'merge_changes_requested' || d.type === 'merge_handover')).toBe(true);
     });
     it('keeps today\'s flow without the key and lets a person replace the check', async () => {
       const off = checked(null); await off.run(); expect(off.answer).not.toHaveBeenCalled(); expect(off.pushHeldBack).not.toHaveBeenCalled();

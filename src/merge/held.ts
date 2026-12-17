@@ -1,6 +1,6 @@
 import type { Snapshot } from '../types.js';
 import { permission } from '../policies/engine.js';
-import type { MergeFacts, ReviewChange } from './contract.js';
+import type { MergeFacts, MergeReview, ReviewChange } from './contract.js';
 import { heldBackIdIn, parseHeldBack, unifiedDiff, type HeldBackData } from './held-back.js';
 import type { MergeManager } from './manager.js';
 import { blockedLabel, type Work, type Intake, type Held } from './shared.js';
@@ -12,6 +12,25 @@ export const heldChanges = (data: HeldBackData): ReviewChange[] => data.files.ma
     patch: text === null ? 'Datei wird gelöscht (zurückgehaltene Änderung im GitHub-Ordner, noch nicht auf dem Branch).'
       : `Zurückgehaltene Änderung im GitHub-Ordner, noch nicht auf dem Branch; neuer Inhalt der Datei:\n${unifiedDiff(null, text)}` };
 });
+/** The review prompt's note about held-back files (#807): part of the change, absent from the branch on purpose. */
+export const heldBackNote = (data: HeldBackData) => `The files ${data.files.map(x => x.path).join(', ')} are held back on purpose until a person approves them: the Factory has not pushed them to the branch, so they are missing there by design. They appear in untrustedChanges with status "held-back" or "removed" and are part of this change; judge them like any other changed file. A finding that only complains that these files are not on the branch (or are held back) is no finding: do not report it as blocking and do not request changes for it.`;
+// Only wording about the file's absence from the branch: a bare "fehlt"/"missing" also names content flaws ("permissions fehlt").
+const absence = /nicht\s+(auf|in|an)\s+(dem|der)\s+(branch|head|pr)\b|(fehlt|fehlen|missing|absent)\s+(auf|in|im|from|on)\s+(dem\s+|the\s+)?(branch|head|pr)\b|not\s+(on|in|present on|present in)\s+the\s+(branch|head|pr)\b|(zurückgehalten\w*|held[- ]back|withheld)\b.{0,40}\bnicht\b|nicht\b.{0,40}\bzurückgehalten/i;
+/** Every sentence of the text must be about the absence: one more sentence of content criticism keeps the finding blocking. */
+const onlyAbsence = (text: string) => { const parts = text.split(/(?<=[.!?;])\s+|\n+/).map(x => x.trim()).filter(Boolean); return parts.length > 0 && parts.every(x => absence.test(x)); };
+/**
+ * A blocking finding that only complains that held-back files are not on the branch is no blocking finding (#807): a rework
+ * could not fix it, only generate the files again under a new approval id. Such findings become warnings; a request for
+ * changes that rested only on them becomes a merge decision.
+ */
+export function withoutHeldAbsence<T extends Pick<MergeReview, 'decision' | 'findings'>>(review: T, data: HeldBackData): T {
+  const paths = new Set(data.files.map(x => x.path));
+  const only = (x: T['findings'][number]) => x.severity === 'blocking' && paths.has(x.path.replace(/^\.?\//, '')) && onlyAbsence(`${x.explanation}`);
+  if (!review.findings.some(only)) return review;
+  const findings = review.findings.map(x => only(x) ? { ...x, severity: 'warning' as const } : x) as T['findings'];
+  const blocking = findings.some(x => x.severity === 'blocking');
+  return { ...review, findings, decision: review.decision === 'request_changes' && !blocking ? 'merge' as const : review.decision };
+}
 /**
  * Held-back GitHub folder files of a Factory pull request (merge/held-back.ts, #320): the id its text names and the data of
  * the Factory's comment with that id. `data` is null when the text names an id but no trusted comment carries it.
@@ -35,13 +54,18 @@ export async function holdBack(this: MergeManager, f: MergeFacts, held: { id: st
   const approver = await this.approverOf(f.comments, id, f.number);
   if (!approver) {
     const line = `/harness approve ${id}`;
-    this.note(f.number, 'approval-required', `Sensible Änderung im GitHub-Ordner, wartet auf Freigabe. Freigeben mit diesem Kommentar am PR: ${line}`, 'critical', { id, overrule: false });
+    // A rework may have written the change again with another id (#807): an approval of an older id does not carry over, and must not lie around unnoticed.
+    const olderIds = [...new Set(f.comments.filter(c => this.config.manager.trustedActors.includes(c.author)).map(c => parseHeldBack(c.body)?.id).filter((x): x is string => !!x && x !== id))];
+    const lapsed: { id: string; approver: string }[] = [];
+    for (const older of olderIds) { const by = await this.approverOf(f.comments, older, f.number); if (by) lapsed.push({ id: older, approver: by }); }
+    const lapseText = lapsed.length ? `Die Freigabe von ${lapsed.map(l => `@${l.approver} (Kennung \`${l.id.slice(0, 12)}…\`)`).join(', ')} ist verfallen: die zurückgehaltene Änderung hat sich geändert und trägt die neue Kennung \`${id}\`. ` : '';
+    this.note(f.number, 'approval-required', `${lapseText}Sensible Änderung im GitHub-Ordner, wartet auf Freigabe. Freigeben mit diesem Kommentar am PR: ${line}`, 'critical', { id, overrule: false });
     const request = { type: 'merge_approval_required' as const, prNumber: f.number, head: f.head, base: f.base, approvalId: id, riskClass: 'critical' as const,
       autoMergeUpTo: this.config.merge.risk.autoMergeUpTo };
     await this.event(f, `merge-approval-required:${id}`, request);
     await this.needsHuman(f, true, task, 'approval');
     if (task) await this.approvalOnTask(task, snapshot, request, true);
-    await this.explain(f, `Sensible Änderung im GitHub-Ordner, wartet auf Freigabe: ${data.files.map(x => `\`${x.path.replaceAll('`', '')}\``).join(', ')}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
+    await this.explain(f, `${lapseText}Sensible Änderung im GitHub-Ordner, wartet auf Freigabe: ${data.files.map(x => `\`${x.path.replaceAll('`', '')}\``).join(', ')}. Sie sind noch nicht auf dem Branch. Freigeben: ${line}`);
     return false;
   }
   return this.pushHeld(f, id, data, approver, task);

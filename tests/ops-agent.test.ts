@@ -122,6 +122,14 @@ describe('detection of stuck work', () => {
       pulls: [pull({ labels: ['sf:needs-human'], mergeStep: 'approval-required' })] });
     expect(detectStuck(waiting, new StateTracker(), new Date(clock))).toMatchObject([{ key: 'o/r#pr5', task: 1, kinds: ['needs-human'] }]);
   });
+  it('orders no run for a held-back GitHub folder change that waits for a person\'s approval (#807)', () => {
+    const old = at(600);
+    const waiting = observation({ tasks: [task({ stage: 'awaiting-pr', labels: ['sf:needs-human'], pullRequests: [5], since: old })],
+      pulls: [pull({ labels: ['sf:needs-human'], mergeStep: 'approval-required', mergeDetail: 'Sensible Änderung im GitHub-Ordner, wartet auf Freigabe.' })] });
+    expect(detectStuck(waiting, new StateTracker(), new Date(clock))).toEqual([]);
+    advance(120);
+    expect(detectStuck(waiting, new StateTracker(), new Date(clock))).toEqual([]);
+  });
   it('folds the task of a stuck pull request into one item and adds repository-wide ones', () => {
     const found = detectStuck(observation({ tasks: [task({ stage: 'awaiting-pr', labels: ['sf:needs-human'], pullRequests: [5], reason: 'CHECK_FAILED' })],
       pulls: [pull({ labels: ['sf:needs-human'], mergeDetail: 'Prüfung ci fehlt' })] }), new StateTracker(), new Date(clock));

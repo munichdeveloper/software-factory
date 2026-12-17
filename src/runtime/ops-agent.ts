@@ -249,6 +249,11 @@ const movingStages: ReadonlySet<QueueStage> = new Set(['starting', 'running', 'q
 const passingCheckStates: ReadonlySet<string> = new Set(['success', 'neutral', 'skipped']);
 /** A green documentation pull request (sf:doku) waits for a person to merge it, by design (software-factory#805). A red or conflicting one is a hang as usual. */
 const awaitsMerge = (p: OpsPull) => p.labels.includes('sf:doku') && p.mergeState === 'CLEAN' && p.checks.every(c => passingCheckStates.has(c.state));
+/**
+ * A Factory pull request whose held-back GitHub folder change waits for a person's approval (software-factory#807): no hang, no run.
+ * A run would only rework the change into a new approval id; the person's approval is the way forward.
+ */
+export const awaitsHeldApproval = (p: OpsPull) => p.mergeStep === 'approval-required' && /GitHub-Ordner/.test(p.mergeDetail ?? '');
 /** A documentation order whose open pull requests are all green: waits for a person, no hang, no run. */
 const docWaits = (t: OpsTask, obs: OpsObservation) => {
   if (t.stage !== 'awaiting-person') return false;
@@ -342,6 +347,7 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     const factory = factoryPullRequest({ headRefName: p.headBranch, foreignHead: !p.sameRepository });
     // Only the Factory's own pull requests and the ones taken over with the adopt label are the agent's business.
     if (!(factory || p.adopted)) continue;
+    if (awaitsHeldApproval(p)) continue;
     const task = taskOfPull(p.number);
     const base = { scope: 'pull-request' as const, task: task?.number ?? null, pullRequest: p.number, title: lineOf(p.title), pull: p, reasons: p.mergeDetail ? [lineOf(p.mergeDetail, 300)] : [] };
     const seenAt = (kind: string, fingerprint: string) => tracker.since(`${obs.repository}#pr${p.number}:${kind}`, fingerprint, now);
@@ -369,6 +375,8 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
 
   for (const t of obs.tasks) {
     if (waitsForPerson.has(t.stage) || docWaits(t, obs)) continue;
+    const taskPulls = t.pullRequests.map(n => obs.pulls.find(p => p.number === n));
+    if (taskPulls.length && taskPulls.every(p => p && awaitsHeldApproval(p)) && !t.labels.some(l => l === 'harness:failed' || l === 'harness:blocked')) continue;
     const ownerless = ownerlessDependencies(t, obs);
     if (waitsForOthers(t) && !ownerless.length) continue;
     const kinds: StuckKind[] = [];
