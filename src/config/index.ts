@@ -133,7 +133,7 @@ export const acceptanceSchema = z.strictObject({
 export type AcceptanceConfig = z.infer<typeof acceptanceSchema>;
 /**
  * Documentation check (software-factory#804): which documents are compared with the code, and when. Optional without any default: without this
- * section nothing happens, and configurations that leave it out keep their hash. `onMerge` is only stored here (the trigger is a separate task).
+ * section nothing happens, and configurations that leave it out keep their hash. `onMerge` switches on the event mode after merges (software-factory#806).
  */
 export const docsAssetSchema = z.strictObject({
   id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/),

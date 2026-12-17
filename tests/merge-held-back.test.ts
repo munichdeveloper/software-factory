@@ -134,6 +134,16 @@ describe('held-back GitHub folder files (software-factory#320)', () => {
       await x.run();
       expect(x.events().some(d => d.type === 'merge_changes_requested' || d.type === 'merge_handover')).toBe(true);
     });
+    it.each([
+      'Der permissions-Block fehlt im Workflow.',
+      'The timeout is missing in the workflow.',
+      'Die Datei steht zurückgehalten nicht auf dem Branch. Außerdem fehlt der permissions-Block.',
+    ])('still reworks a blocking content finding that uses an absence word: %s (#807)', async explanation => {
+      const x = checked(); x.review.decision = 'request_changes';
+      x.review.findings.push({ severity: 'blocking', path: '.github/workflows/test.yml', explanation } as never);
+      await x.run();
+      expect(x.events().some(d => d.type === 'merge_changes_requested' || d.type === 'merge_handover')).toBe(true);
+    });
     it('keeps today\'s flow without the key and lets a person replace the check', async () => {
       const off = checked(null); await off.run(); expect(off.answer).not.toHaveBeenCalled(); expect(off.pushHeldBack).not.toHaveBeenCalled();
       const on = checked(); on.approve(); await on.run(); expect(on.answer).not.toHaveBeenCalled(); expect(on.pushHeldBack).toHaveBeenCalledWith(expect.anything(), on.data, 'maintainer');

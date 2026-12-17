@@ -14,7 +14,10 @@ export const heldChanges = (data: HeldBackData): ReviewChange[] => data.files.ma
 });
 /** The review prompt's note about held-back files (#807): part of the change, absent from the branch on purpose. */
 export const heldBackNote = (data: HeldBackData) => `The files ${data.files.map(x => x.path).join(', ')} are held back on purpose until a person approves them: the Factory has not pushed them to the branch, so they are missing there by design. They appear in untrustedChanges with status "held-back" or "removed" and are part of this change; judge them like any other changed file. A finding that only complains that these files are not on the branch (or are held back) is no finding: do not report it as blocking and do not request changes for it.`;
-const absence = /nicht (auf dem|im|am) (branch|head|pr)|zurückgehalten|not (on|in) the (branch|head)|held[- ]back|withheld|steht .{0,30}nicht|fehlt|missing/i;
+// Only wording about the file's absence from the branch: a bare "fehlt"/"missing" also names content flaws ("permissions fehlt").
+const absence = /nicht\s+(auf|in|an)\s+(dem|der)\s+(branch|head|pr)\b|(fehlt|fehlen|missing|absent)\s+(auf|in|im|from|on)\s+(dem\s+|the\s+)?(branch|head|pr)\b|not\s+(on|in|present on|present in)\s+the\s+(branch|head|pr)\b|(zurückgehalten\w*|held[- ]back|withheld)\b.{0,40}\bnicht\b|nicht\b.{0,40}\bzurückgehalten/i;
+/** Every sentence of the text must be about the absence: one more sentence of content criticism keeps the finding blocking. */
+const onlyAbsence = (text: string) => { const parts = text.split(/(?<=[.!?;])\s+|\n+/).map(x => x.trim()).filter(Boolean); return parts.length > 0 && parts.every(x => absence.test(x)); };
 /**
  * A blocking finding that only complains that held-back files are not on the branch is no blocking finding (#807): a rework
  * could not fix it, only generate the files again under a new approval id. Such findings become warnings; a request for
@@ -22,7 +25,7 @@ const absence = /nicht (auf dem|im|am) (branch|head|pr)|zurückgehalten|not (on|
  */
 export function withoutHeldAbsence<T extends Pick<MergeReview, 'decision' | 'findings'>>(review: T, data: HeldBackData): T {
   const paths = new Set(data.files.map(x => x.path));
-  const only = (x: T['findings'][number]) => x.severity === 'blocking' && paths.has(x.path.replace(/^\.?\//, '')) && absence.test(`${x.explanation}`);
+  const only = (x: T['findings'][number]) => x.severity === 'blocking' && paths.has(x.path.replace(/^\.?\//, '')) && onlyAbsence(`${x.explanation}`);
   if (!review.findings.some(only)) return review;
   const findings = review.findings.map(x => only(x) ? { ...x, severity: 'warning' as const } : x) as T['findings'];
   const blocking = findings.some(x => x.severity === 'blocking');
