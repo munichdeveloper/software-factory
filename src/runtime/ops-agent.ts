@@ -67,8 +67,9 @@ export const approvedActions: readonly OpsActionName[] = ['ops-run'];
 export const forbiddenIssueLabels = ['harness:managed', 'harness:ready'] as const;
 const dayMs = 86400000;
 /** The mark of the agent's own issues: the stuck item (key), the state last written, and the repository it was found in. */
-const marker = (key: string, state: string, source: string) => `<!-- sf:ops-agent key=${keyHash(key)} state=${state} source=${source} -->`;
-const markerPattern = /<!-- sf:ops-agent key=([a-f0-9]{16}) state=([a-f0-9]{16}) source=([\w./-]+) -->/;
+const marker = (key: string, state: string, source: string, seen?: readonly string[]) =>
+  `<!-- sf:ops-agent key=${keyHash(key)} state=${state} source=${source}${seen ? ` seen=${seen.join(',') || '-'}` : ''} -->`;
+const markerPattern = /<!-- sf:ops-agent key=([a-f0-9]{16}) state=([a-f0-9]{16}) source=([\w./-]+)(?: seen=([\w.,-]+))? -->/;
 const keyHash = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 16);
 const collectiveKey = 'collective';
 
@@ -556,6 +557,12 @@ const ranText = (pull: OpsPull, result: string | null) =>
   `Konfliktlauf für diesen Stand (Head ${pull.head.slice(0, 7)}, Basis ${pull.base.slice(0, 7)}): ${result ?? 'ohne Ergebnis'}. Ein zweiter Lauf für denselben Stand startet nicht.`;
 const issueTitle = (s: Stuck) => s.scope === 'repository' ? `Hänger: ${kindText[s.kinds[0]!]} (${s.repository})`
   : `Hänger: ${kindText[s.kinds[0]!]} (${s.repository}#${s.pullRequest ?? s.task})`;
+/** What an issue has reported so far is kept in its marker as facts; an issue from before the facts existed has none. */
+const factsMax = 80;
+const factHash = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 6);
+/** The facts of a state, one each per kind, reason and attempt: a change among facts reported before is no news. */
+const reportedFactsOf = (s: Stuck, attempts: string[]) => [...new Set([...s.kinds.map(k => `k.${k}`), ...s.reasons.map(r => `r.${factHash(r)}`), ...attempts.map(a => `a.${factHash(a)}`)])];
+const seenOf = (body: string): string[] | null => { const m = markerPattern.exec(body)?.[4]; return m === undefined ? null : m === '-' ? [] : m.split(','); };
 const stateOf = (s: Stuck, attempts: string[]) => createHash('sha256').update(JSON.stringify([s.kinds, s.reasons, attempts, s.task, s.pullRequest])).digest('hex').slice(0, 16);
 
 
@@ -1164,16 +1171,22 @@ export class OpsAgent {
     const hash = keyHash(stuck.key), state = stateOf(stuck, attempts), source = stuck.repository;
     const existing = entry.issues.find(i => markerPattern.exec(i.body)?.[1] === hash);
     if (existing) {
-      // The same state adds nothing; a changed state is added to the issue as a comment and in its text.
+      // The same state adds nothing. A changed state updates the issue text; it is added as a comment only when it brings a kind, reason or
+      // attempt (result) the issue has not reported yet: a hang that flips between kinds already reported is no news (a flickering
+      // `blocked` once produced twelve comments in a day). An issue without a record of what it reported comments on every change, once.
       if (markerPattern.exec(existing.body)?.[2] !== state) {
-        const body = `${marker(stuck.key, state, source)}\n${issueBody(stuck, attempts, now)}`;
+        const facts = reportedFactsOf(stuck, attempts), seen = seenOf(existing.body);
+        const news = seen === null || facts.some(f => !seen.includes(f));
+        const body = `${marker(stuck.key, state, source, [...new Set([...(seen ?? []), ...facts])].slice(-factsMax))}\n${issueBody(stuck, attempts, now)}`;
         const about = { issue: { number: existing.number, url: existing.url, title: existing.title }, kinds: stuck.kinds, factoryReasons: stuck.reasons, sourceRepository: stuck.repository };
-        await port.issues.comment(existing.number, `Aktualisierter Stand (${now.toISOString()}):\n\n${issueBody(stuck, attempts, now)}`);
-        await this.audit({ repository: stuck.repository, issueNumber: stuck.task, prNumber: stuck.pullRequest, action: 'issue-commented', itemKey: stuck.key,
-          summary: `Sf:ops-Issue #${existing.number} um den aktualisierten Stand ergänzt.`, details: about }, now);
+        if (news) {
+          await port.issues.comment(existing.number, `Aktualisierter Stand (${now.toISOString()}):\n\n${issueBody(stuck, attempts, now)}`);
+          await this.audit({ repository: stuck.repository, issueNumber: stuck.task, prNumber: stuck.pullRequest, action: 'issue-commented', itemKey: stuck.key,
+            summary: `Sf:ops-Issue #${existing.number} um den aktualisierten Stand ergänzt.`, details: about }, now);
+        }
         await port.issues.update(existing.number, body);
         await this.audit({ repository: stuck.repository, issueNumber: stuck.task, prNumber: stuck.pullRequest, action: 'issue-updated', itemKey: stuck.key,
-          summary: `Text des sf:ops-Issues #${existing.number} aktualisiert.`, details: about }, now);
+          summary: `Text des sf:ops-Issues #${existing.number} aktualisiert${news ? '' : ' (ohne Kommentar: nichts Neues gegenüber dem Gemeldeten)'}.`, details: about }, now);
         existing.body = body;
       }
       return;
@@ -1182,7 +1195,7 @@ export class OpsAgent {
     const labels = [opsLabel];
     if (labels.some(l => (forbiddenIssueLabels as readonly string[]).includes(l))) throw new Error('FORBIDDEN_LABEL');
     if (!await this.options.store.opsClaim({ repository: port.repository, kind: counted ? 'issue' : 'repository-issue', key: `${stuck.key}@${now.toISOString()}`, pullRequest: stuck.pullRequest, at: now.toISOString() })) return;
-    const body = `${marker(stuck.key, state, source)}\n${issueBody(stuck, attempts, now)}`;
+    const body = `${marker(stuck.key, state, source, reportedFactsOf(stuck, attempts))}\n${issueBody(stuck, attempts, now)}`;
     const created = await port.issues.create(issueTitle(stuck), body, labels);
     entry.issues.push({ ...created, body });
     report.issuesCreated++;

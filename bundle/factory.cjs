@@ -11176,10 +11176,10 @@ function startToolRunnerSpan(client, params, conversationId) {
     }
   });
 }
-async function withToolUseSpan(client, tool, toolUse, options, run2) {
+async function withToolUseSpan(client, tool, toolUse, options, run) {
   const tracer = client._tracer;
   if (!tracer)
-    return run2();
+    return run();
   const { signal, conversationId, sessionID, parentContext = context.active() } = options;
   const description = "description" in tool ? tool.description : void 0;
   const attributes = {
@@ -11199,10 +11199,10 @@ async function withToolUseSpan(client, tool, toolUse, options, run2) {
   const operation = toolUse.type === "agent.tool_use" ? "anthropic.tool_use" : wasCreatedByStainlessHelper(tool) && tool[SDK_HELPER_SYMBOL] === "mcpTool" ? "anthropic.mcp_tool_use" : "anthropic.custom_tool_use";
   const span = guardTracing(client, () => tracer.startSpan(`${operation} ${toolUse.name}`, { kind: SpanKind.INTERNAL, attributes }, parentContext));
   if (!span)
-    return run2();
+    return run();
   let result;
   try {
-    result = await context.with(trace.setSpan(parentContext, span), run2);
+    result = await context.with(trace.setSpan(parentContext, span), run);
     return result;
   } finally {
     const succeeded = result !== void 0 && !result.isError;
@@ -14882,7 +14882,7 @@ var init_utils3 = __esm({
 
 // node_modules/@anthropic-ai/sdk/helpers/beta/json-schema.mjs
 function betaTool(options) {
-  const { name, inputSchema, description, run: run2, ...extraProps } = options;
+  const { name, inputSchema, description, run, ...extraProps } = options;
   if (inputSchema.type !== "object") {
     throw new Error(`JSON schema for tool "${name}" must be an object, but got ${inputSchema.type}`);
   }
@@ -14892,7 +14892,7 @@ function betaTool(options) {
     name,
     input_schema: inputSchema,
     description,
-    run: run2,
+    run,
     parse: (content) => content
   };
 }
@@ -29415,15 +29415,15 @@ async function generateToolResponse(params, runnable, available, lastMessage, re
       const sequence = sequences.get(family) ?? { tail: Promise.resolve(), failed: false };
       sequences.set(family, sequence);
       const registered = params.tools.some((t) => isRunnableToolset(t) && toolsetFamily(t) === family);
-      const run2 = started ?? sequence.tail.then(() => sequence.failed ? toolsetResultBlock(toolUse, notExecutedText(family), true) : runToolsetCall(params, family, toolUse, requestOptions, client, toolOtelContext));
-      sequence.tail = run2.then(({ is_error }) => {
+      const run = started ?? sequence.tail.then(() => sequence.failed ? toolsetResultBlock(toolUse, notExecutedText(family), true) : runToolsetCall(params, family, toolUse, requestOptions, client, toolOtelContext));
+      sequence.tail = run.then(({ is_error }) => {
         if (is_error && registered)
           sequence.failed = true;
       }, () => {
         sequence.failed = true;
       });
-      calls?.set(toolUse.id, { status: "started", result: run2 });
-      return run2;
+      calls?.set(toolUse.id, { status: "started", result: run });
+      return run;
     }
     if (started) {
       return started;
@@ -39325,10 +39325,10 @@ var require_defaults = __commonJS({
     var codegen_1 = require_codegen();
     var util_1 = require_util();
     function assignDefaults(it, ty) {
-      const { properties: properties2, items } = it.schema;
-      if (ty === "object" && properties2) {
-        for (const key in properties2) {
-          assignDefault(it, key, properties2[key].default);
+      const { properties, items } = it.schema;
+      if (ty === "object" && properties) {
+        for (const key in properties) {
+          assignDefault(it, key, properties[key].default);
         }
       } else if (ty === "array" && Array.isArray(items)) {
         items.forEach((sch, i) => assignDefault(it, i, sch.default));
@@ -39371,8 +39371,8 @@ var require_code2 = __commonJS({
       });
     }
     exports2.checkReportMissingProp = checkReportMissingProp;
-    function checkMissingProp({ gen, data, it: { opts } }, properties2, missing) {
-      return (0, codegen_1.or)(...properties2.map((prop) => (0, codegen_1.and)(noPropertyInData(gen, data, prop, opts.ownProperties), (0, codegen_1._)`${missing} = ${prop}`)));
+    function checkMissingProp({ gen, data, it: { opts } }, properties, missing) {
+      return (0, codegen_1.or)(...properties.map((prop) => (0, codegen_1.and)(noPropertyInData(gen, data, prop, opts.ownProperties), (0, codegen_1._)`${missing} = ${prop}`)));
     }
     exports2.checkMissingProp = checkMissingProp;
     function reportMissingProp(cxt, missing) {
@@ -43718,11 +43718,11 @@ var require_properties = __commonJS({
         if (it.opts.unevaluated && allProps.length && it.props !== true) {
           it.props = util_1.mergeEvaluated.props(gen, (0, util_1.toHash)(allProps), it.props);
         }
-        const properties2 = allProps.filter((p) => !(0, util_1.alwaysValidSchema)(it, schema[p]));
-        if (properties2.length === 0)
+        const properties = allProps.filter((p) => !(0, util_1.alwaysValidSchema)(it, schema[p]));
+        if (properties.length === 0)
           return;
         const valid = gen.name("valid");
-        for (const prop of properties2) {
+        for (const prop of properties) {
           if (hasDefault(prop)) {
             applyPropertySchema(prop);
           } else {
@@ -45163,7 +45163,7 @@ var require__ = __commonJS({
 // src/cli.ts
 var import_promises6 = require("node:fs/promises");
 var import_node_crypto4 = require("node:crypto");
-var import_node_util3 = require("node:util");
+var import_node_util2 = require("node:util");
 var import_node_url = require("node:url");
 
 // node_modules/zod/v4/classic/external.js
@@ -61016,11 +61016,11 @@ function foldObjects(members2) {
     }
     objects.push(member);
   }
-  const properties2 = {};
+  const properties = {};
   const required2 = /* @__PURE__ */ new Set();
   for (const object2 of objects) {
     for (const key in object2.properties) {
-      if (Object.prototype.hasOwnProperty.call(properties2, key))
+      if (Object.prototype.hasOwnProperty.call(properties, key))
         continue;
       const parts = [];
       for (const other of objects) {
@@ -61031,12 +61031,12 @@ function foldObjects(members2) {
           parts.push(part);
       }
       const merged = parts.length === 1 ? parts[0] : foldObjects(parts) ?? { allOf: parts };
-      assignProp(properties2, key, merged);
+      assignProp(properties, key, merged);
     }
     for (const key of object2.required ?? [])
       required2.add(key);
   }
-  const folded = { type: "object", properties: properties2 };
+  const folded = { type: "object", properties };
   if (required2.size)
     folded.required = [...required2];
   if (objects.every((object2) => object2.additionalProperties === false)) {
@@ -64420,10 +64420,10 @@ function convertBaseSchema(schema, ctx) {
     }
     case "object": {
       const shape = {};
-      const properties2 = schema.properties || {};
+      const properties = schema.properties || {};
       const requiredSet = new Set(schema.required || []);
       const additionalSchema = typeof schema.additionalProperties === "object" ? convertSchema(schema.additionalProperties, ctx) : void 0;
-      for (const [key, propSchema] of Object.entries(properties2)) {
+      for (const [key, propSchema] of Object.entries(properties)) {
         const propZodSchema = convertSchema(propSchema, ctx);
         assignProp(shape, key, requiredSet.has(key) ? propZodSchema : propZodSchema.optional());
       }
@@ -64669,7 +64669,7 @@ function visit(schema, fnOrHandlers) {
     return h ? h(node2, rewritten) : node2;
   };
   const cache2 = /* @__PURE__ */ new Map();
-  function run2(s) {
+  function run(s) {
     const cached2 = cache2.get(s);
     if (cached2 === RESOLVING) {
       return new $ZodLazy({
@@ -64695,21 +64695,21 @@ function visit(schema, fnOrHandlers) {
         let changed2 = false;
         const newShape = {};
         for (const k of keys) {
-          const mapped = run2(oldShape[k]);
+          const mapped = run(oldShape[k]);
           if (mapped !== oldShape[k])
             changed2 = true;
           newShape[k] = mapped;
         }
         let newCatchall = def.catchall;
         if (def.catchall) {
-          newCatchall = run2(def.catchall);
+          newCatchall = run(def.catchall);
           if (newCatchall !== def.catchall)
             changed2 = true;
         }
         return changed2 ? clone(s, { ...def, shape: newShape, catchall: newCatchall }) : s;
       }
       case "array": {
-        const mapped = run2(def.element);
+        const mapped = run(def.element);
         return mapped === def.element ? s : clone(s, { ...def, element: mapped });
       }
       case "tuple": {
@@ -64717,14 +64717,14 @@ function visit(schema, fnOrHandlers) {
         let changed2 = false;
         const newItems = [];
         for (const item of oldItems) {
-          const mapped = run2(item);
+          const mapped = run(item);
           if (mapped !== item)
             changed2 = true;
           newItems.push(mapped);
         }
         let newRest = def.rest;
         if (def.rest) {
-          newRest = run2(def.rest);
+          newRest = run(def.rest);
           if (newRest !== def.rest)
             changed2 = true;
         }
@@ -64732,12 +64732,12 @@ function visit(schema, fnOrHandlers) {
       }
       case "record":
       case "map": {
-        const newKey = run2(def.keyType);
-        const newVal = run2(def.valueType);
+        const newKey = run(def.keyType);
+        const newVal = run(def.valueType);
         return newKey === def.keyType && newVal === def.valueType ? s : clone(s, { ...def, keyType: newKey, valueType: newVal });
       }
       case "set": {
-        const newVal = run2(def.valueType);
+        const newVal = run(def.valueType);
         return newVal === def.valueType ? s : clone(s, { ...def, valueType: newVal });
       }
       case "union": {
@@ -64745,7 +64745,7 @@ function visit(schema, fnOrHandlers) {
         let changed2 = false;
         const newOptions = [];
         for (const opt of oldOptions) {
-          const mapped = run2(opt);
+          const mapped = run(opt);
           if (mapped !== opt)
             changed2 = true;
           newOptions.push(mapped);
@@ -64753,8 +64753,8 @@ function visit(schema, fnOrHandlers) {
         return changed2 ? clone(s, { ...def, options: newOptions }) : s;
       }
       case "intersection": {
-        const newLeft = run2(def.left);
-        const newRight = run2(def.right);
+        const newLeft = run(def.left);
+        const newRight = run(def.right);
         return newLeft === def.left && newRight === def.right ? s : clone(s, { ...def, left: newLeft, right: newRight });
       }
       case "optional":
@@ -64766,23 +64766,23 @@ function visit(schema, fnOrHandlers) {
       case "nonoptional":
       case "promise":
       case "success": {
-        const newInner = run2(def.innerType);
+        const newInner = run(def.innerType);
         return newInner === def.innerType ? s : clone(s, { ...def, innerType: newInner });
       }
       case "pipe": {
-        const newIn = run2(def.in);
-        const newOut = run2(def.out);
+        const newIn = run(def.in);
+        const newOut = run(def.out);
         return newIn === def.in && newOut === def.out ? s : clone(s, { ...def, in: newIn, out: newOut });
       }
       case "function": {
-        const newInput = run2(def.input);
-        const newOutput = run2(def.output);
+        const newInput = run(def.input);
+        const newOutput = run(def.output);
         return newInput === def.input && newOutput === def.output ? s : clone(s, { ...def, input: newInput, output: newOutput });
       }
       case "lazy": {
         const original = def.getter;
         const { _cachedInner, ...rest } = def;
-        return clone(s, { ...rest, getter: () => run2(original()) });
+        return clone(s, { ...rest, getter: () => run(original()) });
       }
       // A leaf by choice: `parts` are regex fragments, not data positions.
       case "template_literal":
@@ -64813,7 +64813,7 @@ function visit(schema, fnOrHandlers) {
       }
     }
   }
-  return run2(schema);
+  return run(schema);
 }
 
 // node_modules/zod/v4/classic/deep-partial.js
@@ -65165,12 +65165,12 @@ var runCommand = (command, args, env, timeoutMs) => new Promise((resolve5) => {
   });
   child.stdin?.end();
 });
-async function probeClaudeSubscription(token, model2, version2, run2 = runCommand) {
+async function probeClaudeSubscription(token, model2, version2, run = runCommand) {
   if (!token) return "missing-key";
   if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version2)) return "available";
   const home = await (0, import_promises.mkdtemp)((0, import_node_path.join)((0, import_node_os.tmpdir)(), "sf-claude-probe-"));
   try {
-    const result = await run2("npx", [
+    const result = await run("npx", [
       "--yes",
       `@anthropic-ai/claude-code@${version2}`,
       "--print",
@@ -66224,9 +66224,6 @@ var configSchema = external_exports.strictObject({
     enabled: external_exports.boolean().default(false),
     includeFactoryPRs: external_exports.boolean().default(true),
     adoptLabel: external_exports.string().min(1).max(100).default("sf:automerge"),
-    // Side branches besides the default branch whose pull requests the merge pass handles like those on the default branch
-    // (e.g. a promotion branch). Optional without a default: configurations that leave it out keep their hash.
-    additionalBaseBranches: external_exports.array(external_exports.string().min(1).max(200)).min(1).max(10).optional(),
     method: external_exports.enum(["squash", "merge", "rebase"]).default("squash"),
     updateBranch: external_exports.boolean().default(true),
     // 'github': server-side branch rules with strict required checks are mandatory. 'factory': for repositories whose
@@ -70890,12 +70887,7 @@ function withStatus(issue2, to) {
 }
 function dependencies(body) {
   const lines2 = body.match(/^Depends on:\s*.+$/gim) ?? [];
-  return [...new Set(lines2.flatMap((line) => [...line.matchAll(/(?<![\w./-])#(\d+)/g)].map((m) => Number(m[1]))))];
-}
-function externalDependencies(body) {
-  const lines2 = body.match(/^Depends on:\s*.+$/gim) ?? [];
-  const refs = lines2.flatMap((line) => [...line.matchAll(/(?<![\w.-])([A-Za-z0-9][\w.-]*)\/([\w.-]+)#(\d+)/g)]).filter((m) => m[2] !== "." && m[2] !== "..").map((m) => `${m[1]}/${m[2]}#${m[3]}`.toLowerCase());
-  return [...new Set(refs)];
+  return [...new Set(lines2.flatMap((line) => [...line.matchAll(/#(\d+)/g)].map((m) => Number(m[1]))))];
 }
 function declaredDependencies(issue2) {
   return [.../* @__PURE__ */ new Set([...dependencies(issue2.body), ...issueMeta(issue2).meta.dependsOn ?? []])];
@@ -71226,20 +71218,20 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       const recordedInput = event2.data.inputFingerprint;
       if (input2.issueNumber !== issue2.number) continue;
       const matching = snapshot2.runs.filter((r) => [`Factory worker ${input2.executionId}`, `Harness worker ${input2.executionId}`].includes(r.title));
-      const run2 = matching.find((r) => r.status !== "completed") ?? matching[0];
+      const run = matching.find((r) => r.status !== "completed") ?? matching[0];
       const runtime = snapshot2.runtimeExecutions?.find((r) => r.executionId === input2.executionId);
       const found = events2.find((e) => e.data.type === "result" && e.data.result.executionId === input2.executionId && e.data.result.issueNumber === issue2.number);
       let result = runtime?.result ?? (found?.data.type === "result" ? found.data.result : void 0);
       const timeout = events2.find((e) => e.data.type === "timeout_cancelled" && e.data.executionId === input2.executionId)?.data;
       const committed = !!result && !(runtime && ["failed", "timed_out"].includes(runtime.status) && result.status === "failed");
-      if (timeout?.type === "timeout_cancelled" && !committed && (runtime ? runtime.status !== "running" : run2?.status === "completed")) {
+      if (timeout?.type === "timeout_cancelled" && !committed && (runtime ? runtime.status !== "running" : run?.status === "completed")) {
         result = {
           contractVersion: "1.0",
           executionId: input2.executionId,
           issueNumber: issue2.number,
           status: "cancelled",
           summary: `Cancelled: exceeded the overall execution limit of ${timeout.limitMinutes} min after ${timeout.elapsedMinutes} min; phase at cancel time: ${timeout.phase}`,
-          artifacts: run2?.url ? [run2.url] : [],
+          artifacts: run?.url ? [run.url] : [],
           error: executionTimeoutCode,
           proposedActions: []
         };
@@ -71254,22 +71246,22 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
         error: runtime.status,
         proposedActions: []
       };
-      if (!result && run2?.status === "completed") {
+      if (!result && run?.status === "completed") {
         result = {
           contractVersion: "1.0",
           executionId: input2.executionId,
           issueNumber: issue2.number,
-          status: run2.conclusion === "cancelled" ? "cancelled" : "failed",
+          status: run.conclusion === "cancelled" ? "cancelled" : "failed",
           summary: "Workflow ended without a valid durable worker result",
-          artifacts: [run2.url],
-          error: `Workflow conclusion: ${run2.conclusion}`,
+          artifacts: [run.url],
+          error: `Workflow conclusion: ${run.conclusion}`,
           proposedActions: []
         };
       }
-      const elapsed = now.getTime() - new Date(runtime?.createdAt ?? run2?.createdAt ?? event2.at).getTime();
-      const active = runtime ? runtime.status === "running" : run2 ? run2.status !== "completed" : !result;
+      const elapsed = now.getTime() - new Date(runtime?.createdAt ?? run?.createdAt ?? event2.at).getTime();
+      const active = runtime ? runtime.status === "running" : run ? run.status !== "completed" : !result;
       const rejection = events2.find((e) => e.data.type === "admission_rejected" && e.data.executionId === input2.executionId);
-      const rejected = result?.status === "cancelled" && !runtime && !run2 && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? "UNKNOWN" : runtime?.dispatchRefused && runtime.status !== "running" ? runtime.dispatchRefused : void 0;
+      const rejected = result?.status === "cancelled" && !runtime && !run && result.summary.startsWith(admissionRejectedSummary) ? result.error ?? "UNKNOWN" : runtime?.dispatchRefused && runtime.status !== "running" ? runtime.dispatchRefused : void 0;
       const intentIndex = events2.indexOf(event2);
       const nextIntent = events2.findIndex((e, i) => i > intentIndex && e.data.type === "intent");
       const during = events2.slice(intentIndex + 1, nextIntent < 0 ? void 0 : nextIntent);
@@ -71284,7 +71276,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
         attempt,
         actionId: actionId2,
         at: event2.at,
-        run: run2,
+        run,
         runtime,
         result,
         active,
@@ -71302,8 +71294,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
         ...!rejected && result?.status === "failed" && result.error === providerExhaustedCode ? { exhausted: true } : {},
         ...rejected ? { rejected, ...rejection?.data.type === "admission_rejected" ? { rejectedPolicy: rejection.data.policyHash } : {} } : {},
         orphaned: active && !!runtime && (issue2.state === "closed" || input2.taskVersion !== version2),
-        ambiguous: !runtime && !run2 && !result && elapsed > config2.execution.dispatchGraceMinutes * 6e4,
-        timedOut: runtime?.phase !== "awaiting-approval" && !!(run2 || runtime) && active && elapsed > overallLimitMinutes(input2.limits.timeoutMinutes, config2.execution.dispatchGraceMinutes, runtime?.validated) * 6e4
+        ambiguous: !runtime && !run && !result && elapsed > config2.execution.dispatchGraceMinutes * 6e4,
+        timedOut: runtime?.phase !== "awaiting-approval" && !!(run || runtime) && active && elapsed > overallLimitMinutes(input2.limits.timeoutMinutes, config2.execution.dispatchGraceMinutes, runtime?.validated) * 6e4
       });
     }
     const currentExecutions = executions.filter((e) => e.input.taskVersion === version2);
@@ -72340,23 +72332,6 @@ var GitHubClient = class {
         dependencyStates.set(n, false);
       }
     }
-    const external = new Map(native.external), foreignStates = /* @__PURE__ */ new Map();
-    for (const issue2 of issues.filter((i) => i.state === "open")) {
-      for (const ref of externalDependencies(issue2.body)) {
-        const [repoName, num] = ref.split("#"), [owner, name] = repoName.split("/");
-        if (!foreignStates.has(ref)) {
-          try {
-            foreignStates.set(ref, (await this.api.issues.get({ owner, repo: name, issue_number: Number(num) })).data.state === "closed" ? "closed" : "open");
-          } catch {
-            foreignStates.set(ref, "unreadable");
-          }
-        }
-        const state = foreignStates.get(ref);
-        if (state === "closed") continue;
-        const label2 = state === "unreadable" ? `${ref} (not readable: repository or issue not accessible to the installation)` : ref;
-        external.set(issue2.number, [.../* @__PURE__ */ new Set([...external.get(issue2.number) ?? [], label2])]);
-      }
-    }
     const baseCommit = await this.api.repos.getBranch({ ...this.target, branch: repo.default_branch }).then((r) => r.data.commit?.sha).catch(() => void 0);
     return {
       issues,
@@ -72367,7 +72342,7 @@ var GitHubClient = class {
       dependencyStates,
       nativeDependencies: native.blockers,
       ...baseCommit ? { baseCommit } : {},
-      ...external.size ? { externalBlockers: external } : {}
+      ...native.external.size ? { externalBlockers: native.external } : {}
     };
   }
   async writeEvent(issue2, event2) {
@@ -72428,45 +72403,6 @@ var GitHubClient = class {
     await this.api.actions.cancelWorkflowRun({ ...this.target, run_id: id });
   }
 };
-
-// src/runtime/maven-toolchain.ts
-var import_node_child_process2 = require("node:child_process");
-var import_node_util2 = require("node:util");
-var run = (0, import_node_util2.promisify)(import_node_child_process2.execFile);
-var mavenToolchainErrorCode = "MAVEN_TOOLCHAIN_UNAVAILABLE";
-var supportedJavaVersions = [17, 21, 25];
-var defaultJavaVersion = 21;
-var properties = ["maven.compiler.release", "java.version", "maven.compiler.source", "maven.compiler.target"];
-function detectJavaVersion(pom) {
-  const text3 = pom.replace(/<!--[\s\S]*?-->/g, "");
-  for (const name of properties) {
-    const value = new RegExp(`<${name.replace(/\./g, "\\.")}>\\s*([^<]*?)\\s*</${name.replace(/\./g, "\\.")}>`).exec(text3)?.[1];
-    const match = value && /^(?:1\.)?(\d{1,2})$/.exec(value);
-    if (!match) continue;
-    const wanted = Number(match[1]);
-    return supportedJavaVersions.find((v) => v >= wanted) ?? supportedJavaVersions[supportedJavaVersions.length - 1];
-  }
-  return defaultJavaVersion;
-}
-var MavenToolchainError = class extends Error {
-  constructor(missing) {
-    super(`${mavenToolchainErrorCode}: ${missing.join(" and ")} missing on the runner of a Maven repository (infrastructure failure, not a task problem)`);
-    this.missing = missing;
-  }
-  missing;
-  code = mavenToolchainErrorCode;
-};
-async function verifyMavenToolchain(check2 = (f, a) => run(f, a, { timeout: 6e4 })) {
-  const missing = [];
-  for (const [name, file2, args] of [["java", "java", ["-version"]], ["mvn", "mvn", ["-version"]]]) {
-    try {
-      await check2(file2, [...args]);
-    } catch {
-      missing.push(name);
-    }
-  }
-  if (missing.length) throw new MavenToolchainError(missing);
-}
 
 // src/llm/provider.ts
 var proposal = (task, kind, reason, values = {}) => ({
@@ -73735,8 +73671,8 @@ ${marker2}`;
         }
         const existing = (await this.github.runs(this.config.manager.workflow)).find((r) => r.title === `Factory worker ${id}`);
         if (!existing) await this.github.dispatch(this.config.manager.workflow, snapshot2.defaultBranch, id, live2.number);
-        const run2 = existing ?? (await this.github.runs(this.config.manager.workflow)).find((r) => r.title === `Factory worker ${id}`);
-        if (run2) await this.event(live2.number, `receipt:${id}`, { type: "receipt", executionId: id, runId: run2.id });
+        const run = existing ?? (await this.github.runs(this.config.manager.workflow)).find((r) => r.title === `Factory worker ${id}`);
+        if (run) await this.event(live2.number, `receipt:${id}`, { type: "receipt", executionId: id, runId: run.id });
         const fresh = await this.github.getIssue(live2.number);
         if (taskVersion(fresh) === action.taskVersion && fresh.state === "open" && !fresh.labels.includes("harness:blocked")) await this.github.updateIssue(live2.number, { labels: withStatus(fresh, "running") });
         return true;
@@ -73777,18 +73713,18 @@ ${marker2}`;
    * nothing on the issue, in the queue or in Slack. Tasks that wait for a slot, a grant, a refusal's backoff or anything
    * the status comment already names are not holds.
    */
-  heldStarts(tasks, snapshot2, proposals, run2) {
+  heldStarts(tasks, snapshot2, proposals, run) {
     const holds = /* @__PURE__ */ new Map();
     if (this.config.execution.dryRun || this.config.autonomy.profile === "advisory") return holds;
-    const busy = tasks.filter((t) => t.executions.some((e) => e.active) || run2.started.has(t.issue.number)).length;
+    const busy = tasks.filter((t) => t.executions.some((e) => e.active) || run.started.has(t.issue.number)).length;
     if (busy >= this.config.execution.maxParallelWorkers) return holds;
     const refused = new Set(this.rejections.map((r) => r.issueNumber));
     for (const t of tasks) {
       const n = t.issue.number;
-      if (run2.started.has(n) || refused.has(n) || !startable(t, !!snapshot2.readyIsGrant, this.config.manager.trustedActors)) continue;
+      if (run.started.has(n) || refused.has(n) || !startable(t, !!snapshot2.readyIsGrant, this.config.manager.trustedActors)) continue;
       if (t.splitParts || t.splitPending || t.waitsForPart || t.stackWaits) continue;
       const proposed = proposals.filter((a) => a.issueNumber === n);
-      const code = run2.outcomes.get(n) ?? (proposed.some((a) => a.kind === "transition" && a.status === "blocked") ? "PLANNER_HELD" : proposed.some((a) => ["start_worker", "retry_worker"].includes(a.kind)) ? run2.aborted ? "RECONCILIATION_ABORTED" : "START_NOT_EXECUTED" : run2.planningFailure ? `PLANNING_${run2.planningFailure}`.slice(0, 64) : run2.aborted ? "RECONCILIATION_ABORTED" : "PLANNER_NOT_PROPOSED");
+      const code = run.outcomes.get(n) ?? (proposed.some((a) => a.kind === "transition" && a.status === "blocked") ? "PLANNER_HELD" : proposed.some((a) => ["start_worker", "retry_worker"].includes(a.kind)) ? run.aborted ? "RECONCILIATION_ABORTED" : "START_NOT_EXECUTED" : run.planningFailure ? `PLANNING_${run.planningFailure}`.slice(0, 64) : run.aborted ? "RECONCILIATION_ABORTED" : "PLANNER_NOT_PROPOSED");
       if (code !== "WAITS_FOR_SLOT" && code !== "WAITS_FOR_PR_LIMIT" && code !== "WAITS_FOR_OVERLAP") holds.set(n, code);
     }
     return holds;
@@ -74036,7 +73972,7 @@ function summary(report) {
 }
 
 // src/workers/harness-client.ts
-var import_node_child_process3 = require("node:child_process");
+var import_node_child_process2 = require("node:child_process");
 var import_node_path2 = require("node:path");
 var import__ = __toESM(require__(), 1);
 
@@ -74252,7 +74188,7 @@ var HarnessProcessClient = class {
     const raw = await new Promise((resolve5, reject) => {
       const env = {};
       for (const key of ["SystemRoot", "WINDIR", "TEMP", "TMP"]) if (process.env[key]) env[key] = process.env[key];
-      const child = (0, import_node_child_process3.spawn)(process.execPath, [this.entrypoint, "run"], { env, windowsHide: true, shell: false });
+      const child = (0, import_node_child_process2.spawn)(process.execPath, [this.entrypoint, "run"], { env, windowsHide: true, shell: false });
       let output2 = "", exceeded = false;
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
@@ -74975,7 +74911,7 @@ var GitHubMergePort = class {
    * `settledAfterMs`: closed pull requests last updated longer ago are no candidates; only needed while a merge's
    * follow-up work may still be open. Without it every listed pull request is a candidate (the Actions merge job).
    */
-  constructor(repository, token, scope, adoptLabel = "sf:automerge", fetcher = fetch, settledAfterMs2, now = Date.now, ownAuthors = [], workflowsApi, additionalBaseBranches = []) {
+  constructor(repository, token, scope, adoptLabel = "sf:automerge", fetcher = fetch, settledAfterMs2, now = Date.now, ownAuthors = [], workflowsApi) {
     this.repository = repository;
     this.scope = scope;
     this.adoptLabel = adoptLabel;
@@ -74983,7 +74919,6 @@ var GitHubMergePort = class {
     this.now = now;
     this.ownAuthors = ownAuthors;
     this.workflowsApi = workflowsApi;
-    this.additionalBaseBranches = additionalBaseBranches;
     const [owner, repo] = repository.split("/");
     this.target = { owner, repo };
     this.api = typeof token === "string" ? new Octokit2({ auth: token, request: { timeout: 3e4, fetch: fetcher }, log: { debug() {
@@ -74999,7 +74934,6 @@ var GitHubMergePort = class {
   now;
   ownAuthors;
   workflowsApi;
-  additionalBaseBranches;
   api;
   /** Per pull request, from the last facts(): whether a ruleset requires resolved conversations before merging. */
   threadResolution = /* @__PURE__ */ new Map();
@@ -75015,12 +74949,10 @@ var GitHubMergePort = class {
       this.api.repos.get(this.target),
       this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number5, per_page: 100 })
     ]);
+    const branchRules = () => this.api.paginate(this.api.repos.getBranchRules, { ...this.target, branch: repo.default_branch, per_page: 100 });
     const stacked = stackBranchOrigin(pr.base.ref) !== null;
-    const side = pr.base.ref !== repo.default_branch && this.additionalBaseBranches.includes(pr.base.ref);
-    const target = stacked || side ? pr.base.ref : repo.default_branch;
-    const branchRules = () => this.api.paginate(this.api.repos.getBranchRules, { ...this.target, branch: side ? target : repo.default_branch, per_page: 100 });
     const [ref, rules, checks, statuses2, runs, graph] = await Promise.all([
-      this.api.git.getRef({ ...this.target, ref: `heads/${target}` }),
+      this.api.git.getRef({ ...this.target, ref: `heads/${stacked ? pr.base.ref : repo.default_branch}` }),
       // Branch rules are unavailable on some plans for private repositories (403); they then count as absent.
       branchRules().catch((error62) => {
         if (error62 && typeof error62 === "object" && "status" in error62 && error62.status === 403) return [];
@@ -75072,7 +75004,7 @@ var GitHubMergePort = class {
       baseBranch: pr.base.ref,
       state: pr.state,
       draft: pr.draft ?? false,
-      sameRepository: pr.head.repo?.full_name.toLowerCase() === this.repository.toLowerCase() && (pr.base.ref === repo.default_branch || stacked || side),
+      sameRepository: pr.head.repo?.full_name.toLowerCase() === this.repository.toLowerCase() && (pr.base.ref === repo.default_branch || stacked),
       labels: pr.labels.map((l) => l.name ?? ""),
       mergeState: native.mergeStateStatus,
       reviewDecision: native.reviewDecision,
@@ -75124,14 +75056,14 @@ var GitHubMergePort = class {
     const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, ...branch ? { branch } : {}, per_page: 100 });
     const checks = [];
     const mine = runs.filter((r) => r.head_sha === head && (!branch || r.head_branch === branch)).sort((x, y) => x.id - y.id);
-    for (const run2 of mine) {
-      const jobs = await this.api.paginate(this.api.actions.listJobsForWorkflowRun, { ...this.target, run_id: run2.id, filter: "latest", per_page: 100 });
+    for (const run of mine) {
+      const jobs = await this.api.paginate(this.api.actions.listJobsForWorkflowRun, { ...this.target, run_id: run.id, filter: "latest", per_page: 100 });
       checks.push(...jobs.map((j) => {
         const steps = (j.steps ?? []).filter((x) => x.conclusion === "failure").map((x) => x.name);
         return {
           name: j.name,
           state: j.status === "completed" ? j.conclusion ?? "unknown" : j.status,
-          ...steps.length ? { summary: `Fehlgeschlagene Schritte: ${steps.join(", ")} (${j.html_url ?? run2.html_url})` } : {}
+          ...steps.length ? { summary: `Fehlgeschlagene Schritte: ${steps.join(", ")} (${j.html_url ?? run.html_url})` } : {}
         };
       }));
     }
@@ -75373,10 +75305,10 @@ var GitHubMergePort = class {
   async rerunFailed(number5, head, checks) {
     const runs = await this.api.paginate(this.api.actions.listWorkflowRunsForRepo, { ...this.target, head_sha: head, event: "pull_request", per_page: 100 });
     let count2 = 0;
-    for (const run2 of runs.filter((r) => r.head_sha === head && r.run_attempt === 1 && r.status === "completed" && ["failure", "timed_out", "cancelled", "startup_failure"].includes(r.conclusion ?? "") && r.pull_requests?.some((p) => p.number === number5))) {
-      const jobs = await this.api.paginate(this.api.actions.listJobsForWorkflowRun, { ...this.target, run_id: run2.id, filter: "latest", per_page: 100 });
+    for (const run of runs.filter((r) => r.head_sha === head && r.run_attempt === 1 && r.status === "completed" && ["failure", "timed_out", "cancelled", "startup_failure"].includes(r.conclusion ?? "") && r.pull_requests?.some((p) => p.number === number5))) {
+      const jobs = await this.api.paginate(this.api.actions.listJobsForWorkflowRun, { ...this.target, run_id: run.id, filter: "latest", per_page: 100 });
       if (!jobs.some((j) => checks.includes(j.name) && j.conclusion !== "success")) continue;
-      await this.api.actions.reRunWorkflowFailedJobs({ ...this.target, run_id: run2.id });
+      await this.api.actions.reRunWorkflowFailedJobs({ ...this.target, run_id: run.id });
       count2++;
     }
     return count2;
@@ -77579,7 +77511,7 @@ var GitHubDeployPort = class {
 };
 
 // src/deploy/index.ts
-var import_node_child_process5 = require("node:child_process");
+var import_node_child_process4 = require("node:child_process");
 var import_promises3 = require("node:fs/promises");
 var import_node_stream = require("node:stream");
 
@@ -77737,14 +77669,14 @@ function remoteValue(output2, key) {
 }
 
 // src/deploy/transport.ts
-var import_node_child_process4 = require("node:child_process");
+var import_node_child_process3 = require("node:child_process");
 var import_promises2 = require("node:fs/promises");
 var import_node_os2 = require("node:os");
 var import_node_path3 = require("node:path");
 var limit2 = (text3) => text3.length > 2e4 ? text3.slice(-2e4) : text3;
 function runProcess(command, args, stdin, timeoutMs = 6e5, env, onLine) {
   return new Promise((resolve5, reject) => {
-    const child = (0, import_node_child_process4.spawn)(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ?? process.env });
+    const child = (0, import_node_child_process3.spawn)(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ?? process.env });
     let stdout = "", stderr = "";
     let pending = "";
     child.stdout.on("data", (chunk) => {
@@ -77882,12 +77814,12 @@ async function planDeploy(config2, event2, port) {
     }
   } else if (event2.name === "workflow_run") {
     if (deploy.trigger !== "checks") return { deploy: false, reason: "push-trigger-configured" };
-    const run2 = event2.payload.workflow_run ?? {};
-    if (run2.event !== "push" || run2.head_branch !== branch.name) return { deploy: false, reason: "not-default-branch" };
-    if (!deploy.workflows.includes(String(run2.name))) return { deploy: false, reason: "unrelated-workflow" };
-    if (run2.conclusion !== "success") return { deploy: false, reason: "checks-failed", sha: String(run2.head_sha ?? "") };
-    sha6 = String(run2.head_sha ?? "");
-    source = `workflow_run:${String(run2.name)}`;
+    const run = event2.payload.workflow_run ?? {};
+    if (run.event !== "push" || run.head_branch !== branch.name) return { deploy: false, reason: "not-default-branch" };
+    if (!deploy.workflows.includes(String(run.name))) return { deploy: false, reason: "unrelated-workflow" };
+    if (run.conclusion !== "success") return { deploy: false, reason: "checks-failed", sha: String(run.head_sha ?? "") };
+    sha6 = String(run.head_sha ?? "");
+    source = `workflow_run:${String(run.name)}`;
     if (SHA.test(sha6) && sha6 === branch.sha && await port.hasDeployed(sha6)) return { deploy: false, reason: "already-deployed", sha: sha6 };
   } else return { deploy: false, reason: "unsupported-event" };
   if (!SHA.test(sha6)) return { deploy: false, reason: "invalid-commit" };
@@ -77929,7 +77861,7 @@ function renderDeployEnvironment(environment) {
 `).join("");
 }
 function archive(sourceDir) {
-  const child = (0, import_node_child_process5.spawn)("git", ["-C", sourceDir, "archive", "--format=tar", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
+  const child = (0, import_node_child_process4.spawn)("git", ["-C", sourceDir, "archive", "--format=tar", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
   const stream2 = new import_node_stream.PassThrough({ highWaterMark: 1 << 20 });
   child.stdout.pipe(stream2);
   const done = new Promise((resolve5) => {
@@ -77967,14 +77899,14 @@ async function executeDeploy(context2) {
   const timeoutMs = () => Math.max(1e3, deadline - Date.now());
   const stepMs = () => Math.min(SHORT_STEP_LIMIT_MS, timeoutMs());
   const budgetArg = (ms) => String(Math.max(1, Math.floor(ms / 1e3) - 5));
-  const call = async (phase, ms, run2, abort) => {
+  const call = async (phase, ms, run, abort) => {
     enter(phase);
     let timer;
     const silent = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error(`Deployment phase ${phase} timed out after ${seconds(ms)}`)), ms + TRANSPORT_GRACE_MS);
     });
     try {
-      const result = await Promise.race([run2(), silent]);
+      const result = await Promise.race([run(), silent]);
       if (result.code !== 0 && result.stderr.includes("Timed out")) abort?.();
       return result;
     } catch (error62) {
@@ -78191,7 +78123,7 @@ var RuntimeHttpClient = class {
 // src/runtime/validation.ts
 var import_promises4 = require("node:fs/promises");
 var import_node_path4 = require("node:path");
-var import_node_child_process6 = require("node:child_process");
+var import_node_child_process5 = require("node:child_process");
 var import_node_net = require("node:net");
 async function regularPath(root, path4) {
   const full = (0, import_node_path4.resolve)(root, path4), part = (0, import_node_path4.relative)(root, full);
@@ -78211,8 +78143,8 @@ async function materializeCodingArtifact(target, source, request2) {
   validateChanges(artifact);
   if (artifact.baseSha !== input2.baseSha || artifact.result.executionId !== input2.executionId || artifact.result.taskId !== input2.task.id || artifact.result.taskVersion !== input2.task.version) throw new Error("UNRELATED_CODING_ARTIFACT");
   const root = await (0, import_promises4.realpath)((0, import_node_path4.resolve)(target));
-  const current = (0, import_node_child_process6.execFileSync)("git", ["-c", `safe.directory=${root}`, "rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
-  const dirty = (0, import_node_child_process6.execFileSync)("git", ["-c", `safe.directory=${root}`, "status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim();
+  const current = (0, import_node_child_process5.execFileSync)("git", ["-c", `safe.directory=${root}`, "rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  const dirty = (0, import_node_child_process5.execFileSync)("git", ["-c", `safe.directory=${root}`, "status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim();
   if (current !== input2.baseSha || dirty) throw new Error("VALIDATION_BASE_MISMATCH");
   for (const change of artifact.changes) {
     const full = await regularPath(root, change.path);
@@ -78232,11 +78164,11 @@ async function materializeCodingArtifact(target, source, request2) {
 }
 function hostedWritable(target) {
   return async (work) => {
-    (0, import_node_child_process6.execFileSync)("sudo", ["-n", "chown", "-R", `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`, target]);
+    (0, import_node_child_process5.execFileSync)("sudo", ["-n", "chown", "-R", `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`, target]);
     try {
       await work();
     } finally {
-      (0, import_node_child_process6.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", target]);
+      (0, import_node_child_process5.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", target]);
     }
   };
 }
@@ -78271,7 +78203,7 @@ async function fingerprint(root, paths) {
   return hash2(entries);
 }
 async function snapshot(root, paths) {
-  const listed = (0, import_node_child_process6.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...paths], { cwd: root, encoding: "utf8", maxBuffer: 1e7 });
+  const listed = (0, import_node_child_process5.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...paths], { cwd: root, encoding: "utf8", maxBuffer: 1e7 });
   const files2 = /* @__PURE__ */ new Map();
   for (const path4 of listed.split("\0").filter(Boolean)) {
     const full = await regularPath(root, path4);
@@ -78307,14 +78239,14 @@ async function freeLoopbackPort() {
     });
   });
 }
-async function startDatabase(name, service, environment, run2) {
+async function startDatabase(name, service, environment, run) {
   let port;
   try {
     port = await freeLoopbackPort();
   } catch {
     return -1;
   }
-  const start = await run2([
+  const start = await run([
     "docker",
     "run",
     "--detach",
@@ -78332,7 +78264,7 @@ async function startDatabase(name, service, environment, run2) {
   ], 300);
   if (start !== 0) return start;
   for (let attempt = 0; attempt < 60; attempt++) {
-    if (await run2(["docker", "exec", name, "pg_isready", "--host", "127.0.0.1", "--username", databaseUser, "--dbname", databaseName], 10) === 0) {
+    if (await run(["docker", "exec", name, "pg_isready", "--host", "127.0.0.1", "--username", databaseUser, "--dbname", databaseName], 10) === 0) {
       environment[service.env] = `postgresql://${databaseUser}@127.0.0.1:${port}/${databaseName}`;
       return 0;
     }
@@ -78385,7 +78317,7 @@ async function runCodingValidation(options) {
       if (!(await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "pom.xml"))).isFile()) return { ...report, status: "unsupported", reason: "UNSUPPORTED_PROJECT" };
       const wrapper = await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "mvnw")).then((s) => s.isFile() && (s.mode & 64) !== 0, () => false);
       const mvn = [wrapper ? "./mvnw" : "mvn", "--batch-mode", "--no-transfer-progress"];
-      const listed = (0, import_node_child_process6.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1e6 });
+      const listed = (0, import_node_child_process5.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1e6 });
       paths = [...listed.split("\0").filter(Boolean), ...artifact.changes.map((c) => c.path)];
       before = await fingerprint(root, paths);
       report.status = "failed";
@@ -78398,7 +78330,7 @@ async function runCodingValidation(options) {
       const packageFile = JSON.parse(await (0, import_promises4.readFile)((0, import_node_path4.join)(root, "package.json"), "utf8"));
       await (0, import_promises4.lstat)((0, import_node_path4.join)(root, "package-lock.json"));
       if (!packageFile.scripts?.test || !packageFile.scripts?.build) return { ...report, status: "unsupported", reason: "UNSUPPORTED_PROJECT" };
-      const listed = (0, import_node_child_process6.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1e6 });
+      const listed = (0, import_node_child_process5.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1e6 });
       paths = [...listed.split("\0").filter(Boolean), ...artifact.changes.map((c) => c.path)];
       before = await fingerprint(root, paths);
       report.status = "failed";
@@ -78506,7 +78438,7 @@ async function runCodingValidation(options) {
 }
 function spawnCaptured(file2, args, options) {
   return new Promise((resolveResult) => {
-    const child = (0, import_node_child_process6.spawn)(file2, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+    const child = (0, import_node_child_process5.spawn)(file2, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
     let text3 = "", tail = "", size = 0, done = false;
     const finish = (code) => {
       if (!done) {
@@ -78566,7 +78498,7 @@ function hostedValidationCommand(target, logs) {
 }
 
 // src/runtime/maven-settings.ts
-var import_node_child_process7 = require("node:child_process");
+var import_node_child_process6 = require("node:child_process");
 var import_node_fs = require("node:fs");
 var import_node_os3 = require("node:os");
 var import_node_path5 = require("node:path");
@@ -78597,8 +78529,8 @@ ${servers}  </servers>
 </settings>
 `;
 }
-function installMavenSettings(pom, user, token, path4, run2 = (file2, args) => {
-  (0, import_node_child_process7.execFileSync)(file2, args, { stdio: ["ignore", "ignore", "inherit"] });
+function installMavenSettings(pom, user, token, path4, run = (file2, args) => {
+  (0, import_node_child_process6.execFileSync)(file2, args, { stdio: ["ignore", "ignore", "inherit"] });
 }) {
   const ids = githubPackagesServers(pom);
   if (!ids.length) return 0;
@@ -78608,8 +78540,8 @@ function installMavenSettings(pom, user, token, path4, run2 = (file2, args) => {
   try {
     const source = (0, import_node_path5.join)(temp, "settings.xml");
     (0, import_node_fs.writeFileSync)(source, mavenSettings(ids, user, token), { mode: 384 });
-    run2("sudo", ["-n", "install", "-d", "-o", "sf-validator", "-g", "sf-validator", "-m", "700", dir]);
-    run2("sudo", ["-n", "install", "-o", "sf-validator", "-g", "sf-validator", "-m", "600", source, path4]);
+    run("sudo", ["-n", "install", "-d", "-o", "sf-validator", "-g", "sf-validator", "-m", "700", dir]);
+    run("sudo", ["-n", "install", "-o", "sf-validator", "-g", "sf-validator", "-m", "600", source, path4]);
   } finally {
     (0, import_node_fs.rmSync)(temp, { recursive: true, force: true });
   }
@@ -78619,7 +78551,7 @@ function installMavenSettings(pom, user, token, path4, run2 = (file2, args) => {
 // src/runtime/regenerate.ts
 var import_promises5 = require("node:fs/promises");
 var import_node_path6 = require("node:path");
-var import_node_child_process8 = require("node:child_process");
+var import_node_child_process7 = require("node:child_process");
 var regenerateCommandSeconds = 300;
 var regenerationFailure = "GENERATED_FILES_FAILED";
 async function regularFile(root, path4) {
@@ -78629,7 +78561,7 @@ async function regularFile(root, path4) {
   return full;
 }
 async function files(root) {
-  const listed = (0, import_node_child_process8.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 5e7 });
+  const listed = (0, import_node_child_process7.execFileSync)("git", ["-c", `safe.directory=${root}`, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 5e7 });
   const result = /* @__PURE__ */ new Map();
   for (const path4 of listed.split("\0").filter(Boolean)) {
     try {
@@ -78720,12 +78652,12 @@ Software Factory regenerated after the run: ${entries.map((e) => `\`${e.command}
 // src/cli.ts
 var import_promises7 = require("node:fs/promises");
 var import_node_path7 = require("node:path");
-var import_node_child_process9 = require("node:child_process");
+var import_node_child_process8 = require("node:child_process");
 function hardLimitMinutes(command, config2) {
   return command === "worker" ? config2.execution.workerTimeoutMinutes : command === "deploy" ? config2.deploy.timeoutMinutes + 1 : config2.manager.timeoutMinutes;
 }
 async function main(args = process.argv.slice(2)) {
-  const { values, positionals } = (0, import_node_util3.parseArgs)({ args, allowPositionals: true, options: {
+  const { values, positionals } = (0, import_node_util2.parseArgs)({ args, allowPositionals: true, options: {
     repository: { type: "string" },
     "config-path": { type: "string", default: ".github/software-factory.yml" },
     file: { type: "string" },
@@ -78762,28 +78694,6 @@ credential=${credential2}
 `);
     return;
   }
-  if (command === "maven-toolchain") {
-    if (!values.source) throw new Error("Invalid Maven toolchain request");
-    const pom = await (0, import_promises6.readFile)((0, import_node_path7.resolve)(values.source, "pom.xml"), "utf8").catch(() => void 0);
-    const javaVersion = pom === void 0 ? "" : String(detectJavaVersion(pom));
-    if (process.env.GITHUB_OUTPUT) await (0, import_promises6.appendFile)(process.env.GITHUB_OUTPUT, `maven=${pom !== void 0}
-java-version=${javaVersion}
-`);
-    console.log(JSON.stringify({ maven: pom !== void 0, javaVersion }));
-    return;
-  }
-  if (command === "verify-maven-toolchain") {
-    try {
-      await verifyMavenToolchain();
-    } catch (error62) {
-      if (!(error62 instanceof MavenToolchainError)) throw error62;
-      console.log(`::error::${error62.message}`);
-      process.exitCode = 1;
-      return;
-    }
-    console.log(JSON.stringify({ mavenToolchain: "ready" }));
-    return;
-  }
   if (command === "write-maven-settings") {
     if (process.platform !== "linux" || process.env.GITHUB_ACTIONS !== "true" || !values.source || !values.output) throw new Error("Invalid Maven settings request");
     const pom = await (0, import_promises6.readFile)((0, import_node_path7.resolve)(values.source, "pom.xml"), "utf8").catch(() => "");
@@ -78798,7 +78708,7 @@ java-version=${javaVersion}
     const request2 = codingExecutionSchema.parse(JSON.parse(process.env.SF_CODING_REQUEST ?? ""));
     const plan = validationPlanSchema.parse(JSON.parse(process.env.SF_VALIDATION_PLAN ?? "{}"));
     const artifact = await materializeCodingArtifact(values.source, JSON.parse(await (0, import_promises6.readFile)(values.file, "utf8")), request2);
-    (0, import_node_child_process9.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path7.resolve)(values.source)]);
+    (0, import_node_child_process8.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path7.resolve)(values.source)]);
     const output2 = (0, import_node_path7.resolve)(values.output);
     await (0, import_promises7.mkdir)((0, import_node_path7.dirname)(output2), { recursive: true });
     const report = await runCodingValidation({
@@ -78825,7 +78735,7 @@ java-version=${javaVersion}
     const output2 = (0, import_node_path7.resolve)(values.output);
     await (0, import_promises7.mkdir)((0, import_node_path7.dirname)(output2), { recursive: true });
     const artifact = await materializeCodingArtifact(values.source, JSON.parse(await (0, import_promises6.readFile)(values.file, "utf8")), request2);
-    (0, import_node_child_process9.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path7.resolve)(values.source)]);
+    (0, import_node_child_process8.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path7.resolve)(values.source)]);
     const result = await regenerateCodingArtifact({
       target: (0, import_node_path7.resolve)(values.source),
       artifact,
@@ -78940,7 +78850,7 @@ sha=${decision.deploy ? decision.sha : ""}
         return;
       }
       const report2 = await new MergeManager(
-        new GitHubMergePort(repository, process.env.GITHUB_TOKEN ?? "", config2.factory.scope, config2.merge.adoptLabel, fetch, void 0, Date.now, config2.manager.trustedActors, void 0, config2.merge.additionalBaseBranches),
+        new GitHubMergePort(repository, process.env.GITHUB_TOKEN ?? "", config2.factory.scope, config2.merge.adoptLabel, fetch, void 0, Date.now, config2.manager.trustedActors),
         config2,
         new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? "", config2),
         correlationId,
