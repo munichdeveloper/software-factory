@@ -78,14 +78,14 @@ const replaceInstruction = `If the problem lies in earlier commits of the branch
  * The broker carries it out; the run decides which fits from the context (job-log tails, merge status, held-back changes).
  */
 export const opsActionMarker = 'Action:';
-export const opsActionKinds = ['rerun_failed_checks', 'wait'] as const;
+export const opsActionKinds = ['rerun_failed_checks', 'wait', 'update_branch', 'ready_for_review'] as const;
 export type OpsRunAction = typeof opsActionKinds[number];
 /** The action an ops run's summary proposes, or null. */
 export function opsActionOf(summary: string): OpsRunAction | null {
   const m = new RegExp(`^\\s*${opsActionMarker}\\s*(${opsActionKinds.join('|')})\\b`, 'i').exec(summary);
   return m ? m[1]!.toLowerCase() as OpsRunAction : null;
 }
-const actionInstruction = `Besides changing code you have two other possible outcomes, for a hang that no code change solves (the registry or mirror was unreachable, a rate limit, a job that failed for a reason outside the branch, a held-back change that waits for a person's approval): leave the workspace unchanged and start your summary with \`${opsActionMarker} rerun_failed_checks\` (the Factory restarts the failed jobs of the red required checks of the current head, without a new commit) or with \`${opsActionMarker} wait\` (the Factory does nothing and looks again only when the state changes: an approval, a check that ran again, a changed base). You decide which one fits. `;
+const actionInstruction = `Besides changing code you have more possible outcomes, for a hang that no code change solves (the registry or mirror was unreachable, a rate limit, a job that failed for a reason outside the branch, a held-back change that waits for a person's approval): leave the workspace unchanged and start your summary with \`${opsActionMarker} rerun_failed_checks\` (the Factory restarts the failed jobs of the red required checks of the current head, without a new commit) or with \`${opsActionMarker} wait\` (the Factory does nothing and looks again only when the state changes: an approval, a check that ran again, a changed base). Two more actions fit a pull request whose merge step hangs (see the merge status in the context): \`${opsActionMarker} update_branch\` (the Factory updates the branch to the base like its merge flow does, once per head; fits when the branch is behind the base and the merge waits for strictly current required checks, mergeable_state BEHIND) and \`${opsActionMarker} ready_for_review\` (the Factory marks a draft pull request ready for review; only for pull requests of the Factory or with sf:automerge, once per head; fits when the draft is the only thing in the way). The Factory never merges, approves or changes configuration on your behalf. You decide which one fits. `;
 /** The one general order of every ops run (software-factory#579); the facts of the hang follow it as untrusted data. */
 export const opsInstruction = 'This task did not reach done: it is stuck. 1. Find out the state of the task and of its pull request, if there is one. '
   + '2. Find where and why it hangs. 3. Take the steps that solve it: change code or tests on this branch, finish the task, or report `blocked`. '
@@ -133,6 +133,8 @@ export interface OpsPull {
   mergeStep: string | null; mergeDetail: string | null;
   /** Whether the pull request carries the adopt label (sf:automerge). */
   adopted: boolean;
+  /** Commits of the base the head does not contain (null: unknown) and the number of open review threads (#838); absent where the observation does not know them. */
+  behindBy?: number | null; unresolvedThreads?: number;
 }
 export interface OpsFinding { key: string; kind: string; issueNumber: number | null; detail: string; firstSeen: string }
 export interface OpsObservation {
@@ -222,6 +224,10 @@ export interface OpsRepository {
    * Returns how many workflow runs were restarted.
    */
   rerunFailedChecks?(request: { pullRequest: number; head: string; checks: string[] }): Promise<number>;
+  /** Updates the branch of the pull request to the base like the merge flow does (`expected_head_sha` = head, #838); returns the new head. */
+  updateBranch?(request: { pullRequest: number; head: string }): Promise<string>;
+  /** Marks the draft pull request ready for review (#838); a head that moved is an error. */
+  markReady?(request: { pullRequest: number; head: string }): Promise<void>;
   /** What the named checks of the head report: Actions job-log tails (secrets masked) or the checks' own output. Read only right before an ops run. */
   checkOutputs?(request: { head: string; checks: string[] }): Promise<CheckOutput[]>;
   /** Stuck tasks (number -> text) that got no ops run in this pass (hang without a run); shown in the monitor, replaced on every pass. */
@@ -325,6 +331,7 @@ export function untrustedText(text: string, max: number, tail = true): string {
 const redCheckStates = ['failure', 'timed_out', 'startup_failure', 'error'];
 const redRequired = (p: OpsPull) => p.checks.filter(c => c.required === true && redCheckStates.includes(c.state));
 /** Every red check of the head, required ones first: a red external check (a secret scanner, say) blocks a merge just as well. */
+const openRequired = (p: OpsPull) => p.checks.filter(c => c.required === true && !['success', 'skipped', 'neutral'].includes(c.state));
 const redChecks = (p: OpsPull) => p.checks.filter(c => redCheckStates.includes(c.state)).sort((a, b) => Number(b.required === true) - Number(a.required === true));
 const age = (since: string, now: Date) => now.getTime() - Date.parse(since);
 
@@ -566,6 +573,12 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
     ...(task ? [`- Task #${task.number}: stage ${blockLabel(task.stage)}, status ${blockLabel(task.status)}, labels ${task.labels.map(blockLabel).join(', ') || '-'}`] : []),
     ...(latest ? [`- Latest attempt of the task: ${blockLabel(latest.status)}${latest.infrastructure ? ' (infrastructure failure)' : ''}`] : ['- The task has no attempt at its current text']),
     ...(p ? [`- Pull request #${p.number}, branch ${blockLabel(p.headBranch)}, head ${p.head.slice(0, 12)}, merge state ${blockLabel(p.mergeState)}, merge step ${blockLabel(p.mergeStep ?? '-')}`,
+      `- GitHub merge status (mergeable_state): ${blockLabel(p.mergeState)}`,
+      `- Last explanation of the merge flow (phase and text of the merge status display): phase ${blockLabel(p.mergeStep ?? '-')}, text: ${p.mergeDetail ? blockLabel(lineOf(p.mergeDetail, 300)) : '-'}`,
+      `- Open required checks (not yet green): ${openRequired(p).length ? openRequired(p).map(c => `${blockLabel(c.name)} (${blockLabel(c.state)})`).join(', ') : 'none'}`,
+      `- Branch behind the base: ${p.behindBy ? `yes, by ${p.behindBy} commit(s)` : p.mergeState === 'BEHIND' ? 'yes' : p.behindBy === 0 ? 'no' : 'unknown'}`,
+      `- Draft: ${p.draft ? 'yes' : 'no'}`,
+      `- Open review threads: ${p.unresolvedThreads ?? 'unknown'}`,
       `- Red required checks: ${red.length ? red.map(c => `${blockLabel(c.name)} (${blockLabel(c.state)})`).join(', ') : 'none'}`,
       `- Other red checks (not required): ${others.length ? others.map(c => `${blockLabel(c.name)} (${blockLabel(c.state)})`).join(', ') : 'none'}`]
       : ['- The task has no open pull request of its own: this run starts on a new branch from the base and publishes a pull request when it succeeds']), '',
@@ -980,6 +993,25 @@ export class OpsAgent {
             summary: `Ops-Lauf ${proposed.executionId.slice(0, 7)} schlägt vor zu warten; die Factory tut nichts, bis sich der Stand ändert.`, details: { kind: proposed.kind, head: p.head } }, now);
           return waiting('ops-wait');
         }
+        if (proposed.kind === 'update_branch' || proposed.kind === 'ready_for_review') {
+          // Guardrail: only these two actions, each at most once per pull request head; the broker never merges or approves here.
+          const once = await store.opsClaim({ repository: port.repository, kind: 'ops-action', key: `${proposed.kind}@${p.head}`, pullRequest: p.number, at: now.toISOString() });
+          const allowed = proposed.kind === 'update_branch' ? !!port.updateBranch : (p.draft && (p.adopted || factoryPullRequest({ headRefName: p.headBranch, foreignHead: !p.sameRepository })) && !!port.markReady);
+          if (once && allowed) {
+            try {
+              if (proposed.kind === 'update_branch') { const next = await port.updateBranch!({ pullRequest: p.number, head: p.head }); await store.opsResult(port.repository, 'ops-action', proposed.executionId, `Branch aktualisiert: ${next.slice(0, 12)}`); }
+              else { await port.markReady!({ pullRequest: p.number, head: p.head }); await store.opsResult(port.repository, 'ops-action', proposed.executionId, 'Entwurf freigegeben'); }
+              await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p.number, action: 'ops-action', itemKey: stuck.key, executionId: proposed.executionId,
+                summary: proposed.kind === 'update_branch' ? `Ops-Lauf ${proposed.executionId.slice(0, 7)}: Branch auf die Basis aktualisiert (wie die Branch-Aktualisierung des Merge-Ablaufs).` : `Ops-Lauf ${proposed.executionId.slice(0, 7)}: Entwurf zur Prüfung freigegeben.`,
+                details: { kind: proposed.kind, head: p.head, base: p.base } }, now);
+              report.actions++;
+              return waiting('ops-action');
+            } catch { /* recorded below */ }
+          }
+          await store.opsResult(port.repository, 'ops-action', proposed.executionId, opsRunFailed);
+          await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p.number, action: 'order-failed', itemKey: stuck.key, executionId: proposed.executionId,
+            summary: `Die Aktion ${proposed.kind} des Ops-Laufs wurde nicht ausgeführt (nicht erlaubt, für diesen Head schon ausgeführt oder fehlgeschlagen).`, details: { kind: proposed.kind, head: p.head } }, now);
+        } else {
         const names = redRequired(p).map(c => c.name);
         try {
           if (!port.rerunFailedChecks || !names.length) throw new Error('NO_RERUN');
@@ -993,6 +1025,7 @@ export class OpsAgent {
           await store.opsResult(port.repository, 'ops-action', proposed.executionId, opsRunFailed);
           await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p.number, action: 'order-failed', itemKey: stuck.key, executionId: proposed.executionId,
             summary: 'Der Neustart der roten Pflichtprüfungen konnte nicht ausgeführt werden.', details: { kind: proposed.kind, head: p.head, checks: names } }, now);
+        }
         }
       } else if (proposed.kind === 'wait' && await store.opsFind(port.repository, 'ops-wait', waitKey)) return waiting('ops-wait');
     }
