@@ -232,7 +232,7 @@ describe('objection as a review finding (issue #593)', () => {
     await x.run();
     expect(x.api.merge).not.toHaveBeenCalled(); x.noApproval();
     expect(x.handovers()).toEqual([expect.objectContaining({ type: 'merge_handover', decision: 'request_changes', head: 'a'.repeat(40) })]);
-    expect(x.observed.at(-1)![1]).toBe('handover');
+    expect(x.observed.at(-1)![1]).toBe('ops');
   });
   it('an objection with the attempts used up is a rejected review without rework: the status says so and the task journals it for the ops agent', async () => {
     const x = objecting(); x.cfg.execution.maxRetries = 0; x.answer.mockResolvedValue({ objection: true, reasons: [reason] });
