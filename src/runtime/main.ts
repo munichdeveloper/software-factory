@@ -32,6 +32,7 @@ import { QueueBoard } from './queue.js';
 import { AnalyticsIssueSync } from './analytics.js';
 import { IncidentLog } from './incidents.js';
 import { OpsAgent } from './ops-agent.js';
+import { ClaudeOpsReviewer, FallbackOpsReviewer, OpenAIOpsReviewer, OpsReviewService, opsReviewHome, startOpsReviewSchedule } from './ops-review.js';
 import { githubOpsRepository } from './ops-agent-github.js';
 import { AcceptanceRunner, startAcceptanceSchedule, startDocsMergeSchedule } from './acceptance.js';
 import { AcceptanceStore } from './acceptance-store.js';
@@ -535,12 +536,23 @@ export async function main(args = process.argv.slice(2)) {
       // Stuck tasks and pull requests get an ops run on the coding executor (software-factory#540): no model call of the agent itself.
       repositories: () => bindings.flatMap(b => b.ops ? [b.ops(queue)] : []) });
     opsAgent?.start();
+    // The weekly review (software-factory#841): Monday 06:00 Europe/Berlin, one `triage` issue per week in the home repository. The model is the merge review's provider chain.
+    const reviewHome = process.env.FACTORY_OPS_HOME_REPOSITORY ?? opsReviewHome;
+    const opsReview = new OpsReviewService({ store, issues: () => bindings.find(b => b.repository.repository === reviewHome)?.ops?.(queue).issues,
+      reviewer: async () => {
+        const binding = bindings.find(b => b.repository.repository === reviewHome);
+        if (!binding) return undefined;
+        const config = await binding.repository.config(), plain = new OpenAIOpsReviewer(process.env.OPENAI_API_KEY ?? '', config, openaiFetch);
+        const chain = claude ? new FallbackOpsReviewer(new ClaudeOpsReviewer(guarded(claude, 'anthropic'), models.review, config), plain) : plain;
+        return subscription ? new FallbackOpsReviewer(chain, new ClaudeOpsReviewer(guarded(subscription, 'subscription'), models.review, config), 'subscription') : chain;
+      } });
+    const stopOpsReview = process.env.FACTORY_OPS_REVIEW === 'off' ? () => {} : startOpsReviewSchedule(opsReview);
     const stopAcceptance = acceptanceAt && acceptanceService ? startAcceptanceSchedule(acceptance, acceptanceAt) : () => {};
     const stopDocs = docsAt && acceptanceService ? startAcceptanceSchedule(acceptance, docsAt, () => new Date(), 'docs') : () => {};
     // The event mode `docs.onMerge` (software-factory#806): polled every five minutes; repositories without it cost one configuration read.
     const stopDocsMerge = acceptanceService ? startDocsMergeSchedule(acceptance) : () => {};
     const stopCodexLogin = codexLogin ? startCodexLogin(codexLogin) : () => {};
-    const stopSchedule = () => { opsAgent?.stop(); stopAcceptance(); stopDocs(); stopDocsMerge(); stopCodexLogin(); return schedule.stop(); };
+    const stopSchedule = () => { opsAgent?.stop(); stopOpsReview(); stopAcceptance(); stopDocs(); stopDocsMerge(); stopCodexLogin(); return schedule.stop(); };
     // Own interval (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.
     const runnerInterval = z.coerce.number().int().min(60).max(3600).parse(process.env.FACTORY_RUNNER_INTERVAL_SECONDS ?? '180');
     const stopRunners = runnerFallback ? startRunnerFallback(runnerFallback.fallback, runnerFallback.dispenser, runnerInterval * 1000) : () => {};

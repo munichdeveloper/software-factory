@@ -209,6 +209,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       async create(title, body, labels) { return issue((await a.api.issues.create({ owner, repo, title, body, labels })).data); },
       async update(number, body) { await a.api.issues.update({ owner, repo, issue_number: number, body }); },
       async comment(number, body) { await a.api.issues.createComment({ owner, repo, issue_number: number, body }); },
+      async find(label, marker) { const hit = (await a.api.paginate(a.api.issues.listForRepo, { owner, repo, labels: label, state: 'all', per_page: 100 })).find(i => !i.pull_request && (i.body ?? '').includes(marker)); return hit ? issue(hit) : null; },
       async close(number) { await a.api.issues.update({ owner, repo, issue_number: number, state: 'closed', state_reason: 'completed' }); },
     },
   };
