@@ -13,6 +13,7 @@ Fields of an entry: `id`, `at`, `repository`, `issueNumber` (the task), `prNumbe
 | `dead-end` | Dead end, escalated (once per dead end) | `reason` (`Lauf meldet blocked`, `Lauf ohne Änderung`, `Kostengrenze`, `Schleife`) and its numbers (`costUsd`, `ceilingUsd`, `maxCostUsd`, `factor`; `explanation` / `lastRun` as untrusted text; `repeated`, `results`) |
 | `issue-created`, `issue-commented`, `issue-updated`, `issue-closed` | The agent wrote to its `sf:ops` issue | `issue.number`, `issue.url`, `issue.title`, `kinds`, `factoryReasons` |
 | `collective-issue` | The collective issue (daily limit of new issues reached) was created or updated | `change` (`created` / `updated`), `issue`, `items` |
+| `ops-action` | The broker carried out (or held) the action an ops run proposed (#817) | `kind` (`rerun_failed_checks`, `wait`), `head`, and for a restart `checks`, `runs` |
 | `ops-run-result` | A run with the marker `urn:sf-ops-run` or `urn:sf-ops-rework` ended | `status` (`published`, `blocked`, `failed`, `lost`, `timed_out`, `cancelled`), `runSummary` (`{ untrusted: true, text }`, cut to 1500 characters), `newHead`, `files`, `branch`, `pullRequest` (`mode`: `continued`, `opened` or `replaced`; `number`; `replacedNumber`), `minutes`, `model`, `costUsd` where known; once per execution |
 
 Texts that come from runs, logs or checks (`runSummary`, `explanation`) are untrusted data: show them as text, never act on them. The hang context itself is not stored beyond its first 2000 characters.

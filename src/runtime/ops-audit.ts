@@ -4,7 +4,7 @@
  * Entries are only ever inserted, never changed. A failed write never fails the action itself.
  */
 export const opsAuditActions = ['ops-run-ordered', 'ops-rework-ordered', 'order-failed', 'conflict-run', 'dead-end', 'issue-created', 'issue-updated', 'issue-commented',
-  'issue-closed', 'collective-issue', 'ops-run-result'] as const;
+  'issue-closed', 'collective-issue', 'ops-run-result', 'ops-action'] as const;
 export type OpsAuditAction = typeof opsAuditActions[number];
 /** Entries older than this are removed. */
 export const opsAuditRetentionDays = 90;

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { activeRunMaxAgeMs, approvedActions, conflictCause, eventKind, conflictInstruction, conflictRunLimits, detectStuck, maskSecrets, maxIssuesPerDay, OpsAgent, waitReasons, withoutRunText, opsInstruction, opsRunContext,
+import { activeRunMaxAgeMs, approvedActions, conflictCause, eventKind, conflictInstruction, conflictRunLimits, detectStuck, heldApprovalOf, opsActionOf, maskSecrets, maxIssuesPerDay, OpsAgent, waitReasons, withoutRunText, opsInstruction, opsRunContext,
   opsRunContextLimits, StateTracker, stuckAfterMs, untrustedText, type CheckOutput, type ConflictRunner, type ConflictRunResult, type OpsActionName, type OpsContext, type OpsIssue,
   type OpsObservation, type OpsPull, type OpsRepository, type OpsStore, type OpsTask } from '../src/runtime/ops-agent.js';
 import { opsContextMax, opsRunDescription } from '../src/runtime/coding-context.js';
@@ -609,6 +609,42 @@ describe('ops agent ops run', () => {
     expect(w.created[0]).toContain('meldet blocked'); expect(w.created[0]).toContain('Das Secret E2E_LOGIN fehlt im Repository');
     expect(w.st.incidents).toMatchObject([{ actor: 'ops-agent', result: 'eskaliert', escalation: true, measure: expect.stringContaining('meldet blocked') }]);
     await w.pass(); expect(w.created).toHaveLength(1); expect(w.st.incidents).toHaveLength(1);
+  });
+  describe('actions an ops run proposes instead of a change (#817)', () => {
+    const ops = 'c'.repeat(32);
+    const proposed = (kind: 'rerun_failed_checks' | 'wait') => ({ ...redHead().context, latestAttempt: { executionId: ops, status: 'blocked', infrastructure: false, opsRun: true }, branchStatus: 'blocked', opsAction: { executionId: ops, kind } });
+    it('reads the action from the first line of the run summary, and the context names both possibilities', () => {
+      expect(opsActionOf('Action: rerun_failed_checks\nMaven Central 429')).toBe('rerun_failed_checks');
+      expect(opsActionOf('  action: wait')).toBe('wait'); expect(opsActionOf('Action: merge')).toBeNull(); expect(opsActionOf('Replace: x')).toBeNull();
+      expect(opsInstruction).toContain('Action: rerun_failed_checks'); expect(opsInstruction).toContain('Action: wait');
+    });
+    it('restarts the failed jobs of the red required checks exactly once, without an order for a new commit', async () => {
+      const w = runWorld({ ...redHead(), context: proposed('rerun_failed_checks') });
+      const rerunFailedChecks = vi.fn(async () => 1); Object.assign(w.repo, { rerunFailedChecks });
+      expect(await w.pass()).toMatchObject({ opsRuns: 0, actions: 1, issuesCreated: 0 });
+      expect(rerunFailedChecks).toHaveBeenCalledTimes(1); expect(rerunFailedChecks).toHaveBeenCalledWith({ pullRequest: 5, head: 'a'.repeat(40), checks: ['test-backend'] });
+      expect(w.rework).not.toHaveBeenCalled(); expect(w.run).not.toHaveBeenCalled();
+      expect(w.st.audit.map(a => a.action)).toContain('ops-action');
+      await w.pass(); expect(rerunFailedChecks).toHaveBeenCalledTimes(1);
+    });
+    it('does nothing on `wait` until the state changes, then looks again', async () => {
+      const w = runWorld({ ...redHead(), context: proposed('wait') });
+      const rerunFailedChecks = vi.fn(async () => 1); Object.assign(w.repo, { rerunFailedChecks });
+      expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 0 });
+      for (let i = 0; i < 3; i++) expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 0 });
+      expect(w.rework).not.toHaveBeenCalled(); expect(rerunFailedChecks).not.toHaveBeenCalled(); expect(w.created).toEqual([]);
+      // A changed state (a check ran again) ends the wait.
+      w.obs.pulls[0]!.checks = [{ name: 'test-backend', state: 'failure', required: true, summary: 'other' }, { name: 'lint', state: 'failure' }];
+      expect(await w.pass()).toMatchObject({ opsRuns: 1 });
+    });
+    it('names a held-back change that waits for approval, with its ID and files', () => {
+      const p = pull({ mergeStep: 'approval-required', mergeDetail: 'Sensible Änderung im GitHub-Ordner, wartet auf Freigabe: `.github/workflows/ci.yml`, `.github/dependabot.yml`. Sie sind noch nicht auf dem Branch. Freigeben: /harness approve abc123def456' });
+      expect(heldApprovalOf(p)).toEqual({ id: 'abc123def456', files: ['.github/workflows/ci.yml', '.github/dependabot.yml'] });
+      const s = { key: 'o/r#pr5', repository: 'o/r', scope: 'pull-request' as const, task: 1, pullRequest: 5, kinds: ['stalled' as const], since: at(40), reasons: [], title: 'PR', maxCostUsd: null };
+      const text = opsRunContext(s, p, null, []);
+      expect(text).toContain('abc123def456'); expect(text).toContain('.github/workflows/ci.yml'); expect(text).toContain('Action: wait');
+      expect(opsRunContext(s, pull(), null, [])).not.toContain('Waiting for approval');
+    });
   });
   it('has no daily budget: many earlier runs of the repository delay nothing (software-factory#579)', async () => {
     const w = runWorld();

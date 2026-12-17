@@ -43,6 +43,15 @@ it('does not hand over a missing required check while another check still runs',
   await x.owned();
   expect(x.handovers()).toEqual([]); expect(x.needsHuman).not.toHaveBeenCalled();
 });
+it('starts no rework for a red required check: the pull request stays for the ops agent (#817)', async () => {
+  const x = reworking(); x.f.checks.find(c => c.name === 'test-backend')!.state = 'failure';
+  await x.owned(); await x.owned();
+  expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.tasks).toEqual([]); expect(x.journaled()).toEqual([]); expect(x.handovers()).toEqual([]);
+  expect(x.needsHuman).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+  expect(x.f.comments.at(-1)!.body).toContain('test-backend'); expect(x.f.comments.at(-1)!.body).toContain('Ops-Agent');
+  // Not limited by execution.maxRetries any more: the key stays readable, it changes nothing here.
+  x.cfg.execution.maxRetries = 0; await x.owned(); expect(x.journaled()).toEqual([]);
+});
 it('sends a red check back to rework with its name and summary, without a review', async () => {
   const x = reworking(); x.f.checks.push({ name: 'lint', state: 'failure', summary: 'eslint: 3 errors' });
   await x.owned();

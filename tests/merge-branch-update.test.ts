@@ -87,10 +87,10 @@ describe('a changed base is re-evaluated before a red check counts as a defect (
     const x = red();
     x.api.update = vi.fn(async () => { x.f.head = 'c'.repeat(40); x.f.behindBy = 0; x.f.checks[0]!.state = 'failure'; return x.f.head; });
     await x.owned(); expect(x.api.update).toHaveBeenCalledTimes(1);
-    x.cfg.execution.rework = false;
     await x.owned();
     expect(x.api.update).toHaveBeenCalledTimes(1); expect(x.rerunFailed).toHaveBeenCalled();
-    expect(kinds(x)).toContain('merge_handover');
+    // The red required check is no rework of the merge pass (#817): the ops agent picks the pull request up.
+    expect(kinds(x)).not.toContain('merge_changes_requested'); expect(x.f.comments.at(-1)!.body).toContain('Ops-Agent');
   });
   it('waits without rework while the base is red in the same check, and updates once the base changed', async () => {
     const x = red(); x.f.behindBy = 0;
@@ -117,11 +117,7 @@ describe('a changed base is re-evaluated before a red check counts as a defect (
       expect(x.rerunFailed).toHaveBeenCalled();
     } finally { vi.useRealTimers(); }
   });
-  it('picks a hand-over for red checks up again when the base moved, but leaves other hand-overs alone', async () => {
-    const x = red(); x.f.behindBy = 0; x.cfg.execution.rework = false;
-    await x.owned(); expect(x.f.labels).toContain('sf:needs-human'); expect(kinds(x)).toContain('merge_handover');
-    x.f.base = 'e'.repeat(40); x.f.behindBy = 1;
-    await x.owned(); expect(x.api.update).toHaveBeenCalledTimes(1); expect(x.f.labels).not.toContain('sf:needs-human');
+  it('leaves other hand-overs alone when the base moved', async () => {
     const y = red(); y.f.labels = [...y.f.labels, 'sf:needs-human'];
     await y.owned(); expect(y.api.update).toHaveBeenCalledTimes(1); expect(y.f.labels).toContain('sf:needs-human');
   });

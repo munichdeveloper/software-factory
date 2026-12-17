@@ -11,7 +11,7 @@ import { admissionRejectedSummary, infrastructureFailure } from '../state/recons
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
 import { opsOrdered } from './coding-context.js';
 import { describeResult, resultFingerprint } from '../state/loop.js';
-import { activeRunMaxAgeMs, checkExcerptMax, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
+import { activeRunMaxAgeMs, checkExcerptMax, opsActionOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
   type OpsRepository } from './ops-agent.js';
 
 /**
@@ -91,6 +91,9 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         const report = await a.store.validation(a.repositoryId, real.input.executionId).catch(() => null);
         if (report?.status !== 'failed') opsBlocked = { executionId: real.input.executionId, explanation: untrustedText(latestResult.summary, 1500, false) };
       }
+      // The latest attempt is an ops run that proposed an action instead of a change (#817).
+      const proposedAction = real && latestResult && opsOrdered(real.input) ? opsActionOf(latestResult.summary) : null;
+      const opsAction = real && proposedAction ? { executionId: real.input.executionId, kind: proposedAction } : null;
       // Cost of all runs of the current task version (the ops agent's cost ceiling), and the starts the runtime refused or held.
       const versionIds = intents.filter(i => i.input.taskVersion === version).map(i => i.input.executionId);
       const refusedStarts = intents.filter(i => i.input.taskVersion === version && refused(i)).length;
@@ -103,7 +106,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
           opsRunSpent: opsOrdered(newer.i.input) } : null;
       let costUsd: number | undefined;
       if (task !== null && versionIds.length) try { costUsd = await a.store.usageCost(a.repositoryId, task, versionIds); } catch { costUsd = undefined; }
-      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, refusedStarts, loop, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
         review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null };
     },
     /**
@@ -128,6 +131,19 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         data: { type: 'ops_run_requested', reviewKey, ...(context ? { opsContext: context } : {}) } });
       const summary = `\n\n### Software Factory – Ops-Lauf\n\nDer Ops-Agent hat für diese Aufgabe einen Ops-Lauf angeordnet: einen Lauf auf einem neuen Branch von der Basis, der klärt, wo und warum die Aufgabe hängt, und die Schritte einleitet, die es lösen (oder \`blocked\` mit einer Erklärung meldet). Er bekommt die Begründung der Factory, die fehlgeschlagene Validierung und die Ausgaben der Prüfungen und verbraucht keinen Versuch der Aufgabe.`;
       await a.api.issues.createComment({ owner, repo, issue_number: task, body: journal + summary });
+    },
+    /** The ops run proposed `rerun_failed_checks` (#817): the failed jobs of the head's workflow runs that hold a named check are restarted; no commit. */
+    async rerunFailedChecks({ pullRequest, head, checks }) {
+      const runs = await a.api.paginate(a.api.actions.listWorkflowRunsForRepo, { owner, repo, head_sha: head, event: 'pull_request', per_page: 100 });
+      let count = 0;
+      for (const run of runs.filter(r => r.head_sha === head && r.status === 'completed' && ['failure', 'timed_out', 'cancelled', 'startup_failure'].includes(r.conclusion ?? '') &&
+        r.pull_requests?.some(p => p.number === pullRequest))) {
+        const jobs = await a.api.paginate(a.api.actions.listJobsForWorkflowRun, { owner, repo, run_id: run.id, filter: 'latest', per_page: 100 });
+        if (!jobs.some(j => checks.includes(j.name) && j.conclusion !== 'success')) continue;
+        await a.api.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: run.id });
+        count++;
+      }
+      return count;
     },
     /**
      * What the red checks of the head report, for an ops run: an Actions job's log tail (the check run's id is the job's id), or a
