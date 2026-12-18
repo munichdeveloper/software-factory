@@ -2,7 +2,7 @@ import { Octokit } from '@octokit/rest';
 import { zipSync, strToU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
 import { registryAllowlist } from '../src/runtime/coding-context.js';
-import { ActionsCodingExecutor, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, executorWrapperMatches, legacyValidationGuidance, noChecksValidationGuidance, routedAgents, routedAccounts, withAccountChoice, storedSelection, validationGuidance, registryValidationGuidance, planChecksGuidance } from '../src/runtime/coding-executor.js';
+import { ActionsCodingExecutor, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, executorWrapperMatches, legacyValidationGuidance, noChecksValidationGuidance, untargetedValidationGuidance, routedAgents, routedAccounts, withAccountChoice, storedSelection, validationGuidance, registryValidationGuidance, planChecksGuidance } from '../src/runtime/coding-executor.js';
 import type { AgentSelection } from '../src/runtime/agent-selection.js';
 import { smallPullRequestGuidance, testSecretGuidance } from '../src/workers/coding.js';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
@@ -329,6 +329,19 @@ it('keeps the guidance without offline checks for an execution that was sent it'
   expect(f.requests).toHaveLength(1);
   expect(f.requests[0]!.task.description).toBe(snapshot.admission.input.description + noChecksValidationGuidance + smallPullRequestGuidance + testSecretGuidance);
   expect(f.effects.claims.get('coding-guidance')!.receipt).toEqual({ text: noChecksValidationGuidance });
+});
+it('tells new requests to check only in a targeted way and lets an execution keep the guidance it was first sent', async () => {
+  for (const text of ['only the tests that cover your change', 'Do not run the full test suite locally', 'background', '`timeout`']) expect(validationGuidance).toContain(text);
+  expect(untargetedValidationGuidance).not.toContain('full test suite');
+  expect(untargetedValidationGuidance.length).toBeLessThanOrEqual(2000);
+  const fresh = fixture(snapshotSchema.parse({ ...snapshot, validationPlan: defaultValidationPlan() }));
+  await fresh.poll();
+  expect(fresh.requests[0]!.task.description).toContain(validationGuidance);
+  const f = fixture(snapshotSchema.parse({ ...snapshot, validationPlan: defaultValidationPlan() }));
+  f.effects.claims.set('coding-guidance', { digest: hash({ baseSha: snapshot.baseSha }), receipt: { text: untargetedValidationGuidance } });
+  await f.poll(); await f.poll();
+  expect(f.requests[0]!.task.description).toBe(snapshot.admission.input.description + untargetedValidationGuidance + smallPullRequestGuidance + testSecretGuidance);
+  expect(f.effects.claims.get('coding-guidance')!.receipt).toEqual({ text: untargetedValidationGuidance });
 });
 it('adds only the small pull request rule without a validation plan', async () => {
   const f = fixture(); await f.poll();
