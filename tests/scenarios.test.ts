@@ -1002,6 +1002,33 @@ describe('the broker merges validated pull requests', () => {
           findings: [{ path: 'Prüfung: test', severity: 'blocking', explanation: 'Die unabhängige Validierung ist fehlgeschlagen. expected 1 to be 2' }] } } }) });
     w.github.state.comments.set(1, rows);
   };
+  it('ends an ops order for a lost run of the previous task version with an open draft pull request with a code in the journal (#867)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'failed'); await w.tick(); await w.tick(); await w.tick();
+    const pr = prs(w).filter(p => p.state === 'open')[0]!.number;
+    w.revise(1); await w.tick();
+    orderOpsRework(w, pr, first);
+    const before = w.events(1).filter(e => e.type === 'intent').length;
+    await w.tick(); await w.tick();
+    // The cause: the order names an attempt of the earlier text, so no start picks it up. It ends with a code instead of silence.
+    expect(w.events(1).filter(e => e.type === 'intent').length).toBe(before);
+    expect(w.events(1).filter(e => e.type === 'ops_order_refused')).toEqual([expect.objectContaining({ code: 'OPS_ORDER_SOURCE_OUTDATED', executionId: first })]);
+    await w.tick();
+    expect(w.events(1).filter(e => e.type === 'ops_order_refused')).toHaveLength(1);
+  });
+  it('journals no refusal for an ops order of a successful attempt of the previous task version: it starts as a rework (#867)', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number; w.refusedHeads.add(w.pulls.get(pr)!.head);
+    w.revise(1); await w.tick();
+    orderOpsRework(w, pr, first);
+    const before = w.events(1).filter(e => e.type === 'intent').length;
+    await w.tick(); await w.tick();
+    expect(w.events(1).filter(e => e.type === 'intent').length).toBe(before + 1);
+    expect(w.events(1).filter(e => e.type === 'ops_order_refused')).toEqual([]);
+  });
   it('reworks an attempt blocked by its failed validation without attempts left once on the ops agent\'s order, and only on that order (SF #489)', async () => {
     const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);

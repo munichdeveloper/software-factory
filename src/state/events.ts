@@ -91,6 +91,9 @@ export const eventSchema = z.strictObject({
     // Written by the ops agent for a stuck task without an open pull request (software-factory#579): the order of an ops run on a new
     // branch from the base, with the hang context (already marked as untrusted data). The Manager starts it once.
     z.strictObject({ type: z.literal('ops_run_requested'), reviewKey: z.string().length(64), opsContext: z.string().max(opsContextMax).optional() }),
+    // Written by the Manager for an ops order (merge_changes_requested, cause ops) it cannot start (#867): the order names an attempt that is
+    // no source of the open pull request at the current task text. The code is the outcome of that order, read by the ops agent like a refused start.
+    z.strictObject({ type: z.literal('ops_order_refused'), reviewKey: z.string().length(64), executionId: z.string().regex(/^[a-f0-9]{32}$/), code: z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/) }),
     // Written once per review that hands a Factory pull request over to a person; the Slack notice handover_required reads it.
     z.strictObject({ type: z.literal('merge_handover'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
       reviewKey: z.string().length(64), decision: z.enum(['request_changes', 'defer', 'conflict']) }),

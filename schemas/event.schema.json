@@ -1698,6 +1698,35 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "ops_order_refused"
+            },
+            "reviewKey": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "executionId": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$"
+            },
+            "code": {
+              "type": "string",
+              "pattern": "^[A-Z][A-Z0-9_]{0,79}$"
+            }
+          },
+          "required": [
+            "type",
+            "reviewKey",
+            "executionId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "merge_handover"
             },
             "prNumber": {
