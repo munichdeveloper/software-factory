@@ -126,7 +126,11 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const refusedStarts = intents.filter(i => i.input.taskVersion === version && refused(i) && !opsOrdered(i.input)).length;
       // Ops orders the runtime refused at start: their rejection code is the outcome of the hang (#855), not a new state without end.
       const opsRefused = intents.filter(i => i.input.taskVersion === version && refused(i) && opsOrdered(i.input));
-      const opsRefusals = opsRefused.length ? { count: opsRefused.length, code: results.get(opsRefused.at(-1)!.input.executionId)?.error ?? 'UNKNOWN' } : undefined;
+      // Orders the Manager could not start at all (#867) are journaled as ops_order_refused with a code: counted after the latest intent, like a refused start.
+      const lastIntentAt = events.findLastIndex(e => e.data.type === 'intent');
+      const unstarted = events.filter((e, i) => e.data.type === 'ops_order_refused' && i > lastIntentAt).map(e => e.data as { code: string });
+      const opsRefusals = opsRefused.length + unstarted.length ? { count: opsRefused.length + unstarted.length,
+        code: unstarted.at(-1)?.code ?? results.get(opsRefused.at(-1)!.input.executionId)?.error ?? 'UNKNOWN' } : undefined;
       // A loop (#644): the last two runs ended the same way. The Manager's hold is authoritative (state/loop.ts, it also knows the
       // input); here the ops agent sees the repeat to hand it to its run, and whether its one run on this loop was already spent.
       const done = intents.filter(i => i.input.taskVersion === version && !refused(i) && results.has(i.input.executionId)).sort((x, y) => x.attempt - y.attempt);
