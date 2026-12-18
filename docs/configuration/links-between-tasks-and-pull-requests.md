@@ -11,7 +11,12 @@ removes its ready grant. GitHub's own relation fields are authoritative; a small
   context only.
 - **Dependencies.** GitHub's native "blocked by" relations of a task are read as its dependencies. The
   `Depends on: #12, #13` line and the block's `depends-on` keep working; all sources are merged, block the task until
-  every named issue is closed, and are listed together on the task's status comment. A native blocker in another
+  every named issue is closed, and are listed together on the task's status comment. The line also takes
+  references to other repositories, `Depends on: <owner>/<repo>#<n>`: they are lower-cased and de-duplicated, and
+  `.` or `..` as the repository name is rejected. An open foreign issue holds the task ("Unresolved dependencies",
+  with the full reference); a closed one releases it. A repository that cannot be read is named on the status
+  (`… (not readable: …)`). A fully qualified reference to the task's own repository is also checked through the
+  API. A native blocker in another
   repository holds the task as well while it is open (named `owner/repo#n` in the block reason; a `harness:ready`
   grant is kept while it waits); a closed one is ignored.
 - **Stack membership.** The position i/n has no GitHub field: it stays in the `Stack: #<origin> (<part>/<parts>)`
