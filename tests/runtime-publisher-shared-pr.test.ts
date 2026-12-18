@@ -44,7 +44,7 @@ interface FakePr { number: number; title?: string; body?: string; html_url: stri
 function github() {
   const store = new Store(), writes: { kind: string; body: Record<string, unknown> }[] = [];
   const refs = new Map<string, string>(), prs = new Map<number, FakePr>();
-  let lostUpdate = false, baseMoved = false;
+  const commits = new Map<string, string[]>(); let lostUpdate = false, baseMoved = false, mergeConflict = false;
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input)), path = decodeURIComponent(url.pathname).replace('/repos/owner/target', ''), method = init?.method ?? 'GET';
     const body = init?.body ? JSON.parse(String(init.body)) : {}; let data: unknown = {}, status = 200;
@@ -52,6 +52,12 @@ function github() {
     else if (path === '/git/ref/heads/main') data = { object: { sha: '2'.repeat(40) } };
     else if (path === `/git/commits/${'2'.repeat(40)}`) data = { tree: { sha: '4'.repeat(40) } };
     else if (path === `/git/trees/${'4'.repeat(40)}`) data = { truncated: false, tree: [] };
+    else if (path.startsWith('/git/commits/') && commits.has(path.slice('/git/commits/'.length))) data = { tree: { sha: '4'.repeat(40) }, parents: commits.get(path.slice('/git/commits/'.length))!.map(sha => ({ sha })) };
+    else if (path.startsWith('/git/commits/')) data = { tree: { sha: '4'.repeat(40) }, parents: [] };
+    else if (path === '/merges' && method === 'POST') {
+      writes.push({ kind: 'merge', body });
+      if (mergeConflict) status = 409; else { const sha = hash(body).slice(0, 40); commits.set(sha, [refs.get(body.base)!, body.head]); refs.set(body.base, sha); status = 201; data = { sha }; }
+    }
     else if (path.startsWith('/git/blobs/')) status = 404;
     else if (path === '/git/blobs' && method === 'POST') { const bytes = Buffer.from(body.content, 'base64'); data = { sha: createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') }; }
     else if (path === '/git/trees' || path === '/git/commits') { const sha = hash(body).slice(0, 40); if (path === '/git/commits') writes.push({ kind: 'commit', body }); data = { sha }; }
@@ -82,7 +88,7 @@ function github() {
       async previous => receipts.get(previous) ?? null).publish(s, source, '2026-11-09T13:00:00.000Z', validation);
     receipts.set(id, { number: pr.number, head: pr.head }); return pr;
   };
-  return { writes, refs, prs, publish, loseUpdate: () => { lostUpdate = true; }, moveBase: () => { baseMoved = true; } };
+  return { writes, refs, prs, commits, conflictOnMerge: () => { mergeConflict = true; }, publish, loseUpdate: () => { lostUpdate = true; }, moveBase: () => { baseMoved = true; } };
 }
 const reworkOfFirst = () => make(second, {}, [`urn:sf-rework:${first}`]);
 
@@ -135,4 +141,24 @@ it('adds the base as a second parent when the earlier head does not contain it, 
   const two = await f.publish(reworkOfFirst());
   expect(two.number).toBe(one.number);
   expect(f.writes.filter(w => w.kind === 'commit')[1]!.body.parents).toEqual([one.head, '2'.repeat(40)]);
+});
+
+it('publishes a rework on top of a branch the Factory moved only by merging the base into it', async () => {
+  const f = github(), one = await f.publish(make(first)), branch = `sf/issue-2/${first}`, merged = 'd'.repeat(40);
+  f.commits.set(merged, [one.head, '5'.repeat(40)]); f.refs.set(branch, merged);
+  const two = await f.publish(reworkOfFirst());
+  const merge = f.writes.find(w => w.kind === 'merge')!; expect(merge.body.base).toBe(branch);
+  expect(two.head).toBe(f.refs.get(branch)); expect(two.head).not.toBe(merged);
+  expect(f.commits.get(two.head)).toEqual([merged, merge.body.head]); expect(f.writes.some(w => w.kind === 'update-ref')).toBe(false);
+});
+it('still stops with EXECUTION_BRANCH_MOVED when the base merge into the branch conflicts with the run', async () => {
+  const f = github(), one = await f.publish(make(first)), branch = `sf/issue-2/${first}`, merged = 'd'.repeat(40);
+  f.commits.set(merged, [one.head, '5'.repeat(40)]); f.refs.set(branch, merged); f.conflictOnMerge();
+  await expect(f.publish(reworkOfFirst())).rejects.toThrow('EXECUTION_BRANCH_MOVED');
+});
+it('still stops with EXECUTION_BRANCH_MOVED when a foreign commit moved the branch, even one with two parents', async () => {
+  const f = github(), one = await f.publish(make(first)), branch = `sf/issue-2/${first}`;
+  f.commits.set(pushedByPerson, [one.head, '5'.repeat(40)]); f.refs.set(branch, pushedByPerson); f.moveBase();
+  await expect(f.publish(reworkOfFirst())).rejects.toThrow('EXECUTION_BRANCH_MOVED');
+  expect(f.writes.some(w => w.kind === 'merge')).toBe(false);
 });
