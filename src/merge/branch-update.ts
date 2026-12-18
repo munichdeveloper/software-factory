@@ -56,6 +56,15 @@ export async function updateBranch(this: MergeManager, f: MergeFacts, snapshot: 
     const why = 'Eine Nacharbeit dieses PR läuft und veröffentlicht auf diesem Branch; die Branch-Aktualisierung folgt nach ihrer Veröffentlichung.';
     this.note(f.number, 'waiting', why); await this.explain(f, why); return false;
   }
+  // The rework's intent may have been journaled after the snapshot of this pass was taken: read the task's journal again.
+  if (ownership && !adopted && this.tasks?.comments) {
+    const fresh = await this.tasks.comments(ownership.task.number);
+    const live: Snapshot = { ...snapshot, comments: new Map(snapshot.comments).set(ownership.task.number, fresh) };
+    if (this.reworkRunning(f, live, ownership)) {
+      const why = 'Eine Nacharbeit dieses PR läuft und veröffentlicht auf diesem Branch; die Branch-Aktualisierung folgt nach ihrer Veröffentlichung.';
+      this.note(f.number, 'waiting', why); await this.explain(f, why); return false;
+    }
+  }
   const key = `branch-update:${hash({ head: f.head, base: f.base })}`;
   if (this.events(f).some(e => e.key === key)) { await this.explain(f, 'Branch-Aktualisierung wurde bereits angefordert; GitHub-Status prüfen.'); return false; }
   await this.event(f, key, { type: 'branch_update', head: f.head, base: f.base });
