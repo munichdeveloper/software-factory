@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { authorizeManagedLabel, readyApprovalOf } from '../src/runtime/ready-approval.js';
 import { dokuOrder, hasReadyGrant } from '../src/state/lifecycle.js';
 import { reconstruct } from '../src/state/reconstruct.js';
-import { statusView } from '../src/manager/status.js';
+import { dokuMergeText, statusView } from '../src/manager/status.js';
 import { queueStages } from '../src/manager/status.js';
 import { MergeManager } from '../src/merge/manager.js';
 import { clock, config, issue, MemoryGitHub } from './helpers.js';
@@ -101,6 +101,19 @@ describe('the merge pass never merges a documentation pull request (#805)', () =
     expect(x.reviewer.review).toHaveBeenCalled();
     expect(x.f.comments.at(-1)!.body).toContain('Eine Person mergt diesen PR');
   });
+  it('says that only documentation pull requests above low wait for a person', () => {
+    expect(dokuMergeText).toContain('low'); expect(dokuMergeText).toContain('Eine Person mergt');
+  });
+  it('merges a documentation pull request of risk class low, waits for medium', async () => {
+    for (const [cls, merged] of [['low', true], ['medium', false]] as const) {
+      const x = temporal(); x.f.draft = false; x.f.labels = []; x.snapshot.issues = [doku()];
+      x.cfg.manager.trustedActors = ['github-actions[bot]', app]; x.cfg.merge.risk.enabled = true; x.cfg.merge.risk.mode = 'enforce'; x.cfg.merge.risk.autoMergeUpTo = 'medium';
+      Object.assign(x.api, { addLabel: vi.fn(async () => {}), riskLabel: vi.fn(async () => {}) });
+      const assessor = { assess: async () => ({ class: cls, reason: 'doku', factors: [] }) };
+      await new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor: assessor as never }).run(structuredClone(x.snapshot));
+      if (merged) expect(x.api.merge).toHaveBeenCalled(); else { expect(x.api.merge).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('Eine Person mergt diesen PR'); }
+    }
+  });
   it('merges an ordinary pull request in the same setup (control)', async () => {
     const { x } = await run([], issue(7));
     expect(x.api.merge).toHaveBeenCalled();
@@ -133,10 +146,14 @@ describe('the ops agent and a documentation pull request (#805)', () => {
   const obsOf = (pr: object): OpsObservation => ({ repository: 'o/r', repositoryId: 1, findings: [], failure: null, maxCostUsd: 5,
     tasks: [{ number: 7, title: 'Doku', stage: 'awaiting-person', status: 'in-review', labels: ['harness:managed', 'sf:doku'], since: at, reason: null, pullRequests: [9] }],
     pulls: [{ number: 9, title: 'PR', headBranch: 'sf/issue-7/' + 'a'.repeat(32), head: 'a'.repeat(40), base: 'b'.repeat(40), baseBranch: 'main', draft: false, sameRepository: true,
-      labels: ['sf:doku'], mergeState: 'CLEAN', checks: [{ name: 'ci', state: 'success' }], mergeStep: null, mergeDetail: null, adopted: false, ...pr } as never] });
+      labels: ['sf:doku'], mergeState: 'CLEAN', checks: [{ name: 'ci', state: 'success' }], mergeStep: 'waiting', mergeDetail: dokuMergeText, adopted: false, ...pr } as never] });
   const found = (pr: object) => { const tracker = new StateTracker(); detectStuck(obsOf(pr), tracker, clock, true);
     return detectStuck(obsOf(pr), tracker, new Date(clock.getTime() + 31 * 60_000), true).map(s => [s.key, s.kinds]); };
   it('is no hang while the pull request is green', () => expect(found({})).toEqual([]));
+  it('is a hang when the merge pass did not hold the pull request (low risk goes the normal way)', () => {
+    expect(found({ mergeStep: 'waiting', mergeDetail: dokuMergeText })).toEqual([]);
+    expect(found({ mergeStep: 'approval-required', mergeDetail: 'x' }).length).toBeGreaterThan(0);
+  });
   it('is a hang as usual for an awaiting-person task without a known pull request', () => {
     const run = (pullRequests: number[]) => { const o = obsOf({}); o.tasks[0].pullRequests = pullRequests; o.tasks[0].labels.push('harness:failed'); const tracker = new StateTracker(); detectStuck(o, tracker, clock, true);
       return detectStuck(o, tracker, new Date(clock.getTime() + 31 * 60_000), true).map(s => s.task); };

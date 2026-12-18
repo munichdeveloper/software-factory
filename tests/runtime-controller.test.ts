@@ -352,6 +352,19 @@ describe('why a run failed (software-factory#93)', () => {
     f.cfg.workers.coding = false; wrapper.mockResolvedValue(null);
     await expect(f.controller.preflight(1)).resolves.toBeUndefined();
   });
+  it('admits a start on the previous release when the repository wrapper pins it and the host is pinned to the new one (software-factory#894)', async () => {
+    const f = await fixture(false, true);
+    const previous = { ...release, factorySha: '1'.repeat(40), taskQueue: 'runtime-worker-previous' };
+    const wrapper = vi.fn(async (): Promise<string | null> => executorWrapper(previous.factorySha, release.harnessSha));
+    Object.assign(f.repo, { executorWrapper: wrapper, coding: { executor: { poll: vi.fn(), cancel: vi.fn() }, publish: vi.fn() } });
+    await expect(f.controller.preflight(1)).rejects.toMatchObject({ code: 'EXECUTOR_WRAPPER_RELEASE_MISMATCH' });
+    Object.assign(f.repo, { retainedReleases: [previous] });
+    await expect(f.controller.preflight(1)).resolves.toBeUndefined();
+    await f.controller.start(f.admission);
+    expect(f.store.row!.snapshot.release).toEqual(previous);
+    wrapper.mockResolvedValue(executorWrapper(release.factorySha, release.harnessSha));
+    expect(await f.controller.startRelease()).toEqual(release);
+  });
 });
 
 it('authorizes a coding poll once and hands the executor that configuration (software-factory#93)', async () => {
