@@ -841,6 +841,18 @@ describe('ops agent ops run', () => {
     expect(await w.pass()).toMatchObject({ opsRuns: 1, issuesCreated: 0 });
     expect(w.rework).toHaveBeenCalledTimes(4); expect(w.created).toEqual([]);
   });
+  it('orders once more after a first refused ops order, and ends as a dead end naming the code at the second refusal (#855)', async () => {
+    const w = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'], pullRequests: [5] })] } });
+    await w.pass(); expect(w.rework).toHaveBeenCalledTimes(1);
+    w.context.opsRefusals = { count: 1, code: 'REWORK_SOURCE_INVALID' };
+    advance(stuckAfterMs / 60000);
+    expect(await w.pass()).toMatchObject({ opsRuns: 1, issuesCreated: 0 });
+    w.context.opsRefusals = { count: 2, code: 'REWORK_SOURCE_INVALID' };
+    advance(stuckAfterMs / 60000);
+    expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
+    expect(w.rework).toHaveBeenCalledTimes(2);
+    expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain('REWORK_SOURCE_INVALID');
+  });
   it('orders again on the next pass when an order could not be written', async () => {
     const w = runWorld();
     w.rework.mockRejectedValueOnce(new Error('GITHUB'));
