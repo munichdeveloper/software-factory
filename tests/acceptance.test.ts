@@ -846,6 +846,18 @@ describe('acceptance database tool (#709)', () => {
     expect(acceptanceSchema.safeParse({ ...acceptance, database: { ...database, schemas: [] } }).success).toBe(false);
     expect(acceptanceSchema.safeParse({ ...acceptance, database: { ...database, other: 1 } }).success).toBe(false);
   });
+  it('extends the system prompt only with testData may-change', async () => {
+    const { systemPrompt, systemPromptFor, testDataRules } = await import('../src/acceptance/service.js');
+    expect(systemPromptFor({ testData: 'read-only' })).toBe(systemPrompt);
+    const text = systemPromptFor({ testData: 'may-change' });
+    expect(text).toBe(`${systemPrompt}\n${testDataRules}`);
+    expect(text).toContain('sign out all sessions');
+    const { acceptanceSchema } = await import('../src/config/index.js');
+    expect(systemPromptFor({ role: 'bug-hunt', testData: 'may-change' })).toBe((await import('../src/acceptance/service.js')).bugHuntSystemPrompt);
+    expect(acceptanceSchema.safeParse({ ...acceptance, testData: 'may-change' }).success).toBe(true);
+    expect(acceptanceSchema.safeParse({ ...acceptance, testData: 'read-only' }).success).toBe(true);
+    expect(acceptanceSchema.safeParse({ ...acceptance, testData: 'write' }).success).toBe(false);
+  });
   it('names the schemas in the system prompt only with a database', async () => {
     const { systemPrompt, systemPromptFor, claudeArgs } = await import('../src/acceptance/service.js');
     expect(systemPromptFor({})).toBe(systemPrompt);
