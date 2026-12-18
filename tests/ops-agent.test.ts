@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { activeRunMaxAgeMs, approvedActions, conflictCause, eventKind, conflictInstruction, conflictRunLimits, detectStuck, heldApprovalOf, opsActionOf, opsAskOf, maskSecrets, maxIssuesPerDay, OpsAgent, waitReasons, withoutRunText, opsInstruction, opsMinutesCeiling, opsRunContext,
+import { activeRunMaxAgeMs, approvedActions, conflictCause, eventKind, conflictInstruction, conflictRunLimits, detectStuck, heldApprovalOf, opsActionOf, opsAskOf, opsFollowUpOf, maskSecrets, maxIssuesPerDay, OpsAgent, waitReasons, withoutRunText, opsInstruction, opsMinutesCeiling, opsRunContext,
   opsRunContextLimits, StateTracker, stuckAfterMs, untrustedText, type CheckOutput, type AskAnswer, type ConflictRunner, type ConflictRunResult, type OpsActionName, type OpsContext, type OpsIssue,
   type OpsObservation, type OpsPull, type OpsRepository, type OpsStore, type OpsTask } from '../src/runtime/ops-agent.js';
 import { opsContextMax, opsRunDescription } from '../src/runtime/coding-context.js';
@@ -713,6 +713,67 @@ describe('ops agent ops run', () => {
       expect(await run({})).toHaveBeenCalledTimes(1);
       expect(await run({ headBranch: 'feature/x', adopted: false })).not.toHaveBeenCalled();
     });
+    describe('follow_up_issue: a cause outside the task (#840)', () => {
+      const summary = 'Action: follow_up_issue\nRepository: o/other\nTitle: Basis ist rot\nDescription: Beobachtung: Build rot.\nZiel: grün.\nVorschlag: Test reparieren.';
+      const proposed = (text = summary) => ({ ...redHead().context, latestAttempt: { executionId: ops, status: 'blocked', infrastructure: false, opsRun: true }, branchStatus: 'blocked',
+        opsAction: { executionId: ops, kind: 'follow_up_issue' as const, followUp: opsFollowUpOf(text) } });
+      const followWorld = (text = summary, registered = ['o/other']) => {
+        const w = runWorld({ ...redHead(), context: proposed(text) });
+        const state = { closed: false };
+        const create = vi.fn<(r: { title: string; body: string; labels: readonly string[] }) => Promise<{ number: number; url: string }>>(async () => ({ number: 7, url: 'https://github.com/o/other/issues/7' }));
+        const isClosed = vi.fn(async () => state.closed);
+        const comment = vi.fn<(n: number, body: string) => Promise<void>>(async () => undefined);
+        Object.assign(w.repo.issues, { comment });
+        const other = { repository: 'o/other', repositoryId: 2, observe: async () => observation({ repository: 'o/other', repositoryId: 2 }), followUp: { create, isClosed }, issues: w.repo.issues } as unknown as OpsRepository;
+        const all = [w.repo, ...registered.map(() => other)];
+        (w.agent as unknown as { options: { repositories: () => OpsRepository[] } }).options.repositories = () => all;
+        return { ...w, create, isClosed, comment, state };
+      };
+      it('parses repository, title and multi-line description; incomplete is none', () => {
+        expect(opsActionOf(summary)).toBe('follow_up_issue');
+        expect(opsFollowUpOf(summary)).toEqual({ repository: 'o/other', title: 'Basis ist rot', description: 'Beobachtung: Build rot.\nZiel: grün.\nVorschlag: Test reparieren.' });
+        expect(opsFollowUpOf('Action: follow_up_issue\nRepository: o/other\nTitle: x')).toBeNull();
+        expect(opsFollowUpOf('Action: follow_up_issue\nRepository: nicht ok\nTitle: x\nDescription: y')).toBeNull();
+        expect(opsInstruction).toContain('Action: follow_up_issue');
+      });
+      it('creates the issue exactly once with label triage and no start label, names task and run, audits it', async () => {
+        const w = followWorld();
+        expect(await w.pass()).toMatchObject({ opsRuns: 0, outcomes: { waiting: 1 } });
+        for (let i = 0; i < 3; i++) await w.pass();
+        expect(w.create).toHaveBeenCalledTimes(1);
+        const call = w.create.mock.calls[0]![0];
+        expect(call.labels).toEqual(['triage']); expect(call.labels.some(l => l.startsWith('harness:'))).toBe(false);
+        expect(call.title).toBe('Basis ist rot'); expect(call.body).toContain('https://github.com/o/r/issues/1'); expect(call.body).toContain(ops.slice(0, 7)); expect(call.body).toContain('Vorschlag: Test reparieren.');
+        expect(w.st.audit.filter(a => a.action === 'ops-action' && a.summary.includes('o/other#7'))).toHaveLength(1);
+        expect(w.rework).not.toHaveBeenCalled(); expect(w.run).not.toHaveBeenCalled();
+      });
+      it('shows the wait on the task and orders no run until the follow-up issue is closed, then hints the next run', async () => {
+        const w = followWorld(); const opsWaits = vi.fn(); Object.assign(w.repo, { opsWaits });
+        await w.pass(); await w.pass();
+        expect(opsWaits.mock.calls.at(-1)![0].get(1)).toBe('wartet auf o/other#7');
+        expect(w.comment.mock.calls.filter(c => c[1].includes('wartet auf o/other#7') || c[1].includes('o/other#7'))).toHaveLength(1);
+        expect(w.rework).not.toHaveBeenCalled();
+        w.state.closed = true;
+        expect(await w.pass()).toMatchObject({ opsRuns: 1 });
+        const context = w.order().context!;
+        expect(context).toContain('o/other#7'); expect(context).toContain('is closed now'); expect(w.create).toHaveBeenCalledTimes(1);
+      });
+      it('rejects a repository that is not registered: no issue, the next run is told', async () => {
+        const w = followWorld(summary.replace('o/other', 'evil/unknown'));
+        expect(await w.pass()).toMatchObject({ opsRuns: 1 });
+        expect(w.create).not.toHaveBeenCalled();
+        expect(w.order().context).toContain('not registered');
+        expect(w.st.audit.some(a => a.summary.includes('nicht registriert'))).toBe(true);
+      });
+      it('does not create a second issue for the same cause, even in a later run', async () => {
+        const w = followWorld();
+        await w.pass();
+        w.context.opsAction = { executionId: 'f'.repeat(32), kind: 'follow_up_issue', followUp: opsFollowUpOf(summary.replace('Basis ist rot', 'basis  IST rot')) };
+        await w.pass();
+        expect(w.create).toHaveBeenCalledTimes(1);
+      });
+    });
+
     describe('ask: a question to a person (#839)', () => {
       const summary = 'Action: ask\nQuestion: Soll der Promotion-PR zuerst gemergt werden?\nOptions:\n- Ja, zuerst mergen\n- Nein, warten\nRecommendation: Ja, weil die CE-Version sonst fehlt.';
       const asked = (text = summary) => ({ ...redHead().context, latestAttempt: { executionId: ops, status: 'blocked', infrastructure: false, opsRun: true }, branchStatus: 'blocked',

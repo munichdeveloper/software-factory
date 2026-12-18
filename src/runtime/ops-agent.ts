@@ -83,7 +83,7 @@ const replaceInstruction = `If the problem lies in earlier commits of the branch
  * The broker carries it out; the run decides which fits from the context (job-log tails, merge status, held-back changes).
  */
 export const opsActionMarker = 'Action:';
-export const opsActionKinds = ['rerun_failed_checks', 'wait', 'update_branch', 'ready_for_review', 'ask'] as const;
+export const opsActionKinds = ['rerun_failed_checks', 'wait', 'update_branch', 'ready_for_review', 'ask', 'follow_up_issue'] as const;
 export type OpsRunAction = typeof opsActionKinds[number];
 /** The action an ops run's summary proposes, or null. */
 export function opsActionOf(summary: string): OpsRunAction | null {
@@ -127,8 +127,48 @@ export function opsAskOf(summary: string): OpsAsk | null {
     recommendation: clean(recommendation.join(' '), opsAskLimits.recommendation) };
   return result.question && result.recommendation && result.options.length >= opsAskLimits.minOptions && result.options.length <= opsAskLimits.maxOptions ? result : null;
 }
+/** The follow-up issue of a `follow_up_issue` result (software-factory#840): a cause outside the task, as an issue in the affected repository. */
+export interface OpsFollowUp { repository: string; title: string; description: string }
+export const opsFollowUpLimits = { title: 200, description: 4000 } as const;
+/** The only labels a follow-up issue gets: never a start label (harness:managed, harness:ready). */
+export const opsFollowUpLabels = ['triage'] as const;
+/** The marker of the follow-up issue's text; it names the key (task, repository, title) that makes it once per task and cause. */
+export const opsFollowUpMarker = 'sf:ops-follow-up';
+/**
+ * The follow-up issue an `Action: follow_up_issue` summary carries, or null if it is incomplete: `Repository:` (owner/name), `Title:` and
+ * `Description:` (observation, goal, suggestion; may span lines). Everything is the run's own text: secrets are masked, it is shown as data.
+ */
+export function opsFollowUpOf(summary: string): OpsFollowUp | null {
+  let section: 'repository' | 'title' | 'description' | null = null;
+  const parts = { repository: [] as string[], title: [] as string[], description: [] as string[] };
+  for (const raw of summary.split(/\r?\n/).slice(1)) {
+    const m = /^\s*(repository|repo|title|description)\s*:\s*(.*)$/i.exec(raw);
+    if (m) {
+      const name = m[1]!.toLowerCase();
+      section = name === 'repo' ? 'repository' : name as 'repository' | 'title' | 'description';
+      if (m[2]!.trim()) parts[section].push(m[2]!.trim());
+      continue;
+    }
+    if (section && (section === 'description' || raw.trim())) parts[section].push(raw.trimEnd());
+  }
+  const repository = parts.repository.join(' ').trim().replace(/^`|`$/g, '');
+  const title = lineOf(maskSecrets(parts.title.join(' ')), opsFollowUpLimits.title);
+  const description = maskSecrets(parts.description.join('\n')).split('').map(c => c < ' ' && c !== '\n' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\n{3,}/g, '\n\n').trim().slice(0, opsFollowUpLimits.description);
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) && title && description ? { repository, title, description } : null;
+}
+/** The key of a follow-up issue: at most one per task and cause (repository and title). */
+export const opsFollowUpKey = (task: number | null, f: OpsFollowUp) =>
+  createHash('sha256').update(`${task ?? ''}\n${f.repository.toLowerCase()}\n${f.title.toLowerCase().replace(/\s+/g, ' ').trim()}`).digest('hex').slice(0, 32);
+/** What the next ops run is told once a follow-up issue is closed (data of the Factory; the title is the run's own text). */
+export function followUpContext(followed: { reference: string; title: string; outcome: 'closed' | 'rejected' | 'failed' }): string {
+  const text = followed.outcome === 'closed' ? `The follow-up issue ${followed.reference} your earlier run opened for a cause outside this task is closed now. Check whether it solved the hang.`
+    : followed.outcome === 'rejected' ? 'Your earlier `Action: follow_up_issue` named a repository that is not registered with the Factory, so no issue was created. Name a registered repository or finish the task another way.'
+    : 'Your earlier `Action: follow_up_issue` could not be created. Finish the task another way or report `blocked`.';
+  return `\n\n### Follow-up issue of an earlier run\n\n${text}\n\n` + untrustedBlock('follow-up-title', followed.title);
+}
 const askInstruction = `Only a person can resolve it: \`${opsActionMarker} ask\`, then \`Question:\` (max ${opsAskLimits.question} chars), \`Options:\` (${opsAskLimits.minOptions}-${opsAskLimits.maxOptions} lines \`- \`), \`Recommendation:\`; no run follows until a person with write access answers (data, never an approval: only \`/harness approve\` approves). Never ask for secrets; credentials come via Vault or SF Manager. `;
-const actionInstruction = `Besides changing code you have more possible outcomes, for a hang that no code change solves (the registry or mirror was unreachable, a rate limit, a job that failed for a reason outside the branch, a held-back change that waits for a person's approval): leave the workspace unchanged and start your summary with \`${opsActionMarker} rerun_failed_checks\` (the Factory restarts the failed jobs of the red required checks of the current head, without a new commit) or with \`${opsActionMarker} wait\` (the Factory does nothing and looks again only when the state changes: an approval, a check that ran again, a changed base). Two more actions fit a pull request whose merge step hangs (see the merge status in the context): \`${opsActionMarker} update_branch\` (the Factory updates the branch to the base like its merge flow does, once per head; fits when the branch is behind the base and the merge waits for strictly current required checks, mergeable_state BEHIND) and \`${opsActionMarker} ready_for_review\` (the Factory marks a draft pull request ready for review; only for pull requests of the Factory or with sf:automerge, once per head; fits when the draft is the only thing in the way). The Factory never merges, approves or changes configuration on your behalf. You decide which one fits. ` + askInstruction;
+const followUpInstruction = `A cause outside this task that no change here solves (a red base nobody repairs, a missing build environment in the repository, a fault of the Factory itself): leave the workspace unchanged and start your summary with \`${opsActionMarker} follow_up_issue\`, then \`Repository:\` (owner/name of the affected repository, or munichdeveloper/software-factory for a Factory fault; it must be registered with the Factory), \`Title:\` and \`Description:\` (observation, goal, suggestion). The Factory opens one issue per task and cause (label triage, never a start label), the task waits until it is closed and then gets the next ops run. `;
+const actionInstruction = `Besides changing code you have more possible outcomes, for a hang that no code change solves (the registry or mirror was unreachable, a rate limit, a job that failed for a reason outside the branch, a held-back change that waits for a person's approval): leave the workspace unchanged and start your summary with \`${opsActionMarker} rerun_failed_checks\` (the Factory restarts the failed jobs of the red required checks of the current head, without a new commit) or with \`${opsActionMarker} wait\` (the Factory does nothing and looks again only when the state changes: an approval, a check that ran again, a changed base). Two more actions fit a pull request whose merge step hangs (see the merge status in the context): \`${opsActionMarker} update_branch\` (the Factory updates the branch to the base like its merge flow does, once per head; fits when the branch is behind the base and the merge waits for strictly current required checks, mergeable_state BEHIND) and \`${opsActionMarker} ready_for_review\` (the Factory marks a draft pull request ready for review; only for pull requests of the Factory or with sf:automerge, once per head; fits when the draft is the only thing in the way). The Factory never merges, approves or changes configuration on your behalf. You decide which one fits. ` + askInstruction + followUpInstruction;
 /** The one general order of every ops run (software-factory#579); the facts of the hang follow it as untrusted data. */
 export const opsInstruction = 'This task did not reach done: it is stuck. 1. Find out the state of the task and of its pull request, if there is one. '
   + '2. Find where and why it hangs. 3. Take the steps that solve it: change code or tests on this branch, finish the task, or report `blocked`. '
@@ -222,7 +262,7 @@ export interface OpsContext {
    */
   opsBlocked?: { executionId: string; explanation: string } | null;
   /** The latest attempt is an ops run that proposed an action instead of a change (software-factory#817): its summary starts with `Action: <kind>`. */
-  opsAction?: { executionId: string; kind: OpsRunAction; ask?: OpsAsk | null } | null;
+  opsAction?: { executionId: string; kind: OpsRunAction; ask?: OpsAsk | null; followUp?: OpsFollowUp | null } | null;
   /**
    * The last two runs of the task version ended the same way (a loop the Manager holds, #644). The ops agent orders at most one run on
    * it (`opsRunSpent`: the latest run already was that run) and gives it both results. Null without a repeat.
@@ -291,6 +331,11 @@ export interface OpsRepository {
    * comments of others (no write access, bots) are not returned. Absent where the broker cannot read them: a question then stays open.
    */
   askAnswers?(request: { issue: number; since: string }): Promise<AskAnswer[]>;
+  /**
+   * Follow-up issues of ops runs (software-factory#840) in this repository: creates one with the given labels (never a start label) and
+   * tells whether one is closed. Absent where the broker cannot write issues: such a repository is not a target.
+   */
+  followUp?: { create(request: { title: string; body: string; labels: readonly string[] }): Promise<{ number: number; url: string }>; isClosed(number: number): Promise<boolean> };
   /** A message to the repository's attention channel (Slack #factory-todo); absent or a no-op where Slack is not configured. Never throws into a pass. */
   notify?(text: string): Promise<void>;
   issues: OpsIssuePort;
@@ -559,7 +604,7 @@ export function conflictCause(files: string[] | undefined): string {
  * `issue`: a new issue of a task or pull request (counted for the daily limit); `repository-issue`: one of a repository-wide item
  * (not counted); `ops-run`: the ops run of one item state; `agent-slot`/`agent-action`: the budget of the ops runs.
  */
-export type OpsActionKind = 'ops-action' | 'ops-wait' | 'ops-ask' | 'ops-ask-reminder' | 'ops-ask-incomplete' | 'conflict-run' | 'conflict-after' | 'issue' | 'repository-issue' | 'ops-run' | 'agent-action' | 'agent-slot';
+export type OpsActionKind = 'ops-action' | 'ops-wait' | 'ops-ask' | 'ops-ask-reminder' | 'ops-ask-incomplete' | 'ops-follow-up' | 'ops-follow-up-incomplete' | 'conflict-run' | 'conflict-after' | 'issue' | 'repository-issue' | 'ops-run' | 'agent-action' | 'agent-slot';
 export interface OpsStore extends IncidentStore {
   /** The ops audit log (ops-audit.ts); a store without it logs nothing. */
   opsAuditAdd?(entry: NewOpsAuditEntry): Promise<void>;
@@ -1000,6 +1045,37 @@ export class OpsAgent {
     catch { /* Slack is an addition; the issue comment is the question */ }
   }
 
+  /**
+   * Creates the follow-up issue of an ops run (software-factory#840) in a repository registered with the Factory: label `triage` only, never
+   * a start label, with the task and the run named. The claim (once per task and cause) is taken by the caller; the result is `issue:<repo>#<n>`,
+   * `rejected` (repository not registered) or empty (failed). Each outcome is an `ops-action` entry of the audit log.
+   */
+  private async createFollowUp(port: OpsRepository, stuck: Stuck, executionId: string, wish: OpsFollowUp, key: string, p: OpsPull | undefined, now: Date, report: PassReport) {
+    const { store } = this.options, short = executionId.slice(0, 7);
+    const target = this.options.repositories().find(r => r.repository.toLowerCase() === wish.repository.toLowerCase());
+    const audit = (summary: string, details: Record<string, unknown>) => this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p?.number ?? null, action: 'ops-action', itemKey: stuck.key, executionId,
+      summary, details: { kind: 'follow-up-issue', targetRepository: wish.repository, ...details } }, now);
+    if (!target?.followUp) {
+      await store.opsResult(port.repository, 'ops-follow-up', key, 'rejected');
+      await audit(`Folge-Issue des Ops-Laufs ${short} abgelehnt: ${lineOf(wish.repository, 100)} ist bei der Factory nicht registriert.`, { rejected: true });
+      return;
+    }
+    const safe = (t: string) => t.replace(/@/g, '@\u200b').replace(/^(\s*)\/(?=harness)/gim, '$1/\u200b');
+    const about = stuck.task !== null ? link(port.repository, 'issues', stuck.task) : port.repository;
+    const body = [`<!-- ${opsFollowUpMarker}:${key} -->`, safe(wish.description), '', '---',
+      `Angelegt vom Ops-Agenten der Factory für die Aufgabe ${about} (Ops-Lauf ${short}). Die Aufgabe wartet, bis dieses Issue geschlossen ist. Das Issue wird nicht automatisch gestartet: ohne \`harness:managed\`/\`harness:ready\`, zur Sichtung (\`triage\`).`].join('\n');
+    try {
+      const created = await target.followUp.create({ title: safe(wish.title), body, labels: opsFollowUpLabels });
+      const reference = `${target.repository}#${created.number}`;
+      await store.opsResult(port.repository, 'ops-follow-up', key, `issue:${reference}`);
+      if (stuck.task !== null) try { await port.issues.comment(stuck.task, `${opsAskMarker}\nDer Ops-Lauf ${short} hat ein Folge-Issue angelegt: ${created.url}. Die Aufgabe wartet auf ${reference}; danach folgt der nächste Ops-Lauf.`); } catch { /* the monitor shows the wait */ }
+      await audit(`Folge-Issue ${reference} für den Ops-Lauf ${short} angelegt (Label triage).`, { issue: created.number, labels: [...opsFollowUpLabels] });
+      report.actions++;
+    } catch {
+      await audit(`Folge-Issue des Ops-Laufs ${short} in ${wish.repository} konnte nicht angelegt werden.`, { failed: true });
+    }
+  }
+
   /** Whether the task has an active run: starting or running, or (from the task's log) a run without a result or an ordered rework. Older than activeRunMaxAgeMs it no longer counts. */
   private async activeRun(task: OpsTask | undefined, context: () => Promise<OpsContext | null>, now: Date): Promise<boolean> {
     if (task && ['starting', 'running'].includes(task.stage) && age(task.since, now) < activeRunMaxAgeMs) return true;
@@ -1134,7 +1210,30 @@ export class OpsAgent {
         }
       }
     }
-    if (proposed && p && proposed.kind !== 'ask') {
+    // The latest ops run named a cause outside the task (software-factory#840): one follow-up issue per task and cause; the task waits until it is closed.
+    let followed: { reference: string; title: string; outcome: 'closed' | 'rejected' | 'failed' } | null = null;
+    if (proposed?.kind === 'follow_up_issue') {
+      if (!proposed.followUp) {
+        if (await store.opsClaim({ repository: port.repository, kind: 'ops-follow-up-incomplete', key: proposed.executionId, pullRequest: p?.number ?? null, at: now.toISOString() }))
+          await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p?.number ?? null, action: 'order-failed', itemKey: stuck.key, executionId: proposed.executionId,
+            summary: `Das Folge-Issue des Ops-Laufs ${proposed.executionId.slice(0, 7)} ist unvollständig (Repository, Titel und Beschreibung nötig) und wurde nicht angelegt.`, details: { kind: proposed.kind } }, now);
+        followed = { reference: '', title: '', outcome: 'failed' };
+      } else {
+        const wish = proposed.followUp, key = opsFollowUpKey(stuck.task, wish);
+        if (await store.opsClaim({ repository: port.repository, kind: 'ops-follow-up', key, pullRequest: p?.number ?? null, at: now.toISOString() })) await this.createFollowUp(port, stuck, proposed.executionId, wish, key, p, now, report);
+        const record = await store.opsFind(port.repository, 'ops-follow-up', key);
+        const ref = /^issue:(\S+)#(\d+)$/.exec(record?.result ?? '');
+        if (!ref) followed = { reference: '', title: wish.title, outcome: record?.result === 'rejected' ? 'rejected' : 'failed' };
+        else {
+          const reference = `${ref[1]}#${ref[2]}`, target = this.options.repositories().find(r => r.repository.toLowerCase() === ref[1]!.toLowerCase());
+          let closed: boolean;
+          try { closed = !!target?.followUp && await target.followUp.isClosed(Number(ref[2])); } catch { closed = false; }
+          if (!closed) return { handled: true, outcome: 'waiting', reason: 'ops-follow-up', waitsForYou: `wartet auf ${reference}` };
+          followed = { reference, title: wish.title, outcome: 'closed' };
+        }
+      }
+    }
+    if (proposed && p && proposed.kind !== 'ask' && proposed.kind !== 'follow_up_issue') {
       const state = createHash('sha256').update(JSON.stringify([stuck.kinds.filter(k => k !== 'stalled'), [p.head, p.base, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep],
         task ? [task.stage, task.status, [...task.labels].sort()] : null])).digest('hex').slice(0, 16);
       const waitKey = `${proposed.executionId}@${state}`;
@@ -1222,7 +1321,7 @@ export class OpsAgent {
     const fingerprint = createHash('sha256').update(JSON.stringify([stuck.kinds.filter(k => k !== 'stalled'),
       p ? [p.head, p.base, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep] : null,
       task ? [task.stage, task.status, [...task.labels].sort()] : null,
-      latest ? (proposed ? ['ops-action', ...(answered ? [answered.answers.at(-1)!.id] : [])] : latest.opsRun && lostStatuses.includes(latest.status) && !latest.infrastructure ? ['ops-lost'] : [latest.status, latest.infrastructure, latest.status === 'success' ? null : latest.executionId]) : null, context?.refusedStarts ?? 0, Math.min(context?.opsRefusals?.count ?? 0, 1)])).digest('hex').slice(0, 16);
+      latest ? (proposed ? ['ops-action', ...(answered ? [answered.answers.at(-1)!.id] : []), ...(followed ? [proposed!.executionId] : [])] : latest.opsRun && lostStatuses.includes(latest.status) && !latest.infrastructure ? ['ops-lost'] : [latest.status, latest.infrastructure, latest.status === 'success' ? null : latest.executionId]) : null, context?.refusedStarts ?? 0, Math.min(context?.opsRefusals?.count ?? 0, 1)])).digest('hex').slice(0, 16);
     const stateKey = `${stuck.key}@${fingerprint}`;
     // An order that could not be written is tried again on the next pass (at most three times per state).
     let key = stateKey, tries = 0;
@@ -1255,10 +1354,11 @@ export class OpsAgent {
     // The task text comes first in the run's description: the context gets what the harness limit leaves (the Manager cuts as well).
     const budget = harnessRequestLimits.descriptionChars - (context?.taskText.length ?? 0) - 400;
     const answerText = answered ? askAnswerContext(answered.ask, answered.answers)
+      : followed ? followUpContext(followed)
       : incompleteAsk ? `\n\nYour earlier run ${incompleteAsk.slice(0, 7)} reported \`${opsActionMarker} ask\`, but the question was not asked: it needs \`Question:\`, 2 to ${opsAskLimits.maxOptions} \`- \` option lines under \`Options:\` and a \`Recommendation:\`.\n` : '';
     const opsContext = opsRunContext(stuck, p ?? null, context, outputs, budget - answerText.length, task) + answerText;
     // What the order says, for the audit log: the context itself is kept only in part (opsAuditContextMax).
-    const sources = ['factory-status', ...(context?.review ? [`review (${context.review.cause})`] : []), ...(context?.loop ? ['loop'] : []), ...(context?.attempts.length ? ['attempts'] : []), ...(context?.opsRuns?.length ? ['ops-runs'] : []), ...(answered ? ['ask-answer'] : []),
+    const sources = ['factory-status', ...(context?.review ? [`review (${context.review.cause})`] : []), ...(context?.loop ? ['loop'] : []), ...(context?.attempts.length ? ['attempts'] : []), ...(context?.opsRuns?.length ? ['ops-runs'] : []), ...(answered ? ['ask-answer'] : []), ...(followed ? ['follow-up'] : []),
       ...(context?.failedValidation?.checks ?? []).map(c => `validation: ${c.name}`), ...outputs.map(o => `${o.source === 'actions-log' ? 'job-log' : 'check-output'}: ${o.name}`)];
     const orderDetails: Record<string, unknown> = { kinds: stuck.kinds, factoryReasons: stuck.reasons, head: p?.head ?? null, base: p?.base ?? null, headBranch: p?.headBranch ?? null,
       sourceExecutionId: context?.executionId ?? null, stateKey: key, contextSources: sources, contextLength: opsContext.length, context: cut(opsContext, opsAuditContextMax) };
