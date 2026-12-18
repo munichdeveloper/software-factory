@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { parseDocument } from 'yaml';
 import { globPattern, riskClassSchema } from '../merge/risk.js';
-import { acceptanceDatabaseSchema, acceptanceEnvName, acceptanceExtraLoginsSchema, acceptanceRolesSchema, docKind } from '../acceptance/contract.js';
+import { acceptanceApiSchema, acceptanceDatabaseSchema, acceptanceEnvName, acceptanceExtraLoginsSchema, acceptanceRolesSchema, docKind } from '../acceptance/contract.js';
 
 export const actionKinds = ['transition', 'close_issue', 'create_followup', 'prioritize', 'approve_task',
   'start_worker', 'retry_worker', 'cancel_worker', 'expand_scope', 'merge_pr'] as const;
@@ -123,8 +123,8 @@ export const acceptanceSchema = z.strictObject({
   deploymentEnvironment: z.string().min(1).max(200).optional(),
   /** Private companion repository (`owner/name`, software-factory#796): security findings of the bug hunt become issues there. Without it nothing changes. */
   privateRepository: z.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/).optional(),
-  /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding). */
-  api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
+  /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding); `login` (path, tokenField) signs in with `login` above instead and excludes tokenEnv. */
+  api: acceptanceApiSchema.optional(),
   /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */
   database: acceptanceDatabaseSchema.optional(),
   /** Additional test accounts for the roles (software-factory#716); the names are bound to the repository (acceptanceLogins). */
