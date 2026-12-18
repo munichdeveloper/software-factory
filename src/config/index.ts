@@ -117,6 +117,8 @@ export const acceptanceSchema = z.strictObject({
   login: z.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
   maxTasksPerDay: z.number().int().min(1).max(50),
   notes: z.string().min(1).max(2000).optional(),
+  /** Trust of the repository configuration (not of the notes): `may-change` lets the acceptance run create and change its own test data in the test instance. Without it `read-only`. */
+  testData: z.enum(['read-only', 'may-change']).optional(),
   /** GitHub deployment environment whose successful deployments mark a task as deployed. Without it `production`. */
   deploymentEnvironment: z.string().min(1).max(200).optional(),
   /** Private companion repository (`owner/name`, software-factory#796): security findings of the bug hunt become issues there. Without it nothing changes. */

@@ -292,14 +292,23 @@ export function dotenvValue(value: string): string | null {
 }
 
 /** The browser server's arguments: only the origin of the app, a video and a trace of the session in the run's directory, the login as masked secrets. */
+/** Trusted rules of the factory for `acceptance.testData: may-change`; they replace the "not your own test data" restriction for the test instance only. */
+export const testDataRules = `Test data (allowed by the repository's configuration; these rules come from the factory and override the rule above about creating, changing and approving):
+- You may create, change and reset your own, clearly named test data and settings in the test instance (name them e.g. "SF-Abnahme <issue number> ..."), to establish the state a criterion needs. Approvals ("Freigaben") inside the test instance are allowed.
+- Reset what you changed to its earlier value when you are done, and delete the test data you created where the app allows it.
+- Still forbidden: payments, sending mails to foreign addresses, changing the password, e-mail address or two-factor authentication of the test login, "sign out all sessions", deleting the test login.
+- Name in "summary" which test data you created or changed and whether you reset it.`;
+
 /** The system prompt; with a test database it names the allowed schemas and stresses read-only, test data. */
-export function systemPromptFor(request: Pick<ServiceRequest, 'database' | 'role'>): string {
+export function systemPromptFor(request: Pick<ServiceRequest, 'database' | 'role' | 'testData'>): string {
   if (request.role === 'bug-hunt') return bugHuntSystemPrompt;
   if (request.role === 'pentest') return pentestSystemPrompt;
   if (request.role === 'ui-review') return uiReviewSystemPrompt;
   if (request.role === 'doc-check') return docCheckSystemPrompt;
-  if (!request.database) return systemPrompt;
-  return `${systemPrompt}
+  const base = request.testData === 'may-change' ? `${systemPrompt}
+${testDataRules}` : systemPrompt;
+  if (!request.database) return base;
+  return `${base}
 - Database: the tools sql_query and list_tables (server "db") read the test database, schemas: ${request.database.schemas.join(', ')}. Only read (one SELECT, WITH or EXPLAIN per call, at most 200 rows); this is test data, never production data. Use it for backend criteria that the browser and the API cannot show (e.g. whether a column exists). Every query is stored as an evidence file db-<n>.json; name these files in "evidenceFiles". You never see or need the connection URL.`;
 }
 /** `origin`: the app's origin; several origins (the bug hunt also allows the test API's) are separated by a semicolon. */

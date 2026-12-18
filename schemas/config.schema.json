@@ -1633,6 +1633,13 @@
           "minLength": 1,
           "maxLength": 2000
         },
+        "testData": {
+          "type": "string",
+          "enum": [
+            "read-only",
+            "may-change"
+          ]
+        },
         "deploymentEnvironment": {
           "type": "string",
           "minLength": 1,
