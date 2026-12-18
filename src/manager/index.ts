@@ -131,6 +131,17 @@ export class Manager {
     }
     return null;
   }
+  /** Journals the outcome of each ops order that cannot start (#867), so it never ends silently; true when one was written. */
+  private async recordRefusedOpsOrders(tasks: Task[]): Promise<boolean> {
+    let written = false;
+    for (const t of tasks) {
+      const o = t.opsOrderRefused;
+      if (!o || t.issue.state !== 'open') continue;
+      await this.event(t.issue.number, `ops-order-refused:${o.reviewKey}`, { type: 'ops_order_refused', ...o });
+      written = true;
+    }
+    return written;
+  }
   /** Records the approvals of held tasks as events; true when one was written. */
   private async recordSubscriptionApprovals(tasks: Task[]): Promise<boolean> {
     let written = false;
@@ -478,6 +489,7 @@ export class Manager {
     let tasks = reconstruct(snapshot, this.config, this.now());
     if (await this.recover(tasks, report)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
     if (await this.withdrawEdited(tasks, report)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
+    if (await this.recordRefusedOpsOrders(tasks)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
     if (await this.recordSubscriptionApprovals(tasks)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
     this.observed = snapshot;
     // The labels each action was decided on: the planner and reconciliation see this state, not the re-read before execution.

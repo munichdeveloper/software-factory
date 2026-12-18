@@ -165,6 +165,8 @@ export interface Task {
   rescueDue?: boolean;
   /** Why the merge side asked for that rework: review findings, or a conflict of the branch with the base. */
   reworkCause?: 'review' | 'conflict' | 'checks' | 'threads' | 'ops';
+  /** An ops order the Manager cannot start (#867): journaled with a code as `ops_order_refused`. */
+  opsOrderRefused?: { reviewKey: string; executionId: string; code: string };
   /** An ops run (cause ops, software-factory#540): the hang context the ops agent journaled with its order, for the run's description. */
   reworkContext?: string;
   automaticBlockCause?: BlockCause;
@@ -398,6 +400,14 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const opsSource = opsPick && requestedFor !== latest ? requestedFor : undefined;
     const requestedEvent = events[requestedAt]?.data;
     const requestedBy = requestedEvent?.type === 'merge_changes_requested' ? requestedEvent : undefined;
+    // An order that names an attempt which is no source of the open pull request at the current text is never picked, and nothing
+    // else starts it (a carried order of a successful attempt is picked as requestedAt and starts as a rework): the task would wait silently (#867). It ends with a code instead.
+    const lastOpsOrderAt = hasOpenPR ? events.findLastIndex(ev => ev.data.type === 'merge_changes_requested' && ev.data.cause === 'ops') : -1;
+    const lastOpsOrder = events[lastOpsOrderAt]?.data;
+    const opsOrderRefused = lastOpsOrder?.type === 'merge_changes_requested' && !events.slice(lastOpsOrderAt + 1).some(ev => ev.data.type === 'merge_changes_requested') && lastOpsOrderAt !== requestedAt && lastOpsOrderAt > events.findLastIndex(ev => ev.data.type === 'intent') &&
+      !events.some(ev => ev.data.type === 'ops_order_refused' && ev.data.reviewKey === lastOpsOrder.reviewKey)
+      ? { reviewKey: lastOpsOrder.reviewKey, executionId: lastOpsOrder.executionId,
+        code: executions.find(e => e.input.executionId === lastOpsOrder.executionId)?.input.taskVersion === version ? 'OPS_ORDER_SOURCE_UNLINKED' : 'OPS_ORDER_SOURCE_OUTDATED' } : undefined;
     const requested = requestedBy?.review;
     // An order of the ops agent starts exactly one rework (software-factory#467): once a rework it ordered started after the
     // order (and was neither refused, held nor lost by the runtime), only a newer order of the agent starts another one.
@@ -492,7 +502,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const member = stackOf(issue);
     // The attempt whose pull request a conflict event of the merge pass is honoured for: the merge pass journals none for another.
     const conflictReworkFor = requestedFor && hasOpenPR ? requestedFor.input.executionId : undefined;
-    return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, conflictReworks, conflictReworkAllowed, ...(conflictReworkFor ? { conflictReworkFor } : {}), opsReworks, ...(opsRunOrder ? { opsRun: { ...(opsRunData?.type === 'ops_run_requested' && opsRunData.opsContext ? { context: opsRunData.opsContext } : {}) } } : {}), ...(rejectedNoRework ? { rejectedNoRework, ...(requestedBy ? { rejectedHead: requestedBy.head } : {}) } : {}), nextAttempt, attemptLimit,
+    return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, conflictReworks, conflictReworkAllowed, ...(conflictReworkFor ? { conflictReworkFor } : {}), opsReworks, ...(opsOrderRefused ? { opsOrderRefused } : {}), ...(opsRunOrder ? { opsRun: { ...(opsRunData?.type === 'ops_run_requested' && opsRunData.opsContext ? { context: opsRunData.opsContext } : {}) } } : {}), ...(rejectedNoRework ? { rejectedNoRework, ...(requestedBy ? { rejectedHead: requestedBy.head } : {}) } : {}), nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
       ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
       ...(refusal ? { refusal } : {}), ...(held ? { loop: held } : {}), inputNow: currentInput, ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
