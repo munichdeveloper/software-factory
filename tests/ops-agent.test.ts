@@ -780,10 +780,21 @@ describe('ops agent ops run', () => {
         w.askAnswers.mockResolvedValue([{ id: '78', author: 'johannes', at: at(1), text: 'Nein' }]);
         expect(await w.pass()).toMatchObject({ opsRuns: 1 });
       });
-      it('does not post an incomplete question', async () => {
+      it('does not post an incomplete question, audits it once and tells the next run why', async () => {
         const w = runWorld({ ...redHead(), context: asked('Action: ask\nQuestion: nur eine Frage') });
         const comment = vi.fn(async () => undefined); Object.assign(w.repo.issues, { comment });
         await w.pass(); expect(comment).not.toHaveBeenCalled();
+        expect(w.order().context).toContain('the question was not asked');
+        await w.pass(); await w.pass();
+        expect(w.st.audit.filter(a => a.action === 'order-failed' && a.summary.includes('unvollständig'))).toHaveLength(1);
+      });
+      it('escapes Slack control sequences and mentions in the message to the channel', async () => {
+        const w = runWorld({ ...redHead(), context: asked('Action: ask\nQuestion: <!channel> @all <https://x.example|klick> & mehr\nOptions:\n- <!here>\n- b\nRecommendation: <!everyone>') });
+        const comment = vi.fn(async () => undefined), notify = vi.fn<(text: string) => Promise<void>>(async () => undefined);
+        Object.assign(w.repo.issues, { comment }); Object.assign(w.repo, { notify });
+        await w.pass();
+        const text = notify.mock.calls[0]![0];
+        expect(text).not.toContain('<!'); expect(text).not.toContain('<https'); expect(text).toContain('&lt;!channel&gt;'); expect(text).toContain('&amp; mehr'); expect(text).not.toContain('@all');
       });
     });
     it('names a held-back change that waits for approval, with its ID and files', () => {
@@ -1256,6 +1267,30 @@ describe('ops agent adapter', () => {
     expect((await port.context!({ task: 1, pullRequest: 5 })).opsBlocked).toEqual({ executionId: ops, explanation: 'Das Secret E2E_LOGIN fehlt; eine Person muss es anlegen.' });
     validation.mockResolvedValueOnce({ status: 'failed', reason: 'CHECK_FAILED', checks: [] } as never);
     expect((await port.context!({ task: 1, pullRequest: 5 })).opsBlocked).toBeNull();
+  });
+});
+
+describe('ops agent adapter: answers to a question (#839)', () => {
+  it('returns only the comments of people with write access made after the question, and drops a comment whose permission cannot be read', async () => {
+    const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
+    const { opsAskMarker } = await import('../src/runtime/ops-agent.js');
+    const since = '2026-12-05T05:00:00Z';
+    const comment = (id: number, login: string | null, type: string, body: string, created_at = '2026-12-05T06:00:00Z') => ({ id, user: login ? { login, type } : null, body, created_at });
+    const comments = [comment(1, 'reader', 'User', 'Antwort ohne Schreibrecht'), comment(2, 'ci[bot]', 'Bot', 'Antwort eines Bots'), comment(3, 'johannes', 'User', 'Option 1'),
+      comment(4, 'johannes', 'User', 'zu früh', '2026-12-05T04:00:00Z'), comment(5, 'broken', 'User', 'Rechte unlesbar'), comment(6, 'johannes', 'User', `${opsAskMarker}\nErinnerung`),
+      comment(7, 'johannes', 'User', '   ')];
+    const level = vi.fn(async ({ username }: { username: string }) => {
+      if (username === 'broken') throw new Error('boom');
+      return { data: { permission: username === 'johannes' ? 'write' : 'read', role_name: username === 'johannes' ? 'write' : 'read' } };
+    });
+    const paginate = vi.fn(async () => comments);
+    const api = { paginate, issues: { listComments: () => undefined }, repos: { getCollaboratorPermissionLevel: level } } as never;
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: {} as never, queue: {} as never, mergePort: () => ({}) as never, config: async () => ({}) as never });
+    const answers = await port.askAnswers!({ issue: 100, since });
+    expect(answers).toEqual([{ id: '3', author: 'johannes', at: '2026-12-05T06:00:00Z', text: 'Option 1' }]);
+    expect(paginate).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ issue_number: 100, since }));
+    expect(level).toHaveBeenCalledTimes(3); // reader, johannes, broken: once per person, never for a bot
+    expect(level).not.toHaveBeenCalledWith(expect.objectContaining({ username: 'ci[bot]' }));
   });
 });
 

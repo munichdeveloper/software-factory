@@ -11,7 +11,7 @@ import { admissionRejectedSummary, infrastructureFailure } from '../state/recons
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
 import { opsOrdered } from './coding-context.js';
 import { describeResult, resultFingerprint } from '../state/loop.js';
-import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, opsAskOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type AskAnswer, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
+import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, opsAskOf, opsAskMarker, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type AskAnswer, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
   type OpsRepository } from './ops-agent.js';
 
 /**
@@ -42,7 +42,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const answers: AskAnswer[] = [], allowed = new Map<string, boolean>();
       for (const c of comments) {
         const login = c.user?.login;
-        if (!login || c.user?.type !== 'User' || Date.parse(c.created_at) <= Date.parse(since) || !(c.body ?? '').trim()) continue;
+        if (!login || c.user?.type !== 'User' || Date.parse(c.created_at) <= Date.parse(since) || !(c.body ?? '').trim() || (c.body ?? '').includes(opsAskMarker)) continue;
         if (!allowed.has(login)) {
           try { const { data } = await a.api.repos.getCollaboratorPermissionLevel({ owner, repo, username: login }); allowed.set(login, ['admin', 'write', 'maintain'].includes(data.permission) || ['admin', 'maintain', 'write'].includes(data.role_name ?? '')); }
           catch { allowed.set(login, false); }

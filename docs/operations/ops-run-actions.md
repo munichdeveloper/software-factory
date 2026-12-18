@@ -43,3 +43,6 @@ with 2 to 4 options and a recommendation (an incomplete question is not posted).
   and no run is ordered until someone answers.
 Guardrail: the run never asks for secrets in plain text. The instruction says that credentials come through the usual ways (the Vault or
 SF Manager). The question is shown as data (`@` defused, secrets masked). The question is an `ops-action` entry of the audit log.
+- Details: question, options and recommendation are the run's own text and shown as data (`@` defused; in the Slack message also `&`, `<`, `>`
+  escaped). The Factory's question and reminder comments carry the marker `<!-- sf:ops-ask -->` and never count as an answer. An incomplete
+  `ask` is audited once and the next run is told why its question was not asked.

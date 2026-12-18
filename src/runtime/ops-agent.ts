@@ -95,6 +95,8 @@ export interface OpsAsk { question: string; options: string[]; recommendation: s
 export const opsAskLimits = { question: 500, option: 200, recommendation: 300, minOptions: 2, maxOptions: 4 } as const;
 /** An unanswered question is reminded of once after this long; after that the task stays a visible dead end. */
 export const opsAskReminderMs = 24 * 3600000;
+/** The marker of the Factory's own question and reminder comments: they are never read as an answer (a Factory that posts under a user token would answer itself). */
+export const opsAskMarker = '<!-- sf:ops-ask -->';
 /**
  * The question an `Action: ask` summary carries, or null if it is incomplete: `Question:` (cut at 500 characters), `Options:` as 2 to 4
  * list lines (`- ...`) and `Recommendation:`. Everything is the run's own text: secrets are masked, it is shown as data.
@@ -557,7 +559,7 @@ export function conflictCause(files: string[] | undefined): string {
  * `issue`: a new issue of a task or pull request (counted for the daily limit); `repository-issue`: one of a repository-wide item
  * (not counted); `ops-run`: the ops run of one item state; `agent-slot`/`agent-action`: the budget of the ops runs.
  */
-export type OpsActionKind = 'ops-action' | 'ops-wait' | 'ops-ask' | 'ops-ask-reminder' | 'conflict-run' | 'conflict-after' | 'issue' | 'repository-issue' | 'ops-run' | 'agent-action' | 'agent-slot';
+export type OpsActionKind = 'ops-action' | 'ops-wait' | 'ops-ask' | 'ops-ask-reminder' | 'ops-ask-incomplete' | 'conflict-run' | 'conflict-after' | 'issue' | 'repository-issue' | 'ops-run' | 'agent-action' | 'agent-slot';
 export interface OpsStore extends IncidentStore {
   /** The ops audit log (ops-audit.ts); a store without it logs nothing. */
   opsAuditAdd?(entry: NewOpsAuditEntry): Promise<void>;
@@ -983,7 +985,9 @@ export class OpsAgent {
     const { ask } = asked;
     // The run's text is data: shown as quotes and list items, with @ defused so that it cannot mention anyone.
     const safe = (t: string) => t.replace(/@/g, '@\u200b');
-    const body = ['## Rückfrage des Ops-Agenten', '', `Der Ops-Lauf ${asked.executionId.slice(0, 7)} braucht eine Entscheidung einer Person (${about}).`, '', `**Frage:** ${safe(ask.question)}`, '', '**Optionen:**',
+    // Slack reads <!channel>, <!here> and <url|text> as control sequences: &, < and > are escaped in what goes there.
+    const slack = (t: string) => safe(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const body = [opsAskMarker, '## Rückfrage des Ops-Agenten', '', `Der Ops-Lauf ${asked.executionId.slice(0, 7)} braucht eine Entscheidung einer Person (${about}).`, '', `**Frage:** ${safe(ask.question)}`, '', '**Optionen:**',
       ...ask.options.map((o, i) => `${i + 1}. ${safe(o)}`), '', `**Empfehlung:** ${safe(ask.recommendation)}`, '',
       'Bitte antworte als Kommentar an diesem Issue (Schreibrecht nötig). Die Antwort geht als Kontext in den nächsten Ops-Lauf. Eine Antwort ist keine Freigabe: dafür bleibt `/harness approve` der einzige Weg. Zugangsdaten bitte nie hier posten, sondern über den Vault bzw. SF Manager.'].join('\n');
     await port.issues.comment(issue.number, body);
@@ -992,7 +996,7 @@ export class OpsAgent {
     await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p?.number ?? null, action: 'ops-action', itemKey: stuck.key, executionId: asked.executionId,
       summary: `Rückfrage des Ops-Laufs ${asked.executionId.slice(0, 7)} im sf:ops-Issue #${issue.number} gestellt.`, details: { kind: 'ask', issue: issue.number, options: ask.options.length } }, now);
     report.actions++;
-    try { await port.notify?.(`Rückfrage des Ops-Agenten (${about}): ${safe(ask.question)} Optionen: ${ask.options.map((o, i) => `${i + 1}) ${safe(o)}`).join(' ')} Empfehlung: ${safe(ask.recommendation)} Antwort im Issue: ${issue.url}`); }
+    try { await port.notify?.(`Rückfrage des Ops-Agenten (${about}): ${slack(ask.question)} Optionen: ${ask.options.map((o, i) => `${i + 1}) ${slack(o)}`).join(' ')} Empfehlung: ${slack(ask.recommendation)} Antwort im Issue: ${issue.url}`); }
     catch { /* Slack is an addition; the issue comment is the question */ }
   }
 
@@ -1097,11 +1101,14 @@ export class OpsAgent {
     // The latest ops run proposed an action instead of a change (#817): the broker carries it out once; `wait` holds until the state changes.
     const proposed = context?.opsAction;
     // The latest ops run asked a person a question (software-factory#839): at most one open question per task; while it is open no further run is ordered.
-    let answered: { executionId: string; issue: number; ask: OpsAsk; answers: AskAnswer[] } | null = null;
+    let answered: { executionId: string; issue: number; ask: OpsAsk; answers: AskAnswer[] } | null = null, incompleteAsk: string | null = null;
     if (proposed?.kind === 'ask') {
       if (!proposed.ask) {
-        await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p?.number ?? null, action: 'order-failed', itemKey: stuck.key, executionId: proposed.executionId,
-          summary: `Die Rückfrage des Ops-Laufs ${proposed.executionId.slice(0, 7)} ist unvollständig (Frage, 2 bis 4 Optionen und Empfehlung nötig) und wurde nicht gestellt.`, details: { kind: proposed.kind } }, now);
+        // Once per run; the next run is told why its question was not asked.
+        if (await store.opsClaim({ repository: port.repository, kind: 'ops-ask-incomplete', key: proposed.executionId, pullRequest: p?.number ?? null, at: now.toISOString() }))
+          await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p?.number ?? null, action: 'order-failed', itemKey: stuck.key, executionId: proposed.executionId,
+            summary: `Die Rückfrage des Ops-Laufs ${proposed.executionId.slice(0, 7)} ist unvollständig (Frage, 2 bis 4 Optionen und Empfehlung nötig) und wurde nicht gestellt.`, details: { kind: proposed.kind } }, now);
+        incompleteAsk = proposed.executionId;
       } else {
         const record = await store.opsFind(port.repository, 'ops-ask', proposed.executionId);
         if (!record) return { handled: true, outcome: 'waiting', reason: 'ops-ask', ask: { executionId: proposed.executionId, ask: proposed.ask } };
@@ -1115,7 +1122,7 @@ export class OpsAgent {
           // No answer after 24 hours: one reminder, after that the task stays a visible dead end.
           if (await store.opsClaim({ repository: port.repository, kind: 'ops-ask-reminder', key: proposed.executionId, pullRequest: p?.number ?? null, at: now.toISOString() })) {
             try {
-              if (issue) await port.issues.comment(issue, `Erinnerung: Die Rückfrage des Ops-Agenten (oben) ist seit mehr als 24 Stunden unbeantwortet. Die Aufgabe wartet auf eine Antwort einer Person mit Schreibrecht an diesem Issue.`);
+              if (issue) await port.issues.comment(issue, `${opsAskMarker}\nErinnerung: Die Rückfrage des Ops-Agenten (oben) ist seit mehr als 24 Stunden unbeantwortet. Die Aufgabe wartet auf eine Antwort einer Person mit Schreibrecht an diesem Issue.`);
               await port.notify?.(`Erinnerung: Eine Rückfrage des Ops-Agenten zu ${link(port.repository, 'issues', stuck.task)} ist seit mehr als 24 Stunden unbeantwortet${issue ? ` (${link(port.repository, 'issues', issue)})` : ''}.`);
             } catch { /* the reminder is once; a failed delivery is not repeated */ }
             await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p?.number ?? null, action: 'ops-action', itemKey: stuck.key, executionId: proposed.executionId,
@@ -1247,7 +1254,8 @@ export class OpsAgent {
     if (p && red.length && port.checkOutputs) try { outputs = await port.checkOutputs({ head: p.head, checks: red.map(c => c.name) }); } catch { outputs = []; }
     // The task text comes first in the run's description: the context gets what the harness limit leaves (the Manager cuts as well).
     const budget = harnessRequestLimits.descriptionChars - (context?.taskText.length ?? 0) - 400;
-    const answerText = answered ? askAnswerContext(answered.ask, answered.answers) : '';
+    const answerText = answered ? askAnswerContext(answered.ask, answered.answers)
+      : incompleteAsk ? `\n\nYour earlier run ${incompleteAsk.slice(0, 7)} reported \`${opsActionMarker} ask\`, but the question was not asked: it needs \`Question:\`, 2 to ${opsAskLimits.maxOptions} \`- \` option lines under \`Options:\` and a \`Recommendation:\`.\n` : '';
     const opsContext = opsRunContext(stuck, p ?? null, context, outputs, budget - answerText.length, task) + answerText;
     // What the order says, for the audit log: the context itself is kept only in part (opsAuditContextMax).
     const sources = ['factory-status', ...(context?.review ? [`review (${context.review.cause})`] : []), ...(context?.loop ? ['loop'] : []), ...(context?.attempts.length ? ['attempts'] : []), ...(context?.opsRuns?.length ? ['ops-runs'] : []), ...(answered ? ['ask-answer'] : []),
