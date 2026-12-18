@@ -1017,6 +1017,18 @@ describe('the broker merges validated pull requests', () => {
     await w.tick();
     expect(w.events(1).filter(e => e.type === 'ops_order_refused')).toHaveLength(1);
   });
+  it('journals no refusal for an ops order of a successful attempt of the previous task version: it starts as a rework (#867)', async () => {
+    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    const first = execution(w, 1);
+    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
+    const pr = prs(w)[0]!.number; w.refusedHeads.add(w.pulls.get(pr)!.head);
+    w.revise(1); await w.tick();
+    orderOpsRework(w, pr, first);
+    const before = w.events(1).filter(e => e.type === 'intent').length;
+    await w.tick(); await w.tick();
+    expect(w.events(1).filter(e => e.type === 'intent').length).toBe(before + 1);
+    expect(w.events(1).filter(e => e.type === 'ops_order_refused')).toEqual([]);
+  });
   it('reworks an attempt blocked by its failed validation without attempts left once on the ops agent\'s order, and only on that order (SF #489)', async () => {
     const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);

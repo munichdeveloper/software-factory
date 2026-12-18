@@ -393,14 +393,6 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const orderedAt = hasOpenPR ? events.findLastIndex(ev => { const d = ev.data; return d.type === 'merge_changes_requested' && d.cause === 'ops' &&
       executions.some(e => e.input.executionId === d.executionId && e.input.taskVersion === version && linked.some(p => p.state === 'open' && publishedBy(p, e))); }) : -1;
     // An order is spent once a run started after it (the ops rework it ordered): from then on the latest attempt decides again.
-    // An order that names an attempt which is no source of the open pull request at the current text is never picked above, and nothing
-    // else starts it: the task would wait silently (#867). It ends with a code instead.
-    const lastOpsOrderAt = hasOpenPR ? events.findLastIndex(ev => ev.data.type === 'merge_changes_requested' && ev.data.cause === 'ops') : -1;
-    const lastOpsOrder = events[lastOpsOrderAt]?.data;
-    const opsOrderRefused = lastOpsOrder?.type === 'merge_changes_requested' && lastOpsOrderAt > orderedAt && lastOpsOrderAt > events.findLastIndex(ev => ev.data.type === 'intent') &&
-      !events.some(ev => ev.data.type === 'ops_order_refused' && ev.data.reviewKey === lastOpsOrder.reviewKey)
-      ? { reviewKey: lastOpsOrder.reviewKey, executionId: lastOpsOrder.executionId,
-        code: executions.find(e => e.input.executionId === lastOpsOrder.executionId)?.input.taskVersion === version ? 'OPS_ORDER_SOURCE_UNLINKED' : 'OPS_ORDER_SOURCE_OUTDATED' } : undefined;
     const opsPick = orderedAt > baseRequestedAt && orderedAt > events.findLastIndex(e => e.data.type === 'intent');
     const requestedAt = opsPick ? orderedAt : baseRequestedAt;
     const orderedEvent = events[orderedAt]?.data;
@@ -408,6 +400,14 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const opsSource = opsPick && requestedFor !== latest ? requestedFor : undefined;
     const requestedEvent = events[requestedAt]?.data;
     const requestedBy = requestedEvent?.type === 'merge_changes_requested' ? requestedEvent : undefined;
+    // An order that names an attempt which is no source of the open pull request at the current text is never picked, and nothing
+    // else starts it (a carried order of a successful attempt is picked as requestedAt and starts as a rework): the task would wait silently (#867). It ends with a code instead.
+    const lastOpsOrderAt = hasOpenPR ? events.findLastIndex(ev => ev.data.type === 'merge_changes_requested' && ev.data.cause === 'ops') : -1;
+    const lastOpsOrder = events[lastOpsOrderAt]?.data;
+    const opsOrderRefused = lastOpsOrder?.type === 'merge_changes_requested' && !events.slice(lastOpsOrderAt + 1).some(ev => ev.data.type === 'merge_changes_requested') && lastOpsOrderAt !== requestedAt && lastOpsOrderAt > events.findLastIndex(ev => ev.data.type === 'intent') &&
+      !events.some(ev => ev.data.type === 'ops_order_refused' && ev.data.reviewKey === lastOpsOrder.reviewKey)
+      ? { reviewKey: lastOpsOrder.reviewKey, executionId: lastOpsOrder.executionId,
+        code: executions.find(e => e.input.executionId === lastOpsOrder.executionId)?.input.taskVersion === version ? 'OPS_ORDER_SOURCE_UNLINKED' : 'OPS_ORDER_SOURCE_OUTDATED' } : undefined;
     const requested = requestedBy?.review;
     // An order of the ops agent starts exactly one rework (software-factory#467): once a rework it ordered started after the
     // order (and was neither refused, held nor lost by the runtime), only a newer order of the agent starts another one.
