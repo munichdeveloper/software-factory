@@ -70,7 +70,10 @@ allowed attempt, the task ends `blocked` with the original statuses, as before.
 
 - The Manager proposes `retry_worker` for the next attempt number and writes the attempt it continues into the intent
   (`urn:sf-rework:<execution>`). The broker accepts it only if its own records show that attempt for the same task
-  version, ended `blocked`, with a failed validation (`REWORK_SOURCE_INVALID` otherwise).
+  version, ended `blocked`, with a failed validation (`REWORK_SOURCE_INVALID` otherwise). Ops rework (marker
+  `urn:sf-ops-rework`) is the exception: it is accepted when the predecessor is terminal (also `failed` or `cancelled`) and has
+  the same task and version; the Manager then continues the open pull request or starts from the base. Only review and
+  validation rework keep the check above.
 - In ready-label mode the grant that admitted the first attempt covers its rework: same timeline event, consumed only
   by the Manager, task still in a status the Manager set. A new grant, a removed label, a person's `harness:blocked` or
   a revised task text ends that coverage. No attempt beyond `maxRetries` is ever started.
