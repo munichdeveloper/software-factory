@@ -19,9 +19,13 @@
   cut at a word boundary with `…` to 256 characters); the validation result is only in the body. A rework whose earlier
   attempt's pull request is still open publishes on that branch, with the head its worker continued as parent (and the
   base as second parent where the branch does not contain it yet), and updates title and body of that pull request: no
-  new pull request, no "Superseded by". The branch moves only from that head (never forced); if it moved meanwhile, the
-  publication stops with `EXECUTION_BRANCH_MOVED`. While such a rework runs, or its publication is recorded but its result
-  is not journaled yet, the merge pass neither reviews, merges nor updates the branch (step `waiting`); status and
+  new pull request, no "Superseded by". The branch moves only from that head (never forced). If it moved meanwhile, the publication stops with
+  `EXECUTION_BRANCH_MOVED`, with one exception (`movedByBaseMerge`): the new head is a two-parent commit whose first parent
+  is the head the run started from and whose second parent is contained in the base (the merge pass updated the branch
+  from the base). The run's commit is then merged onto the new head, and the pull request record names the resulting head
+  (`tip`). Any other move, or a 409 on that merge, still ends with `EXECUTION_BRANCH_MOVED`. While such a rework runs, or its publication is recorded but its result
+  is not journaled yet, the merge pass neither reviews, merges nor updates the branch (step `waiting`); it reads the journal again right before
+  the update and waits if a rework was registered meanwhile; status and
   published head always come from the same attempt. A head that a later rework without a result for this pull request
   could have pushed is never adopted as a later commit. Without an open earlier pull request (closed, or a fresh start) the
   attempt opens its own branch and pull request. Executions admitted before the issue title was recorded finish with
