@@ -14,7 +14,7 @@ import { executorWrapperMatches, type CodingExecutionPort } from './coding-execu
 import type { CodingArtifact } from '../workers/coding.js';
 import type { ReadyApproval } from './contract.js';
 import { bindValidation, type ValidationPlan, type ValidationReport } from './validation-contract.js';
-import { opsOrdered, opsReworkMarker, opsRunMarker, opsRunOfTask, retryOf, reworkOf } from './coding-context.js';
+import { opsOrdered, opsRework, opsReworkMarker, opsRunMarker, opsRunOfTask, retryOf, reworkOf } from './coding-context.js';
 import { recordOpsAudit, untrustedSummary } from './ops-audit.js';
 import { subscriptionApprovalCode, subscriptionApprovalSummary } from '../state/subscription-approval.js';
 import { dependenciesFailureCode, dependenciesFailureSummary, harnessRejectedCode, harnessRejectedSummary, infrastructureFailureCode, infrastructureFailureSummary, lostRunCode, providerExhaustedCode, providerExhaustedSummary } from '../state/reconstruct.js';
@@ -137,7 +137,10 @@ export class RuntimeController implements WorkerRuntimePort {
     const validation = (await this.store.validation(this.repo.repositoryId, previousId))?.status;
     const failedValidation = previous.result?.status === 'blocked' && validation === 'failed';
     const reviewed = !failedValidation && previous.result?.status === 'success' && validation !== 'failed' && await this.changesRequested(input.issueNumber, previousId);
-    if (!failedValidation && !reviewed) throw new Error('REWORK_SOURCE_INVALID');
+    // An ops run (#855) continues any ended attempt of the task, however it ended (failed, cancelled): the Manager continues the open pull
+    // request of the attempt where there is one, else the run starts from the base. Other causes keep the check above.
+    const opsContinued = opsRework(input) && previous.terminal && previous.snapshot.admission.input.taskVersion === input.taskVersion;
+    if (!failedValidation && !reviewed && !opsContinued) throw new Error('REWORK_SOURCE_INVALID');
     // A revised task may continue the open pull request of an attempt at its earlier text (issue #188 step 5, variant A).
     // The ready grant of that attempt was for the earlier text: it does not carry over, the revised text needs its own.
     if (previous.snapshot.admission.input.taskVersion !== input.taskVersion) {
