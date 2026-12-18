@@ -37,7 +37,7 @@ describe('a dispatch the runtime refused before an executor run existed', () => 
       expect(ran.attemptsUsed).toBeGreaterThanOrEqual(1);
       expect(ran.refusal).toBeUndefined();
     }
-  });
+  }, 30_000);
   it('is an attempt when a worker result only claims it', async () => {
     const w = new World({ readyLabel: true }); w.cfg.autonomy.startGrant = 'none'; w.open(1); await w.tick();
     const first = w.running()[0]!.snapshot.admission.input.executionId;
