@@ -72,6 +72,28 @@ release and rolls back on failure. Disabled by default; install the wrapper with
 Which credentials and settings live where (Factory runs vs. the deployed application, GitHub vs. host)
 is summarised in [security: where credentials live](docs/security.md#where-credentials-live).
 
+## Architecture today
+
+The Factory consists of these parts (overview: [architecture](docs/architecture.md)):
+
+- **Broker with Temporal runtime**: the private broker owns the repository-scoped GitHub credentials and PostgreSQL
+  receipts, reconciles all bound repositories and starts durable Temporal workflows; pinned workers execute the
+  runs. See [docs/temporal-runtime.md](docs/temporal-runtime.md).
+- **Ops agent** (`src/runtime/ops-agent.ts`): the proactive part of the broker. It looks deterministically for stuck
+  work (conflicting or red pull requests, tasks without progress), orders ops runs and writes an audit log. See
+  [Ops agent](docs/operations/ops-agent.md), [run actions](docs/operations/ops-run-actions.md) and
+  [audit log](docs/operations/ops-audit-log.md).
+- **Acceptance service** (`src/acceptance/`): checks recently merged tasks against the deployed app, with the roles
+  `acceptance`, `bug-hunt`, `pentest` and `doc-check` (and `ui-review`). Failures become ordinary tasks. See
+  [Acceptance run](docs/operations/acceptance-run-abnahmelauf.md) and its
+  [configuration](docs/configuration/acceptance-run-acceptance.md).
+- **SF Manager**: the tool to roll out and configure the Factory in a repository (for example "Mit Temporal
+  ausrollen") and the place of human approvals. See [manager contract](docs/manager-contract.md).
+- **Monitor** ([software-factory-monitor](https://github.com/munichdeveloper/software-factory-monitor)): read-only
+  view of the broker's queue, timelines and acceptance results.
+
+Operations and recovery are described in [docs/operations/](docs/operations/README.md).
+
 ## Coding worker
 
 Since 0.27.0 coding runs only in the Temporal runtime: install it through the SF Manager ("Mit Temporal
