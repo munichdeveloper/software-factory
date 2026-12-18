@@ -101,6 +101,15 @@ export const acceptanceRolesSchema = z.array(z.discriminatedUnion('kind', [bugHu
 /** The default model and effort of the bug hunt (Opus, high). */
 export const bugHuntModel = 'claude-opus-5-5', bugHuntEffort = 'high';
 
+/**
+ * Test API of the repository (`acceptance.api`, software-factory#708). With `login` the API tool signs in itself with the test login (`acceptance.login`):
+ * POST of JSON {username, password} to `path` on the API origin, the token is the string field `tokenField` of the JSON answer. `login` excludes `tokenEnv`.
+ */
+export const acceptanceApiSchema = z.strictObject({
+  baseUrl: z.url({ protocol: /^https?$/ }).max(500),
+  tokenEnv: acceptanceEnvName.optional(),
+  login: z.strictObject({ path: z.string().regex(/^\/(?!\/)[^\s\\]{0,499}$/), tokenField: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/) }).optional()
+}).refine(api => !(api.login && api.tokenEnv), { message: 'login and tokenEnv exclude each other', path: ['login'] });
 /** The only API-token name a repository may use: `SF_ACCEPTANCE_<repository id>_API_TOKEN`, bound to the repository like the login. */
 export const acceptanceApiTokenName = (repositoryId: number) => ['SF_ACCEPTANCE', String(repositoryId), 'API_TOKEN'].join('_');
 export const acceptanceApiBound = (repositoryId: number, tokenEnv: string | undefined) => tokenEnv === undefined || tokenEnv === acceptanceApiTokenName(repositoryId);
@@ -184,7 +193,7 @@ const requestBase = z.strictObject({
   usernameEnv: acceptanceEnvName.optional(), passwordEnv: acceptanceEnvName.optional(),
   notes: z.string().max(2000).optional(),
   /** Test API of the repository (`acceptance.api`): the agent gets the read-only http_get tool for it. */
-  api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
+  api: acceptanceApiSchema.optional(),
   database: acceptanceDatabaseSchema.optional(),
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
   maxCostUsd: z.number().positive().max(pentestMaxUsd),

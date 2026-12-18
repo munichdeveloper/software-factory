@@ -32,7 +32,23 @@ acceptance:
 
 - `baseUrl`: nur Aufrufe auf diesen Origin sind erlaubt.
 - `tokenEnv`: muss exakt `SF_ACCEPTANCE_<GitHub-Repository-ID>_API_TOKEN` heißen (gleiche Bindung ans Repo wie beim Login); sonst startet kein Lauf. Der Wert steht nur in der Umgebung des Abnahmedienstes.
+- `login` (optional, kein Default): Der API-Dienst meldet sich mit dem Test-Login des Repositorys (`acceptance.login`) selbst an. Für Apps ohne dauerhaften API-Schlüssel, deren Login ein kurzlebiges Token liefert. `login` schließt `tokenEnv` aus; beides zusammen lehnt die Konfigurationsprüfung ab.
+  - `path`: Login-Pfad auf dem Origin von `baseUrl`, z. B. `/api/auth/login` (beginnt mit `/`, nicht mit `//`).
+  - `tokenField`: Feld der JSON-Antwort, das das Token enthält, z. B. `token`.
+  - Vor dem ersten Aufruf schickt der Dienst genau einmal einen POST mit JSON (`username`, `password`) an `path`; danach sendet er das Token als `Authorization: Bearer`. Antwortet die API mit 401, meldet er sich für diesen Aufruf höchstens einmal neu an und wiederholt ihn. Der Login-POST ist der einzige Nicht-GET-Aufruf; der Agent selbst darf weiterhin nur GET und HEAD. Benutzername, Passwort und Token erscheinen nie in Antworten an den Agenten, in `api-<n>.json` oder im Log.
+  - Scheitert der Login, bekommt der Agent die Meldung „API-Login fehlgeschlagen, Status N“ (Status 0: keine Antwort) und wiederholt ihn nicht; der Lauf endet deshalb nicht mit einem Fehler, die Backend-Kriterien sind dann nicht prüfbar.
 - Unbekannte Felder werden abgelehnt.
+
+Beispiel für eine App mit Login-Token (`POST /api/auth/login` mit `username` und `password` liefert `{ "token": "…" }`):
+
+```yaml
+acceptance:
+  api:
+    baseUrl: https://api.test.example.com
+    login:
+      path: /api/auth/login
+      tokenField: token
+```
 
 **`acceptance.database` (optional): lesende Datenbankabfragen für Backend-Tickets**
 
