@@ -43,12 +43,15 @@ Per-repo config lives in `.github/software-factory.yml` of each target repo. Alw
   before `prepare_rollout` accepts them; the Manager imports releases hourly at :13.
 - New optional config keys get NO default (the config hash is in every run snapshot; a default turns in-flight runs
   `STALE_SNAPSHOT`).
-- Replacement/fix PRs a Claude thread opens for a Factory PR get label `sf:automerge` at creation; close the replaced
-  Factory PR. The broker only manages its own PRs and `sf:automerge` PRs.
+- `sf:automerge` is forbidden (Johannes 2026-12-18). Never open a PR with it and never add it. Work goes in as a real
+  Factory task (issue with `harness:managed`), so the Factory also reworks review findings. Reason: controla #313, a
+  Claude PR with `sf:automerge`, sat in an AI-review loop; the Factory does not rework adopted PRs and the ops agent
+  skips them (`foreign-pull-request`), so nobody owned it. Only exception: controla's `premium-backend-promote.yml` puts
+  `sf:automerge` on its promotion PRs against `premium/backend` (SF #834).
 - GitHub MCP acts as `munichdeveloper`. Labels and `/harness approve` comments you post count as Johannes' own grant.
   Only set `harness:ready` / `harness:managed` or post `/harness approve` when he asked for that work to start/merge.
-- If runs are refused because agent credit/limits are used up, do the requested work yourself in a Claude PR
-  (`sf:automerge`).
+- If runs are refused because agent credit/limits are used up, do the requested work yourself (Johannes 2026-11-19), but
+  without `sf:automerge`: ask Johannes how it gets merged.
 - Report any token leak or unexpectedly expensive run right away.
 
 ## 1. Writing an issue the Factory picks up
@@ -234,7 +237,7 @@ Judge health by:
 | `harness:failed`, retries used up | Budget spent | Add a hint to the body (new version), remove `harness:failed`, close a leftover draft PR from the old run (it keeps the task in awaiting-pr) |
 | Fails ~1 s after "Apply bounded artifact", "Harness failed" | Protected artifact path | Remove that path from the task |
 | `EXECUTOR_INFRASTRUCTURE_FAILURE` in agent.prepare, empty request | Secret-like text masked | grep validate job log for "Skip output"; reword issue |
-| Rework fails in `npm ci` / `WORKSPACE_DEPENDENCIES_FAILED` | package.json changed without lockfile | Claude replacement PR with regenerated lock, `sf:automerge` |
+| Rework fails in `npm ci` / `WORKSPACE_DEPENDENCIES_FAILED` | package.json changed without lockfile | Say in the issue text (new version) that the lockfile must be regenerated; no Claude PR |
 | `OPERATION_FAILED` | Generic broker error | Broker logs (`errorType`), job logs |
 | PR "Wartet auf dich" with `/harness approve <64-hex>` | Risk above `autoMergeUpTo` | Johannes clicks "Freigeben" in the monitor or comments the exact line on the PR; post it yourself only on his explicit go |
 | PR `sf:needs-human` after review `request_changes`/`defer` | No rework (rework off, adopted PR, or `defer` = facts need a person) | Fix the PR yourself (writer commits are adopted and re-reviewed) or ask Johannes; `defer` usually means unverifiable facts |
@@ -243,11 +246,9 @@ Judge health by:
 | Run waits in awaiting-approval | Approval gate in Manager | Approve/cancel in the SF Manager UI |
 | Repo-wide refusal / reconcile failing with `LLM_HTTP_*` | Broker LLM key/credit | Report; keys come via GitHub env `production` + redeploy, never on the VPS |
 
-Replacement PR recipe (Factory output nearly right but stuck):
-1. Branch from the Factory branch or main, finish the change, run the repo's checks.
-2. Open the PR with label `sf:automerge` immediately; reference the issue (`Closes #n`).
-3. Close the replaced Factory PR. The broker reviews, risk-rates and merges it; PRs touching `.github/workflows/*` are
-   critical and need Johannes' merge.
+No replacement PRs (since 2026-12-18): when a Factory PR is nearly right but stuck, do not finish it in a Claude PR.
+Put what is missing into the task (edit the issue text, or a new `harness:managed` issue) and let the Factory and the ops
+agent carry it.
 
 Critical files in their own PR (Claude threads, #247; case letterflow #43/#46): one critical file makes the whole PR
 `critical`, so a person must merge everything. Put changes to files the Factory rates `critical` into a separate, small PR
@@ -259,9 +260,8 @@ on `main`:
   the same action), or in jobs that deliver required checks remove/rename a job, add or change `if:`/`continue-on-error`,
   or change/remove a `run` command (content rules from #242; until #242 is deployed every workflow change is critical).
 Other workflow edits (extra steps, `env`, `with` values, caches) count as normal code with floor `medium` and need no own PR.
-The rest goes into a second PR based on `main` (or on the critical PR's branch if it needs it) with the line
-`Depends on: #<critical PR>` in its body and label `sf:automerge`; the merge manager reviews and merges it only after the
-critical PR is merged (#243). Example: letterflow #46 (workflow part, Johannes merges) and #43 (`Depends on: #46`).
+Better: give such work to the Factory as a task; it holds `.github` changes back until approval (SF #320-#322). Historic
+example of the split: letterflow #46 (workflow part) and #43 (`Depends on: #46`).
 
 Rollout recipe (only at empty queue, all repos):
 1. Release merged in software-factory → sf-manager `temporalReleases` entry merged and deployed.
