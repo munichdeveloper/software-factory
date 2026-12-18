@@ -97,8 +97,8 @@ export function statusComment(task: Task, config: Config, context: StatusContext
  * is the same fact the comment states, so a notice about the wait (software-factory#127) can never contradict it.
  */
 /** A documentation order's pull request (software-factory#805): the Factory validates and reviews it, but a person merges it. */
-export const dokuMergeText = 'Eine Person mergt diesen PR; die Factory mergt Doku-PRs nie, unabhängig von Risikoklasse und Einwandprüfung.';
-const dokuWaiting = ['Implemented and independently validated. **Waiting for a person to merge the documentation pull request** (`sf:doku`): the Factory never merges it.'];
+export const dokuMergeText = 'Eine Person mergt diesen PR: nur Doku-PRs mit Risikoklasse low mergt die Factory selbst, Doku-PRs über low (oder ohne Risikobewertung) warten auf eine Person.';
+const dokuWaiting = ['Implemented and independently validated. **A documentation pull request** (`sf:doku`) with risk class `low` goes the normal merge way; only one above `low` (or without a risk class) waits for a person to merge it.'];
 const dokuNeeds = 'A person reviews and merges the pull request; closing it ends the order without a restart.';
 export function statusView(task: Task, config: Config, context: StatusContext): { body: string; awaitsGrant: boolean; stage: QueueStage; reason?: string } {
   const running = task.executions.find(e => e.active && e.runtime?.status === 'running' && e.runtime.phase !== 'awaiting-approval') ?? task.executions.find(e => e.active && e.run);
