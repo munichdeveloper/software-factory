@@ -141,20 +141,32 @@ export class RuntimeCodingPublisher {
     const heldData = held.length ? { version: 1 as const, id: heldBackId(held), head: commit.sha, files: held } : null;
     // Rendered before any ref exists: a change too large to show for approval publishes nothing (HELD_BACK_TOO_LARGE).
     const heldText = heldData ? heldBackComment(heldData, heldBase) : null;
-    if (continued) await this.effects.perform({ key: 'branch', payload: { branch, sha: commit.sha, from: continued.head }, authorize, validate: objectReceipt.parse,
+    // The branch the publication ends on: the run's commit, or (a base merge moved the branch meanwhile) its merge into the new head.
+    let tip = commit.sha;
+    if (continued) tip = (await this.effects.perform({ key: 'branch', payload: { branch, sha: commit.sha, from: continued.head }, authorize, validate: objectReceipt.parse,
       // A compare and swap that is never forced: the branch moves only from the head this attempt continued. Repeating it is harmless.
+      // The one exception is a branch that moved only because the base was merged into it: the commit then goes on top of it.
       contentAddressed: true,
       reconcile: async () => {
         const current = (await this.api.git.getRef({ ...target, ref: `heads/${branch}` })).data.object.sha;
         if (current === commit.sha) return { sha: current };
-        if (current !== continued.head) throw new Error('EXECUTION_BRANCH_MOVED');
+        if (current === continued.head) return null;
+        if ((await this.api.git.getCommit({ ...target, commit_sha: current })).data.parents.some(p => p.sha === commit.sha)) return { sha: current };
+        if (!await this.movedByBaseMerge(target, baseBranch, continued.head, current)) throw new Error('EXECUTION_BRANCH_MOVED');
         return null;
       },
       apply: async () => {
-        if ((await this.api.git.getRef({ ...target, ref: `heads/${branch}` })).data.object.sha !== continued.head) throw new Error('EXECUTION_BRANCH_MOVED');
+        const current = (await this.api.git.getRef({ ...target, ref: `heads/${branch}` })).data.object.sha;
+        if (current !== continued.head) {
+          if (!await this.movedByBaseMerge(target, baseBranch, continued.head, current)) throw new Error('EXECUTION_BRANCH_MOVED');
+          try {
+            const merged = await this.api.repos.merge({ ...target, base: branch, head: commit.sha, commit_message: `Merge SF execution ${input.executionId} into ${branch}` });
+            return { sha: (merged.status as number) === 204 ? current : merged.data.sha };
+          } catch (error) { if (error && typeof error === 'object' && 'status' in error && error.status === 409) throw new Error('EXECUTION_BRANCH_MOVED', { cause: error }); throw error; }
+        }
         try { return { sha: (await this.api.git.updateRef({ ...target, ref: `heads/${branch}`, sha: commit.sha, force: false })).data.object.sha }; }
         catch (error) { if (error && typeof error === 'object' && 'status' in error && error.status === 422) throw new Error('EXECUTION_BRANCH_MOVED', { cause: error }); throw error; }
-      } });
+      } })).sha;
     else await this.effects.perform({ key: 'branch', payload: { branch, sha: commit.sha }, authorize, validate: objectReceipt.parse,
       reconcile: async () => { try { const existing = (await this.api.git.getRef({ ...target, ref: `heads/${branch}` })).data;
         if (existing.object.sha !== commit.sha) throw new Error('EXECUTION_BRANCH_CONFLICT'); return { sha: existing.object.sha };
@@ -170,16 +182,16 @@ export class RuntimeCodingPublisher {
     const review = validation && (artifact.result.status !== 'success' || validation.status !== 'passed');
     // The validation result stays in the body; the title names the change.
     const title = legacy ? `${review ? 'Review' : 'Implement'} #${input.issueNumber} with ${agentName}` : pullRequestTitle(input.title!, input.issueNumber);
-    const pr: z.infer<typeof prReceipt> = continued ? await this.effects.perform({ key: 'draft-pr', payload: { baseBranch, branch, head: commit.sha, title, body, number: continued.number }, authorize,
+    const pr: z.infer<typeof prReceipt> = continued ? await this.effects.perform({ key: 'draft-pr', payload: { baseBranch, branch, head: tip, title, body, number: continued.number }, authorize,
       validate: prReceipt.parse, contentAddressed: true,
       reconcile: async () => {
         const value = (await this.api.pulls.get({ ...target, pull_number: continued.number })).data;
         if (value.state !== 'open' || value.merged_at || value.head.ref !== branch || !this.trustedActors.includes(value.user?.login ?? '')) throw new Error('EXECUTION_PR_CONFLICT');
-        return value.title === title && value.body === body ? { number: value.number, url: value.html_url, head: commit.sha } : null;
+        return value.title === title && value.body === body ? { number: value.number, url: value.html_url, head: tip } : null;
       },
       apply: async () => {
         const value = (await this.api.pulls.update({ ...target, pull_number: continued.number, title, body })).data;
-        return { number: value.number, url: value.html_url, head: commit.sha };
+        return { number: value.number, url: value.html_url, head: tip };
       } }) : await this.effects.perform({ key: 'draft-pr', payload: { baseBranch, branch, head: commit.sha, title, body, draft: true }, authorize,
       validate: prReceipt.parse, reconcile: async () => {
         const prs = await this.api.paginate(this.api.pulls.list, { ...target, state: 'all', head: `${owner}:${branch}`, base: baseBranch, per_page: 100 });
@@ -237,6 +249,16 @@ export class RuntimeCodingPublisher {
       }, apply: async () => ({ id: (await this.api.issues.createComment({ ...target, issue_number: input.issueNumber, body: journal })).data.id }) });
     // What the ops audit log records about the publication (the receipt itself stays as it is).
     return Object.assign({}, pr, { audit: { branch, mode: replaced ? 'replaced' as const : continued ? 'continued' as const : 'opened' as const, replacedPullRequest: replaced?.number ?? null } });
+  }
+  /**
+   * True when `current` is a merge commit of `head` and a commit of the base branch (the Factory's base update): the branch
+   * moved only because the base was merged into it. Any other move (a foreign commit, a rewritten branch) is false.
+   */
+  private async movedByBaseMerge(target: { owner: string; repo: string }, baseBranch: string, head: string, current: string) {
+    const { parents } = (await this.api.git.getCommit({ ...target, commit_sha: current })).data;
+    if (parents.length !== 2 || parents[0]!.sha !== head) return false;
+    const baseHead = (await this.api.git.getRef({ ...target, ref: `heads/${baseBranch}` })).data.object.sha;
+    return containsCommit(this.api, target, baseHead, parents[1]!.sha);
   }
   /** The earlier attempt's open pull request, when this attempt may publish on its branch; null starts a branch of its own. */
   private async continuation(target: { owner: string; repo: string }, snapshot: RunSnapshot, previousId: string, baseBranch: string) {

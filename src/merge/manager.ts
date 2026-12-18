@@ -24,7 +24,7 @@ export type { MergeOptions, ReviewHoldPort } from './shared.js';
 
 export class MergeManager {
   constructor(public api: MergePort, public config: Config, public reviewer: MergeReviewer, public correlationId: string,
-    public tasks?: Pick<GitHubPort, 'getIssue'>, public options: MergeOptions = {}) {}
+    public tasks?: Pick<GitHubPort, 'getIssue'> & Partial<Pick<GitHubPort, 'comments'>>, public options: MergeOptions = {}) {}
   // The steps of the merge pass live in a module each (src/merge/*.ts) and run with this manager as `this`.
   events = events;
   event = event;

@@ -3,7 +3,8 @@ import { config } from './helpers.js';
 import { mergeGate } from '../src/merge/manager.js';
 import type { MergeFacts } from '../src/merge/contract.js';
 import { decodeEvent } from '../src/state/events.js';
-import { fixture, temporal } from './merge-helpers.js';
+import { MergeManager } from '../src/merge/manager.js';
+import { addIntent, fixture, temporal } from './merge-helpers.js';
 
 it('updates a branch behind its base before any review, dispatches CI for the new head, and reviews only the new head', async () => {
   const x = fixture(); x.f.mergeState = 'BEHIND';
@@ -137,4 +138,13 @@ it('dispatches no validation workflow after a branch update where the pull reque
   expect((await x.run()).updated).toBe(1); expect(x.api.dispatch).not.toHaveBeenCalled();
   x.f.checks = x.cfg.merge.requiredChecks.map(name => ({ name, state: 'success' })); x.review.decision = 'merge';
   await x.run(); expect(x.api.dispatch).not.toHaveBeenCalled(); expect(x.api.merge).toHaveBeenCalledWith(52, 'c'.repeat(40), 'squash');
+});
+
+it('does not update the branch when a rework intent was journaled after the pass snapshot was taken', async () => {
+  const x = temporal(); x.f.draft = false; x.f.behindBy = 2; x.review.decision = 'update_branch';
+  const stale = structuredClone(x.snapshot), live = structuredClone(x.snapshot) as typeof x.snapshot;
+  const withIntent = { ...x, snapshot: live }; addIntent(withIntent, '9'.repeat(32), ['urn:sf-rework:' + 'e'.repeat(32)], new Date().toISOString(), 'Titel');
+  const tasks = { getIssue: vi.fn(async (n: number) => live.issues.find(i => i.number === n)!), comments: vi.fn(async (n: number) => structuredClone(live.comments.get(n) ?? [])) };
+  await new MergeManager(x.api, x.cfg, x.reviewer, 'test', tasks, { ownedOnly: true }).run(stale);
+  expect(tasks.comments).toHaveBeenCalledWith(7); expect(x.api.update).not.toHaveBeenCalled();
 });
