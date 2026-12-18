@@ -236,10 +236,19 @@ export class RuntimeController implements WorkerRuntimePort {
       deploymentVersion: { deploymentName, buildId } })).workerDeploymentVersionInfo;
     return info?.deploymentVersion?.deploymentName === deploymentName && info.deploymentVersion.buildId === buildId;
   }
-  async executorWrapperCurrent(): Promise<boolean> {
+  /**
+   * The release a new start runs on: the current one when the repository's executor wrapper pins it, else a retained
+   * (previous) release the wrapper pins, so a host pin does not refuse starts until the repository is rolled out
+   * (software-factory#894). Null when the wrapper matches none of them.
+   */
+  async startRelease(): Promise<RuntimeRelease | null> {
     const coding = this.repo.coding && this.repo.executorWrapper ? (await this.repo.config()).workers.coding : false;
-    return !(coding && coding.enabled && this.repo.executorWrapper &&
-      !executorWrapperMatches(await this.repo.executorWrapper(), this.repo.release.factorySha, this.repo.release.harnessSha, !!this.repo.validationPlan));
+    if (!(coding && coding.enabled && this.repo.executorWrapper)) return this.repo.release;
+    const wrapper = await this.repo.executorWrapper(), validated = !!this.repo.validationPlan;
+    return [this.repo.release, ...(this.repo.retainedReleases ?? [])].find(r => executorWrapperMatches(wrapper, r.factorySha, r.harnessSha, validated)) ?? null;
+  }
+  async executorWrapperCurrent(): Promise<boolean> {
+    return await this.startRelease() !== null;
   }
   /**
    * The provider hold (SF #393): when every account of the agents this start would use (workers.coding.agents, or
@@ -278,7 +287,7 @@ export class RuntimeController implements WorkerRuntimePort {
     if (admission.input.repository !== this.repo.repository) throw new Error('REPOSITORY_MISMATCH');
     await this.store.locked(this.repo.repositoryId, id, async () => {
       let stored = await this.store.get(this.repo.repositoryId, id);
-      const fitted = admissionFor(this.repo.release, admission);
+      const fitted = admissionFor(stored?.snapshot.release ?? this.repo.release, admission);
       if (stored) {
         // A run stored before the title was left out still matches its own admission.
         if (hash(stored.snapshot.admission) !== hash(fitted) && hash(stored.snapshot.admission) !== hash(admission)) throw new Error('ADMISSION_CONFLICT');
@@ -290,10 +299,13 @@ export class RuntimeController implements WorkerRuntimePort {
         const intent = comments.map(c => decodeEvent(c, config.manager.trustedActors)).find(e => e?.data.type === 'intent' && e.data.input.executionId === id);
         if (intent?.data.type !== 'intent' || intent.data.actionId !== admission.actionId) throw new Error('NO_MATCHING_INTENT');
         await this.reworked(admission.input);
+        const release = await this.startRelease();
+        if (!release) throw new Error('EXECUTOR_WRAPPER_RELEASE_MISMATCH');
+        const admitted = admissionFor(release, admission);
         const baseRef = await this.base(admission.input.issueNumber);
         const stacked = !!baseRef && baseRef !== this.repo.baseRef && !!this.repo.stackRef;
         const snapshot = snapshotSchema.parse({ version: 1, repositoryId: this.repo.repositoryId, repository: this.repo.repository,
-          release: this.repo.release, admission: fitted, baseSha: stacked ? await this.repo.stackRef!(baseRef) : await this.repo.baseSha(), specHash: admission.input.taskVersion,
+          release, admission: admitted, baseSha: stacked ? await this.repo.stackRef!(baseRef) : await this.repo.baseSha(), specHash: admission.input.taskVersion,
           ...(baseRef ? { baseRef } : {}), ...(this.repo.executorWorkflow ? { executorWorkflow: this.repo.executorWorkflow } : {}),
           ...(this.repo.allowedPaths ? { allowedPaths: this.repo.allowedPaths } : {}),
           ...(ready ? { readyApproval: await ready(admission.input.issueNumber, undefined, (await this.reworked(admission.input))?.snapshot.readyApproval) } : {}),
