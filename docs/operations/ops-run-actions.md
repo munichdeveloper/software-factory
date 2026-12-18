@@ -20,3 +20,26 @@ use the same format (`Action: <kind>` as the first line of the summary, workspac
 - `ready_for_review`: the broker marks a draft ready for review. Only for pull requests of the Factory or with `sf:automerge`.
 Guardrail in code: only these actions; the agent never merges, never approves and changes no configuration. Each action runs at most
 once per pull request head (a second proposal for the same head is not carried out). Each one is an `ops-action` entry of the audit log.
+
+**Asking a person: `ask`** (software-factory#839). A hang that needs a person (a decision, a release, a missing detail) no longer ends as a
+dead end with standard text. The run leaves the workspace unchanged and writes its summary as
+```
+Action: ask
+Question: <at most 500 characters>
+Options:
+- <option 1>
+- <option 2>
+Recommendation: <the recommended option and why>
+```
+with 2 to 4 options and a recommendation (an incomplete question is not posted). The Factory then
+- comments once in the task's `sf:ops` issue (created if none is open) with question, options, recommendation and the link to the pull
+  request or task, and posts a message to Slack `#factory-todo` (the `attention_required` channel) where Slack is configured. The monitor
+  lists the task under "Wartet auf dich".
+- keeps at most one open question per task. While it is open the ops agent orders no further run for the task.
+- reads the answers: a comment of a person (not a bot) with write access to the repository on that issue, made after the question. The
+  next ops run gets question and answer in its context as `<untrusted-data>`. Comments of others are ignored. **An answer is never an
+  approval**: `/harness approve` stays the only way to approve; the run still never merges and never approves.
+- without an answer after 24 hours, reminds once (comment and Slack); after that the task stays visible as a dead end (`sf:ops` issue)
+  and no run is ordered until someone answers.
+Guardrail: the run never asks for secrets in plain text. The instruction says that credentials come through the usual ways (the Vault or
+SF Manager). The question is shown as data (`@` defused, secrets masked). The question is an `ops-action` entry of the audit log.

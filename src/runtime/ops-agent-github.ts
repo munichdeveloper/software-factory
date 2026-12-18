@@ -11,7 +11,7 @@ import { admissionRejectedSummary, infrastructureFailure } from '../state/recons
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
 import { opsOrdered } from './coding-context.js';
 import { describeResult, resultFingerprint } from '../state/loop.js';
-import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
+import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, opsAskOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type AskAnswer, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
   type OpsRepository } from './ops-agent.js';
 
 /**
@@ -19,7 +19,7 @@ import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, stuc
  * the sanity findings and the open pull requests from the GitHub API. Nothing here calls a model.
  */
 export function githubOpsRepository(a: { repositoryId: number; repository: string; api: Octokit; config(): Promise<Config>; queue: QueueBoard; merge?: RuntimeMerge;
-  store: RuntimeStore; mergePort(config: Config): MergePort; conflictRun?: ConflictRunner }): OpsRepository {
+  store: RuntimeStore; mergePort(config: Config): MergePort; conflictRun?: ConflictRunner; notice?(text: string): Promise<void> }): OpsRepository {
   const [owner, repo] = a.repository.split('/') as [string, string];
   /** Output of a check is data: no control characters, one line, bounded. */
   const inert = (text: string, max: number) => [...text].map(c => c < ' ' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\s+/g, ' ').trim().slice(0, max);
@@ -35,7 +35,22 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
     } catch { return null; }
   };
   return {
-    repository: a.repository, repositoryId: a.repositoryId, opsWaits: waits => a.queue.setOpsWaits(a.repositoryId, waits), ...(a.conflictRun ? { conflictRun: a.conflictRun } : {}),
+    repository: a.repository, repositoryId: a.repositoryId, opsWaits: waits => a.queue.setOpsWaits(a.repositoryId, waits), ...(a.notice ? { notify: a.notice } : {}),
+    /** Answers to an ops run's question (#839): comments of people (no bots) with write access to the repository, made after the question. */
+    async askAnswers({ issue: number, since }) {
+      const comments = await a.api.paginate(a.api.issues.listComments, { owner, repo, issue_number: number, since, per_page: 100 });
+      const answers: AskAnswer[] = [], allowed = new Map<string, boolean>();
+      for (const c of comments) {
+        const login = c.user?.login;
+        if (!login || c.user?.type !== 'User' || Date.parse(c.created_at) <= Date.parse(since) || !(c.body ?? '').trim()) continue;
+        if (!allowed.has(login)) {
+          try { const { data } = await a.api.repos.getCollaboratorPermissionLevel({ owner, repo, username: login }); allowed.set(login, ['admin', 'write', 'maintain'].includes(data.permission) || ['admin', 'maintain', 'write'].includes(data.role_name ?? '')); }
+          catch { allowed.set(login, false); }
+        }
+        if (allowed.get(login)) answers.push({ id: String(c.id), author: login, at: c.created_at, text: untrustedText(c.body ?? '', 1500, false) });
+      }
+      return answers;
+    },...(a.conflictRun ? { conflictRun: a.conflictRun } : {}),
     /** What the agent reads about one item: the task text, its attempts, the latest review and an active run, from the task's own comment log. */
     async context({ task, pullRequest }): Promise<OpsContext> {
       const config = await a.config();
@@ -93,7 +108,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       }
       // The latest attempt is an ops run that proposed an action instead of a change (#817).
       const proposedAction = real && latestResult && opsOrdered(real.input) ? opsActionOf(latestResult.summary) : null;
-      const opsAction = real && proposedAction ? { executionId: real.input.executionId, kind: proposedAction } : null;
+      const opsAction = real && proposedAction ? { executionId: real.input.executionId, kind: proposedAction, ...(proposedAction === 'ask' && latestResult ? { ask: opsAskOf(latestResult.summary) } : {}) } : null;
       // Cost of all runs of the current task version (the ops agent's cost ceiling), and the starts the runtime refused or held.
       const versionIds = intents.filter(i => i.input.taskVersion === version).map(i => i.input.executionId);
       const refusedStarts = intents.filter(i => i.input.taskVersion === version && refused(i) && !opsOrdered(i.input)).length;

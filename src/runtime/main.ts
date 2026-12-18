@@ -406,7 +406,12 @@ export async function main(args = process.argv.slice(2)) {
       const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe, intervention) => mergeManager(config, observe, intervention).run(snapshot));
       if (checkRuns) merge.checkApproval = (config, click) => mergeManager(config).checkApproval(click);
       // The ops agent reads the repository from the queue view, which exists once the schedule runs: built on demand.
-      const ops = (queue: QueueBoard) => githubOpsRepository({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config, queue, merge, store, mergePort });
+      // The question of an ops run also goes to the attention channel (Slack #factory-todo) where Slack is configured.
+      const attention = async (text: string) => {
+        const slack = (await repository.config()).notifications.slack, rule = slack.events.attention_required, channel = rule?.channel ?? slack.channel;
+        if (holdAlerts && slack.enabled && rule?.enabled && channel) await holdAlerts.post(channel, text);
+      };
+      const ops = (queue: QueueBoard) => githubOpsRepository({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config, queue, merge, store, mergePort, notice: attention });
       const acceptance = () => githubAcceptancePort({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config,
         // The documentation repository of a `docs` asset: the App's token for that repository (another registered repository of the same installation), otherwise this repository's client.
         apiFor: repository => {
