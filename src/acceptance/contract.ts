@@ -197,6 +197,8 @@ const requestBase = z.strictObject({
   url: z.url({ protocol: /^https?$/ }).max(500).optional(),
   usernameEnv: acceptanceEnvName.optional(), passwordEnv: acceptanceEnvName.optional(),
   notes: z.string().max(2000).optional(),
+  /** Role acceptance: `may-change` extends the rules of the system prompt (trusted, from the repository configuration). */
+  testData: z.enum(['read-only', 'may-change']).optional(),
   /** Test API of the repository (`acceptance.api`): the agent gets the read-only http_get tool for it. */
   api: z.strictObject({ baseUrl: z.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
   database: acceptanceDatabaseSchema.optional(),
