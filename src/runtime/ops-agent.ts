@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { maxDispatchGraceMinutes, maxWorkerTimeoutMinutes } from '../config/index.js';
 import { overallLimitMinutes } from '../state/reconstruct.js';
-import type { QueueStage } from '../manager/status.js';
+import { dokuMergeText, type QueueStage } from '../manager/status.js';
 import { needsHumanLabel, type MergeReview } from '../merge/contract.js';
 import type { Status } from '../types.js';
 import { recordLlmCall, withLlmContext, type LlmTokens } from '../llm/analytics.js';
@@ -379,8 +379,8 @@ const waitsForPerson: ReadonlySet<QueueStage> = new Set(['awaiting-grant', 'awai
 /** Stages in which a task is expected to change; a task that stays in one for 30 minutes (stuckAfterMs) is stuck. awaiting-pr is judged through its pull request. */
 const movingStages: ReadonlySet<QueueStage> = new Set(['starting', 'running', 'queued', 'retry', 'refused']);
 const passingCheckStates: ReadonlySet<string> = new Set(['success', 'neutral', 'skipped']);
-/** A green documentation pull request (sf:doku) waits for a person to merge it, by design (software-factory#805). A red or conflicting one is a hang as usual. */
-const awaitsMerge = (p: OpsPull) => p.labels.includes('sf:doku') && p.mergeState === 'CLEAN' && p.checks.every(c => passingCheckStates.has(c.state));
+/** A green documentation pull request (sf:doku) the merge pass held waits for a person to merge it, by design (software-factory#805); a `low` one takes the normal merge way. A red or conflicting one is a hang as usual. */
+const awaitsMerge = (p: OpsPull) => p.labels.includes('sf:doku') && p.mergeStep === 'waiting' && p.mergeDetail === dokuMergeText && p.mergeState === 'CLEAN' && p.checks.every(c => passingCheckStates.has(c.state));
 /**
  * A Factory pull request whose held-back GitHub folder change waits for a person's approval (software-factory#807): no hang, no run.
  * A run would only rework the change into a new approval id; the person's approval is the way forward.
