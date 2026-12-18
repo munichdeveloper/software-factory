@@ -17,7 +17,7 @@ flowchart LR
   SF -->|journal and lifecycle updates| GitHub
 ```
 
-# Components
+## Components
 
 - **Software Factory (SF)**: planning, policy, journal and reporting (`src/`),
   run as a pinned composite Action in the target repository or by the broker.
@@ -59,8 +59,8 @@ in the Harness repository. Coding uses request/artifact contract 3.0 and a
 prepare/execution/publish workflow of the Temporal runtime. Only SF (the broker)
 owns GitHub publication; see README.
 
-For deterministic (non-coding) installations the target's wrapper owns cron and concurrency and calls a pinned SF composite
-Action. SF is public; GitHub downloads the pinned action and its checked-in deterministic
+For deterministic (non-coding) installations the target's wrapper owns cron and
+concurrency and calls a pinned SF composite Action. SF is public; GitHub downloads the pinned action and its checked-in deterministic
 bundle. Worker mode checks out only the independently pinned public Harness for
 execution. `runtime.json` records that pin and contract version. CI validates the
 real protocol, vendored schemas and bundle reproducibility.
