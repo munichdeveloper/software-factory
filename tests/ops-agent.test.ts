@@ -1161,10 +1161,10 @@ describe('ops agent adapter', () => {
     const pr = (number: number, ref: string, repo = 'o/r', labels: string[] = []) => ({ number, head: { ref, repo: { full_name: repo } }, labels: labels.map(name => ({ name })) });
     const listed = [pr(1, 'sf/stack-7'), pr(2, `sf/issue-3/${'a'.repeat(32)}`), pr(3, 'feature/x'), pr(4, 'sf/stack-8', 'fork/r'), pr(5, 'claude/fix', 'o/r', ['sf:automerge'])];
     const facts = vi.fn(async (n: number) => ({ number: n, title: 'PR', headBranch: 'b', head: 'a'.repeat(40), base: 'b'.repeat(40), baseBranch: 'main', draft: false,
-      sameRepository: true, labels: [], mergeState: 'CLEAN', checks: [] }));
+      sameRepository: true, labels: [], mergeState: 'CLEAN', checks: [], comments: [] }));
     const api = { paginate: async () => listed, pulls: { list: () => undefined } } as never;
     const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { findings: async () => [] } as never,
-      config: async () => ({ execution: { engine: 'temporal' }, merge: { adoptLabel: 'sf:automerge' }, workers: { coding: null } }) as never,
+      config: async () => ({ execution: { engine: 'temporal' }, manager: { trustedActors: [] }, merge: { adoptLabel: 'sf:automerge' }, workers: { coding: null } }) as never,
       queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({ facts }) as never });
     const obs = await port.observe();
     expect(obs.pulls.map(p => p.number)).toEqual([1, 2, 5]);
@@ -1202,10 +1202,10 @@ describe('ops agent adapter', () => {
     expect((await port.context!({ task: 1, pullRequest: 5 })).failedValidation).toBeNull();
     // Required checks: the repository's merge.requiredChecks and the branch rules' required checks.
     const facts = async (n: number) => ({ number: n, title: 'PR', headBranch: `sf/issue-1/${id}`, head: 'a'.repeat(40), base: 'b'.repeat(40), baseBranch: 'main', draft: false, sameRepository: true,
-      labels: [], mergeState: 'CLEAN', nativeRequiredChecks: ['native'], checks: [{ name: 'test-backend', state: 'failure', summary: 'rot' }, { name: 'native', state: 'success' }, { name: 'other', state: 'failure' }] });
+      labels: [], mergeState: 'CLEAN', comments: [], nativeRequiredChecks: ['native'], checks: [{ name: 'test-backend', state: 'failure', summary: 'rot' }, { name: 'native', state: 'success' }, { name: 'other', state: 'failure' }] });
     const observer = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api: { paginate: async () => [{ number: 5, head: { ref: `sf/issue-1/${id}`, repo: { full_name: 'o/r' } }, labels: [] }], pulls: { list: () => undefined } } as never,
       store: { findings: async () => [] } as never, queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({ facts }) as never,
-      config: async () => ({ execution: { engine: 'temporal' }, merge: { adoptLabel: 'sf:automerge', requiredChecks: ['test-backend'] }, workers: { coding: null } }) as never });
+      config: async () => ({ execution: { engine: 'temporal' }, manager: { trustedActors: [] }, merge: { adoptLabel: 'sf:automerge', requiredChecks: ['test-backend'] }, workers: { coding: null } }) as never });
     expect((await observer.observe()).pulls[0]!.checks).toEqual([{ name: 'test-backend', state: 'failure', required: true, summary: 'rot' }, { name: 'native', state: 'success', required: true },
       { name: 'other', state: 'failure', required: false }]);
   });
