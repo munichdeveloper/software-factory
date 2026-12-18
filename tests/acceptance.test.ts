@@ -66,6 +66,34 @@ describe('configuration', () => {
 });
 
 describe('selection', () => {
+  it('skips tasks whose pull request only changes CI, docs or tests (no-app-effect) and keeps unknown or mixed lists', async () => {
+    const list = [candidate(1, 1), candidate(2, 2), candidate(3, 3), candidate(4, 4), candidate(5, 5)];
+    const files: Record<number, string[]> = { 101: ['.github/workflows/ci.yml'], 102: ['docs/a.md', 'README.md', 'tests/a.test.ts'], 103: ['.github/workflows/ci.yml', 'src/a.ts'], 104: [] };
+    const skipped: [number, string][] = [];
+    const picked = await selectAcceptanceTasks({ candidates: async () => list, deployed: async () => true, files: async n => files[n] ?? ['src/x.ts'] }, 10, now, (c, reason) => skipped.push([c.issue.number, reason]));
+    expect(picked.map(c => c.issue.number).sort()).toEqual([3, 4, 5]);
+    expect(skipped.sort()).toEqual([[1, 'no-app-effect'], [2, 'no-app-effect']]);
+  });
+  it('logs skipped/no-app-effect in the daily run and never runs the service for such a task', async () => {
+    const { port, calls } = fakePort([candidate(1, 1)]);
+    port.files = async () => ['docs/x.md'];
+    const logs: Record<string, unknown>[] = []; let called = 0;
+    const { store } = await runner(port, async () => okAnswer('passed'));
+    const r = new AcceptanceRunner({ ports: () => [port], store, service: async () => { called++; return okAnswer('passed'); }, now: () => now, log: e => logs.push(e as Record<string, unknown>) });
+    await r.runDaily();
+    expect(called).toBe(0); expect(calls.labels).toEqual([]);
+    expect(logs.some(l => l.outcome === 'skipped' && l.reason === 'no-app-effect')).toBe(true);
+  });
+  it('sets no sf:abnahme-nicht-pruefbar label when the escalation comment fails', async () => {
+    const { port, calls } = fakePort([candidate(1, 1)]);
+    port.comment = async () => { throw new Error('boom'); };
+    const { store } = await runner(port, async () => ({ status: 'invalid', costUsd: 0.1 }));
+    for (const offset of [0, 1, 2]) {
+      const again = new AcceptanceRunner({ ports: () => [port], store, service: async () => ({ status: 'invalid', costUsd: 0.1 }), now: () => new Date(now.getTime() + offset * day), log: () => {} });
+      await again.runDaily().catch(() => undefined);
+    }
+    expect(calls.labels).toEqual([]);
+  });
   it('takes closed harness:done tasks merged within 7 days and deployed, oldest first, up to the limit', async () => {
     const list = [candidate(1, 1), candidate(2, 3), candidate(3, 6), candidate(4, 8), candidate(5, 2, []), candidate(6, 2, ['harness:done', 'sf:abgenommen']),
       candidate(7, 2, ['harness:done', 'sf:abnahme-fehlgeschlagen']), candidate(8, 2, ['harness:done', 'sf:abnahme-nicht-pruefbar']), candidate(9, 4)];
@@ -237,7 +265,9 @@ describe('results', () => {
     }
     expect(calls.issues).toHaveLength(1);
     expect(calls.issues[0]!.labels).toEqual(['sf:ops']);
-    expect(calls.comments).toEqual([]);
+    expect(calls.comments).toHaveLength(1);
+    expect(calls.comments[0]![0]).toBe(1);
+    expect(calls.comments[0]![1]).toContain("Abnahme nicht prüfbar");
     expect((await store.list(10, new Date(now.getTime() + 3 * day))).map(r => r.status).sort()).toEqual(['escalated', 'invalid', 'invalid']);
   });
   it('rejects a failed answer without follow-up as invalid', async () => {
@@ -920,8 +950,8 @@ describe('acceptance database tool (#709)', () => {
   });
   it('extends the system prompt only with testData may-change', async () => {
     const { systemPrompt, systemPromptFor, testDataRules } = await import('../src/acceptance/service.js');
-    expect(systemPromptFor({ testData: 'read-only' })).toBe(systemPrompt);
-    const text = systemPromptFor({ testData: 'may-change' });
+    expect(systemPromptFor({ testData: 'read-only', api: {} })).toBe(systemPrompt);
+    const text = systemPromptFor({ testData: 'may-change', api: {} });
     expect(text).toBe(`${systemPrompt}\n${testDataRules}`);
     expect(text).toContain('sign out all sessions');
     const { acceptanceSchema } = await import('../src/config/index.js');
@@ -932,7 +962,9 @@ describe('acceptance database tool (#709)', () => {
   });
   it('names the schemas in the system prompt only with a database', async () => {
     const { systemPrompt, systemPromptFor, claudeArgs } = await import('../src/acceptance/service.js');
-    expect(systemPromptFor({})).toBe(systemPrompt);
+    expect(systemPromptFor({})).toContain(systemPrompt);
+    expect(systemPromptFor({})).toContain("kein API-/DB-Werkzeug konfiguriert");
+    expect(systemPromptFor({ api: { baseUrl: "https://api.example.test", tokenEnv: "X" } } as never)).toBe(systemPrompt);
     const text = systemPromptFor({ database: { urlEnv: 'SF_ACCEPTANCE_1_DATABASE_URL', schemas: ['public', 'cms'] } });
     expect(text).toContain('public, cms');
     expect(text).toContain('Only read');

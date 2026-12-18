@@ -300,14 +300,16 @@ export const testDataRules = `Test data (allowed by the repository's configurati
 - Name in "summary" which test data you created or changed and whether you reset it.`;
 
 /** The system prompt; with a test database it names the allowed schemas and stresses read-only, test data. */
-export function systemPromptFor(request: Pick<ServiceRequest, 'database' | 'role' | 'testData'>): string {
+export function systemPromptFor(request: Pick<ServiceRequest, 'database' | 'role' | 'testData'> & { api?: unknown }): string {
   if (request.role === 'bug-hunt') return bugHuntSystemPrompt;
   if (request.role === 'pentest') return pentestSystemPrompt;
   if (request.role === 'ui-review') return uiReviewSystemPrompt;
   if (request.role === 'doc-check') return docCheckSystemPrompt;
   const base = request.testData === 'may-change' ? `${systemPrompt}
 ${testDataRules}` : systemPrompt;
-  if (!request.database) return base;
+  const noTools = !request.api && !request.database ? `
+- Hint: this repository has neither acceptance.api nor acceptance.database configured, so you only have the browser. If a task looks backend-only, you decide: check what the browser can show. If you cannot check any criterion, answer not_testable with the reason "kein API-/DB-Werkzeug konfiguriert" in "observed" and in the summary, and leave followUp out (no follow-up issue).` : '';
+  if (!request.database) return `${base}${noTools}`;
   return `${base}
 - Database: the tools sql_query and list_tables (server "db") read the test database, schemas: ${request.database.schemas.join(', ')}. Only read (one SELECT, WITH or EXPLAIN per call, at most 200 rows); this is test data, never production data. Use it for backend criteria that the browser and the API cannot show (e.g. whether a column exists). Every query is stored as an evidence file db-<n>.json; name these files in "evidenceFiles". You never see or need the connection URL.`;
 }
