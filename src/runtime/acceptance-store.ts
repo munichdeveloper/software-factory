@@ -2,7 +2,7 @@ import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 
 import { createReadStream } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { acceptanceResult, acceptanceLimits, acceptanceRoleName, cvss31Vector, cweId, docKind, findingSeverity, pentestArea, pentestCoverageStatus } from '../acceptance/contract.js';
+import { acceptanceResult, criterionKind, criterionResult, acceptanceLimits, acceptanceRoleName, cvss31Vector, cweId, docKind, findingSeverity, pentestArea, pentestCoverageStatus } from '../acceptance/contract.js';
 
 /**
  * Acceptance runs on the evidence volume (software-factory#602): one directory per run with the service's files
@@ -64,7 +64,7 @@ export const runRecordSchema = z.strictObject({
   day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   startedAt: z.string(), finishedAt: z.string().nullable(),
   costUsd: z.number().min(0),
-  criteria: z.array(z.strictObject({ criterion: z.string(), result: acceptanceResult, observed: z.string(), screenshots: z.array(z.string()) })),
+  criteria: z.array(z.strictObject({ criterion: z.string(), kind: criterionKind.optional(), result: criterionResult, observed: z.string(), screenshots: z.array(z.string()) })),
   summary: z.string(),
   followUp: z.strictObject({ kind: z.enum(['fix', 'precondition']).default('fix'), title: z.string(), observed: z.string(), expected: z.string(), acceptanceCriteria: z.array(z.string()) }).nullable(),
   files: z.array(fileEntry),
