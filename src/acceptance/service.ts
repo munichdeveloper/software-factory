@@ -468,7 +468,9 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
       const token = request.api.tokenEnv ? settings.env[request.api.tokenEnv] : undefined;
       if (request.api.tokenEnv && !token) return { status: 'invalid', costUsd: 0 };
       const [apiCommand, ...apiFixed] = settings.apiToolCommand ?? [process.execPath, fileURLToPath(new URL('./api-tool.js', import.meta.url))];
-      mcpServers.api = { command: apiCommand, args: [...apiFixed, request.api.baseUrl, outputDir], env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', ...(token ? { SF_API_TOKEN: token } : {}) } };
+      // With login the tool signs in itself with the test login of the run; the values reach only its environment.
+      const apiLogin = request.api.login ? { path: request.api.login.path, tokenField: request.api.login.tokenField, username, password } : undefined;
+      mcpServers.api = { command: apiCommand, args: [...apiFixed, request.api.baseUrl, outputDir], env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', ...(token ? { SF_API_TOKEN: token } : {}), ...(apiLogin ? { SF_API_LOGIN: JSON.stringify(apiLogin) } : {}) } };
     }
     if (pentest) {
       // The pentest's http_request tool: the accounts reach only this server's environment, never the agent.
