@@ -14,7 +14,7 @@ import type { RuntimeStore } from '../src/runtime/store.js';
 import { acceptanceServer, assertNoGithubToken, claudeArgs, dotenvValue, mcpArgs, settleVideo } from '../src/acceptance/service.js';
 import type { ProcessRunner } from '../src/llm/claude-code.js';
 import type { ServiceResponse } from '../src/acceptance/contract.js';
-import { acceptanceLoginBound } from '../src/acceptance/contract.js';
+import { acceptanceLoginBound, agentAnswerSchema } from '../src/acceptance/contract.js';
 
 /** Requests over a unix socket: the tests do not depend on loopback networking. */
 let sockets = 0;
@@ -42,8 +42,9 @@ function fakePort(candidates: AcceptanceCandidate[], deployed: (sha: string) => 
     createIssue: async (title, body, labels) => { calls.issues.push({ title, body, labels }); return next++; } };
   return { port, calls };
 }
-const okAnswer = (outcome: 'passed' | 'failed' | 'not_testable', costUsd = 0.5): ServiceResponse => ({ status: 'ok', costUsd, files: ['shot-1.png', 'traces/trace.zip', 'session.webm'],
-  answer: { outcome, summary: 'Zusammenfassung', criteria: [{ criterion: 'shows it', result: outcome === 'failed' ? 'failed' : outcome, observed: 'Seen | piped', screenshots: ['shot-1.png'] }],
+const okAnswer = (outcome: 'passed' | 'partial' | 'failed' | 'not_testable', costUsd = 0.5): ServiceResponse => ({ status: 'ok', costUsd, files: ['shot-1.png', 'traces/trace.zip', 'session.webm'],
+  answer: { outcome, summary: 'Zusammenfassung', criteria: [{ criterion: 'shows it', result: outcome === 'partial' ? 'passed' : outcome, observed: 'Seen | piped', screenshots: ['shot-1.png'] },
+      ...(outcome === 'partial' ? [{ criterion: 'other', result: 'not_testable' as const, observed: 'no data', screenshots: [] }] : [])],
     ...(outcome === 'failed' ? { followUp: { kind: 'fix' as const, title: 'Fix it', observed: 'nothing', expected: 'something', acceptanceCriteria: ['It shows something'] } } : {}) } });
 async function runner(port: AcceptancePort, service: (r: unknown) => Promise<unknown>, at = now) {
   const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
@@ -136,7 +137,7 @@ describe('selection', () => {
 });
 
 describe('results', () => {
-  it.each([['passed', 'sf:abgenommen'], ['not_testable', 'sf:abnahme-nicht-pruefbar'], ['failed', 'sf:abnahme-fehlgeschlagen']] as const)('%s sets the label and writes the comment', async (outcome, label) => {
+  it.each([['passed', 'sf:abgenommen'], ['partial', 'sf:teilweise-abgenommen'], ['not_testable', 'sf:abnahme-nicht-pruefbar'], ['failed', 'sf:abnahme-fehlgeschlagen']] as const)('%s sets the label and writes the comment', async (outcome, label) => {
     const { port, calls } = fakePort([candidate(1, 1)]);
     const { runner: r, store } = await runner(port, async () => okAnswer(outcome));
     await r.runDaily();
@@ -144,6 +145,7 @@ describe('results', () => {
     expect(calls.comments).toHaveLength(1);
     const body = calls.comments[0]![1];
     expect(body).toContain('| Kriterium | Ergebnis | Beobachtung |');
+    if (outcome === 'partial') expect(body).toContain('### Abnahme teilweise bestanden');
     expect(body).toContain('Seen \\| piped');
     const [record] = await store.list(1, now);
     expect(body).toContain(`https://sf-monitor.srv2127002.hstgr.cloud/abnahmen/${record!.id}`);
@@ -332,7 +334,7 @@ describe('follow-up chain', () => {
     const { runner: r } = await runner(port, async () => okAnswer('passed'));
     await r.runDaily();
     expect(calls.labels).toEqual([[5, 'sf:abgenommen'], [4, 'sf:abgenommen'], [3, 'sf:abgenommen']]);
-    expect(calls.removed).toEqual([4, 3].flatMap(n => [[n, 'sf:abnahme-fehlgeschlagen'], [n, 'sf:abnahme-nicht-pruefbar']]));
+    expect(calls.removed).toEqual([4, 3].flatMap(n => [[n, 'sf:abnahme-fehlgeschlagen'], [n, 'sf:teilweise-abgenommen'], [n, 'sf:abnahme-nicht-pruefbar']]));
     expect(calls.comments.map(([n]) => n).sort()).toEqual([3, 4, 5]);
     expect(calls.comments.find(([n]) => n === 3)![1]).toContain('/abnahmen/');
   });
@@ -1515,5 +1517,26 @@ describe('bug hunt: service', () => {
       'create the test data it needs anew', 'clearly named test data for this finding only', 'delete afterwards what you created', 'The steps to reproduce begin with creating this data',
       'freshly loaded state (reload the page, forms empty)', 'Input of other findings or earlier attempts must not be visible', 'only screenshots that were taken while reproducing exactly this finding']) expect(bugHuntSystemPrompt).toContain(part);
     expect(systemPromptFor({})).not.toContain('bug hunter');
+  });
+});
+
+describe('agent answer contract', () => {
+  const crit = (result: string, kind?: string) => ({ criterion: 'c', ...(kind ? { kind } : {}), result, observed: 'o', screenshots: [] });
+  const parse = (outcome: string, criteria: unknown[]) => agentAnswerSchema.safeParse({ outcome, summary: 's', criteria, ...(outcome === 'failed' ? { followUp: { kind: 'fix', title: 't', observed: 'o', expected: 'e', acceptanceCriteria: ['a'] } } : {}) }).success;
+  it('passed ignores covered_by_ci criteria', () => { expect(parse('passed', [crit('passed', 'app'), crit('covered_by_ci', 'development')])).toBe(true); });
+  it('passed needs every app criterion passed', () => { expect(parse('passed', [crit('passed'), crit('not_testable')])).toBe(false); });
+  it('partial needs a passed and a not_testable app criterion and no failure', () => {
+    expect(parse('partial', [crit('passed'), crit('not_testable'), crit('covered_by_ci', 'development')])).toBe(true);
+    expect(parse('partial', [crit('passed'), crit('failed'), crit('not_testable')])).toBe(false);
+    expect(parse('partial', [crit('not_testable')])).toBe(false);
+    expect(parse('partial', [crit('passed'), crit('covered_by_ci', 'development')])).toBe(false);
+  });
+  it('not_testable only without a checked app criterion', () => {
+    expect(parse('not_testable', [crit('not_testable'), crit('covered_by_ci', 'development')])).toBe(true);
+    expect(parse('not_testable', [crit('passed'), crit('not_testable')])).toBe(false);
+  });
+  it('development criteria are covered_by_ci and nothing else', () => {
+    expect(parse('passed', [crit('passed'), crit('passed', 'development')])).toBe(false);
+    expect(parse('passed', [crit('covered_by_ci'), crit('passed')])).toBe(false);
   });
 });
