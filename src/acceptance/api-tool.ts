@@ -7,18 +7,56 @@ import { fileURLToPath } from 'node:url';
  * A small MCP server (stdio, JSON-RPC) with one read-only tool, `http_get`, for the acceptance agent (software-factory#708).
  * Only GET and HEAD, only paths on the origin of the configured base URL, no redirect to another origin, 15 s limit, body cut to 200 KB.
  * The token is set as a header by this server; the agent never sees it and it is masked in answers and evidence files (api-<n>.json).
+ * With `login` (acceptance.api.login) the server signs in itself with the test login: one POST with JSON {username, password} to the login path on the
+ * origin, the token is the string field `tokenField` of the answer. That POST is the only non-GET request and is not reachable by the agent; after a 401
+ * the server signs in once more and repeats the call. Username, password and token are masked like a fixed token.
  */
 export const apiLimits = { timeoutMs: 15000, bodyBytes: 200 * 1024, evidenceChars: 20000, maxRedirects: 3 } as const;
 
-export interface ApiToolOptions { baseUrl: string; token?: string | undefined; outputDir: string; fetch?: typeof fetch }
+export interface ApiLoginOptions { path: string; tokenField: string; username: string; password: string }
+export interface ApiToolOptions { baseUrl: string; token?: string | undefined; login?: ApiLoginOptions | undefined; outputDir: string; fetch?: typeof fetch }
 export interface ApiCallResult { ok: boolean; text: string; file?: string }
 
-const mask = (value: string, token?: string) => token ? value.split(token).join('***') : value;
+const mask = (value: string, secrets: (string | undefined)[]) => secrets.reduce<string>((text, secret) => secret ? text.split(secret).join('***') : text, value);
+
+async function readBody(response: Response): Promise<{ body: string; truncated: boolean }> {
+  if (!response.body) return { body: '', truncated: false };
+  const chunks: Buffer[] = []; let size = 0, truncated = false;
+  const reader = response.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length; chunks.push(Buffer.from(value));
+    if (size > apiLimits.bodyBytes) { truncated = true; await reader.cancel().catch(() => undefined); break; }
+  }
+  return { body: Buffer.concat(chunks).subarray(0, apiLimits.bodyBytes).toString('utf8'), truncated };
+}
 
 export function createApiTool(options: ApiToolOptions) {
   const origin = new URL(options.baseUrl).origin;
   const doFetch = options.fetch ?? fetch;
   let counter = 0;
+  let token = options.token;
+  const login = options.login;
+  // The login failed at the start: the agent gets the same message again instead of the login being hammered.
+  let loginFailure: string | undefined;
+  let loggedIn = false;
+  const secrets = () => [token, options.token, login?.username, login?.password];
+  /** Signs in once; returns an error text for the agent or undefined. Never throws, never contains a secret. */
+  const signIn = async (): Promise<string | undefined> => {
+    if (!login) return undefined;
+    const fail = (status: number, detail = '') => `API-Login fehlgeschlagen, Status ${status}${detail}`;
+    try {
+      const response = await doFetch(new URL(login.path, origin + '/'), { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(apiLimits.timeoutMs),
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ username: login.username, password: login.password }) });
+      if (response.status < 200 || response.status >= 300) { await response.body?.cancel().catch(() => undefined); return fail(response.status); }
+      let field: unknown;
+      try { field = (JSON.parse((await readBody(response)).body) as Record<string, unknown> | null)?.[login.tokenField]; } catch { return fail(response.status, ' (keine JSON-Antwort)'); }
+      if (typeof field !== 'string' || !field.length || field.length > 8192 || /[\r\n]/.test(field)) return fail(response.status, ' (kein Token im Antwortfeld)');
+      token = field; loggedIn = true;
+      return undefined;
+    } catch { return fail(0, ' (keine Antwort)'); }
+  };
   return async function httpGet(input: { method?: unknown; path?: unknown }): Promise<ApiCallResult> {
     const method = typeof input.method === 'string' ? input.method.toUpperCase() : 'GET';
     if (method !== 'GET' && method !== 'HEAD') return { ok: false, text: 'Only GET and HEAD are allowed.' };
@@ -26,12 +64,14 @@ export function createApiTool(options: ApiToolOptions) {
     let target: URL;
     try { target = new URL(input.path, origin + '/'); } catch { return { ok: false, text: 'Invalid path.' }; }
     if (target.origin !== origin || target.username || target.password) return { ok: false, text: `Only the origin ${origin} is allowed.` };
-    const headers: Record<string, string> = { Accept: 'application/json, text/plain, */*' };
-    if (options.token) headers.Authorization = `Bearer ${options.token}`;
-    let status = 0, body = '', truncated = false, error: string | undefined;
+    if (login && !loggedIn && loginFailure === undefined) loginFailure = await signIn() ?? '';
+    if (login && !loggedIn) return { ok: false, text: loginFailure || 'API-Login fehlgeschlagen' };
+    let status = 0, body = '', truncated = false, error: string | undefined, relogin = false;
     try {
       let url = target;
       for (let hop = 0; ; hop++) {
+        const headers: Record<string, string> = { Accept: 'application/json, text/plain, */*' };
+        if (token) headers.Authorization = `Bearer ${token}`;
         const response = await doFetch(url, { method, headers, redirect: 'manual', signal: AbortSignal.timeout(apiLimits.timeoutMs) });
         const location = response.headers.get('location');
         if (response.status >= 300 && response.status < 400 && location) {
@@ -40,26 +80,23 @@ export function createApiTool(options: ApiToolOptions) {
           if (hop >= apiLimits.maxRedirects) { error = 'Too many redirects.'; status = response.status; break; }
           url = next; continue;
         }
-        status = response.status;
-        if (method === 'GET' && response.body) {
-          const chunks: Buffer[] = []; let size = 0;
-          const reader = response.body.getReader();
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            size += value.length; chunks.push(Buffer.from(value));
-            if (size > apiLimits.bodyBytes) { truncated = true; await reader.cancel().catch(() => undefined); break; }
-          }
-          body = Buffer.concat(chunks).subarray(0, apiLimits.bodyBytes).toString('utf8');
+        if (response.status === 401 && login && !relogin) {
+          // The token expired: sign in once more for this call and repeat it; a second 401 is the answer.
+          relogin = true; await response.body?.cancel().catch(() => undefined);
+          const failure = await signIn();
+          if (failure) return { ok: false, text: failure };
+          continue;
         }
+        status = response.status;
+        if (method === 'GET') ({ body, truncated } = await readBody(response));
         break;
       }
     } catch (e) { error = (e instanceof Error && e.name === 'TimeoutError') ? 'Timeout after 15 s.' : 'Request failed.'; }
     const n = ++counter, file = `api-${n}.json`;
-    const evidence = { method, path: mask(target.pathname + target.search, options.token), status, ...(error ? { error } : {}),
-      body: mask(body, options.token).slice(0, apiLimits.evidenceChars), truncated: truncated || body.length > apiLimits.evidenceChars };
+    const evidence = { method, path: mask(target.pathname + target.search, secrets()), status, ...(error ? { error } : {}),
+      body: mask(body, secrets()).slice(0, apiLimits.evidenceChars), truncated: truncated || body.length > apiLimits.evidenceChars };
     await writeFile(join(options.outputDir, file), JSON.stringify(evidence, null, 2));
-    const text = JSON.stringify({ file, ...evidence, body: mask(body, options.token), truncated });
+    const text = JSON.stringify({ file, ...evidence, body: mask(body, secrets()), truncated });
     return { ok: !error, text, file };
   };
 }
@@ -84,10 +121,18 @@ export async function handleMessage(httpGet: ReturnType<typeof createApiTool>, m
   }
 }
 
+/** The login (path, tokenField, username, password) from the service as JSON in SF_API_LOGIN; undefined without it. */
+function parseLogin(raw: string | undefined): ApiLoginOptions | undefined {
+  if (!raw) return undefined;
+  const login = JSON.parse(raw) as Partial<ApiLoginOptions>;
+  if (typeof login.path !== 'string' || typeof login.tokenField !== 'string' || typeof login.username !== 'string' || typeof login.password !== 'string') throw new Error('API_TOOL_LOGIN_INVALID');
+  return { path: login.path, tokenField: login.tokenField, username: login.username, password: login.password };
+}
+
 async function main() {
   const [baseUrl, outputDir] = process.argv.slice(2);
   if (!baseUrl || !outputDir) throw new Error('API_TOOL_ARGUMENTS_MISSING');
-  const httpGet = createApiTool({ baseUrl, outputDir, token: process.env.SF_API_TOKEN || undefined });
+  const httpGet = createApiTool({ baseUrl, outputDir, token: process.env.SF_API_TOKEN || undefined, login: parseLogin(process.env.SF_API_LOGIN) });
   for await (const line of createInterface({ input: process.stdin })) {
     if (!line.trim()) continue;
     try {
