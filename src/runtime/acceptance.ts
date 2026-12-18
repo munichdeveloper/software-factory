@@ -108,8 +108,13 @@ export interface AcceptancePort {
 export type AcceptanceService = (request: ServiceRequest) => Promise<unknown>;
 
 const abnahmeLabels: string[] = Object.values(acceptanceLabels);
+/** Files whose change alone shows nothing in the running app: workflow and CI configuration, documentation, tests. */
+const noEffectFile = (f: string) => /^\.github\//.test(f) || /^\.gitlab-ci\.ya?ml$/.test(f) || /^\.circleci\//.test(f) || /^docs\//.test(f) || /\.mdx?$/i.test(f)
+  || /(^|\/)(tests?|__tests__|e2e|spec)\//.test(f) || /\.(test|spec)\.[cm]?[jt]sx?$/.test(f);
+/** True when the changed files are known and all of them are workflow/CI configuration, documentation or tests. */
+export function hasNoAppEffect(files: string[]): boolean { return files.length > 0 && files.every(noEffectFile); }
 /** The deterministic selection: closed harness:done tasks or sf:abnahme follow-up issues, merged (without own pull request: closed) within 7 days (or labeled sf:abnahme-wiederholen by a person), deployed on or after the merge, without an acceptance label; oldest merge first, at most `limit`. */
-export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidates' | 'deployed'>, limit: number, now: Date): Promise<AcceptanceCandidate[]> {
+export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidates' | 'deployed'> & Partial<Pick<AcceptancePort, 'files'>>, limit: number, now: Date, onSkip?: (c: AcceptanceCandidate, reason: 'no-app-effect') => void): Promise<AcceptanceCandidate[]> {
   const since = now.getTime() - acceptanceLimits.mergedWithinDays * 86400000;
   const eligible = (await port.candidates(now))
     .filter(c => (c.issue.labels.includes('harness:done') || c.issue.labels.includes(followUpLabel)) && !c.issue.labels.some(l => abnahmeLabels.includes(l)))
@@ -118,9 +123,17 @@ export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidat
   const out: AcceptanceCandidate[] = [];
   for (const c of eligible) {
     if (out.length >= limit) break;
-    if (await port.deployed(c.pullRequest.mergeSha)) out.push(c);
+    if (!(await port.deployed(c.pullRequest.mergeSha))) continue;
+    // A PR that only changes workflow/CI configuration, docs or tests cannot show anything in the app; an unknown file list never excludes.
+    if (port.files && hasNoAppEffect(await port.files(c.pullRequest.number).catch(() => []))) { onSkip?.(c, 'no-app-effect'); continue; }
+    out.push(c);
   }
   return out;
+}
+
+/** The short result comment of an escalation (no valid answer on several days); the ops issue is named when there is one. */
+function escalationComment(r: RunRecord): string {
+  return `### Abnahme nicht prüfbar\n\nDie automatische Abnahme von #${r.issue} (Pull Request #${r.pullRequest}) lieferte an mehreren Tagen keine gültige Antwort des Agenten. Grund: keine gültige Antwort. Die Aufgabe wird nicht mehr automatisch abgenommen.${r.followUpIssue ? `\n\nOps-Issue: #${r.followUpIssue}` : ''}\n`;
 }
 
 /** The calendar day in Europe/Berlin (YYYY-MM-DD) and the time of day (HH:MM). */
@@ -235,17 +248,21 @@ export class AcceptanceRunner {
     const now = this.now(), { day } = berlinTime(now);
     // Runs that a crash left half published are finished first, without a new browser run.
     const records = (await this.deps.store.list(acceptanceLimits.maxInvalidDays + 8, now, port.repository)).filter(r => (r.role ?? 'acceptance') === 'acceptance');
-    for (const r of records) {
+    for (let r of records) {
       if (r.status === 'completed' && !(r.published.comment && r.published.label && (r.outcome !== 'passed' || !r.chain?.length || r.published.chain))) await this.publish(port, r).catch(() => undefined);
       // An escalation whose label failed after the ops issue was opened: only the label is retried, never a second issue.
       if (r.status === 'escalated' && !r.published.label) {
+        // Never a label without a result comment.
+        if (!r.published.comment) await port.comment(r.issue, escalationComment(r)).then(() => { r = { ...r, published: { ...r.published, comment: true } }; }).catch(() => undefined);
+        if (!r.published.comment) continue;
         await port.addLabel(r.issue, acceptanceLabels.not_testable).then(() => this.deps.store.write({ ...r, published: { ...r.published, label: true } })).catch(() => undefined);
       }
     }
     // maxTasksPerDay counts every attempt of the Berlin day, so a restart of the broker after the daily time never gives a second batch.
     const attemptsToday = records.filter(r => r.day === day).length, quota = acceptance.maxTasksPerDay - attemptsToday;
     if (quota <= 0) { this.log({ repository: port.repository, outcome: 'daily-task-limit', attemptsToday }); return 'done'; }
-    const selected = await selectAcceptanceTasks(port, acceptance.maxTasksPerDay + attemptsToday, now);
+    const selected = await selectAcceptanceTasks(port, acceptance.maxTasksPerDay + attemptsToday, now,
+      (c, reason) => this.log({ repository: port.repository, issue: c.issue.number, outcome: 'skipped', reason }));
     let taken = 0;
     for (const task of selected) {
       if (taken >= quota) break;
@@ -295,9 +312,12 @@ export class AcceptanceRunner {
         // The issue number is stored before the label is set, so a failing label never leads to a second ops issue.
         const escalated: RunRecord = { ...finished, status: 'escalated', reason: 'invalid-answer', costUsd: cost, followUpIssue: number };
         await this.deps.store.write(escalated);
+        // The result comment comes first: the label is never set without it.
+        await port.comment(task.issue.number, escalationComment(escalated));
+        await this.deps.store.write({ ...escalated, published: { ...escalated.published, comment: true } });
         await port.addLabel(task.issue.number, acceptanceLabels.not_testable);
         if (task.issue.labels.includes(repeatLabel)) await port.removeLabel(task.issue.number, repeatLabel);
-        await this.deps.store.write({ ...escalated, published: { ...escalated.published, label: true } });
+        await this.deps.store.write({ ...escalated, published: { ...escalated.published, comment: true, label: true } });
       } else await this.deps.store.write({ ...finished, status: 'invalid', reason: 'invalid-answer', costUsd: cost });
       this.log({ repository: port.repository, issue: task.issue.number, outcome: 'invalid', invalidDays });
       return 'ok';

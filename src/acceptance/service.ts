@@ -292,12 +292,14 @@ export function dotenvValue(value: string): string | null {
 
 /** The browser server's arguments: only the origin of the app, a video and a trace of the session in the run's directory, the login as masked secrets. */
 /** The system prompt; with a test database it names the allowed schemas and stresses read-only, test data. */
-export function systemPromptFor(request: Pick<ServiceRequest, 'database' | 'role'>): string {
+export function systemPromptFor(request: Pick<ServiceRequest, 'database' | 'role'> & { api?: unknown }): string {
   if (request.role === 'bug-hunt') return bugHuntSystemPrompt;
   if (request.role === 'pentest') return pentestSystemPrompt;
   if (request.role === 'ui-review') return uiReviewSystemPrompt;
   if (request.role === 'doc-check') return docCheckSystemPrompt;
-  if (!request.database) return systemPrompt;
+  const noTools = !request.api && !request.database ? `
+- Hint: this repository has neither acceptance.api nor acceptance.database configured, so you only have the browser. If a task looks backend-only, you decide: check what the browser can show. If you cannot check any criterion, answer not_testable with the reason "kein API-/DB-Werkzeug konfiguriert" in "observed" and in the summary, and leave followUp out (no follow-up issue).` : '';
+  if (!request.database) return `${systemPrompt}${noTools}`;
   return `${systemPrompt}
 - Database: the tools sql_query and list_tables (server "db") read the test database, schemas: ${request.database.schemas.join(', ')}. Only read (one SELECT, WITH or EXPLAIN per call, at most 200 rows); this is test data, never production data. Use it for backend criteria that the browser and the API cannot show (e.g. whether a column exists). Every query is stored as an evidence file db-<n>.json; name these files in "evidenceFiles". You never see or need the connection URL.`;
 }
