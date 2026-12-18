@@ -152,13 +152,13 @@ docs:
     - id: factory-docs
       kind: reference
       path: docs
-      audience: "Operators and agents of the Software Factory; English like the existing
-        docs, German sections stay German."
-      covers: ["src/**", "operations/**", "schemas/**", "templates/**"]
+      audience: "Operators and agents of the Software Factory; English like the
+        existing docs, German sections stay German."
+      covers: [ "src/**", "operations/**", "schemas/**", "templates/**" ]
     - id: readme
       kind: readme
       path: README.md
       audience: "Newcomers to the Software Factory: what it is, how it is built today
-        (broker, Temporal runtime, ops agent, acceptance service, SF Manager, monitor)
-        and where to read on."
-      covers: ["src/**", "operations/**", "docs/**"]
+        (broker, Temporal runtime, ops agent, acceptance service, SF Manager,
+        monitor) and where to read on."
+      covers: [ "src/**", "operations/**", "docs/**" ]
