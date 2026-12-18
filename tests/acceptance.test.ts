@@ -752,6 +752,78 @@ describe('acceptance API tool (#708)', () => {
     expect(acceptanceSchema.safeParse({ ...acceptance, api: { baseUrl: 'https://api.example.test', other: 1 } }).success).toBe(false);
     expect(acceptanceSchema.safeParse({ ...acceptance, api: { baseUrl: 'https://api.example.test', tokenEnv: 'GITHUB_TOKEN' } }).success).toBe(false);
   });
+  describe('login with the test login', () => {
+    const user = 'test-user', pass = 'not-a-real-password', jwt = ['test', 'jwt', 'one'].join('-'), jwt2 = ['test', 'jwt', 'two'].join('-');
+    const loginOptions = { path: '/api/auth/login', tokenField: 'token', username: user, password: pass };
+    const setupLogin = async (api: (req: { url: string; method: string; auth: string | undefined }) => { status: number; body: string }, login = loginOptions) => {
+      const { createApiTool } = await import('../src/acceptance/api-tool.js');
+      const dir = await mkdtemp(join(tmpdir(), 'api-out-'));
+      const seen: { url: string; method: string; auth: string | undefined; body: string | undefined }[] = [];
+      const fake = (async (url: URL, init: RequestInit) => {
+        const auth = (init.headers as Record<string, string>).Authorization;
+        seen.push({ url: url.href, method: init.method!, auth, body: init.body as string | undefined });
+        const r = api({ url: url.href, method: init.method!, auth });
+        return new Response(r.body, { status: r.status });
+      }) as unknown as typeof fetch;
+      return { tool: createApiTool({ baseUrl: 'https://api.example.test/v1', login, outputDir: dir, fetch: fake }), dir, seen };
+    };
+    it('signs in once with the test login and sends the token from the JSON field', async () => {
+      const { tool, seen } = await setupLogin(req => req.method === 'POST' ? { status: 200, body: JSON.stringify({ token: jwt, other: 'x' }) } : { status: 200, body: '{}' });
+      expect((await tool({ path: '/a' })).ok).toBe(true);
+      expect((await tool({ path: '/b' })).ok).toBe(true);
+      expect(seen.map(s => `${s.method} ${s.url}`)).toEqual(['POST https://api.example.test/api/auth/login', 'GET https://api.example.test/a', 'GET https://api.example.test/b']);
+      expect(JSON.parse(seen[0]!.body!)).toEqual({ username: user, password: pass });
+      expect(seen[1]!.auth).toBe(`Bearer ${jwt}`);
+      expect(seen[2]!.auth).toBe(`Bearer ${jwt}`);
+      expect(seen[0]!.auth).toBeUndefined();
+    });
+    it('still allows only GET and HEAD for the agent', async () => {
+      const { tool, seen } = await setupLogin(() => ({ status: 200, body: JSON.stringify({ token: jwt }) }));
+      expect((await tool({ method: 'POST', path: '/api/auth/login' })).ok).toBe(false);
+      expect(seen).toEqual([]);
+    });
+    it('signs in again after a 401, at most once per call', async () => {
+      let logins = 0;
+      const { tool, seen } = await setupLogin(req => {
+        if (req.method === 'POST') return { status: 200, body: JSON.stringify({ token: ++logins === 1 ? jwt : jwt2 }) };
+        return req.auth === `Bearer ${jwt2}` ? { status: 200, body: '{"ok":true}' } : { status: 401, body: '{}' };
+      });
+      const r = await tool({ path: '/a' });
+      expect(r.ok).toBe(true);
+      expect(JSON.parse(r.text)).toMatchObject({ status: 200 });
+      expect(logins).toBe(2);
+      expect(seen.map(s => s.auth)).toEqual([undefined, `Bearer ${jwt}`, undefined, `Bearer ${jwt2}`]);
+      const always = await setupLogin(req => req.method === 'POST' ? { status: 200, body: JSON.stringify({ token: jwt }) } : { status: 401, body: '{}' });
+      expect(JSON.parse((await always.tool({ path: '/a' })).text)).toMatchObject({ status: 401 });
+      expect(always.seen.filter(s => s.method === 'POST')).toHaveLength(2);
+    });
+    it('masks username, password and token in answers and evidence', async () => {
+      const { tool, dir } = await setupLogin(req => req.method === 'POST' ? { status: 200, body: JSON.stringify({ token: jwt }) }
+        : { status: 200, body: JSON.stringify({ echo: req.auth, u: user, p: pass }) });
+      const r = await tool({ path: `/x?u=${user}` });
+      const file = await readFile(join(dir, 'api-1.json'), 'utf8');
+      for (const text of [r.text, file]) for (const secret of [user, pass, jwt]) expect(text).not.toContain(secret);
+      expect(file).toContain('***');
+    });
+    it('tells the agent that the login failed and does not retry it', async () => {
+      const { tool, seen } = await setupLogin(() => ({ status: 403, body: JSON.stringify({ message: `bad ${pass}` }) }));
+      const r = await tool({ path: '/a' });
+      expect(r).toEqual({ ok: false, text: 'API-Login fehlgeschlagen, Status 403' });
+      expect((await tool({ path: '/b' })).text).toBe('API-Login fehlgeschlagen, Status 403');
+      expect(seen).toHaveLength(1);
+      const noToken = await setupLogin(() => ({ status: 200, body: '{"other":"x"}' }));
+      expect((await noToken.tool({ path: '/a' })).text).toContain('API-Login fehlgeschlagen, Status 200');
+    });
+    it('rejects login together with tokenEnv and unknown login fields', async () => {
+      const { acceptanceSchema } = await import('../src/config/index.js');
+      const api = { baseUrl: 'https://api.example.test', login: { path: '/api/auth/login', tokenField: 'token' } };
+      expect(acceptanceSchema.safeParse({ ...acceptance, api }).success).toBe(true);
+      expect(acceptanceSchema.safeParse({ ...acceptance, api: { ...api, tokenEnv: 'SF_ACCEPTANCE_1_API_TOKEN' } }).success).toBe(false);
+      expect(acceptanceSchema.safeParse({ ...acceptance, api: { ...api, login: { ...api.login, extra: 1 } } }).success).toBe(false);
+      expect(acceptanceSchema.safeParse({ ...acceptance, api: { ...api, login: { path: '/api/auth/login' } } }).success).toBe(false);
+      expect(acceptanceSchema.safeParse({ ...acceptance, api: { ...api, login: { ...api.login, path: '//evil.example.test/x' } } }).success).toBe(false);
+    });
+  });
   it('starts no run with a token name of another repository, and allows the tool only with api', async () => {
     const { port } = fakePort([candidate(1, 1)]);
     let called = 0;
@@ -1455,6 +1527,14 @@ describe('bug hunt: service', () => {
       expect(seen[0]!.stdin).toContain('Source text: not available in this run.');
       expect(await readFile(join(dataDir, parsed.runId, 'quelltext.txt'), 'utf8')).toContain(text);
     }
+  });
+  it('passes the test login to the API tool only with api.login', async () => {
+    const { seen } = await play({ api: { baseUrl: 'https://api.example.test/v1', login: { path: '/api/auth/login', tokenField: 'token' } } });
+    const env = (seen[0]!.mcp.mcpServers.api as unknown as { env: Record<string, string> }).env;
+    expect(JSON.parse(env.SF_API_LOGIN!)).toMatchObject({ path: '/api/auth/login', tokenField: 'token' });
+    expect(env.SF_API_TOKEN).toBeUndefined();
+    const { seen: plain } = await play({ api: { baseUrl: 'https://api.example.test/v1' } });
+    expect((plain[0]!.mcp.mcpServers.api as unknown as { env: Record<string, string> }).env.SF_API_LOGIN).toBeUndefined();
   });
   it('lets the browser reach the app origin and the test API origin only, and offers the API tool read-only', async () => {
     const { seen } = await play({ api: { baseUrl: 'https://api.example.test/v1' } });
