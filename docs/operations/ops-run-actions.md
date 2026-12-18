@@ -46,3 +46,21 @@ SF Manager). The question is shown as data (`@` defused, secrets masked). The qu
 - Details: question, options and recommendation are the run's own text and shown as data (`@` defused; in the Slack message also `&`, `<`, `>`
   escaped). The Factory's question and reminder comments carry the marker `<!-- sf:ops-ask -->` and never count as an answer. An incomplete
   `ask` is audited once and the next run is told why its question was not asked.
+
+**Follow-up issue for a cause outside the task: `follow_up_issue`** (software-factory#840). A hang can lie outside the task: a red base nobody
+repairs, a missing build environment, a fault of the Factory itself. The run leaves the workspace unchanged and writes its summary as
+```
+Action: follow_up_issue
+Repository: <owner/name of the affected repository, or munichdeveloper/software-factory for a Factory fault>
+Title: <one line>
+Description: <observation, goal, suggestion; may span lines>
+```
+(an incomplete result is not carried out; it is audited once and the next run is told). The Factory then
+- creates the issue in that repository with the label `triage` only, never `harness:managed` or `harness:ready`; it names the task and the ops
+  run, and nothing starts it automatically. Text is the run's own: secrets masked, `@` and `/harness` defused.
+- creates at most one issue per task and cause: the key is task, repository and title (case and spacing ignored). A later run that names the
+  same cause gets the existing issue.
+- marks the task: a comment on the task issue and the monitor text "wartet auf <repo>#<n>". While the follow-up issue is open the task gets no
+  further ops run. Once it is closed, the next ops run starts with a note about it in its context.
+Guardrail in code: only repositories registered with the Factory (otherwise nothing is created, the rejection is audited and the next run is told),
+only the label `triage`. Creating, rejecting and failing are `ops-action` entries of the audit log (#802).

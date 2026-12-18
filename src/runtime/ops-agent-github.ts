@@ -11,7 +11,7 @@ import { admissionRejectedSummary, infrastructureFailure } from '../state/recons
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
 import { opsOrdered } from './coding-context.js';
 import { describeResult, resultFingerprint } from '../state/loop.js';
-import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, opsAskOf, opsAskMarker, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type AskAnswer, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
+import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, opsAskOf, opsAskMarker, opsFollowUpOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type AskAnswer, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
   type OpsRepository } from './ops-agent.js';
 
 /**
@@ -36,6 +36,18 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
   };
   return {
     repository: a.repository, repositoryId: a.repositoryId, opsWaits: waits => a.queue.setOpsWaits(a.repositoryId, waits), ...(a.notice ? { notify: a.notice } : {}),
+    /** Follow-up issues of ops runs (#840): never a start label; the pull-request view of the issues API is not accepted as an issue. */
+    followUp: {
+      async create({ title, body, labels }) {
+        if (labels.some(l => l.toLowerCase().startsWith('harness:'))) throw new Error('START_LABEL_REFUSED');
+        const { data } = await a.api.issues.create({ owner, repo, title, body, labels: [...labels] });
+        return { number: data.number, url: data.html_url };
+      },
+      async isClosed(number) {
+        const { data } = await a.api.issues.get({ owner, repo, issue_number: number });
+        return data.state === 'closed';
+      }
+    },
     /** Answers to an ops run's question (#839): comments of people (no bots) with write access to the repository, made after the question. */
     async askAnswers({ issue: number, since }) {
       const comments = await a.api.paginate(a.api.issues.listComments, { owner, repo, issue_number: number, since, per_page: 100 });
@@ -108,7 +120,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       }
       // The latest attempt is an ops run that proposed an action instead of a change (#817).
       const proposedAction = real && latestResult && opsOrdered(real.input) ? opsActionOf(latestResult.summary) : null;
-      const opsAction = real && proposedAction ? { executionId: real.input.executionId, kind: proposedAction, ...(proposedAction === 'ask' && latestResult ? { ask: opsAskOf(latestResult.summary) } : {}) } : null;
+      const opsAction = real && proposedAction ? { executionId: real.input.executionId, kind: proposedAction, ...(proposedAction === 'ask' && latestResult ? { ask: opsAskOf(latestResult.summary) } : {}), ...(proposedAction === 'follow_up_issue' && latestResult ? { followUp: opsFollowUpOf(latestResult.summary) } : {}) } : null;
       // Cost of all runs of the current task version (the ops agent's cost ceiling), and the starts the runtime refused or held.
       const versionIds = intents.filter(i => i.input.taskVersion === version).map(i => i.input.executionId);
       const refusedStarts = intents.filter(i => i.input.taskVersion === version && refused(i) && !opsOrdered(i.input)).length;
