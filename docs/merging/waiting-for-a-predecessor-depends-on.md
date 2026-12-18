@@ -1,7 +1,7 @@
 ## Waiting for a predecessor (`Depends on:`)
 
 A line `Depends on: #12, #13` in the PR text names predecessors, with the same syntax as for tasks (`src/state/lifecycle.ts`).
-The numbers may be pull requests or issues. The merge pass looks at this line first, before anything else:
+The numbers may be pull requests or issues. The merge pass reads only the `#n` form (this repository); `owner/repo#n` references are a task feature, see "Links between tasks and pull requests". The merge pass looks at this line first, before anything else:
 
 - **Open predecessor** (PR not merged, issue not closed): no AI review, no risk assessment, no merge. The check
   "Software Factory / Merge" shows "Wartet auf Vorgänger #n" (neutral) and the status comment says the same.
