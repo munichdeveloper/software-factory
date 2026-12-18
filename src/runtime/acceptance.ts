@@ -5,7 +5,7 @@ import { removeTree } from '../acceptance/source.js';
 import type { SourceResult } from '../acceptance/source.js';
 import { docPathsInRepository, isDocLoop, touchesDocument, type MergedPullRequest } from './docs-prefilter.js';
 import type { DocCheckRequest } from '../acceptance/contract.js';
-import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type PentestArea, type PentestHints, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type CriterionResult, type PentestArea, type PentestHints, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, DocRunRecord, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
@@ -146,8 +146,8 @@ const titleKey = (title: string) => title.toLowerCase().replace(/[^\p{L}\p{N}]+/
 
 const cell = (s: string) => s.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim();
 const line = (s: string, max: number) => s.replace(/\s+/g, ' ').trim().slice(0, max);
-const verdict: Record<AcceptanceResult, string> = { passed: 'bestanden', failed: 'fehlgeschlagen', not_testable: 'nicht prüfbar' };
-const headline: Record<AcceptanceResult, string> = { passed: 'Abnahme bestanden', failed: 'Abnahme fehlgeschlagen', not_testable: 'Abnahme nicht prüfbar' };
+const verdict: Record<CriterionResult, string> = { passed: 'bestanden', failed: 'fehlgeschlagen', not_testable: 'nicht prüfbar', covered_by_ci: 'durch CI abgedeckt' };
+const headline: Record<AcceptanceResult, string> = { passed: 'Abnahme bestanden', partial: 'Abnahme teilweise bestanden', failed: 'Abnahme fehlgeschlagen', not_testable: 'Abnahme nicht prüfbar' };
 
 export interface AcceptanceDeps {
   ports(): AcceptancePort[];
@@ -274,7 +274,7 @@ export class AcceptanceRunner {
     let response: ServiceResponse | null = null, unavailable = false;
     try {
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv,
-        ...(acceptance.notes ? { notes: acceptance.notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}), ...(acceptance.database ? { database: acceptance.database } : {}),
+        ...(acceptance.notes ? { notes: acceptance.notes } : {}), ...(acceptance.testData ? { testData: acceptance.testData } : {}), ...(acceptance.api ? { api: acceptance.api } : {}), ...(acceptance.database ? { database: acceptance.database } : {}),
         ...(task.chain ? { origin: { number: task.chain.origin.number, title: task.chain.origin.title.slice(0, 300), body: task.chain.origin.body.slice(0, 20000) } } : {}), maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: this.deps.timeoutMs ?? acceptanceLimits.runMs,
         task: { issue: { number: task.issue.number, title: task.issue.title.slice(0, 300), body: task.issue.body.slice(0, 20000) },
           pullRequest: { number: task.pullRequest.number, title: task.pullRequest.title.slice(0, 300), body: task.pullRequest.body.slice(0, 10000),
@@ -893,7 +893,7 @@ export class AcceptanceRunner {
     let current = record;
     const save = async (patch: Partial<RunRecord>) => { current = { ...current, ...patch }; await this.deps.store.write(current); };
     const outcome = record.outcome;
-    if ((outcome === 'failed' || outcome === 'not_testable') && record.followUp && !current.published.followUp) {
+    if ((outcome === 'failed' || outcome === 'partial' || outcome === 'not_testable') && record.followUp && !current.published.followUp) {
       // At most one follow-up per run. The chain (original task, then follow-ups) is limited; after that a person gets an sf:ops issue.
       const followUp = record.followUp;
       let number = current.followUpIssue;
@@ -913,7 +913,7 @@ export class AcceptanceRunner {
         if (isFollowUp && depth === 0) depth = 1;
         const origin = chain ? String(chain.origin.number) : String(cursor);
         const evidence = this.link(record.id);
-        const notOk = record.criteria.filter(c => c.result !== 'passed').map(c => `- ${line(c.criterion, 400)} (${verdict[c.result]}): ${line(c.observed, 500)}`).join('\n');
+        const notOk = record.criteria.filter(c => c.result !== 'passed' && c.result !== 'covered_by_ci').map(c => `- ${line(c.criterion, 400)} (${verdict[c.result]}): ${line(c.observed, 500)}`).join('\n');
         const failedRun = outcome === 'failed';
         const body = `Die Abnahme von #${record.issue} (Pull Request #${record.pullRequest}) gegen die laufende App ${failedRun ? 'ist fehlgeschlagen' : 'war nicht möglich'}.\n\n` +
           `Abnahme-Ursprung: #${origin}\nAbnahme-Vorgänger: #${record.issue}\n\n` +
@@ -945,7 +945,7 @@ export class AcceptanceRunner {
       const body = `### Abnahme bestanden\n\nDie Kette der Folge-Issues ist abgenommen: Die Abnahme von #${record.issue} bestand, zusammen mit den Kriterien des Ursprungs. Abschließender Lauf: ${this.link(record.id)}\n`;
       for (const issue of record.chain) {
         await port.addLabel(issue, acceptanceLabels.passed);
-        for (const old of [acceptanceLabels.failed, acceptanceLabels.not_testable]) await port.removeLabel(issue, old);
+        for (const old of [acceptanceLabels.failed, acceptanceLabels.partial, acceptanceLabels.not_testable]) await port.removeLabel(issue, old);
         await port.comment(issue, body);
       }
       await save({ published: { ...current.published, chain: true } });
@@ -956,7 +956,7 @@ export class AcceptanceRunner {
   async list(days: number, repository?: string) {
     return (await this.deps.store.list(days, this.now(), repository)).map(r => ({ id: r.id, role: r.role ?? 'acceptance', repository: r.repository, issue: { number: r.issue, title: r.issueTitle }, pullRequest: r.pullRequest, status: r.status,
       outcome: r.outcome, startedAt: r.startedAt, finishedAt: r.finishedAt, costUsd: r.costUsd, summary: r.summary,
-      criteria: r.criteria.map(c => ({ criterion: c.criterion, result: c.result, observed: c.observed, files: c.screenshots })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue,
+      criteria: r.criteria.map(c => ({ criterion: c.criterion, kind: c.kind ?? 'app', result: c.result, observed: c.observed, files: c.screenshots })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue,
       ...(r.role === 'ui-review' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, browser: f.browser, width: f.width, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })),
         suggestions: (r.suggestions ?? []).map(s => ({ title: s.title, rationale: s.rationale, files: s.files, published: s.published, ...(s.reference ? { reference: s.reference } : {}) })) } : {}),
       ...(r.role === 'doc-check' && r.docCheck ? { document: { id: r.docCheck.document, kind: r.docCheck.kind, ...(r.docCheck.path ? { path: r.docCheck.path } : {}), repository: r.docCheck.docRepository }, docStatus: r.docCheck.verdict ?? null,

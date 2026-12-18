@@ -3,6 +3,7 @@ import type { Octokit } from '@octokit/rest';
 import { decodeEvent, encodeEvent, type HarnessEvent } from '../state/events.js';
 import type { Config } from '../config/index.js';
 import type { MergePort } from '../merge/contract.js';
+import { recoveredMergeStep } from '../merge/recover.js';
 import type { QueueBoard } from './queue.js';
 import type { RuntimeMerge } from './merge.js';
 import type { RuntimeStore } from './store.js';
@@ -232,7 +233,9 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         const adopted = p.labels.some(l => l.name === config.merge.adoptLabel);
         // Factory pull requests (sf/issue-<n>/… and sf/stack-<n>) and the ones taken over with the adopt label.
         if (!adopted && !factoryPullRequest({ headRefName: p.head.ref, foreignHead: p.head.repo?.full_name.toLowerCase() !== a.repository.toLowerCase() })) continue;
-        const f = await port.facts(p.number), step = progress?.get(p.number), required = new Set([...config.merge.requiredChecks ?? [], ...f.nativeRequiredChecks ?? []]);
+        const f = await port.facts(p.number), required = new Set([...config.merge.requiredChecks ?? [], ...f.nativeRequiredChecks ?? []]);
+        // The merge pass's progress is in memory: after a broker restart it is rebuilt from the journal until the pass reaches the pull request again (software-factory#889).
+        const step = progress?.get(p.number) ?? recoveredMergeStep(f, config.manager.trustedActors);
         pulls.push({ number: f.number, title: f.title, headBranch: f.headBranch, head: f.head, base: f.base, baseBranch: f.baseBranch, draft: f.draft, sameRepository: f.sameRepository,
           labels: f.labels, mergeState: f.mergeState, checks: f.checks.map(c => ({ name: c.name, state: c.state, required: required.has(c.name), ...(c.summary ? { summary: inert(c.summary, checkExcerptMax) } : {}) })), mergeStep: step?.step ?? null, mergeDetail: step?.detail ?? null, adopted,
           behindBy: f.behindBy ?? null, unresolvedThreads: f.unresolvedThreads?.length });
