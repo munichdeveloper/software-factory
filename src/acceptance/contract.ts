@@ -5,8 +5,13 @@ import { z } from 'zod';
  * runs Claude Code with a browser against the deployed app; the broker selects tasks and writes to GitHub. Both sides
  * parse with these schemas: an answer that does not fit is never a result.
  */
-export const acceptanceResult = z.enum(['passed', 'failed', 'not_testable']);
+export const acceptanceResult = z.enum(['passed', 'partial', 'failed', 'not_testable']);
 export type AcceptanceResult = z.infer<typeof acceptanceResult>;
+/** The result of one criterion: `covered_by_ci` is only for development criteria (tests, lint, typecheck, build, docs), which the PR validation already proved; they do not count towards the outcome. */
+export const criterionResult = z.enum(['passed', 'failed', 'not_testable', 'covered_by_ci']);
+export type CriterionResult = z.infer<typeof criterionResult>;
+/** `app`: checkable in the browser or with the API/DB tool. `development`: tests, lint, typecheck, build, docs, test files. */
+export const criterionKind = z.enum(['app', 'development']);
 /** Names of the environment variables that hold a test login: a fixed prefix, so a repository configuration can never name a Factory secret (model credentials, broker secrets). */
 export const acceptanceEnvName = z.string().regex(/^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$/);
 /**
@@ -123,14 +128,23 @@ export type FollowUpKind = z.infer<typeof followUpKind>;
 export const agentAnswerSchema = z.strictObject({
   outcome: acceptanceResult,
   criteria: z.array(z.strictObject({
-    criterion: text(1000), result: acceptanceResult, observed: text(600), screenshots: z.array(fileName).max(10), evidenceFiles: z.array(fileName).max(20).default([])
+    criterion: text(1000), kind: criterionKind.default('app'), result: criterionResult, observed: text(600), screenshots: z.array(fileName).max(10), evidenceFiles: z.array(fileName).max(20).default([])
   })).min(1).max(30),
   summary: text(3000),
   followUp: z.strictObject({ kind: followUpKind, title: text(200), observed: text(2000), expected: text(2000), acceptanceCriteria: z.array(text(500)).min(1).max(10) }).optional()
 }).superRefine((answer, context) => {
   if (answer.outcome === 'failed' && !answer.followUp) context.addIssue({ code: 'custom', path: ['followUp'], message: 'a failed acceptance needs followUp' });
-  if (answer.outcome === 'passed' && answer.criteria.some(c => c.result !== 'passed')) context.addIssue({ code: 'custom', path: ['outcome'], message: 'passed needs every criterion passed' });
-  if (answer.outcome === 'failed' && !answer.criteria.some(c => c.result === 'failed')) context.addIssue({ code: 'custom', path: ['outcome'], message: 'failed needs a failed criterion' });
+  const bad = (message: string, path: (string | number)[] = ['outcome']) => context.addIssue({ code: 'custom', path, message });
+  answer.criteria.forEach((c, i) => {
+    if (c.kind === 'development' && c.result !== 'covered_by_ci') bad('a development criterion has the result covered_by_ci', ['criteria', i, 'result']);
+    if (c.kind === 'app' && c.result === 'covered_by_ci') bad('covered_by_ci is only for development criteria', ['criteria', i, 'result']);
+  });
+  const app = answer.criteria.filter(c => c.kind === 'app');
+  const count = (r: CriterionResult) => app.filter(c => c.result === r).length;
+  if (answer.outcome === 'passed' && (count('passed') === 0 || count('passed') !== app.length)) bad('passed needs every app criterion passed (and at least one)');
+  if (answer.outcome === 'partial' && !(count('failed') === 0 && count('passed') > 0 && count('not_testable') > 0)) bad('partial needs no failed, at least one passed and at least one not_testable app criterion');
+  if (answer.outcome === 'failed' && count('failed') === 0) bad('failed needs a failed app criterion');
+  if (answer.outcome === 'not_testable' && (count('failed') > 0 || count('passed') > 0)) bad('not_testable needs an app criterion that could not be checked and none passed or failed');
 });
 export type AgentAnswer = z.infer<typeof agentAnswerSchema>;
 
@@ -351,7 +365,7 @@ export const acceptanceLimits = { runMs: 15 * 60000, runUsd: 2, /** For all role
 export const acceptanceModel = 'claude-sonnet-5-5', acceptanceEffort = 'medium';
 /** Labels of the ui-review role: defects (with harness:managed) and design suggestions (a person decides). */
 export const uiDefectLabel = 'sf:ui-pruefung', uiSuggestionLabel = 'sf:ui-vorschlag';
-export const acceptanceLabels = { passed: 'sf:abgenommen', failed: 'sf:abnahme-fehlgeschlagen', not_testable: 'sf:abnahme-nicht-pruefbar' } as const;
+export const acceptanceLabels = { passed: 'sf:abgenommen', partial: 'sf:teilweise-abgenommen', failed: 'sf:abnahme-fehlgeschlagen', not_testable: 'sf:abnahme-nicht-pruefbar' } as const;
 export const followUpLabel = 'sf:abnahme';
 /** Label of the private pentest findings (software-factory#822); they never become public issues. */
 export const pentestLabel = 'sf:pentest';
