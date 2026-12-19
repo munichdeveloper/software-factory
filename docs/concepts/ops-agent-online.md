@@ -45,7 +45,7 @@ Die Leitplanken stammen aus den vorhandenen Ops-Ergebnissen; sie liegen im Broke
 | `ready_for_review` | Aktion | #838 | nur Factory-PRs oder `sf:automerge` |
 | `ask` | Aktion | #839 | 2–4 Optionen + Empfehlung, höchstens eine offene Frage je Aufgabe; Antwort nur von Person mit Schreibrecht, nie eine Freigabe |
 | `follow_up_issue` | Aktion | #840 | nur registrierte Repositories, nur Label `triage`, ein Issue je Aufgabe und Ursache |
-| Coding-Auftrag (Sub-Agent) | Delegation | Ops-Lauf, `Replace:` (#634) | bestehende Grenzen: aktiver Lauf, Parallel-Slots, Kostengrenze (3 × `maxCostUsd`), Minutengrenze 180 |
+| Coding-Auftrag (Sub-Agent) | Delegation | Ops-Lauf, `Replace:` (#634; nur bei geändertem Tree gegenüber dem Head des ersetzten PR, sonst `replaced` geleert und gleicher PR; Continuation mit gleichem Tree wirft `NO_CHANGES`) | bestehende Grenzen: aktiver Lauf, Parallel-Slots, Kostengrenze (3 × `maxCostUsd`), Minutengrenze 180 |
 | Sackgasse / `sf:ops`-Issue | Abschluss | #540, #579 | höchstens 10 neue Issues am Tag, danach Sammel-Issue |
 
 Allgemeine Leitplanken, unverändert und ausdrücklich auch für den Online-Agenten: nie mergen, nie freigeben (`/harness approve` bleibt der einzige Weg), nie Start-/Freigabe-Labels setzen, keine Änderung an Konfiguration, Workflows oder Servern, **kein Schreibrecht auf Code**, keine Secrets in Klartext erfragen. Jede Aktion höchstens einmal je PR-Head; jede Aktion ein `ops-action`-Eintrag im Audit-Log. Das Werkzeugset ist **geschlossen**: ein neues Werkzeug braucht eine eigene Aufgabe, Code-Leitplanke und Audit-Eintrag.
