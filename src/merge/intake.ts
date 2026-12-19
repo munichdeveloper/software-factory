@@ -103,7 +103,13 @@ export async function intake(this: MergeManager, c: Work): Promise<Intake | null
       at.phase = 'Entwurf freigeben';
       await this.api.ready(number, f.head);
       this.note(number, 'checks', 'Entwurf zur Prüfung freigegeben.');
-      await this.explain(f, 'Der validierte Entwurf wurde zur Prüfung freigegeben; Review und Merge folgen im nächsten Durchlauf.'); return null;
+      // Carry on in this pass with the released pull request (checks, review, merge) instead of waiting for the next one.
+      // Checks that restart on the release are still pending in the fresh facts, so the checks step waits for them.
+      const fresh = await this.read(number);
+      if (fresh.draft || fresh.state !== 'open' || fresh.head !== f.head) {
+        await this.explain(f, 'Der validierte Entwurf wurde zur Prüfung freigegeben; Review und Merge folgen im nächsten Durchlauf.'); return null;
+      }
+      return { ownership, owner, adopted, revalidated, stackOrigin, f: fresh };
     }
   }
   return { ownership, owner, adopted, revalidated, stackOrigin };

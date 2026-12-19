@@ -115,11 +115,13 @@ export class MergeManager {
       ...candidates.filter(n => failed.has(n))];
     // Every review account answered that it is used up (SF #393): no further review or risk call in this pass. Pull
     // requests that need one wait with their order kept; everything else (checks, updates, cached verdicts) goes on.
+    console.log(JSON.stringify({ event: 'factory-merge-pass', repository: this.api.repository, phase: 'start', startedAt: new Date().toISOString(), pulls: candidates.length }));
+    const startedAt = Date.now(), timings: { pr: number; ms: number; phases: Record<string, number> }[] = [];
     const pass: Pass = { report, paused: false, hold: this.options.reviewHold };
     for (const number of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number, issueNumber: snapshot.prs.find(p => p.number === number)?.closingIssues[0] ?? null });
       let f: MergeFacts | undefined;
-      const at = { phase: 'GitHub-Zustand lesen' };
+      const at = phaseClock('GitHub-Zustand lesen');
       try {
         f = await this.read(number);
         if (!this.eligible(f, snapshot)) continue;
@@ -150,8 +152,21 @@ export class MergeManager {
         await this.finishStep({ ...rechecked, ...approved });
       } catch (error) {
         if (await this.failure({ f, number, snapshot, pass, at }, error)) break;
+      } finally {
+        const phases = at.durations();
+        timings.push({ pr: number, ms: Object.values(phases).reduce((a, b) => a + b, 0), phases });
       }
     }
+    console.log(JSON.stringify({ event: 'factory-merge-pass', repository: this.api.repository, phase: 'end', startedAt: new Date(startedAt).toISOString(), endedAt: new Date().toISOString(),
+      durationMs: Date.now() - startedAt, pulls: timings }));
     return report;
   }
+}
+
+/** The step name of one pull request in a merge pass (`at.phase`), with the time spent in each name. */
+function phaseClock(initial: string) {
+  let current = initial, since = Date.now();
+  const spent: Record<string, number> = {};
+  const close = () => { const now = Date.now(); spent[current] = (spent[current] ?? 0) + now - since; since = now; };
+  return { get phase() { return current; }, set phase(name: string) { close(); current = name; }, durations() { close(); return spent; } };
 }

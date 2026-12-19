@@ -64,7 +64,9 @@ export interface Pass { report: Report; paused: boolean; hold: ReviewHoldPort | 
 /** What the steps of the pass know about the candidate they work on; `at.phase` names the step for an error message. */
 export interface Work { f: MergeFacts; number: number; snapshot: Snapshot; pass: Pass; at: { phase: string } }
 /** Ownership of the pull request and the facts that follow from it. */
-export interface Intake { ownership: Ownership | undefined; owner: Task | undefined; adopted: boolean; revalidated: string | null; stackOrigin: number | null }
+export interface Intake { ownership: Ownership | undefined; owner: Task | undefined; adopted: boolean; revalidated: string | null; stackOrigin: number | null;
+  /** Fresh facts of the pull request, where the step changed it (the released draft); the later steps use these. */
+  f?: MergeFacts }
 /** Held-back GitHub folder files of the pull request (#320). */
 export interface Held { held: { id: string; data: HeldBackData | null } | null; heldPushed: Extract<HarnessEvent['data'], { type: 'held_back_pushed' }> | undefined; heldGate: boolean; heldCheck: boolean }
 export type Candidate = Work & Intake & Held;

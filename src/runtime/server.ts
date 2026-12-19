@@ -359,7 +359,13 @@ export function runtimeServer(options: ServerOptions) {
           response.on('close', () => { if (!response.writableFinished) gone.abort(); });
           send(response, 200, await binding.controller.executeCoding(body.snapshot, body.binding, gone.signal));
         }
-        else if (path === '/v1/worker/publish' && body.result) send(response, 200, await binding.controller.publish(body.snapshot, body.binding, body.result));
+        else if (path === '/v1/worker/publish' && body.result) {
+          const published = await binding.controller.publish(body.snapshot, body.binding, body.result);
+          send(response, 200, published);
+          // A booked result with a pull request: reconcile this repository now (like a webhook) instead of at the next interval.
+          if (published.artifacts?.some(a => /\/pull\/\d+/.test(a)) && options.nudge?.(binding.repository.repositoryId))
+            console.log(JSON.stringify({ event: 'factory-nudge', repositoryId: binding.repository.repositoryId, trigger: 'result-published' }));
+        }
         else throw new Error('UNKNOWN_OPERATION');
         return;
       }

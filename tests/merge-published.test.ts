@@ -8,8 +8,8 @@ import { temporal, blockedRuntime, addIntent, addResult } from './merge-helpers.
 
 it('marks a validated Temporal draft ready, then reviews and merges exactly the published head without branch rules', async () => {
   const x = temporal();
-  expect((await x.owned()).merged).toBe(0); expect(x.ready).toHaveBeenCalledWith(52, 'a'.repeat(40)); expect(x.reviewer.review).not.toHaveBeenCalled();
-  expect((await x.owned()).merged).toBe(1); expect(x.api.merge).toHaveBeenCalledWith(52, 'a'.repeat(40), 'squash');
+  // One pass: release, checks, review and merge (no further reconciliation interval in between).
+  expect((await x.owned()).merged).toBe(1); expect(x.ready).toHaveBeenCalledWith(52, 'a'.repeat(40)); expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(x.api.merge).toHaveBeenCalledWith(52, 'a'.repeat(40), 'squash');
 });
 it('never marks ready or merges a draft that was published with a blocked status', async () => {
   const x = temporal('blocked'); await x.owned(); x.f.draft = false; await x.owned();
@@ -19,10 +19,9 @@ it('never marks ready or merges a draft that was published with a blocked status
 it('validates and reviews a blocked run again once people with write access repaired its branch (issue #188 step 6)', async () => {
   const x = temporal('blocked'); x.f.head = 'f'.repeat(40);
   const pushedSince = vi.fn(async () => ['maintainer']); Object.assign(x.api, { pushedSince });
-  expect((await x.owned()).merged).toBe(0); expect(x.ready).toHaveBeenCalledWith(52, 'f'.repeat(40));
+  expect((await x.owned()).merged).toBe(1); expect(x.ready).toHaveBeenCalledWith(52, 'f'.repeat(40));
   expect(x.api.dispatch).toHaveBeenCalledWith('test.yml', x.f.headBranch);
-  x.f.draft = false;
-  expect((await x.owned()).merged).toBe(1); expect(x.api.merge).toHaveBeenCalledWith(52, 'f'.repeat(40), 'squash');
+  expect(x.api.merge).toHaveBeenCalledWith(52, 'f'.repeat(40), 'squash');
   expect(x.reviewer.review.mock.calls[0]![0].validationNote).toContain(`blocked by its independent validation at commit ${'a'.repeat(40)}`);
   const y = temporal('blocked'); y.f.head = 'f'.repeat(40); Object.assign(y.api, { pushedSince: vi.fn(async () => ['stranger']) });
   await y.owned(); y.f.draft = false; await y.owned();
