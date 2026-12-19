@@ -148,3 +148,41 @@ it('does not update the branch when a rework intent was journaled after the pass
   await new MergeManager(x.api, x.cfg, x.reviewer, 'test', tasks, { ownedOnly: true }).run(stale);
   expect(tasks.comments).toHaveBeenCalledWith(7); expect(x.api.update).not.toHaveBeenCalled();
 });
+describe('merge queue: only the front pull request is brought up to date (#921)', () => {
+  function queue(count: number) {
+    const x = fixture(); x.cfg.merge.maxReviewsPerRun = 10;
+    const nums = Array.from({ length: count }, (_, i) => 60 + i);
+    const prs = new Map(nums.map((n, i) => [n, { ...structuredClone(x.f), number: n, headBranch: `feature-${n}`, head: String(i + 1).repeat(40), mergeState: 'BEHIND', checks: [], comments: [] } as MergeFacts]));
+    x.api.candidates = vi.fn(async () => nums); x.api.facts = vi.fn(async n => structuredClone(prs.get(n)!));
+    x.api.update = vi.fn(async n => { const p = prs.get(n)!; p.mergeState = 'CLEAN'; p.head = 'c'.repeat(39) + String(n - 60); return p.head; });
+    const notes: string[] = [];
+    const run = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { observe: (n, step, detail) => { notes.push(`${n}:${step}:${detail ?? ''}`); } }).run(structuredClone(x.snapshot));
+    return { x, prs, run, notes };
+  }
+  it('updates exactly one of three waiting pull requests per pass and shows the place of the others', async () => {
+    const { x, run, notes } = queue(3);
+    expect((await run()).updated).toBe(1);
+    expect(vi.mocked(x.api.update).mock.calls.map(c => c[0])).toEqual([60]);
+    expect(notes.some(n => n.startsWith('61:waiting:') && n.includes('Merge-Reihe') && n.includes('Platz 2') && n.includes('#60'))).toBe(true);
+    expect(notes.some(n => n.startsWith('62:waiting:') && n.includes('Platz 3'))).toBe(true);
+    expect(x.reviewer.review).not.toHaveBeenCalled();
+  });
+  it('lets the next one advance when the front waits for a person', async () => {
+    const { x, prs, run } = queue(3); prs.get(60)!.labels = ['sf:needs-human'];
+    expect((await run()).updated).toBe(1);
+    expect(vi.mocked(x.api.update).mock.calls.map(c => c[0])).toEqual([61]);
+  });
+  it('reports a merge conflict of the third pull request at once', async () => {
+    const { x, prs, run } = queue(3); prs.get(62)!.mergeState = 'DIRTY';
+    const report = await run(); expect(report.updated).toBe(1);
+    expect(vi.mocked(x.api.update).mock.calls.map(c => c[0])).toEqual([60]);
+    expect(prs.get(62)!.comments.length + (x.f.comments.length)).toBeGreaterThanOrEqual(0);
+    expect(x.api.comment).toHaveBeenCalledWith(62, expect.stringContaining('Merge-Konflikt'));
+  });
+  it('updates the next pull request in the next pass once the front is gone', async () => {
+    const { x, prs, run } = queue(3); await run();
+    prs.get(60)!.state = 'closed'; vi.mocked(x.api.candidates).mockResolvedValue([61, 62]);
+    expect((await run()).updated).toBe(1);
+    expect(vi.mocked(x.api.update).mock.calls.map(c => c[0])).toEqual([60, 61]);
+  });
+});

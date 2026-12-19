@@ -19,6 +19,7 @@ export async function checksStep(this: MergeManager, c: Candidate): Promise<bool
     const updateKey = `branch-update:${hash({ head: f.head, base: f.base })}`;
     if (checksOpen && f.sameRepository && !blockedLabel(f) && this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length &&
       !['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(f.reviewDecision ?? '') && !this.events(f).some(e => e.key === updateKey)) {
+      if (!this.claimFront(c.pass, f, f.labels.includes(needsHumanLabel) && this.handedOverForChecks(f, f.checks.filter(c => failedCheck(c.state))))) { this.queueWait(c.pass, f); return true; }
       at.phase = 'Branch-Aktualisierung bei roter Prüfung';
       // A hand-over only because of checks ends with the new base; any other cause stays with the person.
       if (f.labels.includes(needsHumanLabel) && this.handedOverForChecks(f, f.checks.filter(c => failedCheck(c.state)))) await this.needsHuman(f, false);
@@ -62,6 +63,8 @@ export async function checksStep(this: MergeManager, c: Candidate): Promise<bool
     const running = f.checks.filter(c => !passingStates.has(c.state) && !failedCheck(c.state) && c.state !== 'action_required').map(c => c.name);
     const pending = [...new Set([...running, ...required.filter(name => !f.checks.some(c => c.name === name))])];
     if (pending.length && !actionRequired) {
+      // Up to date and waiting for its checks: this pull request is the front; the others stay where they are.
+      this.occupyFront(c.pass, f);
       // Nothing runs any more and a required check is still missing: the suites are complete, it will not come (software-factory#700).
       // Without any check at all the suites have not been created yet. Running checks fall under the general stall of the ops agent.
       // A short grace covers a workflow that only starts after another check (a fast external check is already green, jobs wait for `needs`).
