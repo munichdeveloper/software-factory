@@ -47,7 +47,7 @@ function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex
   const blobs = new Map<string, string>();
   let branch: string | null = null, pr: Record<string, unknown> | null = null, comment: Record<string, unknown> | null = null, heldComment: Record<string, unknown> | null = null;
   const baseTree: { path: string; type: string; mode: string; sha: string }[] = [];
-  let previousBranch = '6'.repeat(40);
+  let previousBranch = '6'.repeat(40), headTree = 'a'.repeat(40);
   let lost: string | null = null, before: string | null = null, collision = false, duplicate = false, moved: false | 'forward' | 'rewritten' = false;
   const closed: number[] = [];
   const object = (body: unknown) => createHash('sha1').update(JSON.stringify(body)).digest('hex');
@@ -64,6 +64,7 @@ function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex
     else if (path === `/git/ref/heads/${selectedSnapshot.baseRef ?? 'main'}`) data = { object: { sha: moved ? '9'.repeat(40) : snapshot.baseSha } };
     else if (path.startsWith(`/compare/${snapshot.baseSha}...`)) data = moved === 'forward' ? { status: 'ahead', merge_base_commit: { sha: snapshot.baseSha } } : { status: 'diverged', merge_base_commit: { sha: '1'.repeat(40) } };
     else if (path === `/git/commits/${snapshot.baseSha}`) data = { tree: { sha: '4'.repeat(40) } };
+    else if (path === `/git/commits/${'6'.repeat(40)}`) data = { tree: { sha: headTree }, parents: [] };
     else if (path === `/git/trees/${'4'.repeat(40)}`) data = { truncated: false, tree: baseTree };
     else if (path.startsWith('/git/blobs/') && method === 'GET') { const sha = path.split('/').at(-1)!; data = blobs.has(sha) ? { sha, content: blobs.get(sha) } : {}; if (!blobs.has(sha)) status = 404; }
     else if (path === '/git/blobs') { const bytes = Buffer.from(body.content, 'base64'); const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'); blobs.set(sha, body.content); data = { sha }; }
@@ -93,7 +94,7 @@ function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex
   const publisher = (identity?: { name: string; email: string }) => new RuntimeCodingPublisher(api, new RuntimeEffects(store, 42, snapshot.admission.input.executionId, hash(selectedSnapshot)), authorize, ['factory[bot]'], agent, identity, previous);
   const publish = (source = artifact(), validation?: ValidationReport) => publisher().publish(selectedSnapshot, source, '2026-11-09T13:00:00.000Z', validation);
   const publishAs = (identity: { name: string; email: string }) => publisher(identity).publish(selectedSnapshot, artifact(), '2026-11-09T13:00:00.000Z');
-  return { store, writes, publish, publishAs, authorize, base: (path: string, text: string) => { const content = Buffer.from(text).toString('base64'); const bytes = Buffer.from(text); const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'); blobs.set(sha, content); baseTree.push({ path, type: 'blob', mode: '100644', sha }); }, lose: (key: string) => { lost = key; }, failBefore: (key: string) => { before = key; }, collide: () => { collision = true; }, duplicate: () => { duplicate = true; }, move: (how: 'forward' | 'rewritten' = 'rewritten') => { moved = how; } };
+  return { store, writes, object, sameTreeAsHead: (body: unknown) => { headTree = object(body); }, publish, publishAs, authorize, base: (path: string, text: string) => { const content = Buffer.from(text).toString('base64'); const bytes = Buffer.from(text); const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'); blobs.set(sha, content); baseTree.push({ path, type: 'blob', mode: '100644', sha }); }, lose: (key: string) => { lost = key; }, failBefore: (key: string) => { before = key; }, collide: () => { collision = true; }, duplicate: () => { duplicate = true; }, move: (how: 'forward' | 'rewritten' = 'rewritten') => { moved = how; } };
 }
 it('serializes concurrent publishers, creates exactly one draft and reuses durable receipts', async () => {
   const f = fixture(); const [a, b] = await Promise.all([f.publish(), f.publish()]); expect(a).toEqual(b);
@@ -145,6 +146,34 @@ it('publishes the complete change of a replacing ops run as one commit on a new 
   expect(plain.writes.some(w => w.kind === 'branch-update')).toBe(true);
   expect(plain.writes.some(w => w.kind === 'branch' || w.kind === 'draft-pr' || w.kind === 'close-pr')).toBe(false);
   expect(plain.writes.some(w => JSON.stringify(w.body).includes('Replaces'))).toBe(false);
+});
+const opsReplace = () => {
+  const opsInput = { ...snapshot.admission.input, title: 'Safe change', contextReferences: [`urn:sf-rework:${previousAttempt}`, 'urn:sf-ops-rework'] };
+  const source = artifact(); source.result.summary = 'Replace: an earlier commit held a test password; the current files are clean.';
+  return { selected: snapshotSchema.parse({ ...snapshot, admission: { ...snapshot.admission, input: opsInput } }), source };
+};
+const sameHead = async (selected: typeof snapshot) => {
+  const probe = fixture(snapshot); await probe.publish();
+  const f = fixture(selected, 'codex', async () => ({ number: 5, head: '6'.repeat(40) }));
+  f.sameTreeAsHead(probe.writes.find(w => w.kind === 'tree')!.body); return f;
+};
+it('ends a continuation whose tree equals the continued head as NO_CHANGES without a new head', async () => {
+  const rework = snapshotSchema.parse({ ...snapshot, admission: { ...snapshot.admission, input: { ...snapshot.admission.input, title: 'Safe change', contextReferences: [`urn:sf-rework:${previousAttempt}`] } } });
+  const f = await sameHead(rework);
+  await expect(f.publish()).rejects.toThrow('NO_CHANGES');
+  expect(f.writes.some(w => ['commit', 'branch', 'branch-update', 'draft-pr'].includes(w.kind))).toBe(false);
+});
+it('treats Replace: without a tree change against the replaced pull request as rework on the same pull request', async () => {
+  const { selected, source } = opsReplace(), f = await sameHead(selected);
+  await expect(f.publish(source)).rejects.toThrow('NO_CHANGES');
+  expect(f.writes.some(w => ['commit', 'branch', 'branch-update', 'draft-pr', 'close-pr'].includes(w.kind))).toBe(false);
+});
+it('accepts Replace: when the tree differs from the replaced pull request', async () => {
+  const { selected, source } = opsReplace();
+  const f = fixture(selected, 'codex', async () => ({ number: 5, head: '6'.repeat(40) }));
+  expect((await f.publish(source)).number).toBe(9);
+  expect(f.writes.find(w => w.kind === 'draft-pr')!.body.body).toContain('Replaces #5');
+  expect(f.writes.filter(w => w.kind === 'close-pr').map(w => w.body)).toEqual([{ state: 'closed', number: 5 }]);
 });
 it('finishes a replacing publication whose later effect was lost after the replaced pull request was closed', async () => {
   const opsInput = { ...snapshot.admission.input, title: 'Safe change', contextReferences: [`urn:sf-rework:${previousAttempt}`, 'urn:sf-ops-rework'] };
