@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { PassThrough, Readable } from 'node:stream';
 import type { Config } from '../config/index.js';
+import { docPathsInRepository, underDocPath } from '../runtime/docs-prefilter.js';
 import { DEPLOYMENT_MARKER, type DeployPort, type DeploymentState } from './github.js';
 import { acceptanceEnvironmentScript, activateScript, environmentScript, remoteValue, uploadScript } from './remote.js';
 import { runProcess, type RemoteResult, type Transport } from './transport.js';
@@ -45,13 +46,29 @@ async function mergeEqualsCheckedPull(workflows: string[], sha: string, port: De
 }
 
 /**
+ * True when everything that changed since the last successful deployment lies under the document paths of this repository:
+ * documents are not read at runtime. Compares against the last deployed commit (not the parent), so a skipped code commit is still deployed.
+ * Unknown (no docs block, no last deployment, no file list) never skips.
+ */
+async function onlyDocsSinceLastDeploy(config: Config, sha: string, port: DeployPort, repository: string): Promise<boolean> {
+  const docPaths = config.docs ? docPathsInRepository(config.docs.assets, repository) : [];
+  if (!docPaths.length) return false;
+  const last = await port.lastDeployedSha();
+  if (!last || !SHA.test(last)) return false;
+  if (last === sha) return false;
+  const files = await port.changedFiles(last, sha);
+  return !!files && files.length > 0 && files.every(f => docPaths.some(p => underDocPath(f, p)));
+}
+
+/**
  * Decides whether this event deploys and which commit. Only the current head of
  * the default branch is ever deployed: an older commit is skipped because the
  * newer commit's own run deploys it. With trigger "checks", every configured
  * workflow must have succeeded for exactly that commit.
  */
-export async function planDeploy(config: Config, event: DeployEvent, port: DeployPort): Promise<DeployDecision> {
+export async function planDeploy(config: Config, event: DeployEvent, port: DeployPort, repository = ''): Promise<DeployDecision> {
   const deploy = config.deploy;
+  const docsOnly = (sha: string) => onlyDocsSinceLastDeploy(config, sha, port, repository);
   if (!deploy.enabled) return { deploy: false, reason: 'disabled' };
   const branch = await port.defaultBranch();
   let sha: string;
@@ -65,6 +82,7 @@ export async function planDeploy(config: Config, event: DeployEvent, port: Deplo
       if (!SHA.test(sha)) return { deploy: false, reason: 'invalid-commit' };
       if (sha !== branch.sha) return { deploy: false, reason: 'superseded', sha };
       if (!(await mergeEqualsCheckedPull(deploy.workflows, sha, port))) return { deploy: false, reason: 'waiting-for-checks', sha };
+      if (await docsOnly(sha)) return docsOnlyDecision(sha);
       return { deploy: true, sha, source: 'push:checked-pull-request' };
     }
   } else if (event.name === 'workflow_run') {
@@ -87,7 +105,13 @@ export async function planDeploy(config: Config, event: DeployEvent, port: Deplo
       if (latest.conclusion !== 'success') return { deploy: false, reason: 'checks-failed', sha };
     }
   }
+  if (event.name !== 'workflow_dispatch' && await docsOnly(sha)) return docsOnlyDecision(sha);
   return { deploy: true, sha, source };
+}
+
+function docsOnlyDecision(sha: string): DeployDecision {
+  console.log('::notice title=Software Factory deploy::Deployment skipped (docs-only): since the last deployed commit only documentation paths (docs.assets[].path) changed.');
+  return { deploy: false, reason: 'docs-only', sha };
 }
 
 export type DeployEnvironment = { values: [string, string][]; empty: string[] };

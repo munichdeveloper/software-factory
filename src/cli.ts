@@ -148,7 +148,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   try {
     if (command === 'deploy-plan' || command === 'deploy') {
       const port = new GitHubDeployPort(repository, process.env.GITHUB_TOKEN ?? '');
-      const decision = await planDeploy(config, await readEvent(), port);
+      const decision = await planDeploy(config, await readEvent(), port, repository);
       const mutationFree = config.execution.dryRun || config.autonomy.profile === 'advisory';
       const target = decision.deploy ? resolveTarget(config) : null;
       const writeSummary = async (text: string) => { if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, text); };
