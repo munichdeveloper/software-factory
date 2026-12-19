@@ -3,6 +3,7 @@ import type { Octokit } from '@octokit/rest';
 import { decodeEvent, encodeEvent, type HarnessEvent } from '../state/events.js';
 import type { Config } from '../config/index.js';
 import type { MergePort } from '../merge/contract.js';
+import { permission } from '../policies/engine.js';
 import { recoveredMergeStep } from '../merge/recover.js';
 import type { QueueBoard } from './queue.js';
 import type { RuntimeMerge } from './merge.js';
@@ -248,7 +249,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         // The merge pass's progress is in memory: after a broker restart it is rebuilt from the journal until the pass reaches the pull request again (software-factory#889).
         const step = progress?.get(p.number) ?? recoveredMergeStep(f, config.manager.trustedActors);
         pulls.push({ number: f.number, title: f.title, headBranch: f.headBranch, head: f.head, base: f.base, baseBranch: f.baseBranch, draft: f.draft, sameRepository: f.sameRepository,
-          labels: f.labels, mergeState: f.mergeState, checks: f.checks.map(c => ({ name: c.name, state: c.state, required: required.has(c.name), ...(c.summary ? { summary: inert(c.summary, checkExcerptMax) } : {}) })), mergeStep: step?.step ?? null, mergeDetail: step?.detail ?? null, adopted,
+          labels: f.labels, mergeState: f.mergeState, checks: f.checks.map(c => ({ name: c.name, state: c.state, required: required.has(c.name), ...(c.summary ? { summary: inert(c.summary, checkExcerptMax) } : {}) })), mergeStep: step?.step ?? null, mergeDetail: step?.detail ?? null, adopted, humanMerge: !config.merge.enabled || permission(config, 'merge_pr') === 'deny',
           behindBy: f.behindBy ?? null, unresolvedThreads: f.unresolvedThreads?.length });
       }
       // Required checks that are red on the base commit as well (the merge pass waits for the base): one entry per base commit.

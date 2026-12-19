@@ -129,7 +129,25 @@ it('runs no third round and defers with the missing paths when the second review
   const x = needsFixture([asks('a.sql'), asks('a.sql', 'b.sql')], [{ path: 'a.sql', content: 'x' }]);
   await x.run();
   expect(x.reviewer.review).toHaveBeenCalledTimes(2); expect(x.api.merge).not.toHaveBeenCalled();
-  expect(x.f.comments.some(c => c.body.includes('defer') && c.body.includes('a.sql, b.sql'))).toBe(true);
+  // a.sql was delivered: only the still missing b.sql is named (#668).
+  expect(x.f.comments.some(c => c.body.includes('defer') && c.body.includes('nicht bereitgestellt werden konnten: b.sql.'))).toBe(true);
+});
+it('does not defer because a delivered file is asked for again (#664): the review decides', async () => {
+  const x = needsFixture([asks('a.sql'), () => ({ decision: 'merge', needsFiles: ['a.sql'] })], [{ path: 'a.sql', content: 'x' }]);
+  expect((await x.run()).merged).toBe(1);
+  expect(x.f.comments.some(c => c.body.includes('Eine zweite Runde pro Head'))).toBe(false);
+});
+it('reaches every part of round two with the requested base file, through the manager (#668)', async () => {
+  const x = managerFixture(large);
+  x.reviewer.review.mockImplementation(async (part: ReviewInput) => {
+    if (!part.baseFiles?.length) return { decision: 'defer', reason: 'Datei fehlt.', findings: [], needsFiles: ['a.sql'] } as MergeReview;
+    return { decision: 'merge', reason: 'Geprüft.', findings: [] } as MergeReview; });
+  x.api.baseFiles = vi.fn(async () => [{ path: 'a.sql', content: 'x' }]);
+  expect((await x.run()).merged).toBe(1);
+  const calls = x.reviewer.review.mock.calls.map(c => c[0]);
+  const second = calls.slice(3);
+  expect(second.length).toBe(3);
+  for (const part of second) expect(part.baseFiles).toEqual([{ path: 'a.sql', content: 'x' }]);
 });
 it('does not load files when the review also has a blocking finding', async () => {
   const x = needsFixture([() => ({ decision: 'defer', needsFiles: ['a.sql'], findings: [{ path: 'src/a.ts', severity: 'blocking', explanation: 'kaputt' }] })]);

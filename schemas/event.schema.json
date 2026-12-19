@@ -998,6 +998,37 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "merge_human_wait"
+            },
+            "head": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40
+            },
+            "base": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40
+            },
+            "ownKey": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "type",
+            "head",
+            "base",
+            "ownKey"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "merge_intent"
             },
             "prNumber": {

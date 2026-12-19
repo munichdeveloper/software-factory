@@ -18,6 +18,17 @@ export const excerptWindow = 200;
 /** Parts when merge.review.maxParts is not set. */
 export const defaultMaxParts = 4;
 
+/**
+ * Paths every repository generates (Drizzle migration snapshots): they enter the review as path, size and a hint only, never as
+ * content or diff (sf-manager#129: snapshots blew the review context). Repositories add paths through the `generated` entries of
+ * their validation plan (`regenerate` or `summarize`).
+ */
+export const builtinGeneratedPaths = ['drizzle/meta/'];
+export const isBuiltinGenerated = (path: string) => builtinGeneratedPaths.some(p => path.startsWith(p) || path.includes(`/${p}`));
+/** What the review sees of a generated file: its path, status and size (changed lines) and the hint that content and diff are left out. */
+export const generatedHint = (file: { filename: string; status: string; changes: number }, how: string) =>
+  `Generierte Datei ${file.filename} (${file.status}, ${file.changes} geänderte Zeilen); Inhalt und Diff sind nicht enthalten. ${how}`;
+
 /** Size of a review input exactly as the merge manager measures it (comments are never part of a review). */
 export const reviewBytes = (input: ReviewInput) => Buffer.byteLength(JSON.stringify({ ...input, facts: { ...input.facts, comments: [] } }));
 

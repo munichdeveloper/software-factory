@@ -11,6 +11,7 @@ import { recordLlmVerdict } from '../llm/analytics.js';
 import { isGitHubFolderPath } from '../workers/coding.js';
 import { exhaustionOf, type Exhaustion } from '../llm/exhaustion.js';
 import type { MergeManager } from './manager.js';
+import { dokuMergeText } from '../manager/status.js';
 import { heldBackNote, heldChanges, withoutHeldAbsence } from './held.js';
 import { safe, rejects, behind, factsKey, type ReviewKeys, type Reviewed, type Candidate, type Reviewable } from './shared.js';
 
@@ -59,15 +60,25 @@ export async function reviewCache(this: MergeManager, c: Candidate): Promise<Rev
   // the rejection of the earlier head stands for it as well (#595).
   const pr = f;
   const ownVerdict = async () => {
-    if (!this.events(pr).some(e => e.data.type === 'merge_review' && e.data.ownKey && rejects(e.data.review))) return undefined;
+    if (!this.events(pr).some(e => (e.data.type === 'merge_review' && e.data.ownKey) || e.data.type === 'merge_human_wait')) return undefined;
     const fingerprint = await this.api.context(pr, this.config.merge.review.maxFiles, this.config.merge.review.maxContextBytes * (this.config.merge.review.maxParts ?? defaultMaxParts))
       .then(i => changeFingerprint(i.changes), () => undefined);
-    return fingerprint ? ownKeyOf(fingerprint) : undefined;
+    return fingerprint;
   };
-  const ownKeyOf = (fingerprint: string) => hash({ protocol: 'sf-merge-own-verdict-v1', repository: this.api.repository.toLowerCase(), sourceTask, fingerprint,
-    checks: factsKey(pr).checks, labels: factsKey(pr).labels, merge: mergePolicy, policy: policyVersion(this.config) });
-  const ownKey = cached ? undefined : await ownVerdict();
+  const ownKeyOf = (fingerprint: string, labels?: string[]) => hash({ protocol: 'sf-merge-own-verdict-v1', repository: this.api.repository.toLowerCase(), sourceTask, fingerprint,
+    checks: factsKey(pr).checks, labels: labels ? factsKey({ ...pr, labels }).labels : factsKey(pr).labels, merge: mergePolicy, policy: policyVersion(this.config) });
+  const fingerprint = cached ? undefined : await ownVerdict();
+  const ownKey = fingerprint ? ownKeyOf(fingerprint) : undefined;
   const rejected = cached ? undefined : this.events(f).find(e => e.data.type === 'merge_review' && rejects(e.data.review) && (e.data.verdictKey === verdictKey || (!!ownKey && e.data.ownKey === ownKey)));
+  // A positive verdict stands like a rejection: the same own change, checks, labels and policy need no second review of a moved base (#728).
+  const reused = cached || rejected || !ownKey ? undefined : this.events(f).findLast(e => e.data.type === 'merge_review' && e.data.ownKey === ownKey && !rejects(e.data.review));
+  // A pull request whose only next step is a person's merge is neither updated nor reviewed again while its own change stays the same.
+  const waitsForPerson = !!ownKey && !cached && !rejected && this.events(f).some(e => e.data.type === 'merge_human_wait' && e.data.ownKey === ownKey);
+  if (waitsForPerson) {
+    if (f.labels.includes('sf:doku')) this.note(number, 'waiting', dokuMergeText);
+    else this.note(number, 'handover', 'Nur ein Mensch kann diesen PR mergen; die Factory aktualisiert und begutachtet ihn erst nach einer eigenen Änderung wieder.');
+    return null;
+  }
   if (rejected?.data.type === 'merge_review') {
     const earlier = rejected.data;
     // The same step as the first pass for this decision: a deferral (or changes without rework) is the ops agent's.
@@ -89,11 +100,11 @@ export async function reviewCache(this: MergeManager, c: Candidate): Promise<Rev
     if (await this.updateBranch(f, snapshot, ownership, adopted, `Der Branch enthielt ${f.behindBy ?? 'einige'} neuere Commit(s) der Basis nicht und wurde von der Factory aktualisiert. Pflichtprüfungen, Validierung und KI-Review folgen für den neuen Stand.`)) report.updated++;
     return null;
   }
-  return { sourceTask, earlierRequest, reviewKey, verdictKey, cached, ownKeyOf };
+  return { sourceTask, earlierRequest, reviewKey, verdictKey, cached: cached ?? reused, ownKeyOf, ...(reused ? { reusedOwn: true } : {}), ...(fingerprint ? { fingerprint } : {}) };
 }
 /** Review and risk assessment of the head (or their cached results), journaled once, with the budget and the provider hold of the pass. */
 export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promise<Reviewed | null> {
-  const { f, number, at, pass, revalidated, held, heldPushed, heldCheck, sourceTask, earlierRequest, reviewKey, verdictKey, cached, ownKeyOf } = c;
+  const { f, number, at, pass, revalidated, held, heldPushed, heldCheck, sourceTask, earlierRequest, reviewKey, verdictKey, cached, ownKeyOf, reusedOwn } = c;
   const { report, hold } = c.pass;
   const risk = this.config.merge.risk;
   // One assessment per head, base and risk configuration; the built-in list is part of the protocol. v3 (0.26.0):
@@ -172,8 +183,11 @@ export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promis
       try { second = reviewParts({ ...base, baseFiles }, maxContextBytes, maxParts); } catch { second = undefined; }
       const again = second ? await runParts(second) : { reviews: [], wanted: [] };
       if (second && again.reviews.length) { round = again; total = second.length; }
-      const missing = (second ? again.wanted : asked);
-      if (!second || (again.wanted.length && !again.reviews.some(r => !asksOnly(r) && rejects(r)))) {
+      // Cause of the deferral of PR #664: a second request for a file the Factory had delivered counted as "not provided".
+      // Only a file that is still missing (refused or not found) defers; the delivered ones stay no reason (#668).
+      const delivered = new Set(baseFiles.filter(x => x.content !== null).map(x => x.path));
+      const missing = second ? again.wanted.filter(p => !delivered.has(safeRepoPath(p) ?? p)) : asked;
+      if (!second || (missing.length && !again.reviews.some(r => !asksOnly(r) && rejects(r)))) {
         // Still asking (or no room for the files): a deferral that names the missing paths.
         const reason = `KI-Review braucht weitere Dateien der Basis, die nicht bereitgestellt werden konnten: ${missing.join(', ')}. Eine zweite Runde pro Head ist bereits verbraucht.`.slice(0, 3000);
         located = { decision: 'defer', reason, findings: [] };
@@ -203,8 +217,10 @@ export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promis
   const riskRecord: RiskRecord | null = assessed && writtenByFactory && assessed.source !== 'error'
     ? { ...assessed, class: riskRank(assessed.class) < riskRank(ruleFloorClass) ? ruleFloorClass : assessed.class,
       sensitive: [...(assessed.sensitive ?? []).filter(h => h.path !== '.github/'), { path: '.github/', reason: 'Änderung im GitHub-Ordner, von der Factory geschrieben' }].slice(-20) } : assessed;
-  const reviewedOwnKey = (review.decision === 'request_changes' || review.findings.some(x => x.severity === 'blocking')) && !cached ? await load().then(i => ownKeyOf(changeFingerprint(i.changes)), () => undefined) : undefined;
-  await this.event(f, `merge-review:${reviewKey}`, { type: 'merge_review', head: f.head, base: f.base, reviewKey, review, verdictKey, ...(reviewedOwnKey ? { ownKey: reviewedOwnKey } : {}) },
+  // Kept for a rejection (request_changes, blocking) and for an approval; a plain deferral stays open to a person's overrule and is reviewed again.
+  const reviewedOwnKey = (review.decision !== 'defer' || review.findings.some(x => x.severity === 'blocking')) && !cached ? await load().then(i => ownKeyOf(changeFingerprint(i.changes)), () => undefined) : undefined;
+  // A reused verdict is not journaled again under the new key: that would write the same comment after every move of the base (#728).
+  if (!reusedOwn) await this.event(f, `merge-review:${reviewKey}`, { type: 'merge_review', head: f.head, base: f.base, reviewKey, review, verdictKey, ...(reviewedOwnKey ? { ownKey: reviewedOwnKey } : {}) },
     `**KI-Entscheidung: ${review.decision}**\n\n${review.reason}\n\n${review.findings.map(x => `- ${x.severity}: ${x.path} – ${x.explanation}`).join('\n')}\n\n${followUps(review, earlierRequest)}${reviewNote ? `${reviewNote}\n\n` : ''}Head: \`${f.head}\`; Basis: \`${f.base}\`.`);
   if (located && this.api.review) {
     at.phase = 'GitHub-Review veröffentlichen';

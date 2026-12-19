@@ -158,6 +158,9 @@ export async function recheckStep(this: MergeManager, c: Verdicted): Promise<Liv
   if (riskGate && risk.aboveThreshold === 'block') {
     await this.event(live, `merge-risk-handover:${hash({ head: f.head, base: f.base, riskKey })}`, { type: 'merge_risk_handover', prNumber: number,
       head: f.head, base: f.base, riskKey: riskKey!, riskClass: riskRecord!.class, autoMergeUpTo: risk.autoMergeUpTo });
+    // Only a person's merge is left: a moved base alone neither updates nor reviews this pull request again (#735).
+    const own = c.fingerprint ?? await c.load().then(i => changeFingerprint(i.changes), () => undefined);
+    if (own) { const ownKey = c.ownKeyOf(own); await this.event(live, `merge-human-wait:${ownKey}`, { type: 'merge_human_wait', head: f.head, base: f.base, ownKey }); }
     this.note(number, 'handover', `${gateReason(riskRecord!, risk)}; bitte selbst mergen.`);
     await this.explain(live, `${gateReason(riskRecord!, risk, true)}; die Factory mergt diesen PR nicht. Bitte selbst prüfen und mergen.`); return null;
   }

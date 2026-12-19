@@ -70,7 +70,9 @@ export interface Held { held: { id: string; data: HeldBackData | null } | null; 
 export type Candidate = Work & Intake & Held;
 /** The keys of the review and its cache. */
 export interface ReviewKeys { sourceTask: { number: number; title: string; body: string } | null; earlierRequest: Extract<HarnessEvent['data'], { type: 'merge_changes_requested' }> | undefined;
-  reviewKey: string; verdictKey: string; cached: ReturnType<typeof decodeEvent>; ownKeyOf: (fingerprint: string) => string }
+  reviewKey: string; verdictKey: string; cached: ReturnType<typeof decodeEvent>; ownKeyOf: (fingerprint: string, labels?: string[]) => string;
+  /** The verdict is an earlier one of the same own change (#728): it is not journaled again. */ reusedOwn?: boolean;
+  /** Fingerprint of the pull request's own change, when the journal made the pass compute it. */ fingerprint?: string }
 export type Reviewable = Candidate & ReviewKeys;
 /** The review verdict and the risk assessment of the head. */
 export interface Reviewed { review: MergeReview; riskRecord: RiskRecord | null; riskKey: string | null; risk: Config['merge']['risk'];

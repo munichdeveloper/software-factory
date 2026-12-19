@@ -338,11 +338,18 @@ it('reviews a check-only entry without summarize in full', async () => {
   expect(context.changes[0]).toMatchObject({ content: 'new' }); expect(context.changes[0]!.contentScope).toBeUndefined();
 });
 it('ignores a summarize flag added by the pull request head', async () => {
-  const x = fixture({ files: drizFiles, headPlan: driz });
+  const x = fixture({ files: [drizFiles[0]!, { ...drizFiles[1]!, filename: 'out/gen/0001.json' }], headPlan: JSON.stringify({ version: 1, generated: [{ command: 'gen', paths: ['out/gen'], summarize: true }] }) });
   // Reviewed in full instead: GitHub's missing patch is rebuilt from the file itself (#518).
   const context = await x.api.context(await x.api.facts(52), 60, 250000);
-  expect(context.changes[1]).toMatchObject({ path: 'drizzle/meta/0001_snapshot.json', content: 'new', patch: '@@ -0,0 +1,1 @@\n+new\n\\ No newline at end of file' });
+  expect(context.changes[1]).toMatchObject({ path: 'out/gen/0001.json', content: 'new', patch: '@@ -0,0 +1,1 @@\n+new\n\\ No newline at end of file' });
   expect(context.changes[1]!.contentScope).toBeUndefined();
+});
+it('summarizes drizzle/meta without any plan entry: path, size and hint only, nothing read', async () => {
+  const x = fixture({ files: drizFiles, basePlan: JSON.stringify({ version: 1, generated: [{ command: 'npm run lint', paths: ['src'] }] }) });
+  const context = await x.api.context(await x.api.facts(52), 60, 250000);
+  expect(context.changes[1]).toMatchObject({ path: 'drizzle/meta/0001_snapshot.json', content: null, contentScope: 'generated' });
+  expect(context.changes[1]!.patch).toContain('2600'); expect(context.changes[1]!.patch).toContain('Inhalt und Diff sind nicht enthalten');
+  expect(x.calls.some(c => c.path.endsWith('/contents/drizzle/meta/0001_snapshot.json'))).toBe(false);
 });
 it('reads the plan from the base commit, not the head', async () => {
   const x = fixture({ files: bundleFiles, headPlan: plan });

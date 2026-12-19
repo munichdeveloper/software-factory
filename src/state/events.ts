@@ -37,6 +37,8 @@ export const eventSchema = z.strictObject({
       // The review's inputs with the pull request's own change instead of the head: a rejection under it stands for a head that only brings base updates (#595).
       ownKey: z.string().length(64).optional() }),
     z.strictObject({ type: z.literal('merge_risk'), head: z.string().length(40), base: z.string().length(40), riskKey: z.string().length(64), risk: riskRecordSchema }),
+    // The pull request's only next step is a person's merge; a moved base alone neither updates nor reviews it again (ownKey: as in merge_review).
+    z.strictObject({ type: z.literal('merge_human_wait'), head: z.string().length(40), base: z.string().length(40), ownKey: z.string().length(64) }),
     z.strictObject({ type: z.literal('merge_intent'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40), reviewKey: z.string().length(64) }),
     z.strictObject({ type: z.literal('merge_completed'), prNumber: z.number().int().positive(), head: z.string().length(40), mergeSha: z.string().length(40) }),
     z.strictObject({ type: z.literal('branch_update'), head: z.string().length(40), base: z.string().length(40) }),

@@ -4,6 +4,8 @@ import { dokuMergeText } from '../manager/status.js';
 import type { MergeFacts } from './contract.js';
 import type { MergeManager } from './manager.js';
 import type { RiskRecord } from './risk.js';
+import { changeFingerprint } from './review.js';
+import { defaultMaxParts } from './parts.js';
 import type { Rechecked } from './shared.js';
 
 /**
@@ -14,8 +16,11 @@ export function dokuPull(this: MergeManager, f: Pick<MergeFacts, 'labels'>, owne
   return f.labels.includes(dokuLabel) || !!owner && dokuOrder(owner, this.config.manager.trustedActors);
 }
 /** Labels the pull request `sf:doku` (once) and states that a person merges it; nothing here merges. */
-export async function dokuHold(this: MergeManager, f: MergeFacts, number: number): Promise<void> {
+export async function dokuHold(this: MergeManager, f: MergeFacts, number: number, own?: (labels: string[]) => Promise<string | undefined>): Promise<void> {
   if (!f.labels.includes(dokuLabel) && this.api.addLabel) { await this.api.addLabel(number, dokuLabel); f.labels = [...f.labels, dokuLabel]; }
+  // From here a moved base alone neither updates nor reviews this pull request again: only a person's merge is left (own: the key of its own change).
+  const ownKey = await own?.(f.labels);
+  if (ownKey) await this.event(f, `merge-human-wait:${ownKey}`, { type: 'merge_human_wait', head: f.head, base: f.base, ownKey });
   this.note(number, 'waiting', dokuMergeText);
   await this.explain(f, dokuMergeText);
 }
@@ -28,6 +33,10 @@ export async function dokuStep(this: MergeManager, c: Rechecked): Promise<boolea
   if (c.review.decision !== 'merge') return false;
   // A low risk class of the reviewed head takes the normal way (approval and merge step, repository settings unchanged); no class, or a higher one, waits for a person.
   if (dokuLow(c.riskRecord)) return false;
-  await this.dokuHold(c.live, c.number);
+  const { maxFiles, maxContextBytes } = this.config.merge.review, maxParts = this.config.merge.review.maxParts ?? defaultMaxParts;
+  await this.dokuHold(c.live, c.number, async labels => {
+    const fp = c.fingerprint ?? await this.api.context(c.f, maxFiles, maxContextBytes * maxParts).then(i => changeFingerprint(i.changes), () => undefined);
+    return fp ? c.ownKeyOf(fp, labels) : undefined;
+  });
   return true;
 }
