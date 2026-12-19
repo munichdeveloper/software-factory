@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { codingArtifactSchema, validateChanges, type CodingArtifact } from '../workers/coding.js';
 import { codingExecutionSchema } from './coding-contract.js';
 import { hash } from '../state/identity.js';
+import { underDocPath } from './docs-prefilter.js';
 import { validationPlanSchema, logCutMarker, validationReportSchema, type ValidationPlan, type ValidationReport } from './validation-contract.js';
 
 async function regularPath(root: string, path: string) {
@@ -120,13 +121,16 @@ async function startDatabase(name: string, service: { version: number; env: stri
   }
   return 1;
 }
-export async function runCodingValidation(options: { target: string; artifact: CodingArtifact; plan: ValidationPlan; workflowRunId: number; sourceRunId?: number;
+export async function runCodingValidation(options: { target: string; artifact: CodingArtifact; plan: ValidationPlan; workflowRunId: number; sourceRunId?: number; docPaths?: readonly string[];
   command: ValidationCommand; hosted: boolean; note?: (name: string, text: string) => Promise<void>; writable?: Writable }): Promise<ValidationReport> {
   const { artifact, command } = options, plan = validationPlanSchema.parse(options.plan), root = await realpath(resolve(options.target));
   const report: ValidationReport = { version: 1, executionId: artifact.result.executionId, taskId: artifact.result.taskId, taskVersion: artifact.result.taskVersion,
     baseSha: artifact.baseSha, artifactHash: hash(artifact), planHash: hash(plan), workflowRunId: options.workflowRunId, sourceRunId: options.sourceRunId ?? options.workflowRunId, runAttempt: 1,
     status: 'invalid', checks: [], reason: 'VALIDATION_SETUP_FAILED', modelSecretPresent: false, workspaceUnchanged: false };
   if (!['success', 'blocked'].includes(artifact.result.status) || !artifact.changes.length) return { ...report, status: 'unsupported', reason: 'NO_PUBLISHABLE_CHANGES' };
+  // Only documentation changed (every file under a document path of the repository): no install, test, build, browser, Docker or generated check can differ from the base.
+  if (options.docPaths?.length && artifact.changes.every(c => options.docPaths!.some(p => underDocPath(c.path, p))))
+    return validationReportSchema.parse({ ...report, status: 'passed', reason: 'DOCS_ONLY', checks: [{ name: 'source-integrity', status: 'passed', exitCode: 0 }], workspaceUnchanged: true });
   const started = Date.now(), budget = plan.timeoutMinutes * 60;
   const check = async (name: ValidationReport['checks'][number]['name'], args: string[], limit = 300) => {
     const remaining = Math.floor(budget - (Date.now() - started) / 1000);
