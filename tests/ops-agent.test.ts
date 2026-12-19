@@ -1169,6 +1169,15 @@ describe('ops agent adapter', () => {
     const obs = await port.observe();
     expect(obs.pulls.map(p => p.number)).toEqual([1, 2, 5]);
   });
+  it('hands a red secret scanner check to the ops run with file, line and detector', async () => {
+    const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
+    const run = { id: 9, name: 'Scanner', app: { slug: 'scanner-app' }, output: { title: 'Secrets found', summary: null, text: null, annotations_count: 1 } };
+    const api = { paginate: async (fn: unknown) => fn === 'annotations' ? [{ path: 'src/config.ts', start_line: 12, title: 'generic-password', message: 'Detected' }] : [run],
+      checks: { listForRef: 'runs', listAnnotations: 'annotations' } } as never;
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: {} as never, queue: {} as never, mergePort: () => ({}) as never, config: async () => ({}) as never });
+    const out = await port.checkOutputs!({ head: 'a'.repeat(40), checks: ['Scanner'] });
+    expect(out.map(o => o.text)).toContain('Finding: src/config.ts:12 generic-password');
+  });
   it('reads the failed validation of the latest real attempt from the store for the ops run, and marks required checks', async () => {
     const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
     const { encodeEvent } = await import('../src/state/events.js');

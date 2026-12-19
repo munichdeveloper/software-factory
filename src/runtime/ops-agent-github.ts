@@ -35,6 +35,14 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       return untrustedText(text.length > 2000000 ? text.slice(-2000000) : text, opsRunContextLimits.jobLogTail);
     } catch { return null; }
   };
+  /** The annotations of a check run as `Finding: path:line detector` lines (detector = annotation title, else its message); '' where none can be read. */
+  const annotations = async (checkRunId: number) => {
+    try {
+      const list = await a.api.paginate(a.api.checks.listAnnotations, { owner, repo, check_run_id: checkRunId, per_page: 50 });
+      const lines = list.slice(0, 20).map(n => `Finding: ${inert(n.path, 200)}:${n.start_line} ${inert([n.title, n.message].find(Boolean) ?? 'unknown detector', 200)}`);
+      return lines.length ? untrustedText(lines.join('\n'), opsRunContextLimits.checkOutput, false) : '';
+    } catch { return ''; }
+  };
   return {
     repository: a.repository, repositoryId: a.repositoryId, opsWaits: waits => a.queue.setOpsWaits(a.repositoryId, waits), ...(a.notice ? { notify: a.notice } : {}),
     /** Follow-up issues of ops runs (#840): never a start label; the pull-request view of the issues API is not accepted as an issue. */
@@ -198,7 +206,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
      */
     async checkOutputs({ head, checks }) {
       const out: CheckOutput[] = [];
-      let runs: { id: number; name: string; app?: { slug?: string } | null; output?: { title?: string | null; summary?: string | null; text?: string | null } }[] | null = null;
+      let runs: { id: number; name: string; app?: { slug?: string } | null; output?: { title?: string | null; summary?: string | null; text?: string | null; annotations_count?: number } }[] | null = null;
       try { runs = await a.api.paginate(a.api.checks.listForRef, { owner, repo, ref: head, filter: 'latest', per_page: 100 }); } catch (error) { if (!forbidden(error)) throw error; }
       let jobs: { id: number; name: string }[] | null = null;
       const actionJobs = async () => {
@@ -210,6 +218,9 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       };
       for (const name of checks.slice(0, opsRunContextLimits.checks)) {
         const run = runs?.find(r => r.name === name);
+        // A scanner's findings (file, line, detector) are the check's annotations; they go in as findings of their own.
+        const findings = run && (run.output?.annotations_count ?? 0) > 0 ? await annotations(run.id) : '';
+        if (findings) out.push({ name, source: 'check-output', text: findings });
         const output = run ? [run.output?.title, run.output?.summary, run.output?.text].filter(Boolean).join('\n\n') : '';
         if (run && run.app?.slug !== 'github-actions') { if (output) out.push({ name, source: 'check-output', text: untrustedText(output, opsRunContextLimits.checkOutput, false) }); continue; }
         const jobId = run?.id ?? (runs ? undefined : (await actionJobs()).find(j => j.name === name)?.id);

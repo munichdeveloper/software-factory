@@ -63,10 +63,11 @@ export class RuntimeCodingPublisher {
     // An ops run that reports `Replace:` replaces the pull request: its complete change is one commit on a new branch from the base.
     // The decision and the replaced number come from the earlier attempt's receipt alone, so a retry after the old pull request
     // was closed decides the same (same body, same effect payloads); only the closing effect asks whether it is still open.
+    // A `Replace:` that does not change the tree against the replaced pull request is ordinary rework on that pull request (decided below).
     const replacing = !legacy && !!previousId && opsRework(input) && artifact.result.summary.trimStart().startsWith(replaceMarker);
-    const replaced = replacing ? await this.previousPublication(previousId!) : null;
-    const continued = !legacy && previousId && !replacing ? await this.continuation(target, snapshot, previousId, baseBranch) : null;
-    const branch = continued?.branch ?? `sf/issue-${input.issueNumber}/${input.executionId}`;
+    let replaced = replacing ? await this.previousPublication(previousId!) : null;
+    let continued: Awaited<ReturnType<RuntimeCodingPublisher['continuation']>> = null;
+    let branch = `sf/issue-${input.issueNumber}/${input.executionId}`;
     const authorize = async () => {
       await this.authorize();
       const head = (await this.api.git.getRef({ ...target, ref: `heads/${baseBranch}` })).data.object.sha;
@@ -123,6 +124,16 @@ export class RuntimeCodingPublisher {
       validate: objectReceipt.parse, reconcile: async () => null,
       apply: async () => ({ sha: (await this.api.git.createTree({ ...target, base_tree: parent.tree.sha, tree })).data.sha }) });
     if (newTree.sha === parent.tree.sha && !held.length) throw new Error('NO_CHANGES');
+    // The earlier head's tree is what a continuation (or a replacement) must change; an equal tree is no change at all.
+    const treeOf = async (sha: string) => (await this.api.git.getCommit({ ...target, commit_sha: sha })).data.tree.sha;
+    if (replaced && !held.length && await treeOf(replaced.head) === newTree.sha) replaced = null;
+    if (!legacy && previousId && !replaced) {
+      continued = await this.continuation(target, snapshot, previousId, baseBranch);
+      if (continued) {
+        if (!held.length && await treeOf(continued.head) === newTree.sha) throw new Error('NO_CHANGES');
+        branch = continued.branch;
+      }
+    }
     const agentName = this.agent === 'claude' ? 'Claude' : 'Codex';
     const fingerprint = hash(artifact), message = `Implement #${input.issueNumber} with ${agentName}\n\nSF execution: ${input.executionId}\nBinding: ${hash(snapshot)}\nArtifact: ${fingerprint}`;
     // Explicit immutable author/committer dates make retries content-addressed, even after a lost response.
