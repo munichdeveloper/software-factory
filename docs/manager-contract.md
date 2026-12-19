@@ -26,8 +26,11 @@ Secret provisioning is independent and requires explicit repository authorizatio
 
 Dispatch `factory-manager.yml` with mode=manager and dry_run=true. Its pinned SF
 Action writes the artifact `sf-sanity-RUN_ID-ATTEMPT`, containing `sf-sanity.json`:
-formatVersion=1, mutationFree=true, passed (boolean), outcome, run/attempt and
-correlationId. A disabled factory produces passed=false. Missing/invalid artifacts
+formatVersion=1, mutationFree=true, passed (boolean), runId, runAttempt,
+productionVerified=false, and for regular runs also correlationId, outcome, errors
+and evaluated. A disabled factory writes only formatVersion, mutationFree,
+passed=false, reason='factory-disabled', runId, runAttempt and
+productionVerified=false (no outcome or correlationId). Missing/invalid artifacts
 or failed workflows are not successful checks. A passed check exercises read and
 planning paths only; it explicitly does not verify production side effects.
 Bootstrap, notifications, merges, worker publication, dispatch and deployment are
