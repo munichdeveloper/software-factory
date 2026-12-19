@@ -17,11 +17,11 @@ describe('merge pass budget (#381)', () => {
     vi.mocked(x.api.merge).mockImplementation(async n => { const p = prs.get(n)!; p.state = 'closed'; p.mergeSha = 'd'.repeat(40); p.mergeActorType = 'Bot'; return p.mergeSha; });
     return { ...x, prs };
   }
-  it('updates every branch behind its base in one pass and still reaches a green pull request after them', async () => {
+  it('updates only the front branch behind its base per pass (#921) and still reaches a green pull request after it', async () => {
     const x = several([351, 364, 379]); x.cfg.merge.maxActionsPerRun = 1;
     for (const n of [351, 364]) Object.assign(x.prs.get(n)!, { behindBy: 3, mergeState: 'BEHIND' });
     const report = await x.run();
-    expect(x.api.update).toHaveBeenCalledTimes(2); expect(report.updated).toBe(2);
+    expect(x.api.update).toHaveBeenCalledTimes(1); expect(x.api.update).toHaveBeenCalledWith(351, expect.anything()); expect(report.updated).toBe(1);
     expect(x.api.merge).toHaveBeenCalledTimes(1); expect(x.api.merge).toHaveBeenCalledWith(379, '9'.repeat(40), 'squash');
   });
   it('merges once per pass, keeps going for the others and merges the waiting one first in the next pass', async () => {

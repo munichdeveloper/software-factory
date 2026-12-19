@@ -83,6 +83,7 @@ export async function reviewCache(this: MergeManager, c: Candidate): Promise<Rev
   // repeated after the update (controla#135 waited 16 base commits behind for a review that never asked for one).
   if (this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length &&
     !['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(f.reviewDecision ?? '')) {
+    if (!this.claimFront(c.pass, f)) { this.queueWait(c.pass, f); return null; }
     at.phase = 'Branch-Aktualisierung';
     this.note(number, 'branch-update', `Branch lag ${f.behindBy ?? 'einige'} Commit(s) hinter der Basis.`);
     if (await this.updateBranch(f, snapshot, ownership, adopted, `Der Branch enthielt ${f.behindBy ?? 'einige'} neuere Commit(s) der Basis nicht und wurde von der Factory aktualisiert. Pflichtprüfungen, Validierung und KI-Review folgen für den neuen Stand.`)) report.updated++;

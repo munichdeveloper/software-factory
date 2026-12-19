@@ -66,3 +66,5 @@ queue under its task.
 
 A failed update caused by a conflict no longer ends the merge pass for the other pull
 requests.
+
+Only the front pull request of the merge queue is updated per pass; see [Merge queue](../merging.md#merge-queue-921).

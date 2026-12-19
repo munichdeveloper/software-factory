@@ -13,6 +13,7 @@ import { handedOverForChecks, conflict, reworkOrHandOver } from './conflict.js';
 import { baseRed, laterCommits, updateBranch, dispatch } from './branch-update.js';
 import { postMerge, closeStackPart, onBaseReason, taskUnchanged, alreadyOnBase, closeTaskOnBase, stacks, closedPull, finishStep } from './completion.js';
 import { predecessors, intake } from './intake.js';
+import { claimFront, queueWait, occupyFront } from './queue.js';
 import { checksStep } from './checks.js';
 import { reviewCache, reviewAndAssess } from './review.js';
 import { checkApproval, approvalOnTask, objectionCheck, approverOf, verdictStep, recheckStep, approvalStep } from './approval.js';
@@ -64,6 +65,9 @@ export class MergeManager {
   finishStep = finishStep;
   predecessors = predecessors;
   intake = intake;
+  claimFront = claimFront;
+  queueWait = queueWait;
+  occupyFront = occupyFront;
   checksStep = checksStep;
   reviewCache = reviewCache;
   reviewAndAssess = reviewAndAssess;
@@ -115,7 +119,7 @@ export class MergeManager {
       ...candidates.filter(n => failed.has(n))];
     // Every review account answered that it is used up (SF #393): no further review or risk call in this pass. Pull
     // requests that need one wait with their order kept; everything else (checks, updates, cached verdicts) goes on.
-    const pass: Pass = { report, paused: false, hold: this.options.reviewHold };
+    const pass: Pass = { report, paused: false, hold: this.options.reviewHold, queue: { front: null, waiting: [], alone: ordered.length === 1 } };
     for (const number of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number, issueNumber: snapshot.prs.find(p => p.number === number)?.closingIssues[0] ?? null });
       let f: MergeFacts | undefined;
@@ -140,6 +144,8 @@ export class MergeManager {
         const judged = { ...reviewable, ...reviewed };
         const verdict = await this.verdictStep(judged);
         if (!verdict) continue;
+        // Up to date and without a person to wait for: this pull request is in the merge queue's front (nobody else is updated).
+        this.occupyFront(pass, f);
         const verdicted = { ...judged, ...verdict };
         const live = await this.recheckStep(verdicted);
         if (!live) continue;

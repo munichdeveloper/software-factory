@@ -60,7 +60,7 @@ export interface Ownership { task: Snapshot['issues'][number]; status: string; p
 export type Task = Snapshot['issues'][number];
 export interface Report { reviewed: number; updated: number; merged: number; errors: string[] }
 /** State of one merge pass that every candidate shares. */
-export interface Pass { report: Report; paused: boolean; hold: ReviewHoldPort | undefined }
+export interface Pass { report: Report; paused: boolean; hold: ReviewHoldPort | undefined; queue: { front: number | null; waiting: number[]; alone: boolean } }
 /** What the steps of the pass know about the candidate they work on; `at.phase` names the step for an error message. */
 export interface Work { f: MergeFacts; number: number; snapshot: Snapshot; pass: Pass; at: { phase: string } }
 /** Ownership of the pull request and the facts that follow from it. */
