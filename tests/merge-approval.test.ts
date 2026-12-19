@@ -372,3 +372,13 @@ describe('objection stays until fixed (issue #595)', () => {
     expect((await x.run()).merged).toBe(1);
   });
 });
+it('logs begin, end and the phase durations of every merge pass (#919)', async () => {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const x = fixture(); await x.run();
+  const entry = log.mock.calls.map(c => { try { return JSON.parse(String(c[0])); } catch { return null; } }).find(e => e?.event === 'factory-merge-pass');
+  log.mockRestore();
+  expect(entry).toBeDefined();
+  expect(Date.parse(entry.endedAt) - Date.parse(entry.startedAt)).toBe(entry.durationMs);
+  expect(entry.pullRequests.length).toBeGreaterThan(0);
+  for (const pr of entry.pullRequests) for (const p of pr.phases) expect(typeof p.phase).toBe('string');
+});

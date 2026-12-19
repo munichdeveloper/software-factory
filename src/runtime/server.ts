@@ -359,7 +359,15 @@ export function runtimeServer(options: ServerOptions) {
           response.on('close', () => { if (!response.writableFinished) gone.abort(); });
           send(response, 200, await binding.controller.executeCoding(body.snapshot, body.binding, gone.signal));
         }
-        else if (path === '/v1/worker/publish' && body.result) send(response, 200, await binding.controller.publish(body.snapshot, body.binding, body.result));
+        else if (path === '/v1/worker/publish' && body.result) {
+          const published = await binding.controller.publish(body.snapshot, body.binding, body.result);
+          // A booked result with a pull request: reconcile now (like a webhook) instead of waiting for the next pass (#919).
+          if (published.artifacts.some(a => /^https:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/\d+$/.test(a))) {
+            const nudged = options.nudge?.(binding.repository.repositoryId) ?? false;
+            console.log(JSON.stringify({ event: 'factory-nudge', repositoryId: binding.repository.repositoryId, trigger: 'result.published', accepted: nudged }));
+          }
+          send(response, 200, published);
+        }
         else throw new Error('UNKNOWN_OPERATION');
         return;
       }

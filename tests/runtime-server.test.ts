@@ -27,6 +27,26 @@ async function fixture(merge?: { start: ReturnType<typeof vi.fn>; errors?: strin
   return { call, controller, managerToken, workerToken, cfg, store };
 }
 describe('private runtime HTTP boundaries', () => {
+  it('nudges the repository right after a booked result with a pull request, and not without one (#919)', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const nudge = vi.fn((id: number) => id === 42), f = await fixture(undefined, nudge);
+    const snapshot = { version: 1, repositoryId: 42, repository: 'owner/target',
+      release: { factorySha: 'a'.repeat(40), harnessSha: 'b'.repeat(40), workflowHash: 'c'.repeat(64), deploymentName: 'sf-coding', buildId: 'v1', taskQueue: 'sf-coding', schemaVersion: 1 },
+      admission: { actionId: 'd'.repeat(64), policyHash: 'e'.repeat(64), input: { contractVersion: '1.0', repository: 'owner/target', issueNumber: 2, taskVersion: 'f'.repeat(64),
+        description: 'Implement a safe change', acceptanceCriteria: ['Tests pass'], contextReferences: [], executionId: '1'.repeat(32), allowedActions: ['publish_result'],
+        limits: { timeoutMinutes: 5, maxOutputBytes: 16000 }, operation: 'sha256', worker: 'codex' } },
+      baseSha: '2'.repeat(40), specHash: 'f'.repeat(64), configHash: '3'.repeat(64), requireHumanGate: true };
+    const result = (artifacts: string[]) => ({ contractVersion: '1.0', executionId: '1'.repeat(32), issueNumber: 2, status: 'success', summary: 'Done', artifacts, error: null, proposedActions: [] });
+    const publish = async (artifacts: string[]) => {
+      f.controller.publish.mockResolvedValueOnce(result(artifacts));
+      return f.call('/v1/worker/publish', { snapshot, binding: '9'.repeat(64), result: result(artifacts) }, f.workerToken);
+    };
+    expect((await publish([])).status).toBe(200);
+    expect(nudge).not.toHaveBeenCalled();
+    expect((await publish(['https://github.com/owner/target/pull/916'])).status).toBe(200);
+    expect(nudge).toHaveBeenCalledExactlyOnceWith(42);
+    expect(log.mock.calls.map(c => c[0])).toContain(JSON.stringify({ event: 'factory-nudge', repositoryId: 42, trigger: 'result.published', accepted: true }));
+  });
   it('accepts webhook nudges from the manager only, without an actor or a GitHub request (#197)', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const nudge = vi.fn((id: number) => id === 42), f = await fixture(undefined, nudge);

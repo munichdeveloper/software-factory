@@ -170,3 +170,14 @@ it('keeps reconciling repositories with open tasks or pull requests the merge pa
   await vi.advanceTimersByTimeAsync(1000);
   expect(s.tryLocked.mock.calls.map(c => c[0]).slice(4)).toEqual([1, 2]);
 });
+
+it('logs start, end and duration of every reconciliation of a repository (#919)', async () => {
+  vi.useFakeTimers();
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  start([binding(1)], { store: store() as unknown as RuntimeStore }, 1000);
+  await vi.advanceTimersByTimeAsync(1000);
+  const entries = log.mock.calls.map(c => JSON.parse(c[0] as string)).filter(e => e.event === 'factory-reconcile');
+  expect(entries).toHaveLength(1);
+  expect(entries[0]).toMatchObject({ repositoryId: 1, durationMs: 0 });
+  expect(Date.parse(entries[0].endedAt) - Date.parse(entries[0].startedAt)).toBe(entries[0].durationMs);
+});

@@ -119,11 +119,15 @@ export class MergeManager {
       ...candidates.filter(n => failed.has(n))];
     // Every review account answered that it is used up (SF #393): no further review or risk call in this pass. Pull
     // requests that need one wait with their order kept; everything else (checks, updates, cached verdicts) goes on.
+    const startedAt = Date.now(), timeline: { pullRequest: number; phases: { phase: string; ms: number }[] }[] = [];
     const pass: Pass = { report, paused: false, hold: this.options.reviewHold, queue: { front: null, waiting: [], alone: ordered.length === 1 } };
     for (const number of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number, issueNumber: snapshot.prs.find(p => p.number === number)?.closingIssues[0] ?? null });
       let f: MergeFacts | undefined;
-      const at = { phase: 'GitHub-Zustand lesen' };
+      // Every phase change is timed, so a pull request's wait can be assigned to a phase (#919).
+      const phases: { phase: string; ms: number }[] = []; let current = 'GitHub-Zustand lesen', since = Date.now();
+      const at = { get phase() { return current; }, set phase(value: string) { const t = Date.now(); phases.push({ phase: current, ms: t - since }); current = value; since = t; } };
+      timeline.push({ pullRequest: number, phases });
       try {
         f = await this.read(number);
         if (!this.eligible(f, snapshot)) continue;
@@ -156,8 +160,11 @@ export class MergeManager {
         await this.finishStep({ ...rechecked, ...approved });
       } catch (error) {
         if (await this.failure({ f, number, snapshot, pass, at }, error)) break;
-      }
+      } finally { phases.push({ phase: current, ms: Date.now() - since }); }
     }
+    const endedAt = Date.now();
+    console.log(JSON.stringify({ event: 'factory-merge-pass', repository: this.api.repository, startedAt: new Date(startedAt).toISOString(), endedAt: new Date(endedAt).toISOString(),
+      durationMs: endedAt - startedAt, pullRequests: timeline.map(t => ({ pullRequest: t.pullRequest, phases: t.phases.filter(p => p.ms > 0) })) }));
     return report;
   }
 }
