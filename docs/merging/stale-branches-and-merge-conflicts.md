@@ -7,6 +7,14 @@ into the branch (GitHub "Update branch"), dispatches the validation workflow for
 new head and reviews only that head. A review of a stale state would only be repeated
 after the update. Each head/base pair is updated at most once.
 
+A moved base alone does not repeat a verdict (#728, #735). With the same own change (`ownKey`: the
+change's own diff, the checks, the labels and the policy), a positive AI verdict (`merge_review` with that `ownKey` and no
+rejection) is reused (`reusedOwn`) like a rejection: no new review, the verdict is not journaled again and no new
+"KI-Entscheidung" comment is posted. A pull request whose only next step is a person's merge (a `sf:doku` pull request above `low`, or
+a risk hand-over with `aboveThreshold: block`) is held: the Factory journals `merge_human_wait` with its `ownKey` and, while the own change stays the
+same, neither updates the branch nor reviews it nor comments when the base moves. Only after an own change it is updated and reviewed again.
+The status hint is the "Eine Person mergt diesen PR" text for `sf:doku`, otherwise "Nur ein Mensch kann diesen PR mergen ...".
+
 A red or pending required check does not skip this update: a branch behind its base is
 brought up to date first (note "Basis hat sich geändert; Branch wird aktualisiert und neu
 geprüft"), without a rework attempt, and only an updated head that is still red goes to the

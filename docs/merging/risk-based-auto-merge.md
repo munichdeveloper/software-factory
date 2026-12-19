@@ -56,7 +56,8 @@ large blast radius is.
   a check in parts, every part holding a file the objection names (all parts if it
   names none) must state it. A check that merely finds nothing new keeps the
   objection. Likewise a blocking review stands for a head with the same own change
-  (`ownKey` of `merge_review`). A person's approval (`/harness approve`) still
+  (`ownKey` of `merge_review`); a positive verdict of the same own change, checks, labels and policy is reused too
+  (`reusedOwn`, #728): a moved base triggers no new review and the verdict is not journaled again. A person's approval (`/harness approve`) still
   overrules a standing objection; where the objection check is off, risk is not
   enforced or `merge_pr` needs approval anyway, no objection is enforced.
 - **Model error, timeout, unparsable or empty answer:** no objection. Nothing is
@@ -119,8 +120,8 @@ carries `harness:managed` is a documentation order. `sf:doku` set by a person or
   `harness:ready`. The proof is the order itself (task number, the App, creation time). A text change by an account without write access
   after the creation revokes it (`READY_CONTENT_CHANGED`), like for any grant.
 - **Pull request:** the pull request of the order gets the label `sf:doku` in the merge pass. The Factory validates and reviews it like any
-  pull request (rework after findings runs as usual, so does a branch update), and merges it only when its risk class for the reviewed head is `low` (it then takes the normal approval and merge step, repository settings such as `merge_pr: deny` unchanged); a pull request above `low` or without a risk class waits for a person, whatever `autoMergeUpTo` or the objection check say, and no `/harness approve` is asked. The status comment then says: "Eine Person mergt diesen PR".
+  pull request (rework after findings runs as usual, so does a branch update until the pull request waits for a person), and merges it only when its risk class for the reviewed head is `low` (it then takes the normal approval and merge step, repository settings such as `merge_pr: deny` unchanged); a pull request above `low` or without a risk class waits for a person, whatever `autoMergeUpTo` or the objection check say, and no `/harness approve` is asked. The status comment then says: "Eine Person mergt diesen PR". The Factory journals `merge_human_wait` with the `ownKey` (also for a risk hand-over with `aboveThreshold: block`, status hint "Nur ein Mensch kann diesen PR mergen ..."); while the own change stays the same, a moved base causes no branch update, no review and no comment (#735).
 - **Queue and ops agent:** the task stands in the stage `awaiting-person` ("wartet auf eine Person", group "Wartet auf dich"), no hang. While the
-  pull request is green the ops agent starts no run for it; a red or conflicting pull request is a hang as usual.
+  pull request is green the ops agent starts no run for it (#754: this holds for every pull request that only a person can merge, `humanMerge === true`, that is not a draft, is `CLEAN` and has no red required check; the merge steps `ops`, `review-rejected`, `handover`, `checks-failed`, `conflict` and `error` are excluded, so rejected or handed-over pull requests still get ops runs); a red or conflicting pull request is a hang as usual.
 - **End:** a person merges the pull request and the order ends as done; a person closes it without a merge and the order ends too (the issue is closed
   as not planned, no restart).
