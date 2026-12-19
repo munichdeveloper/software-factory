@@ -1,11 +1,11 @@
 # Konzept: Abgleich per GitHub-Webhook statt Dauer-Polling
 
-Stand: 2026-11-18. Status: in Umsetzung (#197). Broker-Seite: `POST /v1/repositories/{id}/nudge`.
+Stand: 2026-12-19 (Konzept vom 2026-11-18, #197). Status: Broker-Teil umgesetzt (Nudge, Serialisierung pro Repo, eigener Runner-Takt, Produktiv-Takt 900 s). Broker-Seite: `POST /v1/repositories/{id}/nudge` (Vertrag in §4.2); zusätzlich stößt `/v1/worker/publish` einen Nudge an (#919).
 
 ## 1. Ausgangslage und Problem
 
 Der Runtime-Broker gleicht jedes registrierte Repository in einem festen Takt ab (`FACTORY_RECONCILE_INTERVAL_SECONDS`,
-bis #140 alle 180 s, seitdem 360 s). Ein Durchlauf über alle sechs Repositories kostet etwa 450 GitHub-Anfragen,
+zur Zeit des Konzepts alle 180 s bzw. 360 s; Code-Standard ohne Variable ist heute 180 s, das Produktiv-Compose setzt 900 s). Ein Durchlauf über alle sechs Repositories kostet etwa 450 GitHub-Anfragen,
 egal ob sich etwas geändert hat. Am 2026-11-18 hat der Broker damit allein das Kontingent der GitHub-App-Installation
 (5.000 Anfragen pro Stunde) aufgebraucht. Danach scheiterte jeder Abgleich mit `GITHUB_HTTP_403`, und Slack meldete
 „Abgleich scheitert wiederholt“ für alle Repos.
@@ -73,18 +73,26 @@ Die Entprellung fängt das ab. Wenn das in den Logs zu viel wird, filtert der Ma
 
 ### 4.2 Broker: Abgleich serialisieren, Takt verlängern
 
-- **Pro Repository ein Abgleich gleichzeitig.** Läuft schon einer, merkt sich der Broker „noch einmal“ und hängt
-  genau einen weiteren Durchlauf an. Das gilt für Webhook-Anstöße und Takt gleichermaßen. Vorher prüfen, ob
-  `reconcileBinding` das heute schon verhindert. Bei Bedarf ein `Map<repoId, Promise>`-Riegel in `server.ts`.
-- **Sicherheitsnetz-Takt** über `FACTORY_RECONCILE_INTERVAL_SECONDS`, Ziel 900 s (15 min). Er fängt verlorene
-  Webhooks, einen ausgefallenen Manager und zeitgesteuerte Dinge ab.
+- **Pro Repository ein Abgleich gleichzeitig (umgesetzt).** `startReconcileSchedule` (`src/runtime/schedule.ts`) hält eine
+  Map pro Repo mit dem laufenden Abgleich und einem `again`-Flag. Nudges während eines Abgleichs setzen das Flag und
+  ergeben genau einen Folgedurchlauf. Hält ein anderer Aufrufer den Repo-Lock (`BUSY`), wird der Nudge nach
+  `busyRetryMs` (Standard 10 s) wiederholt. Der Takt-Durchlauf überspringt Repos mit laufendem Abgleich und wartet
+  nicht darauf. Idle-Repos (letzter Abgleich ohne Arbeit) lässt er unter der Limit-Reserve aus (`deferred`).
+- **Sicherheitsnetz-Takt** über `FACTORY_RECONCILE_INTERVAL_SECONDS`. Code-Standard ohne Variable ist 180 s (max. 3600,
+  `0` = aus, Nudges funktionieren weiter). Das Produktiv-Compose (`operations/temporal-runtime/compose.production.yaml`)
+  setzt 900 s (15 min). Er fängt verlorene Webhooks, einen ausgefallenen Manager und zeitgesteuerte Dinge ab.
+- **Nudge-Endpunkt** `POST /v1/repositories/{id}/nudge`: Body optional `{event}` (Muster
+  `^[a-z_]{1,40}(\.[a-z_]{1,40})?$`). Antwort 202 `{repositoryId, accepted: true}`; 404, wenn kein Nudge konfiguriert ist;
+  `UNKNOWN_REPOSITORY` bei unbekanntem Repo. Der Broker loggt `factory-nudge` mit `trigger` (= `event`). Auch
+  `/v1/worker/publish` löst einen Nudge aus, wenn unter den Artefakten eine PR-URL steht: Log `factory-nudge` mit
+  `trigger: "result.published"` und `accepted` (#919).
 - **Zeitbasierte Prüfungen unabhängig vom Takt.** Der Sanity-Check zählt heute Durchläufe (feste 10 Durchläufe).
   Bei unregelmäßigen, webhookgetriebenen Durchläufen ändert sich damit die Bedeutung. Das sollte auf Zeit umgestellt
   werden (z. B. „seit 30 min fehlerhaft“) oder nur Takt-Durchläufe zählen. Retry-Wartezeiten
   hängen schon heute an Zeitstempeln. Ihre Auflösung wird höchstens so grob wie der Takt (15 min), was reicht.
-- Der Runner-Fallback (`startRunnerFallback`) hängt heute am selben Intervall (`max(interval, 60)`). Er braucht
-  einen eigenen Takt (z. B. 120 s), weil abgelehnte Jobs schnell auf den eigenen Runner umziehen sollen. Alternativ
-  stößt der Manager ihn bei `workflow_run` mit `conclusion: failure` an.
+- Der Runner-Fallback (`startRunnerFallback`) läuft mit eigenem Takt `FACTORY_RUNNER_INTERVAL_SECONDS` (Standard 180,
+  erlaubt 60–3600), unabhängig von `FACTORY_RECONCILE_INTERVAL_SECONDS` (`src/runtime/main.ts`). Abgelehnte Jobs ziehen
+  so schnell auf den eigenen Runner um.
 
 ### 4.3 Sicherheit
 
@@ -101,7 +109,10 @@ Die Entprellung fängt das ab. Wenn das in den Logs zu viel wird, filtert der Ma
 | GitHub-Anfragen pro Stunde | ~5.000 (am Limit) | geschätzt unter 1.000, die meisten davon 304 |
 | Reaktion auf neues `harness:ready` | bis 3 min (jetzt 6 min) | wenige Sekunden plus Entprellzeit |
 
-Die Zahlen sind Schätzungen. Nach dem Umbau werden sie mit den `github-requests`-Zeilen des Brokers gemessen.
+Die Zahlen sind Schätzungen. Nach dem Umbau werden sie mit den `github-requests`-Zeilen des Brokers gemessen. Für die Zeiten loggt der Broker
+je Abgleich `factory-reconcile` (`repositoryId`, `startedAt`, `endedAt`, `durationMs`) und je Merge-Durchlauf
+`factory-merge-pass` (`repository`, `startedAt`, `endedAt`, `durationMs`, je PR die Phasen mit `ms`). Nicht zu
+verwechseln mit dem Manager-Queue-Job `factory-reconcile` aus §4.
 
 ## 6. Umsetzung in Schritten
 
@@ -111,9 +122,9 @@ Die Zahlen sind Schätzungen. Nach dem Umbau werden sie mit den `github-requests
 2. **GitHub-App-Einstellungen** (Johannes, einmalig): Ereignisse `issues`, `issue_comment`, `pull_request_review`,
    `check_suite`, `status` abonnieren. Manager und Factory-Runtime nutzen dieselbe App (Johannes, 2026-11-18). Die
    Webhook-URL und das Secret des Managers gelten also schon, es kommen nur Ereignisse hinzu.
-3. **software-factory**: Abgleich pro Repo serialisieren, Sanity-Streaks auf Zeit umstellen, Runner-Fallback
-   eigener Takt.
-4. **Umschalten**: Takt per Deploy auf 900 s, eine Woche beobachten (Reaktionszeit, `github-requests`, verpasste
+3. **software-factory** (Serialisierung pro Repo und eigener Runner-Takt umgesetzt): Sanity-Streaks auf Zeit umstellen
+   ist ungeprüft und hier nicht bestätigt.
+4. **Umschalten** (Takt 900 s im Produktiv-Compose umgesetzt): eine Woche beobachten (Reaktionszeit, `github-requests`, verpasste
    Ereignisse). Die bisherigen Notbehelfe (#140, #141) bleiben als Grundlage bestehen.
 
 ## 7. Offene Fragen
