@@ -218,6 +218,8 @@ export interface OpsPull {
   mergeStep: string | null; mergeDetail: string | null;
   /** Whether the pull request carries the adopt label (sf:automerge). */
   adopted: boolean;
+  /** The Factory does not merge in this repository (merge off or merge_pr denied): the next step of a green pull request is a person's merge (#754). */
+  humanMerge?: boolean;
   /** Commits of the base the head does not contain (null: unknown) and the number of open review threads (#838); absent where the observation does not know them. */
   behindBy?: number | null; unresolvedThreads?: number;
 }
@@ -380,7 +382,14 @@ const waitsForPerson: ReadonlySet<QueueStage> = new Set(['awaiting-grant', 'awai
 const movingStages: ReadonlySet<QueueStage> = new Set(['starting', 'running', 'queued', 'retry', 'refused']);
 const passingCheckStates: ReadonlySet<string> = new Set(['success', 'neutral', 'skipped']);
 /** A green documentation pull request (sf:doku) the merge pass held waits for a person to merge it, by design (software-factory#805); a `low` one takes the normal merge way. A red or conflicting one is a hang as usual. */
-const awaitsMerge = (p: OpsPull) => p.labels.includes('sf:doku') && p.mergeStep === 'waiting' && p.mergeDetail === dokuMergeText && p.mergeState === 'CLEAN' && p.checks.every(c => passingCheckStates.has(c.state));
+const awaitsDokuMerge = (p: OpsPull) => p.labels.includes('sf:doku') && p.mergeStep === 'waiting' && p.mergeDetail === dokuMergeText && p.mergeState === 'CLEAN' && p.checks.every(c => passingCheckStates.has(c.state));
+/**
+ * A pull request whose only next step is a person's merge (#754): in a repository without Factory merge it is CLEAN, not a draft, has no red
+ * required check and no hand-over; an ops run would have nothing to do. Red checks, a conflict or a failed validation stay the agent's.
+ */
+const awaitsHumanMerge = (p: OpsPull) => p.humanMerge === true && !p.draft && p.mergeState === 'CLEAN' && !p.checks.some(c => c.required === true && redCheckStates.includes(c.state))
+  && !p.labels.some(l => l === needsHumanLabel || l === 'harness:failed' || l === 'harness:blocked' || l === 'sf:blocked') && !p.unresolvedThreads;
+const awaitsMerge = (p: OpsPull) => awaitsDokuMerge(p) || awaitsHumanMerge(p);
 /**
  * A Factory pull request whose held-back GitHub folder change waits for a person's approval (software-factory#807): no hang, no run.
  * A run would only rework the change into a new approval id; the person's approval is the way forward.
@@ -395,7 +404,7 @@ export function heldApprovalOf(p: OpsPull): { id: string | null; files: string[]
 }
 /** A documentation order whose open pull requests are all green: waits for a person, no hang, no run. */
 const docWaits = (t: OpsTask, obs: OpsObservation) => {
-  if (t.stage !== 'awaiting-person') return false;
+  if (t.stage !== 'awaiting-person' && t.stage !== 'awaiting-pr') return false;
   // Every pull request of the task must be known and green: no pull request, or an unknown one, is no reason to wait (an ordinary hang).
   const pulls = t.pullRequests.map(n => obs.pulls.find(p => p.number === n));
   return pulls.length > 0 && pulls.every(p => p !== undefined && awaitsMerge(p));

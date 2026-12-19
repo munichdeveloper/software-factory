@@ -6,6 +6,7 @@ import { emptyChangeError, needsHumanLabel, type MergeFacts, type MergePort, typ
 import { findingMarker } from './review-comments.js';
 import { isWorkflowFile } from './workflow-risk.js';
 import { safeRepoPath } from './base-files.js';
+import { generatedHint, isBuiltinGenerated } from './parts.js';
 import { isLockfile, lockfileSummary } from './lockfile.js';
 import { validationPlanSchema } from '../runtime/validation-contract.js';
 import { stackBranch, stackBranchOrigin } from '../state/stack.js';
@@ -172,8 +173,12 @@ export class GitHubMergePort implements MergePort {
       if (entry) {
         const how = entry.regenerate ? 'CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand.'
           : 'CI führt den Befehl aus und schlägt fehl, wenn die eingecheckten Dateien davon abweichen.';
-        const summary = `Generierte Datei (${file.status}, ${file.changes} geänderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. ${how}`;
+        const summary = generatedHint(file, `Erzeugt mit \`${entry.command}\`. ${how}`);
         changes.push({ path: file.filename, status: file.status, patch: summary, content: null, contentScope: 'generated' });
+        continue;
+      }
+      if (isBuiltinGenerated(file.filename)) {
+        changes.push({ path: file.filename, status: file.status, patch: generatedHint(file, 'Die Datei wird von einem Generator geschrieben (Drizzle); die Migrations-SQL-Dateien enthalten die Änderung.'), content: null, contentScope: 'generated' });
         continue;
       }
       // A generated lockfile is reviewed as its package list, not as a raw diff GitHub may not even return.
@@ -234,7 +239,7 @@ export class GitHubMergePort implements MergePort {
     for (const raw of [...new Set(paths)]) {
       const path = safeRepoPath(raw);
       if (!path) { out.push({ path: raw, content: null, refused: 'Pfad liegt außerhalb des Repositorys' }); continue; }
-      if (generated.some(e => e.paths.some(p => path === p || path.startsWith(`${p}/`)))) { out.push({ path, content: null, refused: 'generierte Datei' }); continue; }
+      if (isBuiltinGenerated(path) || generated.some(e => e.paths.some(p => path === p || path.startsWith(`${p}/`)))) { out.push({ path, content: null, refused: 'generierte Datei' }); continue; }
       if (isLockfile(path)) { out.push({ path, content: null, refused: 'generierte Lockfile' }); continue; }
       try {
         const { data } = await noRead(path, facts.base);

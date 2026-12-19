@@ -39882,8 +39882,8 @@ var require_resolve = __commonJS({
       }
       return count2;
     }
-    function getFullPath(resolver, id = "", normalize3) {
-      if (normalize3 !== false)
+    function getFullPath(resolver, id = "", normalize4) {
+      if (normalize4 !== false)
         id = normalizeId(id);
       const p = resolver.parse(id);
       return _getFullPath(resolver, p);
@@ -41512,7 +41512,7 @@ var require_fast_uri = __commonJS({
       }
       return stringScheme;
     }
-    function normalize3(uri, options) {
+    function normalize4(uri, options) {
       if (typeof uri === "string") {
         uri = /** @type {T} */
         normalizeString(uri, options);
@@ -41912,7 +41912,7 @@ var require_fast_uri = __commonJS({
     }
     var fastUri = {
       SCHEMES,
-      normalize: normalize3,
+      normalize: normalize4,
       resolve: resolve5,
       resolveComponent,
       equal,
@@ -65681,7 +65681,9 @@ ${record2.factors.map((f) => `- ${f.factor}: ${f.path} \u2013 ${f.explanation}`)
 }
 
 // src/acceptance/contract.ts
-var acceptanceResult = external_exports.enum(["passed", "failed", "not_testable"]);
+var acceptanceResult = external_exports.enum(["passed", "partial", "failed", "not_testable"]);
+var criterionResult = external_exports.enum(["passed", "failed", "not_testable", "covered_by_ci"]);
+var criterionKind = external_exports.enum(["app", "development"]);
 var acceptanceEnvName = external_exports.string().regex(/^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$/);
 var acceptanceLoginLabel = external_exports.string().regex(/^[A-Z0-9]{1,20}$/);
 var acceptanceExtraLoginSchema = external_exports.strictObject({ name: acceptanceLoginLabel, usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName });
@@ -65731,6 +65733,11 @@ var pentestRoleSchema = external_exports.strictObject({
   target: external_exports.literal("test")
 });
 var acceptanceRolesSchema = external_exports.array(external_exports.discriminatedUnion("kind", [bugHuntRoleSchema, uiReviewRoleSchema, pentestRoleSchema])).max(5).refine((list2) => new Set(list2.map((r) => r.kind)).size === list2.length, { message: "each role kind may appear once" });
+var acceptanceApiSchema = external_exports.strictObject({
+  baseUrl: external_exports.url({ protocol: /^https?$/ }).max(500),
+  tokenEnv: acceptanceEnvName.optional(),
+  login: external_exports.strictObject({ path: external_exports.string().regex(/^\/(?!\/)[^\s\\]{0,499}$/), tokenField: external_exports.string().regex(/^[A-Za-z0-9_-]{1,100}$/) }).optional()
+}).refine((api) => !(api.login && api.tokenEnv), { message: "login and tokenEnv exclude each other", path: ["login"] });
 var acceptanceDatabaseSchema = external_exports.strictObject({
   urlEnv: acceptanceEnvName,
   schemas: external_exports.array(external_exports.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,62}$/)).min(1).max(20)
@@ -65742,7 +65749,8 @@ var agentAnswerSchema = external_exports.strictObject({
   outcome: acceptanceResult,
   criteria: external_exports.array(external_exports.strictObject({
     criterion: text(1e3),
-    result: acceptanceResult,
+    kind: criterionKind.default("app"),
+    result: criterionResult,
     observed: text(600),
     screenshots: external_exports.array(fileName).max(10),
     evidenceFiles: external_exports.array(fileName).max(20).default([])
@@ -65751,8 +65759,17 @@ var agentAnswerSchema = external_exports.strictObject({
   followUp: external_exports.strictObject({ kind: followUpKind, title: text(200), observed: text(2e3), expected: text(2e3), acceptanceCriteria: external_exports.array(text(500)).min(1).max(10) }).optional()
 }).superRefine((answer, context2) => {
   if (answer.outcome === "failed" && !answer.followUp) context2.addIssue({ code: "custom", path: ["followUp"], message: "a failed acceptance needs followUp" });
-  if (answer.outcome === "passed" && answer.criteria.some((c) => c.result !== "passed")) context2.addIssue({ code: "custom", path: ["outcome"], message: "passed needs every criterion passed" });
-  if (answer.outcome === "failed" && !answer.criteria.some((c) => c.result === "failed")) context2.addIssue({ code: "custom", path: ["outcome"], message: "failed needs a failed criterion" });
+  const bad = (message, path4 = ["outcome"]) => context2.addIssue({ code: "custom", path: path4, message });
+  answer.criteria.forEach((c, i) => {
+    if (c.kind === "development" && c.result !== "covered_by_ci") bad("a development criterion has the result covered_by_ci", ["criteria", i, "result"]);
+    if (c.kind === "app" && c.result === "covered_by_ci") bad("covered_by_ci is only for development criteria", ["criteria", i, "result"]);
+  });
+  const app = answer.criteria.filter((c) => c.kind === "app");
+  const count2 = (r) => app.filter((c) => c.result === r).length;
+  if (answer.outcome === "passed" && (count2("passed") === 0 || count2("passed") !== app.length)) bad("passed needs every app criterion passed (and at least one)");
+  if (answer.outcome === "partial" && !(count2("failed") === 0 && count2("passed") > 0 && count2("not_testable") > 0)) bad("partial needs no failed, at least one passed and at least one not_testable app criterion");
+  if (answer.outcome === "failed" && count2("failed") === 0) bad("failed needs a failed app criterion");
+  if (answer.outcome === "not_testable" && (count2("failed") > 0 || count2("passed") > 0)) bad("not_testable needs an app criterion that could not be checked and none passed or failed");
 });
 var docCheckMaxBytes = 15e4;
 var docKinds = ["manual", "spec", "reference", "readme"];
@@ -65799,8 +65816,10 @@ var requestBase = external_exports.strictObject({
   usernameEnv: acceptanceEnvName.optional(),
   passwordEnv: acceptanceEnvName.optional(),
   notes: external_exports.string().max(2e3).optional(),
+  /** Role acceptance: `may-change` extends the rules of the system prompt (trusted, from the repository configuration). */
+  testData: external_exports.enum(["read-only", "may-change"]).optional(),
   /** Test API of the repository (`acceptance.api`): the agent gets the read-only http_get tool for it. */
-  api: external_exports.strictObject({ baseUrl: external_exports.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
+  api: acceptanceApiSchema.optional(),
   database: acceptanceDatabaseSchema.optional(),
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
   maxCostUsd: external_exports.number().positive().max(pentestMaxUsd),
@@ -66056,12 +66075,14 @@ var acceptanceSchema = external_exports.strictObject({
   login: external_exports.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
   maxTasksPerDay: external_exports.number().int().min(1).max(50),
   notes: external_exports.string().min(1).max(2e3).optional(),
+  /** Trust of the repository configuration (not of the notes): `may-change` lets the acceptance run create and change its own test data in the test instance. Without it `read-only`. */
+  testData: external_exports.enum(["read-only", "may-change"]).optional(),
   /** GitHub deployment environment whose successful deployments mark a task as deployed. Without it `production`. */
   deploymentEnvironment: external_exports.string().min(1).max(200).optional(),
   /** Private companion repository (`owner/name`, software-factory#796): security findings of the bug hunt become issues there. Without it nothing changes. */
   privateRepository: external_exports.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/).optional(),
-  /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding). */
-  api: external_exports.strictObject({ baseUrl: external_exports.url({ protocol: /^https?$/ }).max(500), tokenEnv: acceptanceEnvName.optional() }).optional(),
+  /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding); `login` (path, tokenField) signs in with `login` above instead and excludes tokenEnv. */
+  api: acceptanceApiSchema.optional(),
   /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */
   database: acceptanceDatabaseSchema.optional(),
   /** Additional test accounts for the roles (software-factory#716); the names are bound to the repository (acceptanceLogins). */
@@ -70618,6 +70639,8 @@ var eventSchema = external_exports.strictObject({
       ownKey: external_exports.string().length(64).optional()
     }),
     external_exports.strictObject({ type: external_exports.literal("merge_risk"), head: external_exports.string().length(40), base: external_exports.string().length(40), riskKey: external_exports.string().length(64), risk: riskRecordSchema }),
+    // The pull request's only next step is a person's merge; a moved base alone neither updates nor reviews it again (ownKey: as in merge_review).
+    external_exports.strictObject({ type: external_exports.literal("merge_human_wait"), head: external_exports.string().length(40), base: external_exports.string().length(40), ownKey: external_exports.string().length(64) }),
     external_exports.strictObject({ type: external_exports.literal("merge_intent"), prNumber: external_exports.number().int().positive(), head: external_exports.string().length(40), base: external_exports.string().length(40), reviewKey: external_exports.string().length(64) }),
     external_exports.strictObject({ type: external_exports.literal("merge_completed"), prNumber: external_exports.number().int().positive(), head: external_exports.string().length(40), mergeSha: external_exports.string().length(40) }),
     external_exports.strictObject({ type: external_exports.literal("branch_update"), head: external_exports.string().length(40), base: external_exports.string().length(40) }),
@@ -70727,6 +70750,9 @@ var eventSchema = external_exports.strictObject({
     // Written by the ops agent for a stuck task without an open pull request (software-factory#579): the order of an ops run on a new
     // branch from the base, with the hang context (already marked as untrusted data). The Manager starts it once.
     external_exports.strictObject({ type: external_exports.literal("ops_run_requested"), reviewKey: external_exports.string().length(64), opsContext: external_exports.string().max(opsContextMax).optional() }),
+    // Written by the Manager for an ops order (merge_changes_requested, cause ops) it cannot start (#867): the order names an attempt that is
+    // no source of the open pull request at the current task text. The code is the outcome of that order, read by the ops agent like a refused start.
+    external_exports.strictObject({ type: external_exports.literal("ops_order_refused"), reviewKey: external_exports.string().length(64), executionId: external_exports.string().regex(/^[a-f0-9]{32}$/), code: external_exports.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/) }),
     // Written once per review that hands a Factory pull request over to a person; the Slack notice handover_required reads it.
     external_exports.strictObject({
       type: external_exports.literal("merge_handover"),
@@ -71401,6 +71427,13 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const opsSource = opsPick && requestedFor !== latest ? requestedFor : void 0;
     const requestedEvent = events2[requestedAt]?.data;
     const requestedBy = requestedEvent?.type === "merge_changes_requested" ? requestedEvent : void 0;
+    const lastOpsOrderAt = hasOpenPR ? events2.findLastIndex((ev) => ev.data.type === "merge_changes_requested" && ev.data.cause === "ops") : -1;
+    const lastOpsOrder = events2[lastOpsOrderAt]?.data;
+    const opsOrderRefused = lastOpsOrder?.type === "merge_changes_requested" && !events2.slice(lastOpsOrderAt + 1).some((ev) => ev.data.type === "merge_changes_requested") && lastOpsOrderAt !== requestedAt && lastOpsOrderAt > events2.findLastIndex((ev) => ev.data.type === "intent") && !events2.some((ev) => ev.data.type === "ops_order_refused" && ev.data.reviewKey === lastOpsOrder.reviewKey) ? {
+      reviewKey: lastOpsOrder.reviewKey,
+      executionId: lastOpsOrder.executionId,
+      code: executions.find((e) => e.input.executionId === lastOpsOrder.executionId)?.input.taskVersion === version2 ? "OPS_ORDER_SOURCE_UNLINKED" : "OPS_ORDER_SOURCE_OUTDATED"
+    } : void 0;
     const requested = requestedBy?.review;
     const opsOrderSpent = requestedBy?.cause === "ops" && executions.some((e) => e.opsRework && !e.rejected && !e.subscriptionHeld && !e.infrastructure && events2.findIndex((ev) => ev.data.type === "intent" && ev.data.input.executionId === e.input.executionId) > requestedAt);
     const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
@@ -71468,6 +71501,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       conflictReworkAllowed,
       ...conflictReworkFor ? { conflictReworkFor } : {},
       opsReworks,
+      ...opsOrderRefused ? { opsOrderRefused } : {},
       ...opsRunOrder ? { opsRun: { ...opsRunData?.type === "ops_run_requested" && opsRunData.opsContext ? { context: opsRunData.opsContext } : {} } } : {},
       ...rejectedNoRework ? { rejectedNoRework, ...requestedBy ? { rejectedHead: requestedBy.head } : {} } : {},
       nextAttempt,
@@ -71775,7 +71809,7 @@ var validationReportSchema = external_exports.strictObject({
   runAttempt: external_exports.literal(1),
   status: external_exports.enum(["passed", "failed", "unsupported", "invalid"]),
   checks: validationCheckSchema.array().max(13),
-  reason: external_exports.enum(["CHECKS_COMPLETED", "CHECK_FAILED", "NO_PUBLISHABLE_CHANGES", "UNSUPPORTED_PROJECT", "VALIDATION_SETUP_FAILED", "SOURCE_CHANGED", "TEST_INFRASTRUCTURE_FAILED"]),
+  reason: external_exports.enum(["CHECKS_COMPLETED", "DOCS_ONLY", "CHECK_FAILED", "NO_PUBLISHABLE_CHANGES", "UNSUPPORTED_PROJECT", "VALIDATION_SETUP_FAILED", "SOURCE_CHANGED", "TEST_INFRASTRUCTURE_FAILED"]),
   modelSecretPresent: external_exports.literal(false),
   workspaceUnchanged: external_exports.boolean()
 });
@@ -73089,6 +73123,7 @@ var validationReasons = {
   VALIDATION_SETUP_FAILED: "the validation environment could not be set up",
   SOURCE_CHANGED: "the checks modified the source files",
   CHECKS_COMPLETED: "all checks completed",
+  DOCS_ONLY: "only documentation changed, no install, test or build needed",
   TEST_INFRASTRUCTURE_FAILED: "the test infrastructure did not work (the services.postgres database did not start, or the browser setup (`browser-install`) or launch failed); no rework is started, fix the validation plan or runner and retry"
 };
 function blocked(task, repository, readyIsGrant, config2) {
@@ -73131,8 +73166,8 @@ var holdReasons = {
   APPROVAL_REQUIRED: "the start needs a maintainer approval of this exact action",
   POLICY_DENIED: "the autonomy policy did not allow the start"
 };
-var dokuMergeText = "Eine Person mergt diesen PR; die Factory mergt Doku-PRs nie, unabh\xE4ngig von Risikoklasse und Einwandpr\xFCfung.";
-var dokuWaiting = ["Implemented and independently validated. **Waiting for a person to merge the documentation pull request** (`sf:doku`): the Factory never merges it."];
+var dokuMergeText = "Eine Person mergt diesen PR: nur Doku-PRs mit Risikoklasse low mergt die Factory selbst, Doku-PRs \xFCber low (oder ohne Risikobewertung) warten auf eine Person.";
+var dokuWaiting = ["Implemented and independently validated. **A documentation pull request** (`sf:doku`) with risk class `low` goes the normal merge way; only one above `low` (or without a risk class) waits for a person to merge it."];
 var dokuNeeds = "A person reviews and merges the pull request; closing it ends the order without a restart.";
 function statusView(task, config2, context2) {
   const running = task.executions.find((e) => e.active && e.runtime?.status === "running" && e.runtime.phase !== "awaiting-approval") ?? task.executions.find((e) => e.active && e.run);
@@ -73417,6 +73452,17 @@ var Manager = class {
       if (await this.github.canApprove(comment.author)) return comment.author;
     }
     return null;
+  }
+  /** Journals the outcome of each ops order that cannot start (#867), so it never ends silently; true when one was written. */
+  async recordRefusedOpsOrders(tasks) {
+    let written = false;
+    for (const t of tasks) {
+      const o = t.opsOrderRefused;
+      if (!o || t.issue.state !== "open") continue;
+      await this.event(t.issue.number, `ops-order-refused:${o.reviewKey}`, { type: "ops_order_refused", ...o });
+      written = true;
+    }
+    return written;
   }
   /** Records the approvals of held tasks as events; true when one was written. */
   async recordSubscriptionApprovals(tasks) {
@@ -73822,6 +73868,10 @@ ${marker2}`;
       tasks = reconstruct(snapshot2, this.config, this.now());
     }
     if (await this.withdrawEdited(tasks, report)) {
+      snapshot2 = await this.snapshot();
+      tasks = reconstruct(snapshot2, this.config, this.now());
+    }
+    if (await this.recordRefusedOpsOrders(tasks)) {
       snapshot2 = await this.snapshot();
       tasks = reconstruct(snapshot2, this.config, this.now());
     }
@@ -74913,6 +74963,98 @@ function safeRepoPath(raw) {
   return parts.join("/");
 }
 
+// src/merge/parts.ts
+var partsLimitError = "Review needs more parts than allowed";
+var contextLimitError = "Review context exceeds limit; no truncated approval";
+var excerptWindow = 200;
+var defaultMaxParts = 4;
+var builtinGeneratedPaths = ["drizzle/meta/"];
+var isBuiltinGenerated = (path4) => builtinGeneratedPaths.some((p) => path4.startsWith(p) || path4.includes(`/${p}`));
+var generatedHint = (file2, how) => `Generierte Datei ${file2.filename} (${file2.status}, ${file2.changes} ge\xE4nderte Zeilen); Inhalt und Diff sind nicht enthalten. ${how}`;
+var reviewBytes = (input2) => Buffer.byteLength(JSON.stringify({ ...input2, facts: { ...input2.facts, comments: [] } }));
+var groupKey = (path4) => (path4.split("/").at(-1) ?? path4).toLowerCase().replace(/\.(test|spec)(?=\.)/, "").replace(/\..*$/, "");
+function hunkRanges(patch, side) {
+  const ranges = [];
+  for (const m of patch.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const start = Number(side === "new" ? m[3] : m[1]), count2 = Number((side === "new" ? m[4] : m[2]) ?? "1");
+    ranges.push([Math.max(1, start), Math.max(start, start + count2 - 1)]);
+  }
+  return ranges;
+}
+function excerpt(change, window2 = excerptWindow) {
+  if (change.content === null) return null;
+  const ranges = hunkRanges(change.patch, change.status === "removed" ? "old" : "new");
+  if (!ranges.length) return null;
+  const lines2 = change.content.split("\n");
+  const merged = [];
+  for (const [a, b] of ranges.map(([a2, b2]) => [Math.max(1, a2 - window2), Math.min(lines2.length, b2 + window2)]).sort((x, y) => x[0] - y[0])) {
+    const last = merged.at(-1);
+    if (last && a <= last[1] + 1) last[1] = Math.max(last[1], b);
+    else merged.push([a, b]);
+  }
+  const out = [];
+  let next = 1;
+  for (const [a, b] of merged) {
+    if (a > next) out.push(`[\u2026 Zeilen ${next}\u2013${a - 1} nicht enthalten \u2026]`);
+    out.push(...lines2.slice(a - 1, b));
+    next = b + 1;
+  }
+  if (next <= lines2.length) out.push(`[\u2026 Zeilen ${next}\u2013${lines2.length} nicht enthalten \u2026]`);
+  return out.join("\n");
+}
+function reviewParts(input2, maxBytes, maxParts) {
+  if (reviewBytes(input2) <= maxBytes) return [input2];
+  if (maxParts < 2) throw new Error(contextLimitError);
+  const all = input2.changes.map((c) => ({ path: c.path, status: c.status, lines: changedLines(c.patch), patch: c.patch }));
+  const frame = (overview2) => ({ ...input2, changes: [], part: { index: maxParts, total: maxParts, otherFiles: overview2 } });
+  const withPatches = reviewBytes(frame(all)) <= maxBytes / 2;
+  const overview = withPatches ? all : all.map(({ patch: _patch, ...rest }) => {
+    void _patch;
+    return rest;
+  });
+  const budget = maxBytes - reviewBytes(frame(overview));
+  if (budget <= 0) throw new Error(contextLimitError);
+  const cost = (c) => Buffer.byteLength(JSON.stringify(c)) + 1;
+  const changes = input2.changes.map((change) => {
+    if (cost(change) <= budget) return change;
+    const content = excerpt(change);
+    const reduced = { ...change, content, contentScope: "excerpt" };
+    if (content === null || cost(reduced) > budget) throw new Error(contextLimitError);
+    return reduced;
+  });
+  const groups = /* @__PURE__ */ new Map();
+  for (const change of changes) groups.set(groupKey(change.path), [...groups.get(groupKey(change.path)) ?? [], change]);
+  const units = [...groups.values()].flatMap((g) => g.reduce((s, c) => s + cost(c), 0) <= budget ? [g] : g.map((c) => [c])).sort((a, b) => b.reduce((s, c) => s + cost(c), 0) - a.reduce((s, c) => s + cost(c), 0) || a[0].path.localeCompare(b[0].path));
+  const bins = [];
+  for (const unit of units) {
+    const size = unit.reduce((s, c) => s + cost(c), 0);
+    const bin = bins.find((b) => b.used + size <= budget);
+    if (bin) {
+      bin.used += size;
+      bin.changes.push(...unit);
+    } else bins.push({ used: size, changes: [...unit] });
+  }
+  if (bins.length > maxParts) throw new Error(partsLimitError);
+  const order = new Map(input2.changes.map((c, i) => [c.path, i]));
+  const parts = bins.map((b) => b.changes.sort((x, y) => order.get(x.path) - order.get(y.path))).sort((a, b) => order.get(a[0].path) - order.get(b[0].path)).map((own2, i, list2) => {
+    const paths = new Set(own2.map((c) => c.path));
+    return { ...input2, changes: own2, part: { index: i + 1, total: list2.length, otherFiles: overview.filter((f) => !paths.has(f.path)) } };
+  });
+  if (parts.some((p) => reviewBytes(p) > maxBytes)) throw new Error(contextLimitError);
+  return parts;
+}
+var clip2 = (text3, max) => text3.length <= max ? text3 : `${text3.slice(0, max - 1)}\u2026`;
+var rank2 = { merge: 0, update_branch: 1, defer: 2, request_changes: 3 };
+function combineReviews(reviews, total) {
+  const decision = reviews.reduce((d, r) => rank2[r.decision] > rank2[d] ? r.decision : d, "merge");
+  const approved2 = reviews.length === total && rank2[decision] <= rank2.update_branch;
+  const head = approved2 ? `KI-Review in ${total} Teilen, alle freigegeben.` : `KI-Review in ${total} Teilen; ${reviews.length < total ? `Teil ${reviews.length} hat nicht freigegeben, die \xFCbrigen wurden nicht mehr gepr\xFCft.` : "nicht alle Teile haben freigegeben."}`;
+  const share = Math.floor((3e3 - head.length - 2) / reviews.length) - 20;
+  const reason = clip2([head, ...reviews.map((r, i) => `Teil ${i + 1}/${total} (${r.decision}): ${clip2(r.reason, Math.max(50, share))}`)].join("\n"), 3e3);
+  const findings = reviews.flatMap((r, i) => r.findings.map((f) => ({ ...f, explanation: clip2(`Teil ${i + 1}/${total}: ${f.explanation}`, 2e3) }))).sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).slice(0, 15);
+  return { decision, reason, findings };
+}
+
 // src/merge/lockfile.ts
 var lockfileNames = ["package-lock.json", "npm-shrinkwrap.json"];
 var isLockfile = (path4) => lockfileNames.includes(path4.split("/").at(-1));
@@ -75162,8 +75304,12 @@ var GitHubMergePort = class {
       const entry = generated.find((e) => e.paths.some((p) => file2.filename === p || file2.filename.startsWith(`${p}/`)));
       if (entry) {
         const how = entry.regenerate ? "CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand." : "CI f\xFChrt den Befehl aus und schl\xE4gt fehl, wenn die eingecheckten Dateien davon abweichen.";
-        const summary2 = `Generierte Datei (${file2.status}, ${file2.changes} ge\xE4nderte Zeilen), erzeugt mit \`${entry.command}\`; Inhalt und Diff sind nicht enthalten. ${how}`;
+        const summary2 = generatedHint(file2, `Erzeugt mit \`${entry.command}\`. ${how}`);
         changes.push({ path: file2.filename, status: file2.status, patch: summary2, content: null, contentScope: "generated" });
+        continue;
+      }
+      if (isBuiltinGenerated(file2.filename)) {
+        changes.push({ path: file2.filename, status: file2.status, patch: generatedHint(file2, "Die Datei wird von einem Generator geschrieben (Drizzle); die Migrations-SQL-Dateien enthalten die \xC4nderung."), content: null, contentScope: "generated" });
         continue;
       }
       if (isLockfile(file2.filename) && (file2.status === "added" || file2.status === "modified" || file2.status === "removed")) {
@@ -75235,7 +75381,7 @@ var GitHubMergePort = class {
         out.push({ path: raw, content: null, refused: "Pfad liegt au\xDFerhalb des Repositorys" });
         continue;
       }
-      if (generated.some((e) => e.paths.some((p) => path4 === p || path4.startsWith(`${p}/`)))) {
+      if (isBuiltinGenerated(path4) || generated.some((e) => e.paths.some((p) => path4 === p || path4.startsWith(`${p}/`)))) {
         out.push({ path: path4, content: null, refused: "generierte Datei" });
         continue;
       }
@@ -75675,7 +75821,7 @@ var factsKey = (f) => ({
 var rejects = (review) => review.findings.some((x) => x.severity === "blocking") || ["request_changes", "defer"].includes(review.decision);
 var failedCheck = (state) => ["failure", "timed_out", "cancelled", "startup_failure", "error"].includes(state);
 var blockedLabel = (f) => f.labels.some((l) => ["sf:blocked", "harness:blocked"].includes(l));
-var clip2 = (s, n) => s.length > n ? `${s.slice(0, n - 1)}\u2026` : s;
+var clip3 = (s, n) => s.length > n ? `${s.slice(0, n - 1)}\u2026` : s;
 var passingStates = /* @__PURE__ */ new Set(["success", "neutral", "skipped"]);
 var baseChanged = "Basis hat sich ge\xE4ndert; Branch wird aktualisiert und neu gepr\xFCft";
 var behind = (f, config2) => config2.merge.protection === "factory" ? !!f.behindBy : f.mergeState === "BEHIND";
@@ -75956,18 +76102,18 @@ var checksReview = (red) => {
   const reason = `${red.length === 1 ? "Die Pr\xFCfung" : "Die Pr\xFCfungen"} ${red.map((c) => c.name).join(", ")} ${red.length === 1 ? "ist" : "sind"} auf dem Head fehlgeschlagen. Behebe die Ursache im Code und pushe einen neuen Commit.` + (scanner.length ? " Ein Secret-Scanner hat einen Fund gemeldet (" + scanner.map((c) => c.name).join(", ") + "): Ersetze den markierten Wert durch einen offensichtlichen Platzhalter (z. B. `example-api-key`, `dummy-token`, `REPLACE_ME`). Erfinde keine echt aussehenden Zugangsdaten. Schlie\xDFe, markiere oder ignoriere den Fund nicht selbst und \xE4ndere keine Scanner-Konfiguration." : "");
   return {
     decision: "request_changes",
-    reason: clip2(reason, 3e3),
+    reason: clip3(reason, 3e3),
     findings: red.slice(0, 15).map((c) => ({
-      path: clip2(`Pr\xFCfung: ${c.name}`, 500),
+      path: clip3(`Pr\xFCfung: ${c.name}`, 500),
       severity: "blocking",
-      explanation: clip2(`Status ${c.state}.${c.summary ? ` ${c.summary}` : ""}${scannerCheck.test(c.name) ? " Wert durch einen offensichtlichen Platzhalter ersetzen; den Fund nicht selbst schlie\xDFen." : ""}`, 2e3)
+      explanation: clip3(`Status ${c.state}.${c.summary ? ` ${c.summary}` : ""}${scannerCheck.test(c.name) ? " Wert durch einen offensichtlichen Platzhalter ersetzen; den Fund nicht selbst schlie\xDFen." : ""}`, 2e3)
     }))
   };
 };
 var threadsReview = (threads) => ({
   decision: "request_changes",
-  reason: clip2(`Es gibt ${threads.length} ungel\xF6ste Review-Diskussion(en) am PR. Arbeite jeden Kommentar im Code ein und pushe einen neuen Commit; die Factory l\xF6st Diskussionen nicht selbst auf.`, 3e3),
-  findings: threads.slice(0, 15).map((t, i) => ({ path: `Review-Diskussion ${i + 1}`, severity: "blocking", explanation: clip2(t, 2e3) }))
+  reason: clip3(`Es gibt ${threads.length} ungel\xF6ste Review-Diskussion(en) am PR. Arbeite jeden Kommentar im Code ein und pushe einen neuen Commit; die Factory l\xF6st Diskussionen nicht selbst auf.`, 3e3),
+  findings: threads.slice(0, 15).map((t, i) => ({ path: `Review-Diskussion ${i + 1}`, severity: "blocking", explanation: clip3(t, 2e3) }))
 });
 function handedOverForChecks(f, red) {
   const repository = this.api.repository.toLowerCase();
@@ -76092,6 +76238,16 @@ async function updateBranch(f, snapshot2, ownership2, adopted, done) {
     await this.explain(f, why);
     return false;
   }
+  if (ownership2 && !adopted && this.tasks?.comments) {
+    const fresh = await this.tasks.comments(ownership2.task.number);
+    const live2 = { ...snapshot2, comments: new Map(snapshot2.comments).set(ownership2.task.number, fresh) };
+    if (this.reworkRunning(f, live2, ownership2)) {
+      const why = "Eine Nacharbeit dieses PR l\xE4uft und ver\xF6ffentlicht auf diesem Branch; die Branch-Aktualisierung folgt nach ihrer Ver\xF6ffentlichung.";
+      this.note(f.number, "waiting", why);
+      await this.explain(f, why);
+      return false;
+    }
+  }
   const key = `branch-update:${hash2({ head: f.head, base: f.base })}`;
   if (this.events(f).some((e) => e.key === key)) {
     await this.explain(f, "Branch-Aktualisierung wurde bereits angefordert; GitHub-Status pr\xFCfen.");
@@ -76122,95 +76278,6 @@ async function dispatch(f, workflow, ref, sha6) {
   if (!await this.api.workflowAvailable(workflow, ref)) return;
   await this.api.dispatch(workflow, ref);
   await this.event(f, key, { type: "workflow_dispatch", workflow, ref, sha: sha6 });
-}
-
-// src/merge/parts.ts
-var partsLimitError = "Review needs more parts than allowed";
-var contextLimitError = "Review context exceeds limit; no truncated approval";
-var excerptWindow = 200;
-var defaultMaxParts = 4;
-var reviewBytes = (input2) => Buffer.byteLength(JSON.stringify({ ...input2, facts: { ...input2.facts, comments: [] } }));
-var groupKey = (path4) => (path4.split("/").at(-1) ?? path4).toLowerCase().replace(/\.(test|spec)(?=\.)/, "").replace(/\..*$/, "");
-function hunkRanges(patch, side) {
-  const ranges = [];
-  for (const m of patch.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
-    const start = Number(side === "new" ? m[3] : m[1]), count2 = Number((side === "new" ? m[4] : m[2]) ?? "1");
-    ranges.push([Math.max(1, start), Math.max(start, start + count2 - 1)]);
-  }
-  return ranges;
-}
-function excerpt(change, window2 = excerptWindow) {
-  if (change.content === null) return null;
-  const ranges = hunkRanges(change.patch, change.status === "removed" ? "old" : "new");
-  if (!ranges.length) return null;
-  const lines2 = change.content.split("\n");
-  const merged = [];
-  for (const [a, b] of ranges.map(([a2, b2]) => [Math.max(1, a2 - window2), Math.min(lines2.length, b2 + window2)]).sort((x, y) => x[0] - y[0])) {
-    const last = merged.at(-1);
-    if (last && a <= last[1] + 1) last[1] = Math.max(last[1], b);
-    else merged.push([a, b]);
-  }
-  const out = [];
-  let next = 1;
-  for (const [a, b] of merged) {
-    if (a > next) out.push(`[\u2026 Zeilen ${next}\u2013${a - 1} nicht enthalten \u2026]`);
-    out.push(...lines2.slice(a - 1, b));
-    next = b + 1;
-  }
-  if (next <= lines2.length) out.push(`[\u2026 Zeilen ${next}\u2013${lines2.length} nicht enthalten \u2026]`);
-  return out.join("\n");
-}
-function reviewParts(input2, maxBytes, maxParts) {
-  if (reviewBytes(input2) <= maxBytes) return [input2];
-  if (maxParts < 2) throw new Error(contextLimitError);
-  const all = input2.changes.map((c) => ({ path: c.path, status: c.status, lines: changedLines(c.patch), patch: c.patch }));
-  const frame = (overview2) => ({ ...input2, changes: [], part: { index: maxParts, total: maxParts, otherFiles: overview2 } });
-  const withPatches = reviewBytes(frame(all)) <= maxBytes / 2;
-  const overview = withPatches ? all : all.map(({ patch: _patch, ...rest }) => {
-    void _patch;
-    return rest;
-  });
-  const budget = maxBytes - reviewBytes(frame(overview));
-  if (budget <= 0) throw new Error(contextLimitError);
-  const cost = (c) => Buffer.byteLength(JSON.stringify(c)) + 1;
-  const changes = input2.changes.map((change) => {
-    if (cost(change) <= budget) return change;
-    const content = excerpt(change);
-    const reduced = { ...change, content, contentScope: "excerpt" };
-    if (content === null || cost(reduced) > budget) throw new Error(contextLimitError);
-    return reduced;
-  });
-  const groups = /* @__PURE__ */ new Map();
-  for (const change of changes) groups.set(groupKey(change.path), [...groups.get(groupKey(change.path)) ?? [], change]);
-  const units = [...groups.values()].flatMap((g) => g.reduce((s, c) => s + cost(c), 0) <= budget ? [g] : g.map((c) => [c])).sort((a, b) => b.reduce((s, c) => s + cost(c), 0) - a.reduce((s, c) => s + cost(c), 0) || a[0].path.localeCompare(b[0].path));
-  const bins = [];
-  for (const unit of units) {
-    const size = unit.reduce((s, c) => s + cost(c), 0);
-    const bin = bins.find((b) => b.used + size <= budget);
-    if (bin) {
-      bin.used += size;
-      bin.changes.push(...unit);
-    } else bins.push({ used: size, changes: [...unit] });
-  }
-  if (bins.length > maxParts) throw new Error(partsLimitError);
-  const order = new Map(input2.changes.map((c, i) => [c.path, i]));
-  const parts = bins.map((b) => b.changes.sort((x, y) => order.get(x.path) - order.get(y.path))).sort((a, b) => order.get(a[0].path) - order.get(b[0].path)).map((own2, i, list2) => {
-    const paths = new Set(own2.map((c) => c.path));
-    return { ...input2, changes: own2, part: { index: i + 1, total: list2.length, otherFiles: overview.filter((f) => !paths.has(f.path)) } };
-  });
-  if (parts.some((p) => reviewBytes(p) > maxBytes)) throw new Error(contextLimitError);
-  return parts;
-}
-var clip3 = (text3, max) => text3.length <= max ? text3 : `${text3.slice(0, max - 1)}\u2026`;
-var rank2 = { merge: 0, update_branch: 1, defer: 2, request_changes: 3 };
-function combineReviews(reviews, total) {
-  const decision = reviews.reduce((d, r) => rank2[r.decision] > rank2[d] ? r.decision : d, "merge");
-  const approved2 = reviews.length === total && rank2[decision] <= rank2.update_branch;
-  const head = approved2 ? `KI-Review in ${total} Teilen, alle freigegeben.` : `KI-Review in ${total} Teilen; ${reviews.length < total ? `Teil ${reviews.length} hat nicht freigegeben, die \xFCbrigen wurden nicht mehr gepr\xFCft.` : "nicht alle Teile haben freigegeben."}`;
-  const share = Math.floor((3e3 - head.length - 2) / reviews.length) - 20;
-  const reason = clip3([head, ...reviews.map((r, i) => `Teil ${i + 1}/${total} (${r.decision}): ${clip3(r.reason, Math.max(50, share))}`)].join("\n"), 3e3);
-  const findings = reviews.flatMap((r, i) => r.findings.map((f) => ({ ...f, explanation: clip3(`Teil ${i + 1}/${total}: ${f.explanation}`, 2e3) }))).sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).slice(0, 15);
-  return { decision, reason, findings };
 }
 
 // src/merge/review.ts
@@ -76266,22 +76333,29 @@ async function reviewCache(c) {
   });
   const pr = f;
   const ownVerdict = async () => {
-    if (!this.events(pr).some((e) => e.data.type === "merge_review" && e.data.ownKey && rejects(e.data.review))) return void 0;
-    const fingerprint2 = await this.api.context(pr, this.config.merge.review.maxFiles, this.config.merge.review.maxContextBytes * (this.config.merge.review.maxParts ?? defaultMaxParts)).then((i) => changeFingerprint(i.changes), () => void 0);
-    return fingerprint2 ? ownKeyOf(fingerprint2) : void 0;
+    if (!this.events(pr).some((e) => e.data.type === "merge_review" && e.data.ownKey || e.data.type === "merge_human_wait")) return void 0;
+    const fingerprint3 = await this.api.context(pr, this.config.merge.review.maxFiles, this.config.merge.review.maxContextBytes * (this.config.merge.review.maxParts ?? defaultMaxParts)).then((i) => changeFingerprint(i.changes), () => void 0);
+    return fingerprint3;
   };
-  const ownKeyOf = (fingerprint2) => hash2({
+  const ownKeyOf = (fingerprint3, labels2) => hash2({
     protocol: "sf-merge-own-verdict-v1",
     repository: this.api.repository.toLowerCase(),
     sourceTask,
-    fingerprint: fingerprint2,
+    fingerprint: fingerprint3,
     checks: factsKey(pr).checks,
-    labels: factsKey(pr).labels,
+    labels: labels2 ? factsKey({ ...pr, labels: labels2 }).labels : factsKey(pr).labels,
     merge: mergePolicy,
     policy: policyVersion(this.config)
   });
-  const ownKey = cached2 ? void 0 : await ownVerdict();
+  const fingerprint2 = cached2 ? void 0 : await ownVerdict();
+  const ownKey = fingerprint2 ? ownKeyOf(fingerprint2) : void 0;
   const rejected = cached2 ? void 0 : this.events(f).find((e) => e.data.type === "merge_review" && rejects(e.data.review) && (e.data.verdictKey === verdictKey || !!ownKey && e.data.ownKey === ownKey));
+  const reused = cached2 || rejected || !ownKey ? void 0 : this.events(f).findLast((e) => e.data.type === "merge_review" && e.data.ownKey === ownKey && !rejects(e.data.review));
+  const waitsForPerson = !!ownKey && !cached2 && !rejected && this.events(f).some((e) => e.data.type === "merge_human_wait" && e.data.ownKey === ownKey);
+  if (waitsForPerson) {
+    this.note(number5, "waiting", dokuMergeText);
+    return null;
+  }
   if (rejected?.data.type === "merge_review") {
     const earlier = rejected.data;
     const wasBlocked = earlier.review.decision === "request_changes" || earlier.review.findings.some((x) => x.severity === "blocking");
@@ -76303,12 +76377,16 @@ Gepr\xFCfter Head: \`${f.head}\`.`
     return null;
   }
   if (this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length && !["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(f.reviewDecision ?? "")) {
+    if (!this.claimFront(c.pass, f)) {
+      this.queueWait(c.pass, f);
+      return null;
+    }
     at.phase = "Branch-Aktualisierung";
     this.note(number5, "branch-update", `Branch lag ${f.behindBy ?? "einige"} Commit(s) hinter der Basis.`);
     if (await this.updateBranch(f, snapshot2, ownership2, adopted, `Der Branch enthielt ${f.behindBy ?? "einige"} neuere Commit(s) der Basis nicht und wurde von der Factory aktualisiert. Pflichtpr\xFCfungen, Validierung und KI-Review folgen f\xFCr den neuen Stand.`)) report.updated++;
     return null;
   }
-  return { sourceTask, earlierRequest, reviewKey, verdictKey, cached: cached2, ownKeyOf };
+  return { sourceTask, earlierRequest, reviewKey, verdictKey, cached: cached2 ?? reused, ownKeyOf, ...fingerprint2 ? { fingerprint: fingerprint2 } : {} };
 }
 async function reviewAndAssess(c) {
   const { f, number: number5, at, pass, revalidated, held, heldPushed, heldCheck, sourceTask, earlierRequest, reviewKey, verdictKey, cached: cached2, ownKeyOf } = c;
@@ -76411,8 +76489,9 @@ async function reviewAndAssess(c) {
         round = again;
         total = second.length;
       }
-      const missing = second ? again.wanted : asked;
-      if (!second || again.wanted.length && !again.reviews.some((r) => !asksOnly(r) && rejects(r))) {
+      const delivered = new Set(baseFiles.filter((x) => x.content !== null).map((x) => x.path));
+      const missing = second ? again.wanted.filter((p) => !delivered.has(safeRepoPath(p) ?? p)) : asked;
+      if (!second || missing.length && !again.reviews.some((r) => !asksOnly(r) && rejects(r))) {
         const reason = `KI-Review braucht weitere Dateien der Basis, die nicht bereitgestellt werden konnten: ${missing.join(", ")}. Eine zweite Runde pro Head ist bereits verbraucht.`.slice(0, 3e3);
         located = { decision: "defer", reason, findings: [] };
         const result2 = mergeReviewSchema.parse(plainReview(located));
@@ -76438,7 +76517,7 @@ async function reviewAndAssess(c) {
     class: riskRank(assessed.class) < riskRank(ruleFloorClass) ? ruleFloorClass : assessed.class,
     sensitive: [...(assessed.sensitive ?? []).filter((h) => h.path !== ".github/"), { path: ".github/", reason: "\xC4nderung im GitHub-Ordner, von der Factory geschrieben" }].slice(-20)
   } : assessed;
-  const reviewedOwnKey = (review.decision === "request_changes" || review.findings.some((x) => x.severity === "blocking")) && !cached2 ? await load2().then((i) => ownKeyOf(changeFingerprint(i.changes)), () => void 0) : void 0;
+  const reviewedOwnKey = (review.decision !== "defer" || review.findings.some((x) => x.severity === "blocking")) && !cached2 ? await load2().then((i) => ownKeyOf(changeFingerprint(i.changes)), () => void 0) : void 0;
   await this.event(
     f,
     `merge-review:${reviewKey}`,
@@ -76512,6 +76591,33 @@ function mergeGate(f, config2) {
   }
   if (f.checks.some((c) => !["success", "neutral", "skipped"].includes(c.state))) return "Mindestens eine weitere Pr\xFCfung ist offen oder fehlgeschlagen.";
   return null;
+}
+
+// src/merge/doku.ts
+function dokuPull(f, owner) {
+  return f.labels.includes(dokuLabel) || !!owner && dokuOrder(owner, this.config.manager.trustedActors);
+}
+async function dokuHold(f, number5, own2) {
+  if (!f.labels.includes(dokuLabel) && this.api.addLabel) {
+    await this.api.addLabel(number5, dokuLabel);
+    f.labels = [...f.labels, dokuLabel];
+  }
+  const ownKey = await own2?.(f.labels);
+  if (ownKey) await this.event(f, `merge-human-wait:${ownKey}`, { type: "merge_human_wait", head: f.head, base: f.base, ownKey });
+  this.note(number5, "waiting", dokuMergeText);
+  await this.explain(f, dokuMergeText);
+}
+var dokuLow = (record2) => !!record2 && record2.source !== "error" && record2.class === "low";
+async function dokuStep(c) {
+  if (!this.dokuPull(c.live, c.liveOwner)) return false;
+  if (c.review.decision !== "merge") return false;
+  if (dokuLow(c.riskRecord)) return false;
+  const { maxFiles, maxContextBytes } = this.config.merge.review, maxParts = this.config.merge.review.maxParts ?? defaultMaxParts;
+  await this.dokuHold(c.live, c.number, async (labels2) => {
+    const fp = c.fingerprint ?? await this.api.context(c.f, maxFiles, maxContextBytes * maxParts).then((i) => changeFingerprint(i.changes), () => void 0);
+    return fp ? c.ownKeyOf(fp, labels2) : void 0;
+  });
+  return true;
 }
 
 // src/merge/completion.ts
@@ -76633,7 +76739,7 @@ async function finishStep(c) {
     if (await this.updateBranch(live2, snapshot2, ownership2, adopted, "KI hat eine Branch-Aktualisierung veranlasst. Neue Tests und eine neue KI-Entscheidung sind vor dem Merge erforderlich.")) report.updated++;
     return;
   }
-  if (this.dokuPull(live2, liveOwner)) {
+  if (this.dokuPull(live2, liveOwner) && !dokuLow(c.riskRecord)) {
     await this.dokuHold(live2, number5);
     return;
   }
@@ -76785,6 +76891,36 @@ async function intake(c) {
   return { ownership: ownership2, owner, adopted, revalidated, stackOrigin };
 }
 
+// src/merge/queue.ts
+function advances(f, byChecks) {
+  if (f.state !== "open" || f.draft || !f.sameRepository || blockedLabel(f) || f.labels.includes(needsHumanLabel) && !byChecks) return false;
+  const events2 = this.events(f).map((e) => e.data);
+  const granted = events2.some((d) => d.type === "merge_approval_granted" && d.head === f.head);
+  return granted || !events2.some((d) => d.type === "merge_approval_required" && d.head === f.head);
+}
+function claimFront(pass, f, byChecks = false) {
+  const queue = pass.queue;
+  if (queue.front === f.number) return true;
+  if (queue.front === null) {
+    if (!advances.call(this, f, byChecks)) return pass.queue.alone;
+    queue.front = f.number;
+    return true;
+  }
+  if (!queue.waiting.includes(f.number)) queue.waiting.push(f.number);
+  return false;
+}
+function queueWait(pass, f) {
+  if (pass.queue.front === null || pass.queue.front === f.number) {
+    this.note(f.number, "waiting", "Wartet auf eine Person; das Branch-Update folgt, sobald der PR ohne Person weiterkommt.");
+    return;
+  }
+  const place = pass.queue.waiting.indexOf(f.number) + 2;
+  this.note(f.number, "waiting", `Wartet in der Merge-Reihe (Platz ${place}) hinter #${pass.queue.front}: Branch-Update, Pr\xFCfungen und KI-Review folgen, sobald dieser PR vorne steht.`);
+}
+function occupyFront(pass, f) {
+  claimFront.call(this, pass, f);
+}
+
 // src/merge/checks.ts
 var missingChecksGraceMs = 5 * 6e4;
 async function checksStep(c) {
@@ -76796,6 +76932,10 @@ async function checksStep(c) {
     const checksOpen = failed.length > 0 || required2.some((name) => !f.checks.some((c2) => c2.name === name && passingStates.has(c2.state)));
     const updateKey = `branch-update:${hash2({ head: f.head, base: f.base })}`;
     if (checksOpen && f.sameRepository && !blockedLabel(f) && this.config.merge.updateBranch && behind(f, this.config) && !f.unresolvedThreads.length && !["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(f.reviewDecision ?? "") && !this.events(f).some((e) => e.key === updateKey)) {
+      if (!this.claimFront(c.pass, f, f.labels.includes(needsHumanLabel) && this.handedOverForChecks(f, f.checks.filter((c2) => failedCheck(c2.state))))) {
+        this.queueWait(c.pass, f);
+        return true;
+      }
       at.phase = "Branch-Aktualisierung bei roter Pr\xFCfung";
       if (f.labels.includes(needsHumanLabel) && this.handedOverForChecks(f, f.checks.filter((c2) => failedCheck(c2.state)))) await this.needsHuman(f, false);
       this.note(number5, "branch-update", baseChanged);
@@ -76841,6 +76981,7 @@ async function checksStep(c) {
     const running = f.checks.filter((c2) => !passingStates.has(c2.state) && !failedCheck(c2.state) && c2.state !== "action_required").map((c2) => c2.name);
     const pending = [.../* @__PURE__ */ new Set([...running, ...required2.filter((name) => !f.checks.some((c2) => c2.name === name))])];
     if (pending.length && !actionRequired) {
+      this.occupyFront(c.pass, f);
       const missing = required2.filter((name) => !f.checks.some((c2) => c2.name === name));
       const waitKey = `merge-checks-missing:${hash2({ head: f.head, missing })}`;
       const since = !running.length && missing.length && f.checks.length ? this.events(f).find((e) => e.key === waitKey)?.at : void 0;
@@ -76873,8 +77014,8 @@ async function checksStep(c) {
 // src/merge/approval.ts
 var objectionReview = (reasons) => ({
   decision: "request_changes",
-  reason: clip2("Die Einwandpr\xFCfung vor dem Merge hat einen konkreten Einwand gefunden. Behebe ihn im Code und pushe einen neuen Commit.", 3e3),
-  findings: (reasons.length ? reasons : [{ change: "Einwandpr\xFCfung", mechanism: "Die Einwandpr\xFCfung meldet einen Einwand ohne vollst\xE4ndige Begr\xFCndung.", impact: "Unbekannt.", evidence: "Keine." }]).slice(0, 15).map((r) => ({ path: clip2(r.change, 500), severity: "blocking", explanation: clip2(`${r.mechanism} Auswirkung: ${r.impact} Beleg: ${r.evidence}`, 2e3) }))
+  reason: clip3("Die Einwandpr\xFCfung vor dem Merge hat einen konkreten Einwand gefunden. Behebe ihn im Code und pushe einen neuen Commit.", 3e3),
+  findings: (reasons.length ? reasons : [{ change: "Einwandpr\xFCfung", mechanism: "Die Einwandpr\xFCfung meldet einen Einwand ohne vollst\xE4ndige Begr\xFCndung.", impact: "Unbekannt.", evidence: "Keine." }]).slice(0, 15).map((r) => ({ path: clip3(r.change, 500), severity: "blocking", explanation: clip3(`${r.mechanism} Auswirkung: ${r.impact} Beleg: ${r.evidence}`, 2e3) }))
 });
 async function checkApproval(click) {
   const pending = this.options.approvals?.get(click.pullRequest);
@@ -77322,25 +77463,6 @@ async function failure2(c, error62) {
   return status === "403" || status === "429";
 }
 
-// src/merge/doku.ts
-function dokuPull(f, owner) {
-  return f.labels.includes(dokuLabel) || !!owner && dokuOrder(owner, this.config.manager.trustedActors);
-}
-async function dokuHold(f, number5) {
-  if (!f.labels.includes(dokuLabel) && this.api.addLabel) {
-    await this.api.addLabel(number5, dokuLabel);
-    f.labels = [...f.labels, dokuLabel];
-  }
-  this.note(number5, "waiting", dokuMergeText);
-  await this.explain(f, dokuMergeText);
-}
-async function dokuStep(c) {
-  if (!this.dokuPull(c.live, c.liveOwner)) return false;
-  if (c.review.decision !== "merge") return false;
-  await this.dokuHold(c.live, c.number);
-  return true;
-}
-
 // src/merge/manager.ts
 var MergeManager = class {
   constructor(api, config2, reviewer, correlationId, tasks, options = {}) {
@@ -77396,6 +77518,9 @@ var MergeManager = class {
   finishStep = finishStep;
   predecessors = predecessors;
   intake = intake;
+  claimFront = claimFront;
+  queueWait = queueWait;
+  occupyFront = occupyFront;
   checksStep = checksStep;
   reviewCache = reviewCache;
   reviewAndAssess = reviewAndAssess;
@@ -77443,11 +77568,22 @@ var MergeManager = class {
       ...candidates.filter((n) => !waited.has(n) && !failed.has(n)),
       ...candidates.filter((n) => failed.has(n))
     ];
-    const pass = { report, paused: false, hold: this.options.reviewHold };
+    const startedAt = Date.now(), timeline = [];
+    const pass = { report, paused: false, hold: this.options.reviewHold, queue: { front: null, waiting: [], alone: ordered.length === 1 } };
     for (const number5 of ordered) {
       setLlmSubject({ repository: this.api.repository, prNumber: number5, issueNumber: snapshot2.prs.find((p) => p.number === number5)?.closingIssues[0] ?? null });
       let f;
-      const at = { phase: "GitHub-Zustand lesen" };
+      const phases = [];
+      let current = "GitHub-Zustand lesen", since = Date.now();
+      const at = { get phase() {
+        return current;
+      }, set phase(value) {
+        const t = Date.now();
+        phases.push({ phase: current, ms: t - since });
+        current = value;
+        since = t;
+      } };
+      timeline.push({ pullRequest: number5, phases });
       try {
         f = await this.read(number5);
         if (!this.eligible(f, snapshot2)) continue;
@@ -77470,6 +77606,7 @@ var MergeManager = class {
         const judged = { ...reviewable, ...reviewed };
         const verdict = await this.verdictStep(judged);
         if (!verdict) continue;
+        this.occupyFront(pass, f);
         const verdicted = { ...judged, ...verdict };
         const live2 = await this.recheckStep(verdicted);
         if (!live2) continue;
@@ -77480,8 +77617,19 @@ var MergeManager = class {
         await this.finishStep({ ...rechecked, ...approved2 });
       } catch (error62) {
         if (await this.failure({ f, number: number5, snapshot: snapshot2, pass, at }, error62)) break;
+      } finally {
+        phases.push({ phase: current, ms: Date.now() - since });
       }
     }
+    const endedAt = Date.now();
+    console.log(JSON.stringify({
+      event: "factory-merge-pass",
+      repository: this.api.repository,
+      startedAt: new Date(startedAt).toISOString(),
+      endedAt: new Date(endedAt).toISOString(),
+      durationMs: endedAt - startedAt,
+      pullRequests: timeline.map((t) => ({ pullRequest: t.pullRequest, phases: t.phases.filter((p) => p.ms > 0) }))
+    }));
     return report;
   }
 };
@@ -77528,6 +77676,23 @@ var GitHubDeployPort = class {
     }
     return false;
   }
+  async lastDeployedSha() {
+    const deployments = await this.api.paginate(this.api.repos.listDeployments, { ...this.target, per_page: 100 }, (r, done) => {
+      if (r.data.length) done();
+      return r.data;
+    });
+    for (const d of deployments) {
+      if (!d.description?.startsWith(DEPLOYMENT_MARKER)) continue;
+      const { data } = await this.api.repos.listDeploymentStatuses({ ...this.target, deployment_id: d.id, per_page: 100 });
+      if (data.some((status) => status.state === "success")) return d.sha;
+    }
+    return null;
+  }
+  async changedFiles(base, head) {
+    const { data } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${base}...${head}`, per_page: 100 });
+    if (data.files === void 0 || data.files.length >= 300) return null;
+    return data.files.flatMap((f) => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
+  }
   async createDeployment(sha6, environment, description) {
     const { data } = await this.api.repos.createDeployment({
       ...this.target,
@@ -77557,6 +77722,17 @@ var GitHubDeployPort = class {
 var import_node_child_process5 = require("node:child_process");
 var import_promises3 = require("node:fs/promises");
 var import_node_stream = require("node:stream");
+
+// src/runtime/docs-prefilter.ts
+var normalize3 = (path4) => path4.replace(/^\.\//, "").replace(/\/+$/, "");
+function underDocPath(file2, path4) {
+  if (!path4) return false;
+  const p = normalize3(path4);
+  return p === "" || p === "." || file2 === p || file2.startsWith(`${p}/`);
+}
+function docPathsInRepository(assets, codeRepository) {
+  return assets.filter((a) => a.path && (a.repository ?? codeRepository) === codeRepository).map((a) => a.path);
+}
 
 // src/deploy/remote.ts
 function shellQuote(value) {
@@ -77839,8 +78015,18 @@ async function mergeEqualsCheckedPull(workflows, sha6, port) {
   }
   return false;
 }
-async function planDeploy(config2, event2, port) {
+async function onlyDocsSinceLastDeploy(config2, sha6, port, repository) {
+  const docPaths = config2.docs ? docPathsInRepository(config2.docs.assets, repository) : [];
+  if (!docPaths.length) return false;
+  const last = await port.lastDeployedSha();
+  if (!last || !SHA.test(last)) return false;
+  if (last === sha6) return false;
+  const files2 = await port.changedFiles(last, sha6);
+  return !!files2 && files2.length > 0 && files2.every((f) => docPaths.some((p) => underDocPath(f, p)));
+}
+async function planDeploy(config2, event2, port, repository = "") {
   const deploy = config2.deploy;
+  const docsOnly = (sha7) => onlyDocsSinceLastDeploy(config2, sha7, port, repository);
   if (!deploy.enabled) return { deploy: false, reason: "disabled" };
   const branch = await port.defaultBranch();
   let sha6;
@@ -77853,6 +78039,7 @@ async function planDeploy(config2, event2, port) {
       if (!SHA.test(sha6)) return { deploy: false, reason: "invalid-commit" };
       if (sha6 !== branch.sha) return { deploy: false, reason: "superseded", sha: sha6 };
       if (!await mergeEqualsCheckedPull(deploy.workflows, sha6, port)) return { deploy: false, reason: "waiting-for-checks", sha: sha6 };
+      if (await docsOnly(sha6)) return docsOnlyDecision(sha6);
       return { deploy: true, sha: sha6, source: "push:checked-pull-request" };
     }
   } else if (event2.name === "workflow_run") {
@@ -77875,7 +78062,12 @@ async function planDeploy(config2, event2, port) {
       if (latest.conclusion !== "success") return { deploy: false, reason: "checks-failed", sha: sha6 };
     }
   }
+  if (event2.name !== "workflow_dispatch" && await docsOnly(sha6)) return docsOnlyDecision(sha6);
   return { deploy: true, sha: sha6, source };
+}
+function docsOnlyDecision(sha6) {
+  console.log("::notice title=Software Factory deploy::Deployment skipped (docs-only): since the last deployed commit only documentation paths (docs.assets[].path) changed.");
+  return { deploy: false, reason: "docs-only", sha: sha6 };
 }
 var ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 function parseDeployEnvironment(text3, label2 = "deploy-env") {
@@ -78335,6 +78527,8 @@ async function runCodingValidation(options) {
     workspaceUnchanged: false
   };
   if (!["success", "blocked"].includes(artifact.result.status) || !artifact.changes.length) return { ...report, status: "unsupported", reason: "NO_PUBLISHABLE_CHANGES" };
+  if (options.docPaths?.length && artifact.changes.every((c) => options.docPaths.some((p) => underDocPath(c.path, p))))
+    return validationReportSchema.parse({ ...report, status: "passed", reason: "DOCS_ONLY", checks: [{ name: "source-integrity", status: "passed", exitCode: 0 }], workspaceUnchanged: true });
   const started = Date.now(), budget = plan.timeoutMinutes * 60;
   const check2 = async (name, args, limit3 = 300) => {
     const remaining = Math.floor(budget - (Date.now() - started) / 1e3);
@@ -78776,10 +78970,18 @@ java-version=${javaVersion}
     (0, import_node_child_process9.execFileSync)("sudo", ["-n", "chown", "-R", "sf-validator:sf-validator", (0, import_node_path7.resolve)(values.source)]);
     const output2 = (0, import_node_path7.resolve)(values.output);
     await (0, import_promises7.mkdir)((0, import_node_path7.dirname)(output2), { recursive: true });
+    let docPaths = [];
+    try {
+      const root = (0, import_node_path7.resolve)(values.source);
+      const text3 = (0, import_node_child_process9.execFileSync)("git", ["-c", `safe.directory=${root}`, "show", `HEAD:${values["config-path"]}`], { cwd: root, encoding: "utf8", maxBuffer: 1e6 });
+      docPaths = docPathsInRepository(loadConfig(text3).docs?.assets ?? [], process.env.GITHUB_REPOSITORY ?? "");
+    } catch {
+    }
     const report = await runCodingValidation({
       target: (0, import_node_path7.resolve)(values.source),
       artifact,
       plan,
+      docPaths,
       workflowRunId: Number(process.env.GITHUB_RUN_ID),
       sourceRunId: Number(process.env.SF_SOURCE_RUN_ID),
       hosted: true,
@@ -78862,7 +79064,7 @@ ${result.regenerated.map((p) => `- ${p}`).join("\n")}
   try {
     if (command === "deploy-plan" || command === "deploy") {
       const port = new GitHubDeployPort(repository, process.env.GITHUB_TOKEN ?? "");
-      const decision = await planDeploy(config2, await readEvent(), port);
+      const decision = await planDeploy(config2, await readEvent(), port, repository);
       const mutationFree = config2.execution.dryRun || config2.autonomy.profile === "advisory";
       const target = decision.deploy ? resolveTarget(config2) : null;
       const writeSummary = async (text3) => {

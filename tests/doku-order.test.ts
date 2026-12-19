@@ -114,6 +114,19 @@ describe('the merge pass never merges a documentation pull request (#805)', () =
       if (merged) expect(x.api.merge).toHaveBeenCalled(); else { expect(x.api.merge).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('Eine Person mergt diesen PR'); }
     }
   });
+  it('neither updates nor reviews a held documentation pull request again while the base moves, but does after its own change changes (#735)', async () => {
+    const { x } = await run([]);
+    expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+    const update = vi.fn(async () => 'd'.repeat(40)); Object.assign(x.api, { update, addLabel: vi.fn(async () => {}) });
+    x.f.labels = [...x.f.labels, 'sf:doku']; // what the real addLabel did
+    x.cfg.merge.updateBranch = true; const comments = x.f.comments.length;
+    const again = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true }).run(structuredClone(x.snapshot));
+    for (const base of ['e', 'f', '1']) { x.f.base = base.repeat(40); x.f.mergeState = 'BEHIND'; x.f.behindBy = 3; await again(); }
+    expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(update).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+    expect(x.f.comments.length).toBe(comments);
+    x.f.mergeState = 'CLEAN'; x.f.behindBy = 0; x.own.patch = '-old\n+changed'; await again();
+    expect(x.reviewer.review).toHaveBeenCalledTimes(2);
+  });
   it('merges an ordinary pull request in the same setup (control)', async () => {
     const { x } = await run([], issue(7));
     expect(x.api.merge).toHaveBeenCalled();
@@ -164,5 +177,22 @@ describe('the ops agent and a documentation pull request (#805)', () => {
   it('is a hang as usual when the pull request is red or conflicting', () => {
     expect(found({ checks: [{ name: 'ci', state: 'failure' }] })).toEqual([['o/r#pr9', ['stalled']]]);
     expect(found({ mergeState: 'DIRTY' })).toEqual([['o/r#pr9', ['conflict', 'stalled']]]);
+  });
+});
+
+describe('the ops agent and a pull request only a person merges (#754)', () => {
+  const at = new Date(clock.getTime() - 3 * 3600_000).toISOString();
+  const obsOf = (pr: object): OpsObservation => ({ repository: 'o/r', repositoryId: 1, findings: [], failure: null, maxCostUsd: 5,
+    tasks: [{ number: 7, title: 'Task', stage: 'awaiting-pr', status: 'in-review', labels: ['harness:managed'], since: at, reason: null, pullRequests: [9] }],
+    pulls: [{ number: 9, title: 'PR', headBranch: 'sf/issue-7/' + 'a'.repeat(32), head: 'a'.repeat(40), base: 'b'.repeat(40), baseBranch: 'main', draft: false, sameRepository: true,
+      labels: [], mergeState: 'CLEAN', checks: [{ name: 'ci', state: 'success', required: true }], mergeStep: null, mergeDetail: null, adopted: false, humanMerge: true, ...pr } as never] });
+  const found = (pr: object) => { const tracker = new StateTracker(); detectStuck(obsOf(pr), tracker, clock, true);
+    return detectStuck(obsOf(pr), tracker, new Date(clock.getTime() + 31 * 60_000), true).map(s => [s.key, s.kinds]); };
+  it('orders no run for a green clean pull request without Factory merge', () => expect(found({})).toEqual([]));
+  it('still orders one when the Factory merges itself', () => expect(found({ humanMerge: false }).length).toBeGreaterThan(0));
+  it('still orders runs for a red required check, a conflict or a failed validation', () => {
+    expect(found({ checks: [{ name: 'ci', state: 'failure', required: true }] })).toEqual([['o/r#pr9', ['stalled']]]);
+    expect(found({ mergeState: 'DIRTY' })).toEqual([['o/r#pr9', ['conflict', 'stalled']]]);
+    expect(found({ labels: ['harness:failed'] }).length).toBeGreaterThan(0);
   });
 });

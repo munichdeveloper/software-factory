@@ -129,7 +129,20 @@ it('runs no third round and defers with the missing paths when the second review
   const x = needsFixture([asks('a.sql'), asks('a.sql', 'b.sql')], [{ path: 'a.sql', content: 'x' }]);
   await x.run();
   expect(x.reviewer.review).toHaveBeenCalledTimes(2); expect(x.api.merge).not.toHaveBeenCalled();
-  expect(x.f.comments.some(c => c.body.includes('defer') && c.body.includes('a.sql, b.sql'))).toBe(true);
+  // a.sql was delivered: only the still missing b.sql is named (#668).
+  expect(x.f.comments.some(c => c.body.includes('defer') && c.body.includes('nicht bereitgestellt werden konnten: b.sql.'))).toBe(true);
+});
+it('does not defer because a delivered file is asked for again (#664): the review decides', async () => {
+  const x = needsFixture([asks('a.sql'), () => ({ decision: 'merge', needsFiles: ['a.sql'] })], [{ path: 'a.sql', content: 'x' }]);
+  expect((await x.run()).merged).toBe(1);
+  expect(x.f.comments.some(c => c.body.includes('Eine zweite Runde pro Head'))).toBe(false);
+});
+it('reaches every part of round two with the requested base file', async () => {
+  const x = needsFixture([asks('a.sql'), part => ({ decision: 'merge', reason: JSON.stringify(part.baseFiles) })], [{ path: 'a.sql', content: 'x' }]);
+  const input = { ...(await x.api.context(x.f, 60, 250000)), baseFiles: [{ path: 'a.sql', content: 'x' }] };
+  const parts = reviewParts({ ...input, changes: [file('src/a.ts', 20), file('src/b.ts', 25), file('src/c.ts', 25)] }, 50000, 4);
+  expect(parts.length).toBeGreaterThan(1);
+  for (const part of parts) expect(part.baseFiles).toEqual([{ path: 'a.sql', content: 'x' }]);
 });
 it('does not load files when the review also has a blocking finding', async () => {
   const x = needsFixture([() => ({ decision: 'defer', needsFiles: ['a.sql'], findings: [{ path: 'src/a.ts', severity: 'blocking', explanation: 'kaputt' }] })]);
