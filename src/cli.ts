@@ -28,6 +28,7 @@ import { providerProbe, selectAgent } from './runtime/agent-selection.js';
 import { validationPlanSchema } from './runtime/validation-contract.js';
 import { hostedValidationCommand, hostedWritable, materializeCodingArtifact, runCodingValidation } from './runtime/validation.js';
 import { installMavenSettings } from './runtime/maven-settings.js';
+import { docPathsInRepository } from './runtime/docs-prefilter.js';
 import { regenerateCodingArtifact } from './runtime/regenerate.js';
 import { mkdir, stat } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
@@ -96,7 +97,14 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     const artifact = await materializeCodingArtifact(values.source, JSON.parse(await readFile(values.file, 'utf8')), request);
     execFileSync('sudo', ['-n', 'chown', '-R', 'sf-validator:sf-validator', resolve(values.source)]);
     const output = resolve(values.output); await mkdir(dirname(output), { recursive: true });
-    const report = await runCodingValidation({ target: resolve(values.source), artifact, plan, workflowRunId: Number(process.env.GITHUB_RUN_ID),
+    // The document paths come from the configuration at the base commit, never from the applied artifact.
+    let docPaths: string[] = [];
+    try {
+      const root = resolve(values.source);
+      const text = execFileSync('git', ['-c', `safe.directory=${root}`, 'show', `HEAD:${values['config-path']}`], { cwd: root, encoding: 'utf8', maxBuffer: 1000000 });
+      docPaths = docPathsInRepository(loadConfig(text).docs?.assets ?? [], process.env.GITHUB_REPOSITORY ?? '');
+    } catch { /* no readable configuration: the full validation runs */ }
+    const report = await runCodingValidation({ target: resolve(values.source), artifact, plan, docPaths, workflowRunId: Number(process.env.GITHUB_RUN_ID),
       sourceRunId: Number(process.env.SF_SOURCE_RUN_ID), hosted: true, command: hostedValidationCommand(resolve(values.source), resolve(dirname(output), 'logs')),
       note: (name, text) => appendFile(resolve(dirname(output), 'logs', `${name}.log`), text), writable: hostedWritable(resolve(values.source)) });
     await writeFile(output, JSON.stringify(report, null, 2));
@@ -148,7 +156,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   try {
     if (command === 'deploy-plan' || command === 'deploy') {
       const port = new GitHubDeployPort(repository, process.env.GITHUB_TOKEN ?? '');
-      const decision = await planDeploy(config, await readEvent(), port);
+      const decision = await planDeploy(config, await readEvent(), port, repository);
       const mutationFree = config.execution.dryRun || config.autonomy.profile === 'advisory';
       const target = decision.deploy ? resolveTarget(config) : null;
       const writeSummary = async (text: string) => { if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, text); };
