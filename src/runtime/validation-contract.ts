@@ -48,7 +48,7 @@ export const validationReportSchema = z.strictObject({
   version: z.literal(1), executionId: z.string().regex(/^[a-f0-9]{32}$/), taskId: z.string().max(200), taskVersion: digest, baseSha: sha,
   artifactHash: digest, planHash: digest, workflowRunId: z.number().int().positive().safe(), sourceRunId: z.number().int().positive().safe(), runAttempt: z.literal(1),
   status: z.enum(['passed', 'failed', 'unsupported', 'invalid']), checks: validationCheckSchema.array().max(13),
-  reason: z.enum(['CHECKS_COMPLETED', 'CHECK_FAILED', 'NO_PUBLISHABLE_CHANGES', 'UNSUPPORTED_PROJECT', 'VALIDATION_SETUP_FAILED', 'SOURCE_CHANGED', 'TEST_INFRASTRUCTURE_FAILED']),
+  reason: z.enum(['CHECKS_COMPLETED', 'DOCS_ONLY', 'CHECK_FAILED', 'NO_PUBLISHABLE_CHANGES', 'UNSUPPORTED_PROJECT', 'VALIDATION_SETUP_FAILED', 'SOURCE_CHANGED', 'TEST_INFRASTRUCTURE_FAILED']),
   modelSecretPresent: z.literal(false), workspaceUnchanged: z.boolean(),
 });
 export type ValidationReport = z.infer<typeof validationReportSchema>;
@@ -59,7 +59,7 @@ export function bindValidation(report: ValidationReport, artifact: CodingArtifac
     workflowRunId !== undefined && (report.workflowRunId !== workflowRunId || report.sourceRunId !== workflowRunId)) throw new Error('UNRELATED_VALIDATION_REPORT');
   if (report.status === 'invalid') throw new Error('INVALID_VALIDATION_SOURCE');
   if (report.status === 'passed') {
-    const required = ['install', 'test', 'build', 'source-integrity', ...(plan.services?.postgres ? ['database-start', 'database-stop'] : []), ...(plan.generated?.length ? ['generated'] : []), ...(plan.profile === 'npm-docker' ? ['compose-config', 'docker-start', 'docker-smoke', 'docker-stop'] : [])];
+    const required = report.reason === 'DOCS_ONLY' ? ['source-integrity'] : ['install', 'test', 'build', 'source-integrity', ...(plan.services?.postgres ? ['database-start', 'database-stop'] : []), ...(plan.generated?.length ? ['generated'] : []), ...(plan.profile === 'npm-docker' ? ['compose-config', 'docker-start', 'docker-smoke', 'docker-stop'] : [])];
     if (!report.workspaceUnchanged || new Set(report.checks.map(c => c.name)).size !== report.checks.length || report.checks.some(c => c.status === 'failed') ||
       required.some(name => !report.checks.some(c => c.name === name && c.status === 'passed' && c.exitCode === 0))) throw new Error('INCONSISTENT_VALIDATION_REPORT');
   }

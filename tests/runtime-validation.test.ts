@@ -235,3 +235,21 @@ it('marks a log file whose output went on past the stored start', async () => {
   expect(short).toBe(`${'x'.repeat(100)}END`); expect(short).not.toContain(logCutMarker);
   expect(long.startsWith('x'.repeat(64000))).toBe(true); expect(long.endsWith(`\n${logCutMarker}\n`)).toBe(true);
 });
+const docsArtifact = (f: Awaited<ReturnType<typeof fixture>>, paths: string[]): CodingArtifact => ({ ...f.artifact, changes: paths.map(path => ({ path, mode: '100644' as const, content: Buffer.from('doc').toString('base64') })) });
+const docsRun = async (paths: string[], docPaths?: string[]) => {
+  const f = await fixture(), artifact = docsArtifact(f, paths), commands: string[] = [], plan = generatedPlan();
+  const report = await runCodingValidation({ target: f.root, artifact, plan, docPaths, workflowRunId: 12, hosted: false, command: async name => { commands.push(name); return 0; } });
+  return { report, commands, artifact, plan };
+};
+it('skips install, test, build and generated checks when every changed file lies under a document path', async () => {
+  const { report, commands, artifact, plan } = await docsRun(['docs/a.md', 'docs/operations/b.md'], ['docs']);
+  expect(commands).toEqual([]); expect(report.status).toBe('passed'); expect(report.reason).toBe('DOCS_ONLY');
+  expect(bindValidation(report, artifact, plan, 12)).toEqual(report);
+});
+it('runs the full validation when one changed file lies outside the document paths', async () => {
+  const { report, commands } = await docsRun(['docs/a.md', 'src/code.ts'], ['docs']);
+  expect(commands).toEqual(['install', 'test', 'build', 'generated']); expect(report.reason).toBe('CHECKS_COMPLETED');
+});
+it('runs the full validation without document paths', async () => {
+  for (const docPaths of [undefined, []]) { const { report, commands } = await docsRun(['docs/a.md'], docPaths); expect(commands).toEqual(['install', 'test', 'build', 'generated']); expect(report.reason).toBe('CHECKS_COMPLETED'); }
+});
