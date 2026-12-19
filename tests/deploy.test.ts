@@ -29,6 +29,10 @@ class FakePort implements DeployPort {
   async commitTree(sha: string) { return this.trees[sha] ?? `tree-${sha}`; }
   async mergedPullHeads() { return this.pulls; }
   async hasDeployed() { return this.deployed; }
+  last: string | null = null;
+  changed: string[] | null = null;
+  async lastDeployedSha() { return this.last; }
+  async changedFiles() { return this.changed; }
   async createDeployment(sha: string, environment: string) { this.created.push({ sha, environment }); return 7; }
   async setDeploymentStatus(id: number, state: DeploymentState, description: string) { this.statuses.push({ id, state, description }); }
 }
@@ -36,6 +40,29 @@ const run = (name: string, conclusion: string | null, status = 'completed', crea
   ({ name, event: 'push', status, conclusion, createdAt });
 const workflowRun = (overrides: Record<string, unknown> = {}): DeployEvent => ({ name: 'workflow_run', ref: 'refs/heads/main',
   payload: { workflow_run: { name: 'Application checks', event: 'push', head_branch: 'main', conclusion: 'success', head_sha: HEAD, ...overrides } } });
+
+describe('docs-only deploy skip', () => {
+  const docsConfig = () => configSchema.parse({ version: 1, factory: { scope: 'deploy test' }, deploy: { enabled: true, trigger: 'push' },
+    docs: { onMerge: true, nightly: false, maxCostUsd: 1, assets: [{ id: 'ops', kind: 'manual', path: 'docs/operations', audience: 'operators' }] } });
+  const LAST = 'b'.repeat(40);
+  const push = (): DeployEvent => ({ name: 'push', ref: 'refs/heads/main', payload: { after: HEAD } });
+  const setup = (changed: string[] | null) => { const p = new FakePort(); p.last = LAST; p.changed = changed; return p; };
+  it('skips when only documentation changed since the last deploy', async () => {
+    expect(await planDeploy(docsConfig(), push(), setup(['docs/operations/ops-agent.md']), 'o/r')).toEqual({ deploy: false, reason: 'docs-only', sha: HEAD });
+  });
+  it('deploys when a file outside the documentation changed since the last deploy (skipped code commit before a docs commit)', async () => {
+    expect(await planDeploy(docsConfig(), push(), setup(['src/a.ts', 'docs/operations/ops-agent.md']), 'o/r')).toMatchObject({ deploy: true });
+  });
+  it('deploys without docs block, last deploy or file list', async () => {
+    expect(await planDeploy(config({ trigger: 'push' }), push(), setup(['docs/x.md']), 'o/r')).toMatchObject({ deploy: true });
+    expect(await planDeploy(docsConfig(), push(), new FakePort(), 'o/r')).toMatchObject({ deploy: true });
+    expect(await planDeploy(docsConfig(), push(), setup(null), 'o/r')).toMatchObject({ deploy: true });
+  });
+  it('always deploys on workflow_dispatch', async () => {
+    const dispatch: DeployEvent = { name: 'workflow_dispatch', ref: 'refs/heads/main', payload: {} };
+    expect(await planDeploy(docsConfig(), dispatch, setup(['docs/operations/ops-agent.md']), 'o/r')).toMatchObject({ deploy: true });
+  });
+});
 
 describe('deployment planning', () => {
   it('deploys the default-branch head after all configured workflows succeeded', async () => {

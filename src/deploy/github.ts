@@ -18,6 +18,10 @@ export interface DeployPort {
   mergedPullHeads(sha: string): Promise<string[]>;
   /** True when the action itself deployed exactly this commit successfully (see DEPLOYMENT_MARKER). */
   hasDeployed(sha: string): Promise<boolean>;
+  /** Commit of the newest successful deployment by the action itself, or null when none can be determined. */
+  lastDeployedSha(): Promise<string | null>;
+  /** Files changed between two commits, or null when the list is unavailable or possibly incomplete. */
+  changedFiles(base: string, head: string): Promise<string[] | null>;
   createDeployment(sha: string, environment: string, description: string): Promise<number>;
   setDeploymentStatus(id: number, state: DeploymentState, description: string, logUrl?: string): Promise<void>;
 }
@@ -58,6 +62,21 @@ export class GitHubDeployPort implements DeployPort {
       if (data.some(status => status.state === 'success')) return true;
     }
     return false;
+  }
+  async lastDeployedSha() {
+    const deployments = await this.api.paginate(this.api.repos.listDeployments, { ...this.target, per_page: 100 }, (r, done) => { if (r.data.length) done(); return r.data; });
+    for (const d of deployments) {
+      if (!d.description?.startsWith(DEPLOYMENT_MARKER)) continue;
+      const { data } = await this.api.repos.listDeploymentStatuses({ ...this.target, deployment_id: d.id, per_page: 100 });
+      if (data.some(status => status.state === 'success')) return d.sha;
+    }
+    return null;
+  }
+  async changedFiles(base: string, head: string) {
+    const { data } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${base}...${head}`, per_page: 100 });
+    // The compare API lists at most 300 files; a full list may be truncated.
+    if (data.files === undefined || data.files.length >= 300) return null;
+    return data.files.flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
   }
   async createDeployment(sha: string, environment: string, description: string) {
     const { data } = await this.api.repos.createDeployment({ ...this.target, ref: sha, environment, description,
