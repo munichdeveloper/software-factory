@@ -241,6 +241,16 @@ describe('risk gate in the merge pass', () => {
     expect(handovers()).toMatchObject([{ type: 'merge_risk_handover', prNumber: 52, head: 'a'.repeat(40), base: 'b'.repeat(40), riskClass: 'high', autoMergeUpTo: 'medium' }]);
     await x.run(); expect(handovers()).toHaveLength(1);
   });
+  it('leaves a risk-handed-over pull request alone while the base moves, and reviews it again after its own change changes (#735)', async () => {
+    const x = fixture(undefined, 'high'); x.cfg.merge.risk.aboveThreshold = 'block'; x.cfg.merge.updateBranch = true;
+    await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+    const comments = x.f.comments.length;
+    for (const base of ['e', 'f']) { x.f.base = base.repeat(40); x.f.mergeState = 'BEHIND'; x.f.behindBy = 2; await x.run(); }
+    expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(x.api.update).not.toHaveBeenCalled(); expect(x.f.comments.length).toBe(comments);
+    x.f.mergeState = 'CLEAN'; x.f.behindBy = 0; x.f.base = '1'.repeat(40);
+    (x.api.context as ReturnType<typeof vi.fn>).mockImplementation(async facts => ({ facts, trustedScope: 'Community', trustedInstructions: '', changes: [change('src/service.ts', 4)] }));
+    await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
+  });
   it('only observes in observe mode', async () => {
     const x = fixture(undefined, 'high'); x.cfg.merge.risk.mode = 'observe';
     expect((await x.run()).merged).toBe(1); expect(x.risks()).toHaveLength(1);

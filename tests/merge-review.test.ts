@@ -94,8 +94,11 @@ it('reviews an unchanged head again after a rejection when the configuration cha
 });
 it('reuses an approval for a new base while own change, checks, labels and policy stay the same (#728), and reviews a new own change', async () => {
   const x = fixture(); x.f.mergeState = 'BLOCKED'; await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+  const comments = x.f.comments.filter(c => c.body.includes('KI-Entscheidung')).length;
   for (const base of ['e', 'f']) { x.f.base = base.repeat(40); await x.run(); }
   expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+  // The reused verdict is not journaled and commented again after every move of the base.
+  expect(x.f.comments.filter(c => c.body.includes('KI-Entscheidung')).length).toBe(comments);
   x.f.base = '1'.repeat(40); x.f.checks = [...x.f.checks, { name: 'extra', state: 'success' }]; await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
   x.f.base = '2'.repeat(40); x.own.patch = '-old\n+changed'; await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(3);
 });

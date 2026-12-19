@@ -195,4 +195,7 @@ describe('the ops agent and a pull request only a person merges (#754)', () => {
     expect(found({ mergeState: 'DIRTY' })).toEqual([['o/r#pr9', ['conflict', 'stalled']]]);
     expect(found({ labels: ['harness:failed'] }).length).toBeGreaterThan(0);
   });
+  it('still orders a run for a rejected or handed-over pull request', () => {
+    for (const mergeStep of ['ops', 'review-rejected', 'handover']) expect(found({ mergeStep, mergeDetail: 'x' }).length, mergeStep).toBeGreaterThan(0);
+  });
 });

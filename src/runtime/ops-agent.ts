@@ -383,11 +383,13 @@ const movingStages: ReadonlySet<QueueStage> = new Set(['starting', 'running', 'q
 const passingCheckStates: ReadonlySet<string> = new Set(['success', 'neutral', 'skipped']);
 /** A green documentation pull request (sf:doku) the merge pass held waits for a person to merge it, by design (software-factory#805); a `low` one takes the normal merge way. A red or conflicting one is a hang as usual. */
 const awaitsDokuMerge = (p: OpsPull) => p.labels.includes('sf:doku') && p.mergeStep === 'waiting' && p.mergeDetail === dokuMergeText && p.mergeState === 'CLEAN' && p.checks.every(c => passingCheckStates.has(c.state));
+/** Merge steps that mean rework, a rejection or a hand-over: the pull request's next step is not just a person's merge. */
+const nonWaitingMergeSteps: ReadonlySet<string> = new Set(['ops', 'review-rejected', 'handover', 'checks-failed', 'conflict', 'error']);
 /**
  * A pull request whose only next step is a person's merge (#754): in a repository without Factory merge it is CLEAN, not a draft, has no red
  * required check and no hand-over; an ops run would have nothing to do. Red checks, a conflict or a failed validation stay the agent's.
  */
-const awaitsHumanMerge = (p: OpsPull) => p.humanMerge === true && !p.draft && p.mergeState === 'CLEAN' && !p.checks.some(c => c.required === true && redCheckStates.includes(c.state))
+const awaitsHumanMerge = (p: OpsPull) => p.humanMerge === true && !nonWaitingMergeSteps.has(p.mergeStep ?? '') && !p.draft && p.mergeState === 'CLEAN' && !p.checks.some(c => c.required === true && redCheckStates.includes(c.state))
   && !p.labels.some(l => l === needsHumanLabel || l === 'harness:failed' || l === 'harness:blocked' || l === 'sf:blocked') && !p.unresolvedThreads;
 const awaitsMerge = (p: OpsPull) => awaitsDokuMerge(p) || awaitsHumanMerge(p);
 /**

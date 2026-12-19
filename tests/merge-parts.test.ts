@@ -137,12 +137,17 @@ it('does not defer because a delivered file is asked for again (#664): the revie
   expect((await x.run()).merged).toBe(1);
   expect(x.f.comments.some(c => c.body.includes('Eine zweite Runde pro Head'))).toBe(false);
 });
-it('reaches every part of round two with the requested base file', async () => {
-  const x = needsFixture([asks('a.sql'), part => ({ decision: 'merge', reason: JSON.stringify(part.baseFiles) })], [{ path: 'a.sql', content: 'x' }]);
-  const input = { ...(await x.api.context(x.f, 60, 250000)), baseFiles: [{ path: 'a.sql', content: 'x' }] };
-  const parts = reviewParts({ ...input, changes: [file('src/a.ts', 20), file('src/b.ts', 25), file('src/c.ts', 25)] }, 50000, 4);
-  expect(parts.length).toBeGreaterThan(1);
-  for (const part of parts) expect(part.baseFiles).toEqual([{ path: 'a.sql', content: 'x' }]);
+it('reaches every part of round two with the requested base file, through the manager (#668)', async () => {
+  const x = managerFixture(large);
+  x.reviewer.review.mockImplementation(async (part: ReviewInput) => {
+    if (!part.baseFiles?.length) return { decision: 'defer', reason: 'Datei fehlt.', findings: [], needsFiles: ['a.sql'] } as MergeReview;
+    return { decision: 'merge', reason: 'Geprüft.', findings: [] } as MergeReview; });
+  x.api.baseFiles = vi.fn(async () => [{ path: 'a.sql', content: 'x' }]);
+  expect((await x.run()).merged).toBe(1);
+  const calls = x.reviewer.review.mock.calls.map(c => c[0]);
+  const second = calls.slice(3);
+  expect(second.length).toBe(3);
+  for (const part of second) expect(part.baseFiles).toEqual([{ path: 'a.sql', content: 'x' }]);
 });
 it('does not load files when the review also has a blocking finding', async () => {
   const x = needsFixture([() => ({ decision: 'defer', needsFiles: ['a.sql'], findings: [{ path: 'src/a.ts', severity: 'blocking', explanation: 'kaputt' }] })]);
