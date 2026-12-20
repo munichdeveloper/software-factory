@@ -397,7 +397,7 @@ describe('RemoteRunnerPool (#359)', () => {
     // The remote pool stops claiming: the local slots serve again, minus what the pool still holds.
     now += 301_000;
     expect(await dispenser.pass()).toBe(1);
-    expect(log.at(-2)).toEqual({ event: 'runner-pool-mode', mode: 'local', localBusySlots: 1 });
+    expect(log.filter(l => l.event !== 'runner-pass-waiting').at(-2)).toEqual({ event: 'runner-pool-mode', mode: 'local', localBusySlots: 1 });
   });
   it('follows waiting jobs and alerts after 30 minutes while the remote pool is live', async () => {
     let now = Date.parse('2026-12-01T10:00:00Z'); const log: Record<string, unknown>[] = [], posts: string[] = [];
@@ -448,6 +448,18 @@ describe('pool dispensing after a restart, coding priority and wait log (#755)',
         await vi.waitFor(async () => expect(await readFile(join(dir, '1', 'jitconfig'), 'utf8')).toContain('jit:o/a'), { interval: 20, timeout: 5000 });
       } finally { stop(); }
     } finally { vi.useRealTimers(); }
+  });
+  it('finds a run created after the first pass and logs the waiting jobs once per pass (#780)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-')); await mkdir(join(dir, '1'));
+    const a = switchedRepo(1, 'o/a'), lines: Record<string, unknown>[] = [];
+    const fallback = new RunnerFallback([a], quiet), dispenser = new RunnerDispenser(fallback, dir, line => lines.push(line));
+    expect(await dispenser.pass()).toBe(0); // first pass after the start: nothing waits yet
+    expect(lines.filter(l => l.event === 'runner-pass-waiting')).toEqual([]);
+    queueRun(a, 5); // the run appears after the first pass
+    // The second pass lists in_progress runs; the queued list comes again with the third (demandOrder).
+    expect(await dispenser.pass()).toBe(0);
+    expect(await dispenser.pass()).toBe(1);
+    expect(lines.filter(l => l.event === 'runner-pass-waiting')).toEqual([{ event: 'runner-pass-waiting', repositoryId: 1, repository: 'o/a', jobs: 1, runs: 1 }]);
   });
   it('serves a repository with a waiting coding job before one with only CI jobs', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sf-runners-')); await mkdir(join(dir, '1'));

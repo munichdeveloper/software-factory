@@ -416,6 +416,8 @@ export class RunnerDispenser {
     for (const { repo, ok, jobs, queued, runs } of demand) {
       // Not read this pass: what is known about its waiting jobs stays, the wait keeps counting.
       if (!ok) continue;
+      // One line per pass and repository with waiting jobs, so a job the pass overlooked is visible in the log (#780).
+      if (jobs > 0) this.log({ event: 'runner-pass-waiting', repositoryId: repo.repositoryId, repository: repo.repository, jobs, runs: runs?.length ?? 0 });
       let left = jobs - (pending.get(repo.repositoryId) ?? 0), given = 0, why = '';
       if (left <= 0) why = 'configuration-pending-pickup';
       else if (remote) why = remote.failure(repo.repositoryId) ?? 'no-remote-claim';
