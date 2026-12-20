@@ -253,3 +253,28 @@ it('runs the full validation when one changed file lies outside the document pat
 it('runs the full validation without document paths', async () => {
   for (const docPaths of [undefined, []]) { const { report, commands } = await docsRun(['docs/a.md'], docPaths); expect(commands).toEqual(['install', 'test', 'build', 'generated']); expect(report.reason).toBe('CHECKS_COMPLETED'); }
 });
+async function environmentRun(exit: number, output: string) {
+  const f = await fixture(); await materializeCodingArtifact(f.root, f.artifact, f.request);
+  return runCodingValidation({ target: f.root, artifact: f.artifact, plan: defaultValidationPlan(), workflowRunId: 40, hosted: true,
+    command: async (name, _args, _s, _env, capture) => { if (name !== 'test') return 0; capture?.(output); return exit; } });
+}
+it('treats a time limit without a failed test as an environment failure that orders no rework', async () => {
+  const report = await environmentRun(124, ' ✓ a.test.ts (3 tests)\n Test Files  10 passed\n');
+  expect(report.status).toBe('failed'); expect(report.reason).toBe('TEST_INFRASTRUCTURE_FAILED');
+  expect(report.checks.find(c => c.name === 'test')).toMatchObject({ status: 'failed', exitCode: 124, cause: 'timeout', command: 'npm test' });
+});
+it('keeps a time limit with a failed test a failed check', async () => {
+  const report = await environmentRun(124, ' FAIL a.test.ts > adds\nTests  1 failed | 9 passed\n');
+  expect(report.reason).toBe('CHECK_FAILED'); expect(report.checks.find(c => c.name === 'test')?.cause).toBeUndefined();
+});
+it('treats a missing program as an environment failure', async () => {
+  const report = await environmentRun(127, 'sh: 1: vitest: not found\n');
+  expect(report.reason).toBe('TEST_INFRASTRUCTURE_FAILED'); expect(report.checks.find(c => c.name === 'test')?.cause).toBe('tool-missing');
+  const timeout = await environmentRun(127, "timeout: failed to run command 'mvn': No such file or directory\n");
+  expect(timeout.reason).toBe('TEST_INFRASTRUCTURE_FAILED');
+});
+it('keeps an ordinary red test a failed check', async () => {
+  const report = await environmentRun(1, 'Tests  2 failed | 8 passed\n');
+  expect(report.reason).toBe('CHECK_FAILED');
+  expect((await environmentRun(1, 'plain\n')).reason).toBe('CHECK_FAILED');
+});

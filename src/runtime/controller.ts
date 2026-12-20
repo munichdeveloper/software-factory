@@ -562,7 +562,7 @@ export class RuntimeController implements WorkerRuntimePort {
       const minutes = Math.max(0, Math.round((Date.now() - Date.parse(createdAt)) / 6000) / 10);
       await recordOpsAudit(this.store, { at: new Date().toISOString(), repository: snapshot.repository, issueNumber: input.issueNumber, prNumber: publication?.pr.number ?? null,
         action: 'ops-run-result', itemKey: null, executionId: id,
-        summary: publication ? `Ops-Lauf hat ${a?.mode === 'replaced' ? `PR #${publication.pr.number ?? '?'} als Ersatz für PR #${a.replacedPullRequest ?? '?'}` : a?.mode === 'continued' ? `den PR #${publication.pr.number ?? '?'} fortgesetzt` : `PR #${publication.pr.number ?? '?'} neu geöffnet`} veröffentlicht.`
+        summary: publication ? (a?.mode === 'replaced' ? `Ops-Lauf hat PR #${publication.pr.number ?? '?'} als Ersatz für PR #${a.replacedPullRequest ?? '?'} veröffentlicht.` : a?.mode === 'continued' ? `Ops-Lauf hat neue Commits in PR #${publication.pr.number ?? '?'} geschoben.` : `Ops-Lauf hat PR #${publication.pr.number ?? '?'} neu geöffnet.`)
           : `Ops-Lauf endete mit Status ${ended.status}.`,
         details: { status: ended.status, marker: input.contextReferences.includes(opsReworkMarker) ? opsReworkMarker : opsRunMarker, runSummary: ended.summary === null ? null : untrustedSummary(ended.summary),
           newHead: publication?.pr.head ?? null, files: publication?.files ?? [], branch: a?.branch ?? null, pullRequest: publication ? { mode: a?.mode ?? null, number: publication.pr.number ?? null, url: publication.pr.url,

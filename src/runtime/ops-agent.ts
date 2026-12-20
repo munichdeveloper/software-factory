@@ -250,7 +250,7 @@ export interface OpsContext {
    * The latest attempt of the task ended blocked by a failed independent validation (CHECK_FAILED) and published the pull
    * request's branch (the branch's execution): its failed checks with the tail of their output (untrustedText). Null otherwise.
    */
-  failedValidation?: { checks: { name: string; excerpt: string }[] } | null;
+  failedValidation?: { checks: { name: string; excerpt: string; cause?: 'timeout' | 'tool-missing'; command?: string }[]; /** The validation failed for the environment (time limit without a failed test, missing program), not the change: no rework was ordered. */ environment?: boolean } | null;
   /**
    * The task's latest real attempt at the text of its latest attempt (no refused or held start): what the Manager starts a
    * rework from. `infrastructure`: it failed before the agent started (the Manager retries it itself). Null without one.
@@ -499,8 +499,11 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     // Only the Factory's own pull requests and the ones taken over with the adopt label are the agent's business.
     if (!(factory || p.adopted)) continue;
     if (awaitsHeldApproval(p)) continue;
-    const task = taskOfPull(p.number);
-    const base = { scope: 'pull-request' as const, task: task?.number ?? null, pullRequest: p.number, title: lineOf(p.title), pull: p, reasons: p.mergeDetail ? [lineOf(p.mergeDetail, 300)] : [] };
+    const branchIssue = p.sameRepository ? /^sf\/issue-(\d+)\//.exec(p.headBranch) : null;
+    const task = taskOfPull(p.number) ?? (branchIssue ? tasks.get(Number(branchIssue[1])) : undefined);
+    // Replaced by a newer open pull request of the same task: no hang of its own, the newer one carries the task (software-factory#876).
+    if (branchIssue && obs.pulls.some(o => o.number > p.number && o.sameRepository && o.headBranch.startsWith(`sf/issue-${branchIssue[1]}/`))) continue;
+    const base = { scope: 'pull-request' as const, task: task?.number ?? (branchIssue ? Number(branchIssue[1]) : null), pullRequest: p.number, title: lineOf(p.title), pull: p, reasons: p.mergeDetail ? [lineOf(p.mergeDetail, 300)] : [] };
     const seenAt = (kind: string, fingerprint: string) => tracker.since(`${obs.repository}#pr${p.number}:${kind}`, fingerprint, now);
     // Without the approved action the merge pass reworks a conflict of a Factory pull request itself, whatever attempts the task
     // used, until maxConflictReworks (software-factory#495): a conflict is then stuck only once it was handed over (sf:needs-human) or did not change for 30 minutes. With the action
@@ -731,7 +734,7 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
     untrustedBlock('ops-runs', context.opsRuns.slice(0, opsRunHistoryMax).map(r => `${r.at} ${blockLabel(r.status)}${r.error ? ` ${blockLabel(r.error)}` : ''}: ${lineOf(r.summary, 200)}`).join('\n')));
   if (context?.attempts.length) head.push('### Earlier attempts', '', untrustedBlock('attempts', context.attempts.map(a => `${a.attempt}: ${blockLabel(a.status)}: ${lineOf(a.summary, 200)}`).join('\n')));
   const sections = [
-    ...(context?.failedValidation?.checks ?? []).map(c => ({ title: `Failed validation check ${blockLabel(c.name)} of the latest attempt (tail of its output)`, source: `validation: ${c.name}`, text: c.excerpt, cap: opsRunContextLimits.validationOutput })),
+    ...(context?.failedValidation?.checks ?? []).map(c => ({ title: `Failed validation check ${blockLabel(c.name)} of the latest attempt${c.cause ? ` (environment: ${c.cause === 'timeout' ? 'time limit without a failed test' : 'program missing'}; command: ${lineOf(c.command ?? '', 200)})` : ''} (tail of its output)`, source: `validation: ${c.name}`, text: c.excerpt, cap: opsRunContextLimits.validationOutput })),
     ...outputs.map(o => o.source === 'actions-log'
       ? { title: `Red check ${blockLabel(o.name)}: tail of its Actions job log (secrets masked)`, source: `job-log: ${o.name}`, text: o.text, cap: opsRunContextLimits.jobLogTail }
       : { title: `Red check ${blockLabel(o.name)}: its output (title, summary, text)`, source: `check-output: ${o.name}`, text: o.text, cap: opsRunContextLimits.checkOutput }),
