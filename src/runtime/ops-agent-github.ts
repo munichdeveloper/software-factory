@@ -117,8 +117,9 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       if (latest && (latest === executionId || pullRequest === null) && latestAttempt?.status === 'blocked') {
         try {
           const report = await a.store.validation(a.repositoryId, latest);
-          if (report?.status === 'failed' && report.reason === 'CHECK_FAILED') {
-            failedValidation = { checks: report.checks.filter(c => c.status === 'failed').slice(0, 5).map(c => ({ name: c.name, excerpt: untrustedText(c.output ?? '', opsRunContextLimits.validationOutput) })) };
+          if (report?.status === 'failed' && (report.reason === 'CHECK_FAILED' || report.reason === 'TEST_INFRASTRUCTURE_FAILED' && report.checks.some(c => c.cause))) {
+            failedValidation = { checks: report.checks.filter(c => c.status === 'failed').slice(0, 5).map(c => ({ name: c.name, excerpt: untrustedText(c.output ?? '', opsRunContextLimits.validationOutput),
+              ...(c.cause ? { cause: c.cause, command: c.command } : {}) })), ...(report.reason === 'TEST_INFRASTRUCTURE_FAILED' ? { environment: true } : {}) };
           }
         } catch { failedValidation = null; }
       }

@@ -43,7 +43,9 @@ export const defaultValidationPlan = () => validationPlanSchema.parse({});
 export const validationCheckSchema = z.strictObject({ name: z.enum(['install', 'test', 'build', 'browser-install', 'browser', 'compose-config', 'docker-start', 'docker-smoke', 'docker-stop', 'database-start', 'database-stop', 'generated', 'source-integrity']),
   status: z.enum(['passed', 'failed', 'skipped']), exitCode: z.number().int().min(-1).max(255).nullable(),
   /** The last lines of a failed check's output, secrets masked. */
-  output: z.string().max(3000).optional() });
+  output: z.string().max(3000).optional(),
+  /** Set where the check failed for the environment, not the change: the command ran into its time limit without a failed test, or a program was missing. */
+  cause: z.enum(['timeout', 'tool-missing']).optional(), command: z.string().max(300).optional() });
 export const validationReportSchema = z.strictObject({
   version: z.literal(1), executionId: z.string().regex(/^[a-f0-9]{32}$/), taskId: z.string().max(200), taskVersion: digest, baseSha: sha,
   artifactHash: digest, planHash: digest, workflowRunId: z.number().int().positive().safe(), sourceRunId: z.number().int().positive().safe(), runAttempt: z.literal(1),
