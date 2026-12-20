@@ -3,7 +3,7 @@ import type { RunSnapshot } from '../src/runtime/contract.js';
 const fake = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   gateApproved: vi.fn(), authorize: vi.fn(), execute: vi.fn(), publish: vi.fn(),
-  condition: vi.fn(), sleep: vi.fn(),
+  condition: vi.fn(), sleep: vi.fn(), options: [] as Record<string, unknown>[],
 }));
 vi.mock('@temporalio/workflow', () => {
   class ApplicationFailure extends Error { constructor(message: string, public type: string, public details: unknown[]) { super(message); } }
@@ -12,16 +12,30 @@ vi.mock('@temporalio/workflow', () => {
   ApplicationFailure, ActivityFailure, sleep: (ms: number) => fake.sleep(ms),
   defineQuery: (name: string) => name, defineSignal: (name: string) => name,
   setHandler: (name: string, fn: (...args: unknown[]) => unknown) => fake.handlers.set(name, fn),
-  proxyActivities: () => fake, condition: (fn: () => boolean, ms?: unknown) => fake.condition(fn, ms),
+  proxyActivities: (options: Record<string, unknown>) => { fake.options.push(options); return fake; }, condition: (fn: () => boolean, ms?: unknown) => fake.condition(fn, ms),
 }; });
 import { ActivityFailure, ApplicationFailure } from '@temporalio/workflow';
 import { factoryExecution } from '../src/runtime/workflow.js';
 const limited = (reset: number | null) => new ActivityFailure(new ApplicationFailure('GITHUB_RATE_LIMITED', 'GITHUB_RATE_LIMITED', [reset]) as never);
 const snapshot = { requireHumanGate: true, admission: { input: { limits: { timeoutMinutes: 1 } } } } as RunSnapshot;
 beforeEach(() => {
-  fake.handlers.clear(); fake.gateApproved.mockReset().mockResolvedValue(true); fake.authorize.mockReset().mockResolvedValue(undefined);
+  fake.options.length = 0; fake.handlers.clear(); fake.gateApproved.mockReset().mockResolvedValue(true); fake.authorize.mockReset().mockResolvedValue(undefined);
   fake.execute.mockReset().mockResolvedValue({ status: 'success' }); fake.publish.mockReset().mockImplementation(async (_s, _b, result) => result);
   fake.condition.mockReset().mockResolvedValue(undefined); fake.sleep.mockReset().mockResolvedValue(undefined);
+});
+describe('execute activity configuration', () => {
+  const executeOptions = async (worker: string) => {
+    await factoryExecution({ ...snapshot, admission: { input: { worker, limits: { timeoutMinutes: 30 } } } } as unknown as RunSnapshot, 'binding');
+    return fake.options.find(o => 'heartbeatTimeout' in o)!;
+  };
+  it('heartbeats every worker so a worker restarted by a deploy is noticed within minutes', async () => {
+    for (const worker of ['claude', 'codex']) expect((await executeOptions(worker)).heartbeatTimeout).toBe('45 seconds');
+  });
+  it('does not retry a Claude run (an interrupted run is no attempt, the planner starts it again)', async () => {
+    expect((await executeOptions('claude')).retry).toMatchObject({ maximumAttempts: 1 });
+    fake.options.length = 0;
+    expect((await executeOptions('codex')).retry).toMatchObject({ maximumAttempts: 5 });
+  });
 });
 describe('durable workflow control rules', () => {
   it('checks broker approval and authorization before work and again before publication', async () => {
