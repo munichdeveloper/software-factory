@@ -63,6 +63,11 @@ switched repository; the remote pool's agent fetches it and writes it into the s
 itself `busy`, reads and deletes the configuration, runs the job and clears `busy` again. Configurations already
 handed out count against waiting jobs, so a job never gets two runners.
 
+How the broker finds waiting jobs: it lists the runs of each switched repository (`actions/runs?status=…`). This run
+list is volatile: it is never cached and never sent with `If-None-Match`. Each pass reads only one status per
+repository, rotating `queued`, `in_progress`, `queued`, `waiting`. A run created just now can therefore be noticed up
+to two passes (about 2 minutes at the default interval) later.
+
 ### Switching
 
 The broker checks every registered **private** repository on its reconcile interval (`src/runtime/runners.ts`):
@@ -116,6 +121,8 @@ The pool's own stack, with the agent that holds the token and the setup script f
 | `FACTORY_RUNNER_ALERT_CHANNEL` | Slack channel for switch notices (needs `SLACK_BOT_TOKEN`)     |
 | `FACTORY_RUNNER_REPOSITORIES`  | extra private repositories outside the registry, `id:owner/name` |
 | `FACTORY_RUNNER_POOL_TOKEN`    | enables the remote pool routes; the pool's bearer token        |
+| `FACTORY_RUNNER_INTERVAL_SECONDS` | check interval of switching and hand-out; integer 60–3600, default 180 |
+| `FACTORY_RUNNER_LOG_FILE`      | also append every pool log line there as JSON (see "Pool log" below) |
 
 The GitHub App needs, in addition to its usual permissions, **Administration: write** (just-in-time runners) and
 **Variables: write** (`SF_RUNNER`). The broker requests these only in a separate token used for these two calls.
@@ -130,6 +137,7 @@ the pool token. The pool only serves the account's own private repositories, nev
 ## Pool log, wait per job and priority (#755)
 
 - With `FACTORY_RUNNER_LOG_FILE` set (production: `/data/pool-log/pool.log` on the volume `pool-log`, owned by the broker user in the image) every pool log line is also appended there as JSON with a time stamp. The file survives a deploy; lines older than 48 h are dropped. A write that fails is logged once as `runner-log-file-failed`.
+- `runner-pass-waiting` (`repositoryId`, `repository`, `jobs`, `runs`) is logged by `RunnerDispenser.pass()` for every pass and every repository with waiting jobs, so a job a pass overlooked is visible in the log (#780).
 - `runner-job-served` (job, run, repository, `coding`, `waitMinutes`) is logged by the demand read, so it also works with the remote pool alone (no local slots): when a job that was waiting is no longer queued and has a runner. The wait counts from GitHub's creation time of the job (otherwise from the broker's first sighting). A job that vanished (cancelled, run deleted) gets no line.
 - A repository with a waiting coding run (a run on the executor branch `sf-temporal-executor/<id>`, whatever the executor workflow is called) gets the next free slot, local or remote, before repositories with only CI jobs. A runner registers per repository, so within one repository GitHub still decides which queued job it takes.
 - Remote pool: every claim reads the demand itself, so after a broker start the first claim already gets a configuration. Local slots: after a broker start the dispenser runs right after the first fallback check (about 5 s) instead of one dispense interval later.
