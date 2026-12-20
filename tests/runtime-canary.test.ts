@@ -109,6 +109,11 @@ describe('judgeReconcileLog', () => {
     expect(judgeReconcileLog([failed(403), ok].join('\n'), 7).ok).toBe(false);
     expect(judgeReconcileLog([failed(), ok].join('\n'), 7).ok).toBe(false);
   });
+  it('ignores factory-reconcile-timing lines (#959)', () => {
+    const timing = JSON.stringify({ event: 'factory-reconcile-timing', repositoryId: 7, startedAt: 'a', endedAt: 'b', durationMs: 1 });
+    expect(judgeReconcileLog([timing, ok, timing].join('\n'), 7).ok).toBe(true);
+    expect(judgeReconcileLog(timing, 7).ok).toBe(true);
+  });
   it('fails a reconcile line with errors and ignores other repositories', () => {
     const bad = JSON.stringify({ event: 'factory-reconcile', repositoryId: 7, outcome: 'success', errors: ['x'] });
     expect(judgeReconcileLog([bad, ok].join('\n'), 7).ok).toBe(false);

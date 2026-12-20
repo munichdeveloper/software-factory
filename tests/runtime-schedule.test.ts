@@ -176,7 +176,7 @@ it('logs start, end and duration of every reconciliation of a repository (#919)'
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   start([binding(1)], { store: store() as unknown as RuntimeStore }, 1000);
   await vi.advanceTimersByTimeAsync(1000);
-  const entries = log.mock.calls.map(c => JSON.parse(c[0] as string)).filter(e => e.event === 'factory-reconcile');
+  const entries = log.mock.calls.map(c => JSON.parse(c[0] as string)).filter(e => e.event === 'factory-reconcile-timing');
   expect(entries).toHaveLength(1);
   expect(entries[0]).toMatchObject({ repositoryId: 1, durationMs: 0 });
   expect(Date.parse(entries[0].endedAt) - Date.parse(entries[0].startedAt)).toBe(entries[0].durationMs);
