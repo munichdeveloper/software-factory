@@ -358,9 +358,6 @@ export class RuntimeController implements WorkerRuntimePort {
       if (status === 'running') state = await handle.query<RuntimeState>('factoryState');
       if (state.binding !== row.binding) throw new Error('WORKFLOW_BINDING_CONFLICT');
       if (status !== 'running') await this.store.terminal(this.repo.repositoryId, id);
-      // A run the ops agent ordered that ended without a result (lost, timed out, cancelled): its entry in the ops audit log.
-      if (status !== 'running' && status !== 'completed' && !row.result && opsOrdered(row.snapshot.admission.input))
-        await this.auditOpsResult(row.snapshot, row.createdAt, { status: status === 'timed_out' ? 'timed_out' : status === 'cancelled' ? 'cancelled' : 'lost', summary: null });
       // Only a blocked result needs explaining; its small validation report says which checks failed.
       const report = row.result?.status === 'blocked' && row.snapshot.validationPlan ? await this.store.validation(this.repo.repositoryId, id) : null;
       // A run that failed without committing a result says why, instead of the Manager's generic failure (software-factory#93).
@@ -368,6 +365,10 @@ export class RuntimeController implements WorkerRuntimePort {
       // Facts only the runtime has: the workflow ended without any stored worker result, with a code of the fixed list of
       // dispatch refusals, and no dispatch was ever claimed (not even one without a receipt). Nothing ran, so the Manager
       // does not count an attempt.
+      // A run the ops agent ordered that ended without a result (lost, timed out, cancelled): its entry in the ops audit log, with the reason.
+      if (status !== 'running' && status !== 'completed' && !row.result && opsOrdered(row.snapshot.admission.input))
+        await this.auditOpsResult(row.snapshot, row.createdAt, { status: status === 'timed_out' ? 'timed_out' : status === 'cancelled' ? 'cancelled' : 'lost', summary: null,
+          ...(stopped ? { error: { code: stopped.error ?? lostRunCode, summary: stopped.summary } } : {}) });
       const refused = stopped && dispatchRefusals.includes(stopped.error ?? '') && !await this.store.effectClaimed(this.repo.repositoryId, id, 'coding-dispatch') ? stopped.error! : undefined;
       const route = await this.route(id), usage = await this.usage(id);
       result.push({ issueNumber: row.snapshot.admission.input.issueNumber, executionId: id, workflowId: row.workflowId, runId: row.runId, status, phase: state.phase, binding: row.binding, createdAt: row.createdAt, result: row.result ?? stopped,
@@ -547,7 +548,8 @@ export class RuntimeController implements WorkerRuntimePort {
       }
       await client.query('UPDATE factory_runtime_effects SET phase=$3 WHERE repository_id=$1 AND execution_id=$2 AND effect=$4', [this.repo.repositoryId, id, 'confirmed', 'result-journal']);
       await this.store.complete(this.repo.repositoryId, id, result);
-      if (opsOrdered(snapshot.admission.input)) await this.auditOpsResult(snapshot, row.createdAt, { status: publication ? 'published' : result.status, summary: result.summary, publication });
+      if (opsOrdered(snapshot.admission.input)) await this.auditOpsResult(snapshot, row.createdAt, { status: publication ? 'published' : result.status, summary: result.summary, publication,
+        ...(result.status === 'failed' && result.error ? { error: { code: result.error, summary: result.summary } } : {}) });
       return result;
     });
   }
@@ -555,7 +557,7 @@ export class RuntimeController implements WorkerRuntimePort {
    * The result of a run the ops agent ordered (marker urn:sf-ops-run or urn:sf-ops-rework) for the ops audit log: once per execution,
    * never failing the publication. The run's summary is untrusted text.
    */
-  private async auditOpsResult(snapshot: RunSnapshot, createdAt: string, ended: { status: string; summary: string | null; publication?: { pr: { url: string; number?: number; head?: string; audit?: PublicationAudit }; files: string[] } | null }) {
+  private async auditOpsResult(snapshot: RunSnapshot, createdAt: string, ended: { status: string; summary: string | null; error?: { code: string; summary: string }; publication?: { pr: { url: string; number?: number; head?: string; audit?: PublicationAudit }; files: string[] } | null }) {
     const input = snapshot.admission.input, id = input.executionId, log = (line: Record<string, unknown>) => console.log(JSON.stringify(line));
     try {
       const usage = await this.usage(id), publication = ended.publication ?? null, a = publication?.pr.audit;
@@ -563,8 +565,9 @@ export class RuntimeController implements WorkerRuntimePort {
       await recordOpsAudit(this.store, { at: new Date().toISOString(), repository: snapshot.repository, issueNumber: input.issueNumber, prNumber: publication?.pr.number ?? null,
         action: 'ops-run-result', itemKey: null, executionId: id,
         summary: publication ? (a?.mode === 'replaced' ? `Ops-Lauf hat PR #${publication.pr.number ?? '?'} als Ersatz für PR #${a.replacedPullRequest ?? '?'} veröffentlicht.` : a?.mode === 'continued' ? `Ops-Lauf hat neue Commits in PR #${publication.pr.number ?? '?'} geschoben.` : `Ops-Lauf hat PR #${publication.pr.number ?? '?'} neu geöffnet.`)
-          : `Ops-Lauf endete mit Status ${ended.status}.`,
-        details: { status: ended.status, marker: input.contextReferences.includes(opsReworkMarker) ? opsReworkMarker : opsRunMarker, runSummary: ended.summary === null ? null : untrustedSummary(ended.summary),
+          : ended.status === 'lost' && ended.error ? `Ops-Lauf endete ohne Ergebnis (${ended.error.code}).`
+          : `Ops-Lauf endete mit Status ${ended.status}${ended.error ? ` (${ended.error.code})` : ''}.`,
+        details: { status: ended.status, error: ended.error ? { code: ended.error.code, summary: untrustedSummary(ended.error.summary) } : null, marker: input.contextReferences.includes(opsReworkMarker) ? opsReworkMarker : opsRunMarker, runSummary: ended.summary === null ? null : untrustedSummary(ended.summary),
           newHead: publication?.pr.head ?? null, files: publication?.files ?? [], branch: a?.branch ?? null, pullRequest: publication ? { mode: a?.mode ?? null, number: publication.pr.number ?? null, url: publication.pr.url,
             replacedNumber: a?.replacedPullRequest ?? null } : null, minutes, model: usage?.record.model ?? null, costUsd: usage?.record.costUsd ?? null, billing: usage?.billing ?? null } }, log);
     } catch { try { console.log(JSON.stringify({ event: 'factory-ops-audit-failed', code: 'AUDIT_NOT_WRITTEN', repository: snapshot.repository, action: 'ops-run-result' })); } catch { /* the audit log must not fail the run */ } }
