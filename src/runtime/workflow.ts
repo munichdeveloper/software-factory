@@ -35,7 +35,8 @@ export async function factoryExecution(snapshot: RunSnapshot, binding: string): 
   const { execute } = proxyActivities<RuntimeActivities>({
     startToCloseTimeout: `${snapshot.admission.input.limits.timeoutMinutes + 1 + (snapshot.validationPlan ? 40 : 0)} minutes`,
     scheduleToCloseTimeout: `${snapshot.admission.input.limits.timeoutMinutes + 2 + (snapshot.validationPlan ? 40 : 0)} minutes`,
-    heartbeatTimeout: snapshot.admission.input.worker === 'codex' ? '45 seconds' : undefined,
+    // Every worker heartbeats (src/runtime/worker.ts): a worker restarted by a deploy is noticed within the timeout, not at startToCloseTimeout.
+    heartbeatTimeout: '45 seconds',
     retry: { maximumAttempts: snapshot.admission.input.worker === 'codex' ? 5 : 1, initialInterval: '5 seconds' },
   });
   const state: RuntimeState = { phase: 'starting', binding, result: null };

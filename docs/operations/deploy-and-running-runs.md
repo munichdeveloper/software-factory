@@ -1,0 +1,8 @@
+**What a runtime deploy does to running runs**
+
+Every merge to `main` deploys the runtime stack (`operations/temporal-runtime/compose.production.yaml`) and rebuilds the broker image.
+
+- **Workers are not restarted by a broker-only deploy.** `runtime-worker` and `runtime-worker-previous` are built only from the pinned worker release (`WORKER_FACTORY_SHA`, `PREVIOUS_WORKER_FACTORY_SHA`), so their images stay the same. They used to `depends_on` the broker; Compose recreates a dependent whenever its dependency is recreated, which restarted the workers and killed running coding activities (the run ended as `WORKFLOW_FAILED`, "Ops-Lauf endete mit Status lost.", or as an executor failure; #950). They now depend only on `runtime-net`, the container that holds the shared network namespace. Only a change of the worker release (a rollout) replaces the workers.
+- **If a worker is restarted during `execute` anyway** (rollout, crash, host restart), the activity heartbeats every 10 seconds and has a `heartbeatTimeout` of 45 seconds (`src/runtime/workflow.ts`, `src/runtime/worker.ts`; for Claude and Codex runs alike). Temporal ends the activity within about a minute, not at the `startToCloseTimeout` (the run limit plus a minute). Before, only Codex runs heartbeated; a Claude run was noticed only after 30 minutes or more.
+- **No attempt is counted.** A Claude `execute` has `maximumAttempts: 1`; the activity heartbeat timeout ends the workflow as an infrastructure failure (`WORKFLOW_FAILED`, `ACTIVITY_HEARTBEAT_TIMEOUT`), the planner starts the run again and it costs no task attempt (#458). Codex runs retry the activity up to 5 times.
+- A deploy still does not wait for an empty queue.
