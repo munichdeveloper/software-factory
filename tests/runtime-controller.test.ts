@@ -462,6 +462,22 @@ describe('ops audit log: the result of a run the ops agent ordered (software-fac
       expect(f.store.audit).toMatchObject([{ action: 'ops-run-result', executionId: row.snapshot.admission.input.executionId, details: { status, runSummary: null, files: [], pullRequest: null } }, expect.anything()]);
     }
   });
+  it('names the reason of a run that ended without a result', async () => {
+    const { f, row } = await opsRun('urn:sf-ops-run');
+    Object.assign(f.handle, { result: async () => { throw new Error('WORKFLOW_FAILED'); } }); f.status('FAILED');
+    await f.controller.observations([f.result.executionId]);
+    expect(f.store.audit).toMatchObject([{ action: 'ops-run-result', executionId: row.snapshot.admission.input.executionId, summary: 'Ops-Lauf endete ohne Ergebnis (WORKFLOW_FAILED).',
+      details: { status: 'lost', error: { code: 'WORKFLOW_FAILED', summary: { untrusted: true, text: expect.stringContaining('WORKFLOW_FAILED') } } } }]);
+  });
+  it('names the error code of a failed result', async () => {
+    const { f, row } = await opsRun('urn:sf-ops-run');
+    vi.spyOn(f.controller, 'authorize').mockResolvedValue({} as never);
+    const result: WorkerResult = { ...f.result, status: 'failed', summary: 'The run broke', error: 'EXECUTION_BRANCH_MOVED' };
+    vi.spyOn(f.controller as unknown as { codingResult: () => WorkerResult }, 'codingResult').mockReturnValue(result);
+    f.store.codingArtifact = { ...artifactOf(f, 'x'), changes: [] };
+    await f.controller.publish(row.snapshot, row.binding, result);
+    expect(f.store.audit).toMatchObject([{ summary: 'Ops-Lauf endete mit Status failed (EXECUTION_BRANCH_MOVED).', details: { status: 'failed', error: { code: 'EXECUTION_BRANCH_MOVED' } } }]);
+  });
   it('records nothing for a run the ops agent did not order, and a failed audit write does not fail the publication', async () => {
     const plain = await fixture(false, true); await plain.controller.start(plain.admission);
     Object.assign(plain.handle, { result: async () => { throw new Error('x'); } }); plain.status('FAILED');
