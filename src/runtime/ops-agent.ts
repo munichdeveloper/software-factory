@@ -250,7 +250,7 @@ export interface OpsContext {
    * The latest attempt of the task ended blocked by a failed independent validation (CHECK_FAILED) and published the pull
    * request's branch (the branch's execution): its failed checks with the tail of their output (untrustedText). Null otherwise.
    */
-  failedValidation?: { checks: { name: string; excerpt: string }[] } | null;
+  failedValidation?: { checks: { name: string; excerpt: string; cause?: 'timeout' | 'tool-missing'; command?: string }[]; /** The validation failed for the environment (time limit without a failed test, missing program), not the change: no rework was ordered. */ environment?: boolean } | null;
   /**
    * The task's latest real attempt at the text of its latest attempt (no refused or held start): what the Manager starts a
    * rework from. `infrastructure`: it failed before the agent started (the Manager retries it itself). Null without one.
@@ -731,7 +731,7 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
     untrustedBlock('ops-runs', context.opsRuns.slice(0, opsRunHistoryMax).map(r => `${r.at} ${blockLabel(r.status)}${r.error ? ` ${blockLabel(r.error)}` : ''}: ${lineOf(r.summary, 200)}`).join('\n')));
   if (context?.attempts.length) head.push('### Earlier attempts', '', untrustedBlock('attempts', context.attempts.map(a => `${a.attempt}: ${blockLabel(a.status)}: ${lineOf(a.summary, 200)}`).join('\n')));
   const sections = [
-    ...(context?.failedValidation?.checks ?? []).map(c => ({ title: `Failed validation check ${blockLabel(c.name)} of the latest attempt (tail of its output)`, source: `validation: ${c.name}`, text: c.excerpt, cap: opsRunContextLimits.validationOutput })),
+    ...(context?.failedValidation?.checks ?? []).map(c => ({ title: `Failed validation check ${blockLabel(c.name)} of the latest attempt${c.cause ? ` (environment: ${c.cause === 'timeout' ? 'time limit without a failed test' : 'program missing'}; command: ${lineOf(c.command ?? '', 200)})` : ''} (tail of its output)`, source: `validation: ${c.name}`, text: c.excerpt, cap: opsRunContextLimits.validationOutput })),
     ...outputs.map(o => o.source === 'actions-log'
       ? { title: `Red check ${blockLabel(o.name)}: tail of its Actions job log (secrets masked)`, source: `job-log: ${o.name}`, text: o.text, cap: opsRunContextLimits.jobLogTail }
       : { title: `Red check ${blockLabel(o.name)}: its output (title, summary, text)`, source: `check-output: ${o.name}`, text: o.text, cap: opsRunContextLimits.checkOutput }),

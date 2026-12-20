@@ -17,7 +17,7 @@ function quoted(text: string): string {
 const validationReasons: Record<string, string> = {
   CHECK_FAILED: 'at least one check failed', NO_PUBLISHABLE_CHANGES: 'the worker produced no changes', UNSUPPORTED_PROJECT: 'this project type is not supported by the validation',
   VALIDATION_SETUP_FAILED: 'the validation environment could not be set up', SOURCE_CHANGED: 'the checks modified the source files', CHECKS_COMPLETED: 'all checks completed', DOCS_ONLY: 'only documentation changed, no install, test or build needed',
-  TEST_INFRASTRUCTURE_FAILED: 'the test infrastructure did not work (the services.postgres database did not start, or the browser setup (`browser-install`) or launch failed); no rework is started, fix the validation plan or runner and retry',
+  TEST_INFRASTRUCTURE_FAILED: 'the test infrastructure did not work (the services.postgres database did not start, or the browser setup (`browser-install`) or launch failed, or a check ran into its time limit without a failed test or a program was missing); no rework is started, fix the validation plan or runner and retry',
 };
 
 /**
