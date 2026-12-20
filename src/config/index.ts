@@ -121,6 +121,8 @@ export const acceptanceSchema = z.strictObject({
   testData: z.enum(['read-only', 'may-change']).optional(),
   /** GitHub deployment environment whose successful deployments mark a task as deployed. Without it `production`. */
   deploymentEnvironment: z.string().min(1).max(200).optional(),
+  /** Path on the app's origin (software-factory#778, e.g. a health or version page) that shows the running version; the agent reads it at the start of each run. No default. */
+  versionUrl: z.string().regex(/^\/[^\s]{0,299}$/).optional(),
   /** Private companion repository (`owner/name`, software-factory#796): security findings of the bug hunt become issues there. Without it nothing changes. */
   privateRepository: z.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/).optional(),
   /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding); `login` (path, tokenField) signs in with `login` above instead and excludes tokenEnv. */

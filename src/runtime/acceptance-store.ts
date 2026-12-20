@@ -2,7 +2,7 @@ import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 
 import { createReadStream } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { acceptanceResult, criterionKind, criterionResult, acceptanceLimits, acceptanceRoleName, cvss31Vector, cweId, docKind, findingSeverity, pentestArea, pentestCoverageStatus } from '../acceptance/contract.js';
+import { deployedStateSchema, acceptanceResult, criterionKind, criterionResult, acceptanceLimits, acceptanceRoleName, cvss31Vector, cweId, docKind, findingSeverity, pentestArea, pentestCoverageStatus } from '../acceptance/contract.js';
 
 /**
  * Acceptance runs on the evidence volume (software-factory#602): one directory per run with the service's files
@@ -77,6 +77,8 @@ export const runRecordSchema = z.strictObject({
   rechecks: z.array(z.strictObject({ number: z.number().int().positive(), fixed: z.boolean(), observed: z.string(), done: z.boolean() })).max(20).optional(),
   /** Pentest run: what was checked per area (exactly one entry per area); the next run's rotation reads it. */
   coverage: z.array(z.strictObject({ area: pentestArea, status: pentestCoverageStatus, note: z.string() })).max(20).optional(),
+  /** Acceptance run (software-factory#778): the state the run was made against. */
+  deployedState: deployedStateSchema.optional(),
   /** Doc-check run: the document, the checked commits and the deviations. */
   docCheck: docRunRecordSchema.optional(),
   /** Ui-review run: the design suggestions and what became of each (the defects are `findings`). */
