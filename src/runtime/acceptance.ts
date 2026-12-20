@@ -5,7 +5,7 @@ import { removeTree } from '../acceptance/source.js';
 import type { SourceResult } from '../acceptance/source.js';
 import { docPathsInRepository, isDocLoop, touchesDocument, type MergedPullRequest } from './docs-prefilter.js';
 import type { DocCheckRequest } from '../acceptance/contract.js';
-import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type CriterionResult, type PentestArea, type PentestHints, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type CriterionResult, type DeployContext, type DeployedState, deployMismatchReason, notDetermined, type PentestArea, type PentestHints, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, DocRunRecord, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
@@ -98,6 +98,8 @@ export interface AcceptancePort {
   candidates(now: Date): Promise<AcceptanceCandidate[]>;
   /** A successful deployment of this commit or of a later one on the default branch. */
   deployed(mergeSha: string): Promise<boolean>;
+  /** The deployments of the environment according to GitHub (newest first, at most 10, with failed and hanging ones) and the commit of the latest successful one; the broker adds the problem. Without it runs get no deploy context. */
+  deployContext?(mergeSha?: string): Promise<Omit<DeployContext, 'problem'>>;
   files(pullRequest: number): Promise<string[]>;
   comment(issue: number, body: string): Promise<void>;
   addLabel(issue: number, label: string): Promise<void>;
@@ -107,6 +109,23 @@ export interface AcceptancePort {
 }
 export type AcceptanceService = (request: ServiceRequest) => Promise<unknown>;
 
+/** A deployment that is neither done nor failed for this long hangs. */
+const deployHangingMs = 30 * 60000;
+/** The newest deployment failed or hangs (software-factory#778); the list is newest first. */
+export function deployProblem(deployments: DeployContext['deployments'], now: Date): DeployContext['problem'] {
+  const latest = deployments[0];
+  if (!latest) return undefined;
+  if (latest.state === 'failure' || latest.state === 'error') return 'failed';
+  if (['pending', 'queued', 'in_progress'].includes(latest.state) && now.getTime() - Date.parse(latest.createdAt) > deployHangingMs) return 'hanging';
+  return undefined;
+}
+/** The one line of the result comment and the monitor: the state the acceptance was made against. */
+export function deployLine(r: { deployedState?: DeployedState | undefined }): string | null {
+  const s = r.deployedState;
+  if (!s) return null;
+  const known = s.deployment !== notDetermined;
+  return `Abgenommen gegen ${known ? line(s.deployment, 40).slice(0, 7) : 'unbekannten Stand'} (App: ${line(s.app, 100)}, Deployment: ${line(s.deployment, 100)}${s.matches === false ? '; passt nicht zusammen' : ''}${s.containsMerge ? '' : '; enthält den Merge nicht'})`;
+}
 const abnahmeLabels: string[] = Object.values(acceptanceLabels);
 /** Files whose change alone shows nothing in the running app: workflow and CI configuration, documentation, tests. */
 const noEffectFile = (f: string) => /^\.github\//.test(f) || /^\.gitlab-ci\.ya?ml$/.test(f) || /^\.circleci\//.test(f) || /^docs\//.test(f) || /\.mdx?$/i.test(f)
@@ -280,6 +299,17 @@ export class AcceptanceRunner {
     return 'done';
   }
 
+  /** The deploy context of a run (software-factory#778); absent when the port or GitHub cannot give it. */
+  private async deployContextOf(port: AcceptancePort, mergeSha?: string): Promise<DeployContext | undefined> {
+    if (!port.deployContext) return undefined;
+    try {
+      const context = await port.deployContext(mergeSha);
+      const deployments = context.deployments.slice(0, 10);
+      const problem = deployProblem(deployments, this.now());
+      return { ...context, deployments, ...(problem ? { problem } : {}) };
+    } catch { return undefined; }
+  }
+
   private async runTask(port: AcceptancePort, acceptance: AcceptanceConfig, task: AcceptanceCandidate, budget: number, earlier: RunRecord[]): Promise<'ok' | 'stop'> {
     const now = this.now();
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-${task.issue.number}-${randomBytes(4).toString('hex')}`;
@@ -288,9 +318,11 @@ export class AcceptanceRunner {
       criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, ...(task.chain ? { chain: task.chain.issues } : {}), published: { followUp: false, comment: false, label: false } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
-    let response: ServiceResponse | null = null, unavailable = false;
+    let response: ServiceResponse | null = null, unavailable = false, deployCtx: DeployContext | undefined;
     try {
+      deployCtx = await this.deployContextOf(port, task.pullRequest.mergeSha);
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv,
+        ...(acceptance.versionUrl ? { versionUrl: acceptance.versionUrl } : {}), ...(deployCtx ? { deployContext: deployCtx } : {}),
         ...(acceptance.notes ? { notes: acceptance.notes } : {}), ...(acceptance.testData ? { testData: acceptance.testData } : {}), ...(acceptance.api ? { api: acceptance.api } : {}), ...(acceptance.database ? { database: acceptance.database } : {}),
         ...(task.chain ? { origin: { number: task.chain.origin.number, title: task.chain.origin.title.slice(0, 300), body: task.chain.origin.body.slice(0, 20000) } } : {}), maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: this.deps.timeoutMs ?? acceptanceLimits.runMs,
         task: { issue: { number: task.issue.number, title: task.issue.title.slice(0, 300), body: task.issue.body.slice(0, 20000) },
@@ -332,8 +364,28 @@ export class AcceptanceRunner {
     const known = new Map(response.files.map(path => [path.replace(/\//g, '__'), path] as const));
     const files = [...known].filter(([name]) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,299}$/.test(name)).map(([name, path]) => ({ name, path }));
     const byBase = (shot: string) => files.find(f => f.name === shot || f.path.split('/').pop() === shot)?.name;
+    // The state the run was made against: GitHub's commit is the broker's own data; the agent's reading of the app is compared with it.
+    const reported = answer.deployedState;
+    const deployedState: DeployedState | undefined = deployCtx || reported ? { app: reported?.app ?? notDetermined, deployment: deployCtx?.deployedSha ?? reported?.deployment ?? notDetermined,
+      matches: reported?.matches ?? null, containsMerge: deployCtx ? deployCtx.deployedSha !== null && reported?.containsMerge !== false : reported?.containsMerge ?? true } : undefined;
+    if (answer.outcome !== 'passed' && (deployCtx?.problem || deployedState && (deployedState.matches === false || !deployedState.containsMerge))) {
+      // A deploy problem is a possible cause: no fix follow-up. The ops issue is opened once per task; the task is chosen again the next day.
+      const reason = deployMismatchReason;
+      const detail = deployCtx?.problem === 'failed' ? 'das letzte Deployment ist fehlgeschlagen' : deployCtx?.problem === 'hanging' ? 'das letzte Deployment hängt' : deployedState?.matches === false ? 'die laufende App passt nicht zum Deployment' : 'das Deployment enthält den Merge nicht';
+      let ops = earlier.find(r => r.issue === task.issue.number && r.reason === reason && r.followUpIssue)?.followUpIssue ?? null;
+      if (!ops) {
+        const list = (deployCtx?.deployments ?? []).map(d => `- ${d.sha} ${d.createdAt} ${d.state}`).join('\n') || '- (keine)';
+        ops = await port.createIssue(`Deploy-Stand passt nicht: ${task.issue.title}`.slice(0, 250),
+          `Die Abnahme von #${task.issue.number} (PR #${task.pullRequest.number}) wurde nicht durchgeführt: ${detail}.\n\nMerge-Commit: ${task.pullRequest.mergeSha}\nLetztes erfolgreiches Deployment: ${deployCtx?.deployedSha ?? 'keines'}\nApp laut Versionsangabe: ${line(deployedState?.app ?? notDetermined, 200)}\n\nLetzte Deployments (neueste zuerst):\n${list}\n\nDie Aufgabe wird morgen erneut abgenommen. Bitte den Deploy prüfen.`, [opsLabel]).catch(() => null);
+      }
+      await this.deps.store.write({ ...finished, status: 'deferred', reason, outcome: 'not_testable', costUsd: cost, files, followUp: null, followUpIssue: ops, ...(deployedState ? { deployedState } : {}),
+        summary: `${reason}: ${detail}. ${answer.summary}`.slice(0, 3000), published: { followUp: true, comment: true, label: true },
+        criteria: answer.criteria.map(({ evidenceFiles, ...c }) => ({ ...c, result: c.kind === 'development' ? c.result : 'not_testable' as const, screenshots: [...c.screenshots, ...evidenceFiles].flatMap(s => byBase(s) ?? []) })) });
+      this.log({ repository: port.repository, issue: task.issue.number, outcome: 'deploy-state-mismatch', detail });
+      return 'ok';
+    }
     const completed: RunRecord = { ...finished, status: 'completed', outcome: answer.outcome, costUsd: cost, summary: answer.summary, files,
-      criteria: answer.criteria.map(({ evidenceFiles, ...c }) => ({ ...c, screenshots: [...c.screenshots, ...evidenceFiles].flatMap(s => byBase(s) ?? []) })), followUp: answer.followUp ?? null };
+      criteria: answer.criteria.map(({ evidenceFiles, ...c }) => ({ ...c, screenshots: [...c.screenshots, ...evidenceFiles].flatMap(s => byBase(s) ?? []) })), followUp: answer.followUp ?? null, ...(deployedState ? { deployedState } : {}) };
     await this.deps.store.write(completed);
     // A GitHub error while publishing never stops the other tasks of the day; the next pass publishes what is missing.
     await this.publish(port, completed, task).catch(error => this.log({ repository: port.repository, issue: task.issue.number, outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
@@ -398,9 +450,11 @@ export class AcceptanceRunner {
       const lastRun = records.map(r => Date.parse(r.startedAt)).filter(Number.isFinite).sort((a, b) => b - a)[0];
       const closed = priv ? (await (pentest ? priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000), pentestLabel) : priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000))).catch(() => [])).slice(0, 10) : [];
       recheck = closed.map(c => ({ number: c.number, title: c.title.slice(0, 300), body: c.body.slice(0, 6000) }));
+      const deployCtx = await this.deployContextOf(port);
       const hints = pentest ? await this.pentestHints(port, new Date(lastRun ?? now.getTime() - 8 * 86400000)) : null;
       const notes = [acceptance.notes, role.notes].filter((n): n is string => !!n).join('\n\n').slice(0, 2000);
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, role: kind,
+        ...(acceptance.versionUrl ? { versionUrl: acceptance.versionUrl } : {}), ...(deployCtx ? { deployContext: deployCtx } : {}),
         ...(acceptance.logins?.length ? { logins: acceptance.logins } : {}), ...(notes ? { notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
         ...(role.model ? { model: role.model } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
         ...(pentest ? { focus: this.pentestFocus(role as { focus?: PentestArea[] }, records) } : {}),
@@ -511,9 +565,11 @@ export class AcceptanceRunner {
     await this.deps.store.write(record);
     let response: ServiceResponse | null = null, unavailable = false;
     try {
+      const deployCtx = await this.deployContextOf(port);
       const known = (await review.openIssueTitles().catch(() => [])).map(t => t.slice(0, 300)).slice(0, 200);
       const notes = [acceptance.notes, role.notes].filter((n): n is string => !!n).join('\n\n').slice(0, 2000);
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, role: 'ui-review',
+        ...(acceptance.versionUrl ? { versionUrl: acceptance.versionUrl } : {}), ...(deployCtx ? { deployContext: deployCtx } : {}),
         ...(notes ? { notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
         ...(role.model ? { model: role.model } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
         ...(role.browsers ? { browsers: role.browsers } : {}), ...(role.viewports ? { viewports: role.viewports } : {}), known,
@@ -948,7 +1004,7 @@ export class AcceptanceRunner {
     }
     if (!current.published.comment) {
       const rows = record.criteria.map(c => `| ${cell(c.criterion).slice(0, 400)} | ${verdict[c.result]} | ${cell(c.observed).slice(0, 500)} |`).join('\n');
-      const body = `### ${headline[outcome]}\n\nAbnahme von #${record.issue} (Pull Request #${record.pullRequest}) gegen die laufende App.\n\n| Kriterium | Ergebnis | Beobachtung |\n| --- | --- | --- |\n${rows}\n\n${line(record.summary, 3000)}\n\n` +
+      const body = `### ${headline[outcome]}\n\nAbnahme von #${record.issue} (Pull Request #${record.pullRequest}) gegen die laufende App.\n\n${deployLine(record) ? `${deployLine(record)}\n\n` : ''}| Kriterium | Ergebnis | Beobachtung |\n| --- | --- | --- |\n${rows}\n\n${line(record.summary, 3000)}\n\n` +
         `${current.followUpIssue ? `Folge-Issue: #${current.followUpIssue}\n\n` : ''}Nachweise: ${this.link(record.id)}\n`;
       await port.comment(record.issue, body);
       await save({ published: { ...current.published, comment: true } });
@@ -975,7 +1031,7 @@ export class AcceptanceRunner {
   /** The list the monitor reads (GET /v1/acceptance). */
   async list(days: number, repository?: string) {
     return (await this.deps.store.list(days, this.now(), repository)).map(r => ({ id: r.id, role: r.role ?? 'acceptance', repository: r.repository, issue: { number: r.issue, title: r.issueTitle }, pullRequest: r.pullRequest, status: r.status,
-      outcome: r.outcome, startedAt: r.startedAt, finishedAt: r.finishedAt, costUsd: r.costUsd, summary: r.summary,
+      outcome: r.outcome, ...(r.reason ? { reason: r.reason } : {}), ...(r.deployedState ? { deployedState: r.deployedState, deployLine: deployLine(r) } : {}), startedAt: r.startedAt, finishedAt: r.finishedAt, costUsd: r.costUsd, summary: r.summary,
       criteria: r.criteria.map(c => ({ criterion: c.criterion, kind: c.kind ?? 'app', result: c.result, observed: c.observed, files: c.screenshots })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue,
       ...(r.role === 'ui-review' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, browser: f.browser, width: f.width, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })),
         suggestions: (r.suggestions ?? []).map(s => ({ title: s.title, rationale: s.rationale, files: s.files, published: s.published, ...(s.reference ? { reference: s.reference } : {}) })) } : {}),

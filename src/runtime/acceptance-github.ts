@@ -277,6 +277,17 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
       }
       return false;
     },
+    async deployContext(mergeSha) {
+      // GitHub's view (software-factory#778): the newest deployments of the environment with their latest status, also failed and hanging ones.
+      const environment = (await a.config()).acceptance?.deploymentEnvironment ?? 'production';
+      const { data } = await a.api.repos.listDeployments({ owner, repo, environment, per_page: 10 });
+      const deployments: { sha: string; createdAt: string; state: string }[] = [];
+      for (const d of data.slice(0, 10)) {
+        const { data: statuses } = await a.api.repos.listDeploymentStatuses({ owner, repo, deployment_id: d.id, per_page: 1 });
+        deployments.push({ sha: d.sha, createdAt: d.created_at, state: statuses[0]?.state ?? 'pending' });
+      }
+      return { deployedSha: deployments.find(d => d.state === 'success')?.sha ?? null, ...(mergeSha ? { mergeSha } : {}), deployments };
+    },
     async files(pullRequest) { return (await a.api.paginate(a.api.pulls.listFiles, { owner, repo, pull_number: pullRequest, per_page: 100 })).map(f => f.filename); },
     async comment(issue, body) { await a.api.issues.createComment({ owner, repo, issue_number: issue, body }); },
     async addLabel(issue, label) { await a.api.issues.addLabels({ owner, repo, issue_number: issue, labels: [label] }); },
