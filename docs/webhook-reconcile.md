@@ -110,7 +110,7 @@ Die Entprellung fängt das ab. Wenn das in den Logs zu viel wird, filtert der Ma
 | Reaktion auf neues `harness:ready` | bis 3 min (jetzt 6 min) | wenige Sekunden plus Entprellzeit |
 
 Die Zahlen sind Schätzungen. Nach dem Umbau werden sie mit den `github-requests`-Zeilen des Brokers gemessen. Für die Zeiten loggt der Broker
-je Abgleich `factory-reconcile` (`repositoryId`, `startedAt`, `endedAt`, `durationMs`) und je Merge-Durchlauf
+je Abgleich `factory-reconcile-timing` (`repositoryId`, `startedAt`, `endedAt`, `durationMs`) und je Merge-Durchlauf
 `factory-merge-pass` (`repository`, `startedAt`, `endedAt`, `durationMs`, je PR die Phasen mit `ms`). Nicht zu
 verwechseln mit dem Manager-Queue-Job `factory-reconcile` aus §4.
 

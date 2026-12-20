@@ -50,7 +50,7 @@ export function startReconcileSchedule(bindings: RuntimeBinding[], options: Opti
       // The GitHub quota is used up (software-factory#588): no request until the reset time; nothing fails because of it.
       if (pause.until() !== null) return 'GITHUB_QUOTA_PAUSED';
       const startedAt = now(), report = await reconcileBinding(binding, options), endedAt = now();
-      console.log(JSON.stringify({ event: 'factory-reconcile', repositoryId: binding.repository.repositoryId, startedAt: startedAt.toISOString(),
+      console.log(JSON.stringify({ event: 'factory-reconcile-timing', repositoryId: binding.repository.repositoryId, startedAt: startedAt.toISOString(),
         endedAt: endedAt.toISOString(), durationMs: endedAt.getTime() - startedAt.getTime() }));
       // Idle: no managed task, nothing done or failed, and no pull request the merge pass still works on. Only such a
       // repository re-reads unchanged state; running work, waiting merges and status comments must keep going.
