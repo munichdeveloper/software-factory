@@ -56,6 +56,18 @@ const observation = (over: Partial<OpsObservation> = {}): OpsObservation => ({ r
 const kindsOf = (obs: OpsObservation, when = new Date(clock), owned = true) => detectStuck(obs, new StateTracker(), when, owned).map(s => [s.key, s.kinds]);
 
 describe('detection of stuck work', () => {
+  it('does not count a pull request replaced by a newer one of the same task as a hang (#876)', () => {
+    const t = new StateTracker(); const old = pull({ number: 872, headBranch: 'sf/issue-870/' + 'a'.repeat(32) }); const fresh = pull({ number: 873, headBranch: 'sf/issue-870/' + 'b'.repeat(32), labels: ['sf:doku'] });
+    const obs = observation({ tasks: [task({ number: 870, stage: 'awaiting-person', pullRequests: [873] })], pulls: [old, fresh] });
+    detectStuck(obs, t, new Date(clock), false);
+    expect(detectStuck(obs, t, new Date(clock + 40 * 60000), false).map(s => s.pullRequest)).not.toContain(872);
+  });
+  it('names the task of a red Factory pull request the merge check leaves to the ops agent, though the task does not link it (#876)', () => {
+    const obs = observation({ tasks: [task({ number: 303, stage: 'awaiting-person', pullRequests: [] })],
+      pulls: [pull({ number: 307, headBranch: 'sf/issue-303/' + 'c'.repeat(32), mergeStep: 'ops', checks: [{ name: 'test-frontend', state: 'failure', required: true }] })] });
+    const found = detectStuck(obs, new StateTracker(), new Date(clock), false);
+    expect(found.map(s => [s.pullRequest, s.task])).toEqual([[307, 303]]);
+  });
   it('makes a pull request the merge pass left to the ops agent (step ops, no sf:needs-human) a hang at once, with the reason (#837)', () => {
     const obs = observation({ tasks: [task({ stage: 'awaiting-pr', pullRequests: [5] })], pulls: [pull({ mergeStep: 'ops', mergeDetail: 'KI-Entscheidung: defer.' })] });
     const found = detectStuck(obs, new StateTracker(), new Date(clock), false);
