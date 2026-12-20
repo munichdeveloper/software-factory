@@ -430,6 +430,21 @@ describe('ops audit log: the result of a run the ops agent ordered (software-fac
     expect((f.store.audit[0]!.details.runSummary as { text: string }).text).toHaveLength(1500);
     expect(f.store.audit[0]!.summary).toContain('PR #4');
   });
+  it.each([
+    ['continued', undefined, 'Ops-Lauf hat neue Commits in PR #9 geschoben.'],
+    ['replaced', 4, 'Ops-Lauf hat PR #9 als Ersatz für PR #4 veröffentlicht.'],
+    ['opened', undefined, 'Ops-Lauf hat PR #9 neu geöffnet.'],
+  ] as const)('words the published result as a whole sentence for mode %s', async (mode, replaced, text) => {
+    const { f, row } = await opsRun();
+    vi.spyOn(f.controller, 'authorize').mockResolvedValue({} as never);
+    const artifact = artifactOf(f, 'done');
+    f.store.codingArtifact = artifact;
+    f.repo.coding = { executor: { poll: vi.fn(), cancel: vi.fn() }, publish: vi.fn(async () => ({ url: 'https://github.com/owner/target/pull/9', number: 9, head: 'e'.repeat(40),
+      audit: { branch: `sf/issue-1/${'f'.repeat(32)}`, mode, replacedPullRequest: replaced ?? null } })) } as never;
+    const result = (f.controller as unknown as { codingResult(s: unknown, a: CodingArtifact, v: null): WorkerResult }).codingResult(row.snapshot, artifact, null);
+    await f.controller.publish(row.snapshot, row.binding, result);
+    expect(f.store.audit[0]!.summary).toBe(text);
+  });
   it('records a blocked result without a publication', async () => {
     const { f, row } = await opsRun('urn:sf-ops-run');
     vi.spyOn(f.controller, 'authorize').mockResolvedValue({} as never);
