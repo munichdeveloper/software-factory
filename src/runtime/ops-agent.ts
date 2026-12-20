@@ -499,8 +499,11 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     // Only the Factory's own pull requests and the ones taken over with the adopt label are the agent's business.
     if (!(factory || p.adopted)) continue;
     if (awaitsHeldApproval(p)) continue;
-    const task = taskOfPull(p.number);
-    const base = { scope: 'pull-request' as const, task: task?.number ?? null, pullRequest: p.number, title: lineOf(p.title), pull: p, reasons: p.mergeDetail ? [lineOf(p.mergeDetail, 300)] : [] };
+    const branchIssue = p.sameRepository ? /^sf\/issue-(\d+)\//.exec(p.headBranch) : null;
+    const task = taskOfPull(p.number) ?? (branchIssue ? tasks.get(Number(branchIssue[1])) : undefined);
+    // Replaced by a newer open pull request of the same task: no hang of its own, the newer one carries the task (software-factory#876).
+    if (branchIssue && obs.pulls.some(o => o.number > p.number && o.sameRepository && o.headBranch.startsWith(`sf/issue-${branchIssue[1]}/`))) continue;
+    const base = { scope: 'pull-request' as const, task: task?.number ?? (branchIssue ? Number(branchIssue[1]) : null), pullRequest: p.number, title: lineOf(p.title), pull: p, reasons: p.mergeDetail ? [lineOf(p.mergeDetail, 300)] : [] };
     const seenAt = (kind: string, fingerprint: string) => tracker.since(`${obs.repository}#pr${p.number}:${kind}`, fingerprint, now);
     // Without the approved action the merge pass reworks a conflict of a Factory pull request itself, whatever attempts the task
     // used, until maxConflictReworks (software-factory#495): a conflict is then stuck only once it was handed over (sf:needs-human) or did not change for 30 minutes. With the action

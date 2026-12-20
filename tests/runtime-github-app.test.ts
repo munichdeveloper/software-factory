@@ -69,6 +69,21 @@ describe('runtime GitHub App scope', () => {
     await api.graphql('query { viewer { login } }');
     expect(sent).toHaveLength(3);
   });
+  it('reads the run list fresh, so a run created after the first read is listed (#780)', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
+    const sent: (string | null)[] = [];
+    let runs: { id: number }[] = [];
+    // A GitHub whose ETag does not change when a run is added: with a cached answer the new run stays hidden.
+    const api = scopedRuntimeGitHub({ appId: '1', privateKey, installationId: 123, repositoryId: 7801 }, async (input, init) => {
+      if (String(input).endsWith('/access_tokens')) return Response.json({ token: 't', expires_at: new Date(Date.now() + 3600000).toISOString(), permissions: {}, repository_selection: 'selected' }, { status: 201 });
+      const match = new Headers(init?.headers).get('if-none-match'); sent.push(match);
+      return match === '"same"' ? new Response(null, { status: 304, headers: { etag: '"same"' } }) : Response.json({ total_count: runs.length, workflow_runs: runs }, { headers: { etag: '"same"' } });
+    });
+    expect((await api.actions.listWorkflowRunsForRepo({ owner: 'o', repo: 'r', status: 'queued' })).data.workflow_runs).toEqual([]);
+    runs = [{ id: 9 }];
+    expect((await api.actions.listWorkflowRunsForRepo({ owner: 'o', repo: 'r', status: 'queued' })).data.workflow_runs).toEqual([{ id: 9 }]);
+    expect(sent).toEqual([null, null]);
+  });
   it('never caches a full list page without a next link, so a new page is found (controla#133)', async () => {
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
     const comments = Array.from({ length: 3 }, (_, i) => ({ id: i + 1, body: `c${i + 1}`, user: { login: 'bot' }, created_at: '2026-11-19T20:00:00Z' }));
