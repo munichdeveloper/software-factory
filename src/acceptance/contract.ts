@@ -265,7 +265,7 @@ const requestBase = z.strictObject({
   browsers: browsersList.optional(),
   viewports: viewportsList.optional(),
   /** Optional path on the app's origin (`acceptance.versionUrl`) that shows the running version; the agent reads it at the start of the run. */
-  versionUrl: z.string().regex(/^\/[^\s]{0,299}$/).optional(),
+  versionUrl: z.string().regex(/^\/(?!\/)[^\s\\]{0,299}$/).optional(),
   /** Every role with an app: the deployments according to GitHub (untrusted data). */
   deployContext: deployContextSchema.optional(),
   /** Role doc-check: the document, the unpacked archives and what changed lately (all untrusted data in the prompt). */

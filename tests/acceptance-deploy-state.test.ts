@@ -59,6 +59,13 @@ describe('deploy state of the acceptance run', () => {
     expect(loadConfig(yaml('')).acceptance?.versionUrl).toBeUndefined();
     expect(loadConfig(yaml('  versionUrl: /health\n')).acceptance?.versionUrl).toBe('/health');
     expect(() => loadConfig(yaml('  versionUrl: https://other.test/health\n'))).toThrow();
+    expect(() => loadConfig(yaml('  versionUrl: //other.test/x\n'))).toThrow();
+    expect(() => loadConfig(yaml('  versionUrl: "/\\\\other.test"\n'))).toThrow();
+    const req = { runId: 'run-12345678', repositoryId: 1, url: 'https://x.test', usernameEnv: 'SF_ACCEPTANCE_1_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_PASSWORD', maxCostUsd: 1, timeoutMs: 20000,
+      task: { issue: { number: 1, title: 't', body: 'b' }, pullRequest: { number: 2, title: 't', body: 'b', files: [] } } };
+    for (const bad of ['//other.test/x', '/\\other.test', '//[']) expect(serviceRequestSchema.safeParse({ ...req, versionUrl: bad }).success).toBe(false);
+    expect(serviceRequestSchema.safeParse({ ...req, versionUrl: '/health' }).success).toBe(true);
+    expect(buildPrompt({ ...req, versionUrl: '//[' } as unknown as ServiceRequest)).toContain('Version page: none configured');
   });
   it('classifies failed and hanging deployments', () => {
     const d = (state: string, createdAt: string) => [{ sha: sha('c'), createdAt, state }];

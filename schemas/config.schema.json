@@ -1647,7 +1647,7 @@
         },
         "versionUrl": {
           "type": "string",
-          "pattern": "^\\/[^\\s]{0,299}$"
+          "pattern": "^\\/(?!\\/)[^\\s\\\\]{0,299}$"
         },
         "privateRepository": {
           "type": "string",
