@@ -53,6 +53,8 @@ export type DocRunRecord = z.infer<typeof docRunRecordSchema>;
 export const runRecordSchema = z.strictObject({
   id: z.string().regex(runIdPattern),
   repository: z.string(), repositoryId: z.number().int(),
+  /** What started the run: the schedule, a restart of the broker on the same day (catch-up) or a merge; absent in older records. */
+  trigger: z.enum(['schedule', 'catch-up', 'merge']).optional(),
   /** Role of the run; absent in records of the acceptance role written before the roles existed. */
   role: acceptanceRoleName.optional(),
   /** The task of an acceptance run; 0 for a bug-hunt run (it has no task). */

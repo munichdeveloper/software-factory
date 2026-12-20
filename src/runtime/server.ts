@@ -60,7 +60,7 @@ export interface ServerOptions { managerToken: string; workerToken: string; bind
   /** Read-only credential for GET /v1/queue and GET /v1/analytics (software-factory-monitor); it grants nothing else. */
   monitorToken?: string;
   /** The acceptance run's list and evidence files (software-factory#602): GET /v1/acceptance and GET /v1/acceptance/{id}/files/{name}. */
-  acceptance?: { runner: AcceptanceRunner; store: AcceptanceStore };
+  acceptance?: { runner: AcceptanceRunner; store: AcceptanceStore; /** The times (HH:MM, Berlin) of the broker's timers (FACTORY_ACCEPTANCE_AT, FACTORY_DOCS_AT), for GET /v1/acceptance/schedule. */ times?: { acceptanceAt?: string | undefined; docsAt?: string | undefined } };
   /** Keeps issue titles and merges for the cost analytics, told about every reconciliation. */
   analytics?: AnalyticsIssueSync;
   /** Runtime events (validation_failed, start_refused …), derived from every reconciliation; served at GET …/events. */
@@ -249,6 +249,7 @@ export function runtimeServer(options: ServerOptions) {
           if (!Number.isInteger(days) || days < 1 || days > 365) { send(response, 400, { code: 'INVALID_DAYS' }); return; }
           send(response, 200, { runs: await options.acceptance.runner.list(days, query.get('repository') ?? undefined) }); return;
         }
+        if (path === '/v1/acceptance/schedule') { send(response, 200, await options.acceptance.runner.schedule(options.acceptance.times ?? {})); return; }
         const match = /^\/v1\/acceptance\/([a-z0-9-]{8,80})\/files\/([^/]{1,300})$/.exec(path);
         let name = '';
         try { name = match ? decodeURIComponent(match[2]!) : ''; } catch { name = ''; }

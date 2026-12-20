@@ -201,15 +201,18 @@ const defaultMonitorUrl = 'https://sf-monitor.srv2127002.hstgr.cloud/abnahmen';
 export class AcceptanceRunner {
   private busy = false;
   private docsBusy = false;
+  /** What started the running daily pass; stored in each run it creates. */
+  private dailyTrigger: 'schedule' | 'catch-up' = 'schedule';
   constructor(private readonly deps: AcceptanceDeps) {}
   private now() { return (this.deps.now ?? (() => new Date()))(); }
   private log(event: Record<string, unknown>) { (this.deps.log ?? (e => console.log(JSON.stringify({ event: 'factory-acceptance', ...e }))))(event); }
   link(id: string) { return `${(this.deps.monitorUrl ?? defaultMonitorUrl).replace(/\/$/, '')}/${id}`; }
 
   /** One daily pass over all repositories with an acceptance section. Never throws; one run at a time. */
-  async runDaily(): Promise<void> {
+  async runDaily(trigger: 'schedule' | 'catch-up' = 'schedule'): Promise<void> {
     if (this.busy) return;
     this.busy = true;
+    this.dailyTrigger = trigger;
     try {
       await this.deps.store.prune(this.now()).catch(() => []);
       let stopped = false, rolesStopped = false;
@@ -316,7 +319,7 @@ export class AcceptanceRunner {
     const now = this.now();
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-${task.issue.number}-${randomBytes(4).toString('hex')}`;
     const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, issue: task.issue.number, issueTitle: task.issue.title.slice(0, 300),
-      pullRequest: task.pullRequest.number, status: 'running', outcome: null, day: berlinTime(now).day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0,
+      pullRequest: task.pullRequest.number, status: 'running', outcome: null, trigger: this.dailyTrigger, day: berlinTime(now).day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0,
       criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, ...(task.chain ? { chain: task.chain.issues } : {}), published: { followUp: false, comment: false, label: false } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
@@ -435,7 +438,7 @@ export class AcceptanceRunner {
     if (remaining <= 0.01) { this.log({ repository: port.repository, role: kind, outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
     const budget = Math.min(role.maxCostUsd, remaining);
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-${pentest ? 'pentest' : 'fehlersuche'}-${randomBytes(4).toString('hex')}`;
-    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: kind, issue: 0, issueTitle: title, pullRequest: 0, status: 'running', outcome: null,
+    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: kind, issue: 0, issueTitle: title, pullRequest: 0, status: 'running', outcome: null, trigger: this.dailyTrigger,
       day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], published: { followUp: true, comment: true, label: true } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
@@ -561,7 +564,7 @@ export class AcceptanceRunner {
     if (remaining <= 0.01) { this.log({ repository: port.repository, role: 'ui-review', outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
     const budget = Math.min(role.maxCostUsd, remaining);
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-ui-pruefung-${randomBytes(4).toString('hex')}`;
-    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: 'ui-review', issue: 0, issueTitle: 'UI-Prüfung', pullRequest: 0, status: 'running', outcome: null,
+    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: 'ui-review', issue: 0, issueTitle: 'UI-Prüfung', pullRequest: 0, status: 'running', outcome: null, trigger: this.dailyTrigger,
       day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], suggestions: [], published: { followUp: true, comment: true, label: true } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
@@ -856,7 +859,7 @@ export class AcceptanceRunner {
     const now = this.now(), { day } = berlinTime(now);
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-doku-${randomBytes(4).toString('hex')}`;
     const docCheck: DocRunRecord = { document: asset.id, kind: asset.kind, ...(asset.path ? { path: asset.path } : {}), target: a.docRepository, codeRepository: port.repository, codeSha: a.codeSha, docRepository: a.docRepository, docSha: a.docSha, deviations: [], ...(a.trigger ? { trigger: a.trigger } : {}) };
-    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: 'doc-check', issue: 0, issueTitle: `Doku-Prüfung: ${asset.id}`, pullRequest: 0, status: 'running', outcome: null,
+    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: 'doc-check', issue: 0, issueTitle: `Doku-Prüfung: ${asset.id}`, pullRequest: 0, status: 'running', outcome: null, trigger: a.trigger ?? 'schedule',
       day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, docCheck, published: { followUp: true, comment: true, label: true } };
     // The attempt is on the volume before anything is loaded or called.
     await this.deps.store.create(id);
@@ -1030,10 +1033,33 @@ export class AcceptanceRunner {
     }
   }
 
+  /** The schedule the monitor reads (GET /v1/acceptance/schedule): one job per repository and role that would run; the times are those of the broker's timers. */
+  async schedule(times: { acceptanceAt?: string | undefined; docsAt?: string | undefined }) {
+    const now = this.now(), records = await this.deps.store.list(acceptanceLimits.retentionDays, now), jobs: ScheduleJob[] = [];
+    for (const port of this.deps.ports()) {
+      const config = await port.config().catch(() => ({} as Awaited<ReturnType<AcceptancePort['config']>>));
+      const last = (role: ScheduleJob['role'], merge?: boolean) => records.filter(r => r.repository.toLowerCase() === port.repository.toLowerCase() && (r.role ?? 'acceptance') === role && (!merge || r.trigger === 'merge' || r.docCheck?.trigger === 'merge') && (role !== 'doc-check' || merge || (r.trigger !== 'merge' && r.docCheck?.trigger !== 'merge')))
+        .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
+      const add = (role: ScheduleJob['role'], cadence: ScheduleJob['cadence'], at: string | undefined, weekday: ScheduleJob['weekday']) => {
+        const run = last(role, cadence === 'merge');
+        if (cadence !== 'merge' && !at) return;
+        jobs.push({ role, repository: port.repository, cadence, at: cadence === 'merge' ? null : at!, weekday, lastRunAt: run?.startedAt ?? null, lastRunId: run?.id ?? null,
+          nextRunAt: cadence === 'merge' ? null : nextScheduledRun(now, at!, weekday ?? undefined).toISOString() });
+      };
+      if (config.acceptance) {
+        add('acceptance', 'daily', times.acceptanceAt, null);
+        for (const role of config.acceptance.roles ?? []) add(role.kind, 'weekly', times.acceptanceAt, role.weekday);
+      }
+      if (config.docs?.nightly) add('doc-check', 'nightly', times.docsAt, null);
+      if (config.docs?.onMerge) add('doc-check', 'merge', undefined, null);
+    }
+    return { timeZone: 'Europe/Berlin', jobs };
+  }
+
   /** The list the monitor reads (GET /v1/acceptance). */
   async list(days: number, repository?: string) {
     return (await this.deps.store.list(days, this.now(), repository)).map(r => ({ id: r.id, role: r.role ?? 'acceptance', repository: r.repository, issue: { number: r.issue, title: r.issueTitle }, pullRequest: r.pullRequest, status: r.status,
-      outcome: r.outcome, ...(r.reason ? { reason: r.reason } : {}), ...(r.deployedState ? { deployedState: r.deployedState, deployLine: deployLine(r) } : {}), startedAt: r.startedAt, finishedAt: r.finishedAt, costUsd: r.costUsd, summary: r.summary,
+      trigger: r.trigger ?? null, outcome: r.outcome, ...(r.reason ? { reason: r.reason } : {}), ...(r.deployedState ? { deployedState: r.deployedState, deployLine: deployLine(r) } : {}), startedAt: r.startedAt, finishedAt: r.finishedAt, costUsd: r.costUsd, summary: r.summary,
       criteria: r.criteria.map(c => ({ criterion: c.criterion, kind: c.kind ?? 'app', result: c.result, observed: c.observed, files: c.screenshots })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue,
       ...(r.role === 'ui-review' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, browser: f.browser, width: f.width, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })),
         suggestions: (r.suggestions ?? []).map(s => ({ title: s.title, rationale: s.rationale, files: s.files, published: s.published, ...(s.reference ? { reference: s.reference } : {}) })) } : {}),
@@ -1045,12 +1071,38 @@ export class AcceptanceRunner {
   }
 }
 
+/** The offset of Europe/Berlin from UTC at an instant, in ms. */
+function berlinOffsetMs(instant: number): number {
+  const t = berlinTime(new Date(instant)), [y, mo, d] = t.day.split('-').map(Number), [h, mi] = t.time.split(':').map(Number);
+  return Date.UTC(y!, mo! - 1, d!, h!, mi!) - Math.floor(instant / 60000) * 60000;
+}
+/** The instant of a Berlin wall-clock time (`day` YYYY-MM-DD, `at` HH:MM), across the change between summer and winter time. */
+export function berlinInstant(day: string, at: string): Date {
+  const [y, mo, d] = day.split('-').map(Number), [h, mi] = at.split(':').map(Number), wall = Date.UTC(y!, mo! - 1, d!, h!, mi!);
+  return new Date(wall - berlinOffsetMs(wall - berlinOffsetMs(wall)));
+}
+/** The next start after `now` at `at` (HH:MM, Berlin), on `weekday` if given (a Berlin weekday). */
+export function nextScheduledRun(now: Date, at: string, weekday?: (typeof weekdays)[number]): Date {
+  let day = berlinTime(now).day;
+  for (let i = 0; i < 9; i++) {
+    if (!weekday || weekdayOf(day) === weekday) { const run = berlinInstant(day, at); if (run.getTime() > now.getTime()) return run; }
+    const next = new Date(`${day}T12:00:00Z`);
+    next.setUTCDate(next.getUTCDate() + 1);
+    day = next.toISOString().slice(0, 10);
+  }
+  throw new Error('NO_NEXT_RUN');
+}
+export interface ScheduleJob { role: 'acceptance' | 'bug-hunt' | 'ui-review' | 'pentest' | 'doc-check'; repository: string; cadence: 'daily' | 'weekly' | 'nightly' | 'merge'; at: string | null; weekday: (typeof weekdays)[number] | null; lastRunAt: string | null; lastRunId: string | null; nextRunAt: string | null }
+
 /** Starts the daily timer: every minute, from `at` (HH:MM, Berlin) on, once per Berlin day. */
 export function startAcceptanceSchedule(runner: AcceptanceRunner, at: string, now: () => Date = () => new Date(), job: 'acceptance' | 'docs' = 'acceptance'): () => void {
-  let last = '';
+  let last = '', first = true;
   const tick = () => {
     const t = berlinTime(now());
-    if (t.time >= at && last !== t.day) { last = t.day; void (job === 'docs' ? runner.runDocsNightly() : runner.runDaily()); }
+    // The first tick runs right after the broker started: a pass that starts then, later than `at`, is a catch-up.
+    const trigger = first ? 'catch-up' : 'schedule';
+    first = false;
+    if (t.time >= at && last !== t.day) { last = t.day; void (job === 'docs' ? runner.runDocsNightly() : runner.runDaily(trigger)); }
   };
   const timer = setInterval(tick, 60000);
   timer.unref();
