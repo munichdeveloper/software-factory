@@ -80,9 +80,11 @@ abgelehnter Start erholt sich nicht von selbst, sobald die Ursache weg ist.
   also bis zu sechs Stunden dauern, bis die Nachbesserung wieder anläuft.
 - **Laufüberwachung:** `src/runtime/sanity.ts` erkennt erschöpfte Läufe (`retries_exhausted`,
   `blocked_without_pr` …) und meldet sie optional in Slack (`monitoring:`). Gescheiterte Prüfschritte und
-  abgelehnte Starts gehören nicht dazu.
+  abgelehnte Starts erfasst diese Überwachung nicht; dafür gibt es die Ereignisse aus Abschnitt 4.
 - **Slack-Ereignisse:** `notifications.slack.events` kennt `run_started`, `approval_required`, `grant_required`,
-  `issue_created` und `pr_merged`. Ein Fehlschlag kommt nicht vor.
+  `handover_required`, `risk_handover_required`, `validation_failed`, `start_refused`, `attention_required`,
+  `issue_created` und `pr_merged`. Die Fehler-Ereignisse (`validation_failed`, `start_refused`, `attention_required`)
+  gibt es also und der Broker postet sie (Abschnitt 5.1).
 
 ## 3. Ziel
 
@@ -109,8 +111,11 @@ Wie bei der Laufüberwachung kosten sie **keine zusätzlichen GitHub-Aufrufe**.
 | `start_refused` | Admission lehnt ab | Code (z. B. `EXECUTOR_WRAPPER_RELEASE_MISMATCH`), Anzahl Ablehnungen, `retryAt`, ob der Grund repo-weit ist |
 | `start_resumed` | ein abgelehnter Start läuft wieder an | Code der Ablehnung, Auslöser (`cause_cleared` / `backoff` / `manual`) |
 | `run_failed` | Ergebnis `failed` / `cancelled` | Fehlercode, Infrastrukturfehler ja/nein, verbleibende Versuche |
-| `attention_required` | kein automatischer Schritt mehr möglich | Grund: `retries_exhausted`, `rework_exhausted`, `blocked_without_pr`, `review_rejected`, `awaiting_pr_without_progress` |
+| `attention_required` | kein automatischer Schritt mehr möglich | Grund: `retries_exhausted`, `rework_exhausted`, `blocked_without_pr`, `review_rejected` |
 | `start_held` | freigegebene, startbereite Aufgabe wird im Abgleich nicht gestartet, obwohl ein Slot frei ist (SF #313) | Code (`PLANNER_NOT_PROPOSED`, `PLANNER_HELD`, `PLANNING_<Code>`, `POLICY_DENIED`, `STALE_PROPOSAL`, `ACTION_LIMIT_REACHED`, `APPROVAL_REQUIRED`, `START_NOT_EXECUTED`, `START_FAILED`, `TASK_CHANGED_DURING_START`, `RECONCILIATION_ABORTED`), `since` (seit wann derselbe Grund gilt). Der Code steht auch als `reason` im Queue-Eintrag (`GET /v1/queue`, Stufe `queued`) und im Statuskommentar. Hält derselbe Grund 30 Minuten, geht einmal je Task-Version und Code eine Meldung über die Regel `attention_required` an Slack. |
+
+Zusätzlich erzeugt der Broker die Messereignisse `pr_conflict`, `conflict_rework_run` und `start_wait_ended`
+(Konfliktmetriken). Sie gehen nie an Slack, nie an Webhooks und stehen deshalb nicht in der Tabelle.
 
 Regeln:
 
@@ -133,8 +138,10 @@ Nächstes tut („Nachbesserung startet“, „wartet auf Rollout von 0.17.3“,
 
 ### 5.2 Webhook
 
-`notifications.webhooks: [{ url, events: [...], secret }]`. Signierter POST (HMAC über den Body), Wiederholung mit
-Backoff, Zustellung im Broker protokolliert. (Umgesetzt mit einem gemeinsamen Secret statt einem pro Regel, siehe Stand oben.) Damit kann zum Beispiel ein Claude-Projekt-Thread oder n8n auf ein
+`notifications.webhooks: [{ url, events: [...] }]`. Eine Regel ist strikt `{ url, events }`, ohne Feld `secret`; `events`
+hat 1 bis 7 Einträge aus `validation_failed`, `start_refused`, `start_resumed`, `run_failed`, `rescue_started`,
+`attention_required` und `start_held`. Das gemeinsame Secret kommt aus dem Broker (`FACTORY_WEBHOOK_SECRET`). Signierter
+POST (HMAC über den Body), Wiederholung mit Backoff, Zustellung im Broker protokolliert. Damit kann zum Beispiel ein Claude-Projekt-Thread oder n8n auf ein
 Ereignis reagieren. Das Secret liegt wie andere Broker-Secrets in der Umgebung `production`.
 
 ### 5.3 Monitor
