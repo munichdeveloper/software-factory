@@ -10,6 +10,8 @@ Without `services` nothing changes. With it, the hosted validation starts an emp
 
 A database that does not start (or is not ready within a minute) is reported as its own check `database-start`, the report reason is `TEST_INFRASTRUCTURE_FAILED`, and `install`, `test` and `browser` do not run. This is not a failure of the change: no rework starts (`execution.rework` only reacts to `CHECK_FAILED`), and the issue is blocked with a hint to fix the validation plan or the runner.
 
+`TEST_INFRASTRUCTURE_FAILED` is not limited to the database and the browser. It is also set when **every** failed check ended for the environment and none for the change: a check that hit its time limit (exit 124 of `timeout`) with no failed test in its output (`cause: timeout`), or a program it calls was missing (exit 127 with "command not found" / "No such file or directory" in the output, `cause: tool-missing`). Then no rework starts and no attempt is counted; the ops agent decides. Red tests, TypeScript, build and lint errors stay `CHECK_FAILED`, and so does any report in which one failed check has no such cause.
+
 ### Summarising generated output in the merge review (`summarize`)
 
 A check-only `generated` entry (without `regenerate`) can set `"summarize": true`: the merge review then shows files under its `paths` as a short summary instead of their full content, like regenerated entries, while CI keeps running the command and fails when the committed files differ. The plan of the base commit decides; a PR cannot mark its own files. Paths naming protected files are refused, as for `regenerate`. Example: a Drizzle migration's snapshot, while the SQL migration stays reviewed in full:
