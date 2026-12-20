@@ -65,6 +65,17 @@ export function outputExcerpt(text: string, secrets: string[] = []): string {
 export function logExcerpt(name: string, exitCode: number | null, output: string): string {
   return `${name} failed (exit ${exitCode ?? 'none'}), last ${excerptLines} lines of its output (masked):\n${output.split('\n').map(line => `| ${line}`).join('\n')}`;
 }
+const testFailure = /\b[1-9]\d* (?:failed|failing)\b|\bFAIL(?:ED|URE)?\b|[✗✘×]|AssertionError|Tests run:.*(?:Failures|Errors): [1-9]|error TS\d+|BUILD FAILURE/;
+const missingProgram = /(?:^|[:\s'])[\w./+-]+'?: (?:command not found|not found|No such file or directory)\s*$/m;
+/**
+ * Why a failed check is the environment's and not the change's: it ran into its time limit (exit 124 of `timeout`) or a program it calls
+ * is missing (exit 127), and its output reports no failed test, build or type error. Null for every other failure.
+ */
+export function environmentCause(exitCode: number, output: string): 'timeout' | 'tool-missing' | null {
+  if (testFailure.test(output)) return null;
+  if (exitCode === 124) return 'timeout';
+  return exitCode === 127 && missingProgram.test(output) ? 'tool-missing' : null;
+}
 const launchFailure = /Failed to launch|executable doesn't exist|browserType\.launch/i;
 const absolutePath = /^\/[^\n\0]+$/;
 async function fingerprint(root: string, paths: string[]) {
@@ -135,14 +146,17 @@ export async function runCodingValidation(options: { target: string; artifact: C
   const check = async (name: ValidationReport['checks'][number]['name'], args: string[], limit = 300) => {
     const remaining = Math.floor(budget - (Date.now() - started) / 1000);
     const exitCode = remaining > 0 ? await command(name, args, Math.min(limit, remaining), environment, capture(name)).catch(() => -1) : -1;
+    const cause = exitCode === 0 ? null : environmentCause(exitCode, outputs.get(name) ?? '');
+    if (cause) causes.set(name, { cause, command: args.join(' ').slice(0, 300) });
     record(name, exitCode); return exitCode === 0;
   };
+  const causes = new Map<string, { cause: 'timeout' | 'tool-missing'; command: string }>();
   // Output of every command, by check name (several commands of one check append), kept as an excerpt for failed checks only.
   const outputs = new Map<string, string>();
   const capture = (name: string) => (text: string) => { outputs.set(name, (outputs.get(name) ?? '') + text); };
   const record = (name: ValidationReport['checks'][number]['name'], exitCode: number | null, passed = exitCode === 0) => {
     const output = passed ? '' : outputExcerpt(outputs.get(name) ?? '', Object.values(plan.environment));
-    report.checks.push({ name, status: passed ? 'passed' : 'failed', exitCode, ...(output ? { output } : {}) });
+    report.checks.push({ name, status: passed ? 'passed' : 'failed', exitCode, ...(output ? { output } : {}), ...(passed ? {} : causes.get(name) ?? {}) });
     // The masked tail goes to the job log too, so a failure is readable without downloading the artifact.
     if (output) console.error(logExcerpt(name, exitCode, output));
   };
@@ -256,6 +270,9 @@ export async function runCodingValidation(options: { target: string; artifact: C
   }
   // A browser or database that did not work is only the cause when nothing else failed: a failing change is still reworked.
   if (report.reason === 'TEST_INFRASTRUCTURE_FAILED' && report.checks.some(c => c.status === 'failed' && !['browser-install', 'browser', 'database-start', 'database-stop', 'source-integrity'].includes(c.name))) report.reason = 'CHECK_FAILED';
+  // Every failed check ended for the environment (time limit without a failed test, missing program): no finding about the change, no rework; the ops agent decides.
+  const failedChecks = report.checks.filter(c => c.status === 'failed');
+  if (report.status === 'failed' && report.reason === 'CHECK_FAILED' && failedChecks.length && failedChecks.every(c => c.cause)) report.reason = 'TEST_INFRASTRUCTURE_FAILED';
   if (report.status === 'failed' && report.workspaceUnchanged && report.checks.length && report.checks.every(c => c.status !== 'failed')) { report.status = 'passed'; report.reason = 'CHECKS_COMPLETED'; }
   return validationReportSchema.parse(report);
 }
