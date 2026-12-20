@@ -133,7 +133,7 @@ const noEffectFile = (f: string) => /^\.github\//.test(f) || /^\.gitlab-ci\.ya?m
 /** True when the changed files are known and all of them are workflow/CI configuration, documentation or tests. */
 export function hasNoAppEffect(files: string[]): boolean { return files.length > 0 && files.every(noEffectFile); }
 /** The deterministic selection: closed harness:done tasks or sf:abnahme follow-up issues, merged (without own pull request: closed) within 7 days (or labeled sf:abnahme-wiederholen by a person), deployed on or after the merge, without an acceptance label; oldest merge first, at most `limit`. */
-export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidates' | 'deployed'> & Partial<Pick<AcceptancePort, 'files'>>, limit: number, now: Date, onSkip?: (c: AcceptanceCandidate, reason: 'no-app-effect') => void): Promise<AcceptanceCandidate[]> {
+export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidates' | 'deployed'> & Partial<Pick<AcceptancePort, 'files'>>, limit: number, now: Date, onSkip?: (c: AcceptanceCandidate, reason: 'no-app-effect' | 'doc-task') => void): Promise<AcceptanceCandidate[]> {
   const since = now.getTime() - acceptanceLimits.mergedWithinDays * 86400000;
   const eligible = (await port.candidates(now))
     .filter(c => (c.issue.labels.includes('harness:done') || c.issue.labels.includes(followUpLabel)) && !c.issue.labels.some(l => abnahmeLabels.includes(l)))
@@ -142,6 +142,8 @@ export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidat
   const out: AcceptanceCandidate[] = [];
   for (const c of eligible) {
     if (out.length >= limit) break;
+    // Documentation tasks (sf:doku) are merged by a person and never checked in the browser, whatever files they change.
+    if (c.issue.labels.includes(docLabel)) { onSkip?.(c, 'doc-task'); continue; }
     if (!(await port.deployed(c.pullRequest.mergeSha))) continue;
     // A PR that only changes workflow/CI configuration, docs or tests cannot show anything in the app; an unknown file list never excludes.
     if (port.files && hasNoAppEffect(await port.files(c.pullRequest.number).catch(() => []))) { onSkip?.(c, 'no-app-effect'); continue; }

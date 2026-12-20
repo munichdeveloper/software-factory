@@ -74,6 +74,15 @@ describe('selection', () => {
     expect(picked.map(c => c.issue.number).sort()).toEqual([3, 4, 5]);
     expect(skipped.sort()).toEqual([[1, 'no-app-effect'], [2, 'no-app-effect']]);
   });
+  it('never selects an sf:doku task, even with non-doc files or sf:abnahme-wiederholen, and does not call deployed or files for it', async () => {
+    const doc = candidate(1, 1), repeat = candidate(2, 2), normal = candidate(3, 3);
+    doc.issue.labels = [...doc.issue.labels, 'sf:doku']; repeat.issue.labels = [...repeat.issue.labels, 'sf:doku', 'sf:abnahme-wiederholen'];
+    const skipped: [number, string][] = []; const asked: number[] = [];
+    const picked = await selectAcceptanceTasks({ candidates: async () => [doc, repeat, normal], deployed: async () => { asked.push(1); return true; }, files: async n => { asked.push(n); return ['src/x.ts']; } }, 10, now, (c, reason) => skipped.push([c.issue.number, reason]));
+    expect(picked.map(c => c.issue.number)).toEqual([3]);
+    expect(skipped.sort()).toEqual([[1, 'doc-task'], [2, 'doc-task']]);
+    expect(asked).toEqual([1, 103]);
+  });
   it('logs skipped/no-app-effect in the daily run and never runs the service for such a task', async () => {
     const { port, calls } = fakePort([candidate(1, 1)]);
     port.files = async () => ['docs/x.md'];
