@@ -111,6 +111,15 @@ const conditional = new ConditionalCache(cacheBudget());
  * answer named no next page, and pagination ended at 100: the broker never saw the newest intent (NO_MATCHING_INTENT)
  * and every later event on that issue. Such a page is never cached, so the next read sees the new Link header.
  */
+/**
+ * The run list is read fresh (software-factory#780, 2026-12-15): the runner pool finds waiting jobs only through
+ * `GET /repos/{owner}/{repo}/actions/runs?status=queued|in_progress|waiting`. Answered from the cache on a 304, the list
+ * did not name a run that had been created since, and a job waited 95 minutes without a runner until the run was
+ * restarted. One uncached request per pass and repository is the price of a list that cannot hide a run.
+ */
+export function volatileList(url: string): boolean {
+  return /\/actions\/runs$/.test(new URL(url, 'https://api.github.com').pathname);
+}
 export function openEndedPage(url: string, response: { data: unknown; headers: Record<string, unknown> }): boolean {
   if (!Array.isArray(response.data)) return false;
   const perPage = Number(new URL(url, 'https://api.github.com').searchParams.get('per_page') ?? 30);
@@ -152,7 +161,8 @@ export function scopedRuntimeGitHub(options: { appId: string; privateKey: string
     // Streamed answers (artifact and log downloads, parseSuccessResponseBody: false) are neither cacheable nor clonable:
     // structuredClone of their ReadableStream threw DataCloneError, and every coding result failed as OPERATION_FAILED.
     const streamed = (parameters.request as { parseSuccessResponseBody?: boolean } | undefined)?.parseSuccessResponseBody === false;
-    const key = parameters.method === 'GET' && !streamed ? `${options.repositoryId} ${scoped.request.endpoint(parameters).url}` : undefined;
+    const url = scoped.request.endpoint(parameters).url;
+    const key = parameters.method === 'GET' && !streamed && !volatileList(url) ? `${options.repositoryId} ${url}` : undefined;
     const etag = key ? conditional.etag(key) : undefined;
     if (etag) parameters.headers['if-none-match'] = etag;
     try {
