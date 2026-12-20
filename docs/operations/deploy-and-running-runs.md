@@ -1,4 +1,4 @@
-# What a runtime deploy does to running runs
+**What a runtime deploy does to running runs**
 
 Every merge to `main` deploys the runtime stack (`operations/temporal-runtime/compose.production.yaml`) and rebuilds the broker image.
 
