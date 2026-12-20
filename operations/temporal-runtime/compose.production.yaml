@@ -178,9 +178,11 @@ services:
       FACTORY_BROKER_URL: http://127.0.0.1:8095
     tmpfs: [/tmp]
     mem_limit: 1g
+    # No depends_on runtime-broker (#950): Compose recreates a dependent whenever its dependency is recreated, so every
+    # deploy of main (new broker image) restarted the workers and killed running coding activities. The workers reach the
+    # broker per activity and retry; their image changes only with the worker release.
     depends_on:
       runtime-net: { condition: service_started }
-      runtime-broker: { condition: service_healthy }
   # Same deployment and queue as runtime-worker, pinned to the previous release: Temporal routes the PINNED runs of
   # that build here. Idle once they ended.
   runtime-worker-previous:
@@ -201,7 +203,6 @@ services:
     mem_limit: 1g
     depends_on:
       runtime-net: { condition: service_started }
-      runtime-broker: { condition: service_healthy }
   # Public entrance of the remote runner pool (software-factory#361, docs/self-hosted-runners.md): Traefik routes the
   # pool's host name here, and the gateway forwards only the claim and release routes to the broker. It holds no token
   # (the pool's token passes through to the broker) and is the only service of the runtime in Traefik's network.

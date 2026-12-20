@@ -51,3 +51,9 @@ it('runs the acceptance service apart from the broker, with its own memory limit
   expect(readFileSync(new URL('../operations/temporal-runtime/compose.production.yaml', import.meta.url), 'utf8')).not.toContain('/acceptance.env');
   expect(services['runtime-broker'].environment?.FACTORY_ACCEPTANCE_SERVICE_URL).toBe('http://runtime-acceptance:8097');
 });
+
+// software-factory#950: Compose recreates a dependent when its dependency is recreated, so a worker that depends on the broker
+// was restarted by every deploy of main and lost its running coding activity.
+it('does not tie the workers to the broker, which every deploy rebuilds', () => {
+  for (const name of ['runtime-worker', 'runtime-worker-previous']) expect(services[name].depends_on?.['runtime-broker']).toBeUndefined();
+});

@@ -47,7 +47,9 @@ export function createActivities(pack: WorkerPackage, broker: (operation: string
         } } finally { clearInterval(heartbeat); }
         throw new Error('CODING_EXECUTOR_DEADLINE');
       }
-      return new HarnessProcessClient(pack.harnessEntrypoint).execute(snapshot.admission.input);
+      const context = Context.current(), heartbeat = setInterval(() => context.heartbeat(), 10000);
+      try { context.heartbeat(); return await new HarnessProcessClient(pack.harnessEntrypoint).execute(snapshot.admission.input); }
+      finally { clearInterval(heartbeat); }
     },
     async publish(value, binding, result) { return workerResultSchema.parse(await broker('publish', validate(value), binding, result)); },
   };
