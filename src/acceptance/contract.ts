@@ -133,6 +133,28 @@ const fileName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/);
 export const followUpKind = z.enum(['fix', 'precondition']);
 export type FollowUpKind = z.infer<typeof followUpKind>;
 
+/**
+ * The state the run was made against (software-factory#778). `app`: commit or version according to the app, or "nicht ermittelbar"; `deployment`: commit of the latest
+ * successful production deployment; `matches`: app and deployment fit together (null when the app shows no version); `containsMerge`: the deployment contains the merge commit.
+ */
+export const deployedStateSchema = z.strictObject({ app: z.string().min(1).max(200), deployment: z.string().min(1).max(200), matches: z.boolean().nullable(), containsMerge: z.boolean() });
+export type DeployedState = z.infer<typeof deployedStateSchema>;
+export const notDetermined = 'nicht ermittelbar';
+/** The deploy context the broker gives every run (untrusted data for the agent): GitHub's view of the deployments. */
+export const deployContextSchema = z.strictObject({
+  /** Commit of the latest successful deployment of the environment; null without one. */
+  deployedSha: z.string().max(100).nullable(),
+  /** Merge commit of the task (acceptance role only). */
+  mergeSha: z.string().max(100).optional(),
+  /** The newest deployments (at most 10), also failed and hanging ones. */
+  deployments: z.array(z.strictObject({ sha: z.string().max(100), createdAt: z.string().max(40), state: z.string().max(40) })).max(10),
+  /** Set by the broker when the latest deployment failed or hangs. */
+  problem: z.enum(['failed', 'hanging']).optional()
+});
+export type DeployContext = z.infer<typeof deployContextSchema>;
+/** Reason of a run that was not accepted because of the deployed state. */
+export const deployMismatchReason = 'Deploy-Stand passt nicht';
+
 /** What the agent answers (also the --json-schema of the Claude Code call). */
 export const agentAnswerSchema = z.strictObject({
   outcome: acceptanceResult,
@@ -140,6 +162,7 @@ export const agentAnswerSchema = z.strictObject({
     criterion: text(1000), kind: criterionKind.default('app'), result: criterionResult, observed: text(600), screenshots: z.array(fileName).max(10), evidenceFiles: z.array(fileName).max(20).default([])
   })).min(1).max(30),
   summary: text(3000),
+  deployedState: deployedStateSchema.optional(),
   followUp: z.strictObject({ kind: followUpKind, title: text(200), observed: text(2000), expected: text(2000), acceptanceCriteria: z.array(text(500)).min(1).max(10) }).optional()
 }).superRefine((answer, context) => {
   if (answer.outcome === 'failed' && !answer.followUp) context.addIssue({ code: 'custom', path: ['followUp'], message: 'a failed acceptance needs followUp' });
@@ -241,6 +264,10 @@ const requestBase = z.strictObject({
   /** Role ui-review: the engines (one browser server each) and the widths in px the agent goes through. Absent: all engines, 390/768/1280. Model and effort default to Sonnet, medium. */
   browsers: browsersList.optional(),
   viewports: viewportsList.optional(),
+  /** Optional path on the app's origin (`acceptance.versionUrl`) that shows the running version; the agent reads it at the start of the run. */
+  versionUrl: z.string().regex(/^\/(?!\/)[^\s\\]{0,299}$/).optional(),
+  /** Every role with an app: the deployments according to GitHub (untrusted data). */
+  deployContext: deployContextSchema.optional(),
   /** Role doc-check: the document, the unpacked archives and what changed lately (all untrusted data in the prompt). */
   docCheck: docCheckRequestSchema.optional()
 });
@@ -250,7 +277,7 @@ export const serviceRequestSchema = requestBase.superRefine((request, context) =
     // The service refuses bodies above 200000 bytes (acceptanceServer): do not accept requests it would never take.
     if (request.docCheck && JSON.stringify(request.docCheck).length > docCheckMaxBytes) context.addIssue({ code: 'custom', path: ['docCheck'], message: `docCheck is at most ${docCheckMaxBytes} characters` });
     if (request.maxCostUsd > docCheckMaxUsd) context.addIssue({ code: 'custom', path: ['maxCostUsd'], message: `doc-check costs at most ${docCheckMaxUsd} USD` });
-    if (request.task || request.origin || request.database || request.api || request.logins || request.source || request.known || request.browsers || request.viewports || request.url || request.usernameEnv || request.passwordEnv || request.notes) context.addIssue({ code: 'custom', path: ['role'], message: 'doc-check takes only the document, the directories and the changes' });
+    if (request.task || request.origin || request.database || request.api || request.logins || request.source || request.known || request.browsers || request.viewports || request.url || request.usernameEnv || request.passwordEnv || request.notes || request.deployContext || request.versionUrl) context.addIssue({ code: 'custom', path: ['role'], message: 'doc-check takes only the document, the directories and the changes' });
     return;
   }
   if (request.docCheck) context.addIssue({ code: 'custom', path: ['docCheck'], message: 'docCheck belongs to the doc-check role' });
@@ -287,6 +314,7 @@ const rechecksSchema = z.array(z.strictObject({ number: z.number().int().positiv
 /** What the bug-hunt agent answers (also the --json-schema of the Claude Code call). */
 export const bugHuntAnswerSchema = z.strictObject({
   summary: text(3000),
+  deployedState: deployedStateSchema.optional(),
   findings: z.array(z.strictObject(findingFields)).max(maxFindings),
   rechecks: rechecksSchema
 });
@@ -299,6 +327,7 @@ export type PentestCoverageStatus = z.infer<typeof pentestCoverageStatus>;
 /** What the pentest agent answers (also the --json-schema of the Claude Code call): findings like the bug hunt's plus CWE and CVSS, and exactly one coverage entry per area. */
 export const pentestAnswerSchema = z.strictObject({
   summary: text(3000),
+  deployedState: deployedStateSchema.optional(),
   findings: z.array(z.strictObject({ ...findingFields, cwe: cweId, cvss: cvss31Vector })).max(maxFindings),
   coverage: z.array(z.strictObject({ area: pentestArea, status: pentestCoverageStatus, note: text(300) })).length(pentestAreas.length)
     .refine(list => pentestAreas.every(area => list.filter(c => c.area === area).length === 1), { message: 'coverage needs exactly one entry per area' }),
@@ -334,6 +363,7 @@ export const maxUiDefects = 5, maxUiSuggestions = 5;
 /** What the ui-review agent answers (also the --json-schema of the Claude Code call). */
 export const uiReviewAnswerSchema = z.strictObject({
   summary: text(3000),
+  deployedState: deployedStateSchema.optional(),
   defects: z.array(z.strictObject({
     title: text(200),
     browser: browserEngine,

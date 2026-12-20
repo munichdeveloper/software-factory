@@ -64,8 +64,7 @@ or `failed`, or when its state did not change for 30 minutes.
 - **Instruction** (`opsInstruction`, the same for every item): (1) find out the state of the task and of its pull request, (2) find
   where and why it hangs, (3) take the steps that solve it: change code or tests on the branch, finish the task, or report `blocked`.
   `blocked` is the dead end and comes with a one-paragraph explanation and what a person has to decide, for example a proposed split
-  of a task that is too large, or a missing secret or credit.
-- **Environment failures.** When the latest attempt's validation ended as `TEST_INFRASTRUCTURE_FAILED` and a failed check has a `cause` (`timeout`, `tool-missing`; see [../temporal-validation.md](../temporal-validation.md)), the context lists those checks with `cause`, `command` and the output excerpt, plus `environment: true`.
+  of a task that is too large, or a missing secret or credit. **Environment failures:** when the latest attempt's validation ended as `TEST_INFRASTRUCTURE_FAILED` and a failed check has a `cause` (`timeout`, `tool-missing`; see [../temporal-validation.md](../temporal-validation.md)), the context lists those checks with `cause`, `command` and the output excerpt, plus `environment: true`.
 - **Context**, collected right before the order and put in as untrusted data (`<untrusted-data>` blocks, never instructions; at most
   14000 characters, `opsContextMax`, and what the task text leaves of the 20000): the task's stage, status and labels, the latest
   attempt, the kinds of hang, since when, the Factory's last status or failure reasons, and for a pull request its head, merge state
