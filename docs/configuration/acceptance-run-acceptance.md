@@ -68,6 +68,32 @@ acceptance:
 - Unbekannte Felder werden abgelehnt.
 - Die DB-Rolle muss eine eigene Rolle nur mit SELECT auf die erlaubten Schemas sein (kein Zugriff auf andere Schemas, `pg_catalog`-Funktionen mit Schreibwirkung usw.). Die Prüfungen des Werkzeugs (Textprüfung, `BEGIN READ ONLY`, ein Statement pro Aufruf im Extended-Query-Protokoll) sind nur eine zusätzliche Absicherung, keine alleinige: Die Schemaprüfung ist eine Textprüfung und erkennt z. B. Funktionen nicht, die SQL aus einem String-Literal ausführen.
 
+**`acceptance.instances` (optional): additional test instances**
+
+The fields at the top level of `acceptance` stay the default instance. `instances` (1 to 3 entries, no default, so configurations without it keep their hash) adds named instances, e.g. a premium backend next to the community edition, so features that the frontend shows only when the backend reports their feature key can be checked.
+
+```yaml
+acceptance:
+  url: https://controla.test.digitalsmallbusiness.de          # default instance: Community Edition
+  login: { usernameEnv: SF_ACCEPTANCE_123456_USERNAME, passwordEnv: SF_ACCEPTANCE_123456_PASSWORD }
+  maxTasksPerDay: 5
+  instances:
+    - id: PREMIUM                                              # 1 to 20 characters A-Z, 0-9; unique in the list
+      url: https://controla-test.srv2127002.hstgr.cloud
+      login: { usernameEnv: SF_ACCEPTANCE_123456_PREMIUM_USERNAME, passwordEnv: SF_ACCEPTANCE_123456_PREMIUM_PASSWORD }
+      match:                                                   # labels and/or paths, at least one
+        labels: [premium]                                      # labels of the issue
+        paths: ["src/premium/**"]                              # globs on the changed files of the merged pull request
+      # optional: deploymentEnvironment, versionUrl, notes, testData, api (as for the default instance)
+```
+
+- Choice per task, deterministic and without a model: the label `sf:abnahme-ziel-<id>` on the issue (set by a person) always wins; otherwise the first instance whose `match` fits; otherwise the default instance. `sf:abnahme-wiederholen` works unchanged; together with `sf:abnahme-ziel-<id>` the repeat runs against that instance.
+- The run uses `url`, login, `notes`, `testData`, `api` and `versionUrl` of the chosen instance (not those of the default instance; `database` stays with the default instance).
+- Login names are bound to repository and instance: `SF_ACCEPTANCE_<repository id>_<ID>_USERNAME` / `…_PASSWORD`, with `api.tokenEnv` `SF_ACCEPTANCE_<repository id>_<ID>_API_TOKEN`. Other names are rejected (`factory-acceptance` log `instance-login-not-bound` / `instance-api-token-not-bound`) and no run starts.
+- Deployment: the check "deployed" uses the instance's `deploymentEnvironment` (without it `production`, as for the default instance). **Deliberate weakening:** an additional instance without `deploymentEnvironment` counts a task as deployed as soon as it counts as deployed for the default instance; the run only records the running version through `versionUrl`.
+- Every run stores the chosen instance (`instance`: `default` or the id), `GET /v1/acceptance` returns it, and the `factory-acceptance` log names it (`instance-chosen`).
+- The roles `bug-hunt`, `ui-review` and `pentest` accept an optional `instance` (an id of the list); without it they run against the default instance. The pentest production lock compares the URL of the instance the pentest actually runs against.
+
 **`acceptance.logins` (optional): zusätzliche Testkonten für die Rollen**
 
 Ohne diesen Unterabschnitt ändert sich nichts. Die Konten verwenden die Rollen `bug-hunt` und `pentest` (Berechtigungsfehler zwischen Konten oder Mandanten); die Abnahme nutzt weiter nur `login`.

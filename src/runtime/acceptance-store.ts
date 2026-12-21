@@ -79,6 +79,8 @@ export const runRecordSchema = z.strictObject({
   rechecks: z.array(z.strictObject({ number: z.number().int().positive(), fixed: z.boolean(), observed: z.string(), done: z.boolean() })).max(20).optional(),
   /** Pentest run: what was checked per area (exactly one entry per area); the next run's rotation reads it. */
   coverage: z.array(z.strictObject({ area: pentestArea, status: pentestCoverageStatus, note: z.string() })).max(20).optional(),
+  /** The test instance of the run: `default` or the id of an entry of `acceptance.instances`. Absent in older records (= default). */
+  instance: z.string().min(1).max(20).optional(),
   /** Acceptance run (software-factory#778): the state the run was made against. */
   deployedState: deployedStateSchema.optional(),
   /** Doc-check run: the document, the checked commits and the deviations. */

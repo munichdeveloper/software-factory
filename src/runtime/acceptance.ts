@@ -1,11 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { globToRegExp } from '../merge/risk.js';
 import type { AcceptanceConfig, DocsAsset, DocsConfig } from '../config/index.js';
 import { removeTree } from '../acceptance/source.js';
 import type { SourceResult } from '../acceptance/source.js';
 import { docPathsInRepository, isDocLoop, touchesDocument, type MergedPullRequest } from './docs-prefilter.js';
 import type { DocCheckRequest } from '../acceptance/contract.js';
-import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type CriterionResult, type DeployContext, type DeployedState, deployMismatchReason, notDetermined, type PentestArea, type PentestHints, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, instanceApiTokenName, instanceLabelPrefix, instanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type CriterionResult, type DeployContext, type DeployedState, deployMismatchReason, notDetermined, type PentestArea, type PentestHints, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, DocRunRecord, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 
@@ -27,7 +28,7 @@ export interface BugHuntPort {
   /** The repository is public: only then is the source text loaded (without a token). */
   isPublic(): Promise<boolean>;
   /** The commit of the latest successful production deployment that is on the default branch; null without one. */
-  deployedCommit(): Promise<string | null>;
+  deployedCommit(environment?: string): Promise<string | null>;
   /** Titles of the open issues with the label sf:fehlersuche. */
   openIssueTitles(): Promise<string[]>;
   /** Titles of the open drafts of repository security advisories; empty when the App may not read them. */
@@ -99,9 +100,9 @@ export interface AcceptancePort {
   /** Closed `harness:done` tasks whose factory pull request was merged, and closed `sf:abnahme` follow-up issues (with or without pull request); selection filters age, labels and deploy. */
   candidates(now: Date): Promise<AcceptanceCandidate[]>;
   /** A successful deployment of this commit or of a later one on the default branch. */
-  deployed(mergeSha: string): Promise<boolean>;
+  deployed(mergeSha: string, environment?: string): Promise<boolean>;
   /** The deployments of the environment according to GitHub (newest first, at most 10, with failed and hanging ones) and the commit of the latest successful one; the broker adds the problem. Without it runs get no deploy context. */
-  deployContext?(mergeSha?: string): Promise<Omit<DeployContext, 'problem'>>;
+  deployContext?(mergeSha?: string, environment?: string): Promise<Omit<DeployContext, 'problem'>>;
   files(pullRequest: number): Promise<string[]>;
   comment(issue: number, body: string): Promise<void>;
   addLabel(issue: number, label: string): Promise<void>;
@@ -134,8 +135,37 @@ const noEffectFile = (f: string) => /^\.github\//.test(f) || /^\.gitlab-ci\.ya?m
   || /(^|\/)(tests?|__tests__|e2e|spec)\//.test(f) || /\.(test|spec)\.[cm]?[jt]sx?$/.test(f);
 /** True when the changed files are known and all of them are workflow/CI configuration, documentation or tests. */
 export function hasNoAppEffect(files: string[]): boolean { return files.length > 0 && files.every(noEffectFile); }
+/** The test instance a run goes to: the default one (`id` undefined) or an additional one of `acceptance.instances`, as an effective configuration with its own url, login, notes, testData, api and versionUrl. */
+export interface ChosenInstance { id?: string; acceptance: AcceptanceConfig; /** Own deployment environment of an additional instance; without it the default instance's rule applies. */ environment?: string }
+/** The effective configuration of one additional instance; the database stays with the default instance. */
+export function instanceConfig(acceptance: AcceptanceConfig, id: string | undefined): ChosenInstance {
+  const i = id === undefined ? undefined : acceptance.instances?.find(x => x.id === id);
+  if (!i) return { acceptance };
+  const rest: AcceptanceConfig = { ...acceptance };
+  for (const key of ['database', 'deploymentEnvironment', 'notes', 'testData', 'api', 'versionUrl'] as const) delete rest[key];
+  return { id: i.id, acceptance: { ...rest, url: i.url, login: i.login, ...(i.notes ? { notes: i.notes } : {}), ...(i.testData ? { testData: i.testData } : {}), ...(i.api ? { api: i.api } : {}), ...(i.versionUrl ? { versionUrl: i.versionUrl } : {}),
+    ...(i.deploymentEnvironment ? { deploymentEnvironment: i.deploymentEnvironment } : {}) }, ...(i.deploymentEnvironment ? { environment: i.deploymentEnvironment } : {}) };
+}
+/** Deterministic choice (no model): the label `sf:abnahme-ziel-<id>` wins, then the first instance whose `match` fits labels or changed files, else the default instance. */
+export async function chooseInstance(acceptance: AcceptanceConfig, labels: string[], files: () => Promise<string[]>): Promise<ChosenInstance> {
+  const list = acceptance.instances ?? [];
+  if (!list.length) return { acceptance };
+  const byLabel = list.find(i => labels.includes(instanceLabelPrefix + i.id.toLowerCase()) || labels.includes(instanceLabelPrefix + i.id));
+  if (byLabel) return instanceConfig(acceptance, byLabel.id);
+  let changed: string[] | undefined;
+  for (const i of list) {
+    if (i.match.labels?.some(l => labels.includes(l))) return instanceConfig(acceptance, i.id);
+    if (i.match.paths) {
+      changed ??= await files().catch(() => []);
+      const patterns = i.match.paths.map(globToRegExp);
+      if (changed.some(f => patterns.some(p => p.test(f)))) return instanceConfig(acceptance, i.id);
+    }
+  }
+  return { acceptance };
+}
+
 /** The deterministic selection: closed harness:done tasks or sf:abnahme follow-up issues, merged (without own pull request: closed) within 7 days (or labeled sf:abnahme-wiederholen by a person), deployed on or after the merge, without an acceptance label; oldest merge first, at most `limit`. */
-export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidates' | 'deployed'> & Partial<Pick<AcceptancePort, 'files'>>, limit: number, now: Date, onSkip?: (c: AcceptanceCandidate, reason: 'no-app-effect' | 'doc-task') => void): Promise<AcceptanceCandidate[]> {
+export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidates' | 'deployed'> & Partial<Pick<AcceptancePort, 'files'>>, limit: number, now: Date, onSkip?: (c: AcceptanceCandidate, reason: 'no-app-effect' | 'doc-task') => void, acceptance?: AcceptanceConfig): Promise<AcceptanceCandidate[]> {
   const since = now.getTime() - acceptanceLimits.mergedWithinDays * 86400000;
   const eligible = (await port.candidates(now))
     .filter(c => (c.issue.labels.includes('harness:done') || c.issue.labels.includes(followUpLabel)) && !c.issue.labels.some(l => abnahmeLabels.includes(l)))
@@ -146,7 +176,9 @@ export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidat
     if (out.length >= limit) break;
     // Documentation tasks (sf:doku) are merged by a person and never checked in the browser, whatever files they change.
     if (c.issue.labels.includes(docLabel)) { onSkip?.(c, 'doc-task'); continue; }
-    if (!(await port.deployed(c.pullRequest.mergeSha))) continue;
+    // With additional instances the task's instance decides which deployment environment counts.
+    const environment = acceptance?.instances?.length ? (await chooseInstance(acceptance, c.issue.labels, async () => port.files ? port.files(c.pullRequest.number) : [])).environment : undefined;
+    if (!(environment ? await port.deployed(c.pullRequest.mergeSha, environment) : await port.deployed(c.pullRequest.mergeSha))) continue;
     // A PR that only changes workflow/CI configuration, docs or tests cannot show anything in the app; an unknown file list never excludes.
     if (port.files && hasNoAppEffect(await port.files(c.pullRequest.number).catch(() => []))) { onSkip?.(c, 'no-app-effect'); continue; }
     out.push(c);
@@ -266,6 +298,16 @@ export class AcceptanceRunner {
       this.log({ repository: port.repository, outcome: 'login-not-bound', login: unbound.name, expected: extraLoginNames(port.repositoryId, unbound.name) });
       return false;
     }
+    for (const i of acceptance.instances ?? []) {
+      if (!acceptanceLoginBound(port.repositoryId, i.login.usernameEnv, i.login.passwordEnv, i.id)) {
+        this.log({ repository: port.repository, outcome: 'instance-login-not-bound', instance: i.id, expected: instanceLoginNames(port.repositoryId, i.id) });
+        return false;
+      }
+      if (!acceptanceApiBound(port.repositoryId, i.api?.tokenEnv, i.id)) {
+        this.log({ repository: port.repository, outcome: 'instance-api-token-not-bound', instance: i.id, expected: instanceApiTokenName(port.repositoryId, i.id) });
+        return false;
+      }
+    }
     if (!acceptanceApiBound(port.repositoryId, acceptance.api?.tokenEnv)) {
       this.log({ repository: port.repository, outcome: 'api-token-not-bound', expected: acceptanceApiTokenName(port.repositoryId) });
       return false;
@@ -303,7 +345,7 @@ export class AcceptanceRunner {
     const attemptsToday = records.filter(r => r.day === day).length, quota = acceptance.maxTasksPerDay - attemptsToday;
     if (quota <= 0) { this.log({ repository: port.repository, outcome: 'daily-task-limit', attemptsToday }); return 'done'; }
     const selected = await selectAcceptanceTasks(port, acceptance.maxTasksPerDay + attemptsToday, now,
-      (c, reason) => this.log({ repository: port.repository, issue: c.issue.number, outcome: 'skipped', reason }));
+      (c, reason) => this.log({ repository: port.repository, issue: c.issue.number, outcome: 'skipped', reason }), acceptance);
     let taken = 0;
     for (const task of selected) {
       if (taken >= quota) break;
@@ -322,28 +364,30 @@ export class AcceptanceRunner {
   }
 
   /** The deploy context of a run (software-factory#778); absent when the port or GitHub cannot give it. */
-  private async deployContextOf(port: AcceptancePort, mergeSha?: string): Promise<DeployContext | undefined> {
+  private async deployContextOf(port: AcceptancePort, mergeSha?: string, environment?: string): Promise<DeployContext | undefined> {
     if (!port.deployContext) return undefined;
     try {
-      const context = await port.deployContext(mergeSha);
+      const context = await (environment ? port.deployContext(mergeSha, environment) : port.deployContext(mergeSha));
       const deployments = context.deployments.slice(0, 10);
       const problem = deployProblem(deployments, this.now());
       return { ...context, deployments, ...(problem ? { problem } : {}) };
     } catch { return undefined; }
   }
 
-  private async runTask(port: AcceptancePort, acceptance: AcceptanceConfig, task: AcceptanceCandidate, budget: number, earlier: RunRecord[]): Promise<'ok' | 'stop'> {
+  private async runTask(port: AcceptancePort, base: AcceptanceConfig, task: AcceptanceCandidate, budget: number, earlier: RunRecord[]): Promise<'ok' | 'stop'> {
     const now = this.now();
+    const chosen = await chooseInstance(base, task.issue.labels, () => port.files(task.pullRequest.number)), acceptance = chosen.acceptance;
+    this.log({ repository: port.repository, issue: task.issue.number, outcome: 'instance-chosen', instance: chosen.id ?? 'default' });
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-${task.issue.number}-${randomBytes(4).toString('hex')}`;
     const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, issue: task.issue.number, issueTitle: task.issue.title.slice(0, 300),
       pullRequest: task.pullRequest.number, status: 'running', outcome: null, trigger: this.dailyTrigger, day: berlinTime(now).day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0,
-      criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, ...(task.chain ? { chain: task.chain.issues } : {}), published: { followUp: false, comment: false, label: false } };
+      criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, instance: chosen.id ?? 'default', ...(task.chain ? { chain: task.chain.issues } : {}), published: { followUp: false, comment: false, label: false } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
     let response: ServiceResponse | null = null, unavailable = false, deployCtx: DeployContext | undefined;
     try {
-      deployCtx = await this.deployContextOf(port, task.pullRequest.mergeSha);
-      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv,
+      deployCtx = await this.deployContextOf(port, task.pullRequest.mergeSha, chosen.environment);
+      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, ...(chosen.id ? { instance: chosen.id } : {}),
         ...(acceptance.versionUrl ? { versionUrl: acceptance.versionUrl } : {}), ...(deployCtx ? { deployContext: deployCtx } : {}),
         ...(acceptance.notes ? { notes: acceptance.notes } : {}), ...(acceptance.testData ? { testData: acceptance.testData } : {}), ...(acceptance.api ? { api: acceptance.api } : {}), ...(acceptance.database ? { database: acceptance.database } : {}),
         ...(task.chain ? { origin: { number: task.chain.origin.number, title: task.chain.origin.title.slice(0, 300), body: task.chain.origin.body.slice(0, 20000) } } : {}), maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: this.deps.timeoutMs ?? acceptanceLimits.runMs,
@@ -438,10 +482,11 @@ export class AcceptanceRunner {
 
   private async runHunt(port: AcceptancePort, kind: 'bug-hunt' | 'pentest'): Promise<'done' | 'stop'> {
     const pentest = kind === 'pentest', title = pentest ? 'Pentest' : 'Fehlersuche';
-    const acceptance = (await port.config()).acceptance;
-    const role = acceptance?.roles?.find(r => r.kind === kind);
-    if (!acceptance || !role) return 'done';
-    if (!this.bound(port, acceptance)) return 'done';
+    const full = (await port.config()).acceptance;
+    const role = full?.roles?.find(r => r.kind === kind);
+    if (!full || !role) return 'done';
+    if (!this.bound(port, full)) return 'done';
+    const chosen = instanceConfig(full, role.instance), acceptance = chosen.acceptance;
     const hunt = port.bugHunt;
     if (!hunt || pentest && !port.pentest) { this.log({ repository: port.repository, role: kind, outcome: 'not-supported' }); return 'done'; }
     const now = this.now(), { day } = berlinTime(now);
@@ -451,18 +496,19 @@ export class AcceptanceRunner {
     if (weekdayOf(day) !== role.weekday) return 'done';
     if (records.some(r => weekStart(r.day) === weekStart(day))) { this.log({ repository: port.repository, role: kind, outcome: 'weekly-done' }); return 'done'; }
     if (pentest && !(await this.pentestAllowed(port, acceptance.url))) return 'done';
+    this.log({ repository: port.repository, role: kind, outcome: 'instance-chosen', instance: chosen.id ?? 'default' });
     const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;
     if (remaining <= 0.01) { this.log({ repository: port.repository, role: kind, outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
     const budget = Math.min(role.maxCostUsd, remaining);
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-${pentest ? 'pentest' : 'fehlersuche'}-${randomBytes(4).toString('hex')}`;
     const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: kind, issue: 0, issueTitle: title, pullRequest: 0, status: 'running', outcome: null, trigger: this.dailyTrigger,
-      day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], published: { followUp: true, comment: true, label: true } };
+      day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], instance: chosen.id ?? 'default', published: { followUp: true, comment: true, label: true } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
     let response: ServiceResponse | null = null, unavailable = false, recheck: { number: number; title: string; body: string }[] = [], priv: PrivateRepositoryPort | null = null;
     try {
       // The source text only of a public repository, and only of the commit that is deployed on the test instance.
-      const isPublic = await hunt.isPublic().catch(() => false), sha = isPublic ? await hunt.deployedCommit().catch(() => null) : null;
+      const isPublic = await hunt.isPublic().catch(() => false), sha = isPublic ? await hunt.deployedCommit(...(chosen.environment ? [chosen.environment] : [])).catch(() => null) : null;
       if (!sha) this.log({ repository: port.repository, role: kind, outcome: 'no-source', reason: isPublic ? 'no-deployed-commit' : 'private-repository' });
       priv = await this.privateRepository(port, acceptance, kind);
       // The pentest's findings only exist in the private repository, as advisory drafts or in the monitor: its known findings come from there, never from public issues.
@@ -472,10 +518,10 @@ export class AcceptanceRunner {
       const lastRun = records.map(r => Date.parse(r.startedAt)).filter(Number.isFinite).sort((a, b) => b - a)[0];
       const closed = priv ? (await (pentest ? priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000), pentestLabel) : priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000))).catch(() => [])).slice(0, 10) : [];
       recheck = closed.map(c => ({ number: c.number, title: c.title.slice(0, 300), body: c.body.slice(0, 6000) }));
-      const deployCtx = await this.deployContextOf(port);
+      const deployCtx = await this.deployContextOf(port, undefined, chosen.environment);
       const hints = pentest ? await this.pentestHints(port, new Date(lastRun ?? now.getTime() - 8 * 86400000)) : null;
       const notes = [acceptance.notes, role.notes].filter((n): n is string => !!n).join('\n\n').slice(0, 2000);
-      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, role: kind,
+      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, ...(chosen.id ? { instance: chosen.id } : {}), role: kind,
         ...(acceptance.versionUrl ? { versionUrl: acceptance.versionUrl } : {}), ...(deployCtx ? { deployContext: deployCtx } : {}),
         ...(acceptance.logins?.length ? { logins: acceptance.logins } : {}), ...(notes ? { notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
         ...(role.model ? { model: role.model } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
@@ -566,10 +612,11 @@ export class AcceptanceRunner {
    * Defects become `harness:managed` issues (sf:ui-pruefung), suggestions issues without it (sf:ui-vorschlag): a person decides about those.
    */
   async runUiReview(port: AcceptancePort): Promise<'done' | 'stop'> {
-    const acceptance = (await port.config()).acceptance;
-    const role = acceptance?.roles?.find(r => r.kind === 'ui-review');
-    if (!acceptance || !role || role.kind !== 'ui-review') return 'done';
-    if (!this.bound(port, acceptance)) return 'done';
+    const full = (await port.config()).acceptance;
+    const role = full?.roles?.find(r => r.kind === 'ui-review');
+    if (!full || !role || role.kind !== 'ui-review') return 'done';
+    if (!this.bound(port, full)) return 'done';
+    const chosen = instanceConfig(full, role.instance), acceptance = chosen.acceptance;
     const review = port.uiReview;
     if (!review) { this.log({ repository: port.repository, role: 'ui-review', outcome: 'not-supported' }); return 'done'; }
     const now = this.now(), { day } = berlinTime(now);
@@ -582,15 +629,15 @@ export class AcceptanceRunner {
     const budget = Math.min(role.maxCostUsd, remaining);
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-ui-pruefung-${randomBytes(4).toString('hex')}`;
     const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: 'ui-review', issue: 0, issueTitle: 'UI-Prüfung', pullRequest: 0, status: 'running', outcome: null, trigger: this.dailyTrigger,
-      day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], suggestions: [], published: { followUp: true, comment: true, label: true } };
+      day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], suggestions: [], instance: chosen.id ?? 'default', published: { followUp: true, comment: true, label: true } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
     let response: ServiceResponse | null = null, unavailable = false;
     try {
-      const deployCtx = await this.deployContextOf(port);
+      const deployCtx = await this.deployContextOf(port, undefined, chosen.environment);
       const known = (await review.openIssueTitles().catch(() => [])).map(t => t.slice(0, 300)).slice(0, 200);
       const notes = [acceptance.notes, role.notes].filter((n): n is string => !!n).join('\n\n').slice(0, 2000);
-      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, role: 'ui-review',
+      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, ...(chosen.id ? { instance: chosen.id } : {}), role: 'ui-review',
         ...(acceptance.versionUrl ? { versionUrl: acceptance.versionUrl } : {}), ...(deployCtx ? { deployContext: deployCtx } : {}),
         ...(notes ? { notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
         ...(role.model ? { model: role.model } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
@@ -1091,7 +1138,7 @@ export class AcceptanceRunner {
 
   /** The list the monitor reads (GET /v1/acceptance). */
   async list(days: number, repository?: string) {
-    return (await this.deps.store.list(days, this.now(), repository)).map(r => ({ id: r.id, role: r.role ?? 'acceptance', repository: r.repository, issue: { number: r.issue, title: r.issueTitle }, pullRequest: r.pullRequest, status: r.status,
+    return (await this.deps.store.list(days, this.now(), repository)).map(r => ({ id: r.id, role: r.role ?? 'acceptance', instance: r.instance ?? 'default', repository: r.repository, issue: { number: r.issue, title: r.issueTitle }, pullRequest: r.pullRequest, status: r.status,
       trigger: r.trigger ?? null, outcome: r.outcome, ...(r.reason ? { reason: r.reason } : {}), ...(r.deployedState ? { deployedState: r.deployedState, deployLine: deployLine(r) } : {}), startedAt: r.startedAt, finishedAt: r.finishedAt, costUsd: r.costUsd, summary: r.summary,
       criteria: r.criteria.map(c => ({ criterion: c.criterion, kind: c.kind ?? 'app', result: c.result, observed: c.observed, files: c.screenshots })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue,
       ...(r.role === 'ui-review' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, browser: f.browser, width: f.width, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })),

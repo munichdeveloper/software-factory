@@ -441,7 +441,7 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     // Only variables of the test-login namespace can be typed into a page; never a model credential or another secret of the stack.
     if (!acceptanceEnvName.safeParse(request.usernameEnv).success || !acceptanceEnvName.safeParse(request.passwordEnv).success) return { status: 'invalid', costUsd: 0 };
     // Only the login of the repository the run is for: never another repository's login sent to this repository's URL.
-    if (!acceptanceLoginBound(request.repositoryId, request.usernameEnv, request.passwordEnv)) return { status: 'invalid', costUsd: 0 };
+    if (!acceptanceLoginBound(request.repositoryId, request.usernameEnv, request.passwordEnv, request.instance)) return { status: 'invalid', costUsd: 0 };
     const username = settings.env[request.usernameEnv], password = settings.env[request.passwordEnv];
     // A login that is not configured makes the run unusable (visible after three days as an ops issue), not a model limit.
     if (!username || !password) return { status: 'invalid', costUsd: 0 };
@@ -487,7 +487,7 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     } else mcpServers.playwright = { command, args: [...fixed, ...mcpArgs(origin, outputDir, secretsFile)], env: browserEnv(videoTmp) };
     if (request.api) {
       // The token is the repository's own and reaches only the API server's environment, never the agent.
-      if (!acceptanceApiBound(request.repositoryId, request.api.tokenEnv)) return { status: 'invalid', costUsd: 0 };
+      if (!acceptanceApiBound(request.repositoryId, request.api.tokenEnv, request.instance)) return { status: 'invalid', costUsd: 0 };
       const token = request.api.tokenEnv ? settings.env[request.api.tokenEnv] : undefined;
       if (request.api.tokenEnv && !token) return { status: 'invalid', costUsd: 0 };
       const [apiCommand, ...apiFixed] = settings.apiToolCommand ?? [process.execPath, fileURLToPath(new URL('./api-tool.js', import.meta.url))];

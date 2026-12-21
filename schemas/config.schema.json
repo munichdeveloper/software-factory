@@ -1751,6 +1751,10 @@
                     "type": "string",
                     "const": "bug-hunt"
                   },
+                  "instance": {
+                    "type": "string",
+                    "pattern": "^[A-Z0-9]{1,20}$"
+                  },
                   "weekday": {
                     "type": "string",
                     "enum": [
@@ -1806,6 +1810,10 @@
                   "kind": {
                     "type": "string",
                     "const": "ui-review"
+                  },
+                  "instance": {
+                    "type": "string",
+                    "pattern": "^[A-Z0-9]{1,20}$"
                   },
                   "weekday": {
                     "type": "string",
@@ -1886,6 +1894,10 @@
                     "type": "string",
                     "const": "pentest"
                   },
+                  "instance": {
+                    "type": "string",
+                    "pattern": "^[A-Z0-9]{1,20}$"
+                  },
                   "weekday": {
                     "type": "string",
                     "enum": [
@@ -1962,6 +1974,134 @@
                 "additionalProperties": false
               }
             ]
+          }
+        },
+        "instances": {
+          "minItems": 1,
+          "maxItems": 3,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Z0-9]{1,20}$"
+              },
+              "url": {
+                "type": "string",
+                "maxLength": 500,
+                "format": "uri"
+              },
+              "login": {
+                "type": "object",
+                "properties": {
+                  "usernameEnv": {
+                    "type": "string",
+                    "pattern": "^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$"
+                  },
+                  "passwordEnv": {
+                    "type": "string",
+                    "pattern": "^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$"
+                  }
+                },
+                "required": [
+                  "usernameEnv",
+                  "passwordEnv"
+                ],
+                "additionalProperties": false
+              },
+              "match": {
+                "type": "object",
+                "properties": {
+                  "labels": {
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 100
+                    }
+                  },
+                  "paths": {
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200,
+                      "pattern": "^[A-Za-z0-9._\\-*?/]+$"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
+              "deploymentEnvironment": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "versionUrl": {
+                "type": "string",
+                "pattern": "^\\/(?!\\/)[^\\s\\\\]{0,299}$"
+              },
+              "notes": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              "testData": {
+                "type": "string",
+                "enum": [
+                  "read-only",
+                  "may-change"
+                ]
+              },
+              "api": {
+                "type": "object",
+                "properties": {
+                  "baseUrl": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "format": "uri"
+                  },
+                  "tokenEnv": {
+                    "type": "string",
+                    "pattern": "^SF_ACCEPTANCE_[A-Z0-9_]{1,120}$"
+                  },
+                  "login": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string",
+                        "pattern": "^\\/(?!\\/)[^\\s\\\\]{0,499}$"
+                      },
+                      "tokenField": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-]{1,100}$"
+                      }
+                    },
+                    "required": [
+                      "path",
+                      "tokenField"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "baseUrl"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "id",
+              "url",
+              "login",
+              "match"
+            ],
+            "additionalProperties": false
           }
         }
       },
