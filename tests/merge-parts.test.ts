@@ -146,6 +146,19 @@ it('stops at the round limit and names it per file', async () => {
   expect(x.reviewer.review).toHaveBeenCalledTimes(4); expect(x.api.merge).not.toHaveBeenCalled();
   expect(x.f.comments.some(c => c.body.includes('d.sql (Obergrenze der Nachladerunden erreicht), e.sql (Obergrenze der Nachladerunden erreicht)'))).toBe(true);
 });
+it('defers as incomplete when a delivered file leaves no room in the review parts, never merging without it', async () => {
+  const x = needsFixture([() => ({ decision: 'merge', needsFiles: ['big.sql'] })], [{ path: 'big.sql', content: 'x'.repeat(300000) }]);
+  await x.run();
+  expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(x.api.merge).not.toHaveBeenCalled();
+  expect(x.f.comments.some(c => c.body.includes('review-incomplete:') && c.body.includes('big.sql (kein Platz in den Review-Teilen)'))).toBe(true);
+});
+it('loads at most maxNeedsFiles files in all rounds and names the rest', async () => {
+  const names = Array.from({ length: 11 }, (_, i) => `f${i}.sql`);
+  const x = needsFixture([asks(...names.slice(0, 10)), asks(...names.slice(1))], names.map(path => ({ path, content: 'x' })));
+  await x.run();
+  expect(x.api.baseFiles).toHaveBeenCalledTimes(1); expect(x.reviewer.review).toHaveBeenCalledTimes(2); expect(x.api.merge).not.toHaveBeenCalled();
+  expect(x.f.comments.some(c => c.body.includes('review-incomplete:') && c.body.includes('f10.sql (Obergrenze der Nachladerunden erreicht)'))).toBe(true);
+});
 it('does not defer because a delivered file is asked for again (#664): the review decides', async () => {
   const x = needsFixture([asks('a.sql'), () => ({ decision: 'merge', needsFiles: ['a.sql'] })], [{ path: 'a.sql', content: 'x' }]);
   expect((await x.run()).merged).toBe(1);

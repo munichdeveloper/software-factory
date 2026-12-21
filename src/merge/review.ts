@@ -199,11 +199,13 @@ export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promis
     }
     // Cause of the deferral of PR #664: a request for a file the Factory had delivered counted as "not provided".
     // Only a file that is still missing defers, with its own reason (#668); delivered ones stay no reason.
-    const reasons = [...new Set(lastAsked.filter(p => !given.get(p)?.content && given.get(p)?.content !== ''))].map(p => {
+    // No room comes first: such a file was delivered by the Factory but never reached a review part.
+    const reasons = [...noRoom].map(p => `${p} (kein Platz in den Review-Teilen)`);
+    for (const p of new Set(lastAsked)) {
       const g = given.get(p);
-      return `${p} (${noRoom.has(p) ? 'kein Platz in den Review-Teilen' : g ? g.refused ?? 'nicht verfügbar' : 'Obergrenze der Nachladerunden erreicht'})`;
-    });
-    for (const p of noRoom) if (!lastAsked.includes(p)) reasons.push(`${p} (kein Platz in den Review-Teilen)`);
+      if (noRoom.has(p) || g?.content != null) continue;
+      reasons.push(`${p} (${g ? g.refused ?? 'nicht verfügbar' : 'Obergrenze der Nachladerunden erreicht'})`);
+    }
     if (reasons.length && !round.reviews.some(r => !asksOnly(r) && rejects(r))) {
       // Technical deferral (no finding): marked for monitor and ops agent, apart from a deferral on the merits.
       const reason = `${reviewIncompleteReason} KI-Review braucht weitere Dateien der Basis, die nicht bereitgestellt werden konnten: ${reasons.join(', ')}.`.slice(0, 3000);
