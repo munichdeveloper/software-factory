@@ -117,7 +117,7 @@ authorization. Existing installations continue with notifications disabled.
   trusted `merge_handover` event on the PR and labels it `sf:needs-human`; the message
   names the repository, PR number and title and what is needed, and links the PR. Each
   review is announced once; a hand-over for a head the PR no longer has, or for a closed
-  PR, is not announced. Commits that people with write access push to fix the findings
+  PR, is not announced. A deferral only because base files of the AI review could not be delivered (`review-incomplete:`) carries `cause: review-incomplete` in the event. Commits that people with write access push to fix the findings
   are adopted (see `execution.rework` in the configuration reference). Leaving it out
   keeps it off and the configuration hash unchanged.
   Requires Factory 0.10.2 in the repository, since older releases reject the key.
