@@ -9,6 +9,7 @@ import { authorizeDelegation } from '../workers/execute-delegation.js';
 import { decodeEvent } from '../state/events.js';
 import { workerResultSchema, type WorkerInput, type WorkerResult } from '../workers/contract.js';
 import { RuntimeStore, type StoredRun } from './store.js';
+import { NoChangesOnContinuation } from './publisher.js';
 import { admissionCode, admissionSchema, codingRouteSchema, RuntimeAdmissionRejected, snapshotSchema, workflowId, type Admission, type RunSnapshot, type RuntimeObservation, type RuntimeRelease, type RuntimeState, type WorkerRuntimePort } from './contract.js';
 import { executorWrapperMatches, type CodingExecutionPort } from './coding-executor.js';
 import type { CodingArtifact } from '../workers/coding.js';
@@ -530,9 +531,13 @@ export class RuntimeController implements WorkerRuntimePort {
       await this.authorize(snapshot, binding);
       if (snapshot.admission.input.worker === 'codex' && (result.status === 'success' || snapshot.validationPlan && artifact?.changes.length && ['success', 'blocked'].includes(artifact.result.status))) {
         if (!artifact || !this.repo.coding) throw new Error('MISSING_CODING_ARTIFACT');
-        const pr = await this.repo.coding.publish(snapshot, binding, artifact, row.createdAt, validation ?? undefined);
-        publication = { pr, files: artifact.changes.map(c => c.path).slice(0, 200) };
-        result = { ...result, artifacts: [pr.url, ...(validation ? [`urn:sf-validation:${hash(validation)}`] : [])] };
+        // A run that left the continued pull request unchanged publishes nothing; its own result is journaled as it is (#974).
+        const pr = await this.repo.coding.publish(snapshot, binding, artifact, row.createdAt, validation ?? undefined)
+          .catch(error => { if (error instanceof NoChangesOnContinuation) return null; throw error; });
+        if (pr) {
+          publication = { pr, files: artifact.changes.map(c => c.path).slice(0, 200) };
+          result = { ...result, artifacts: [pr.url, ...(validation ? [`urn:sf-validation:${hash(validation)}`] : [])] };
+        }
       }
       const config = await this.repo.config(), digest = hash(result);
       const events = (await this.repo.github.comments(result.issueNumber)).map(c => decodeEvent(c, config.manager.trustedActors));
