@@ -37,7 +37,7 @@ import { githubOpsRepository } from './ops-agent-github.js';
 import { AcceptanceRunner, startAcceptanceSchedule, startDocsMergeSchedule } from './acceptance.js';
 import { AcceptanceStore } from './acceptance-store.js';
 import { postJson } from './acceptance-client.js';
-import { githubAcceptancePort, findDocInstallation } from './acceptance-github.js';
+import { githubAcceptancePort, BoundRepositories } from './acceptance-github.js';
 import { acceptanceLimits, serviceResponseSchema } from '../acceptance/contract.js';
 import type { MergeIntervention } from '../merge/contract.js';
 import { GitHubOutcomeReader } from './outcomes.js';
@@ -264,6 +264,8 @@ export async function main(args = process.argv.slice(2)) {
         privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '', installationId: item.githubInstallationId, repositoryId: item.repositoryId,
         permissions: { administration: 'write', actions_variables: 'write' } })));
     };
+    // Every repository bound so far (static registry and SF Manager registrations): the doc repository is looked up here at run time.
+    const boundItems = new BoundRepositories<Item>();
     const bind = async (item: Item): Promise<RuntimeBinding> => {
       if (item.githubInstallationId && !(process.env.GITHUB_ALLOWED_INSTALLATION_IDS ?? '').split(',').includes(String(item.githubInstallationId))) throw new Error('INSTALLATION_NOT_ALLOWLISTED');
       const token = item.githubTokenEnv ? z.string().min(1).parse(process.env[item.githubTokenEnv]) : '';
@@ -273,6 +275,7 @@ export async function main(args = process.argv.slice(2)) {
       const github = item.issueNumbers ? new IssueScopedGitHub(source, item.issueNumbers) : source;
       const [owner, repo] = item.repository.split('/') as [string, string];
       if ((await api.repos.get({ owner, repo })).data.id !== item.repositoryId) throw new Error('REPOSITORY_ID_MISMATCH');
+      boundItems.add(item);
       addRunnerPort(item, api);
       const isCanary = canaryItem?.repositoryId === item.repositoryId;
       const repository: RuntimeRepository = { ...item, github, retainedRunMs, config: async () => {
@@ -413,7 +416,7 @@ export async function main(args = process.argv.slice(2)) {
       };
       const ops = (queue: QueueBoard) => githubOpsRepository({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config, queue, merge, store, mergePort, notice: attention });
       // Repository names are compared without case: GitHub treats `Owner/Repo` and `owner/repo` as the same repository.
-      const docInstallation = (repository: string) => findDocInstallation(registry.repositories, item.repository, repository);
+      const docInstallation = (repository: string) => boundItems.docInstallation(item.repository, repository);
       const acceptance = () => githubAcceptancePort({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config,
         // The documentation repository of a `docs` asset: the App's token for that repository (another registered repository of the same installation), otherwise this repository's client.
         apiFor: repository => {
@@ -421,7 +424,7 @@ export async function main(args = process.argv.slice(2)) {
           return other?.githubInstallationId ? scopedRuntimeGitHub({ appId: z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID), privateKey: z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY),
             installationId: other.githubInstallationId, repositoryId: other.repositoryId }) : api;
         },
-        clientKind: repository => docInstallation(repository)?.githubInstallationId ? 'doc-installation' : 'fallback',
+        clientKind: repository => boundItems.clientKind(item.repository, repository),
         factoryLogin: async () => (await appCommitIdentity(z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID), z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY), api)).name,
         // The neutral notice of a security finding that could not become an advisory: the channel of the attention_required messages, never with details.
         notice: async text => {
