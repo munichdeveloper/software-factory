@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { AcceptanceRunner } from '../src/runtime/acceptance.js';
 import type { AcceptancePort, DocsPort } from '../src/runtime/acceptance.js';
 import { AcceptanceStore } from '../src/runtime/acceptance-store.js';
-import { findDocInstallation } from '../src/runtime/acceptance-github.js';
+import { findDocInstallation, BoundRepositories } from '../src/runtime/acceptance-github.js';
 
 const docsConfig = { onMerge: false, nightly: true, maxCostUsd: 3, assets: [{ id: 'handbuch', kind: 'manual' as const, path: 'docs', repository: 'o/doc', audience: 'Betreiber' }] };
 
@@ -55,12 +55,31 @@ describe('findDocInstallation', () => {
   });
 });
 
-describe('findDocInstallation with later registrations', () => {
-  it('finds a repository registered after the lookup was created', () => {
-    const bound: { repository: string; githubInstallationId?: number }[] = [{ repository: 'org/code' }];
-    const lookup = (name: string) => findDocInstallation(bound, 'org/code', name);
-    expect(lookup('org/doc')).toBeUndefined();
-    bound.push({ repository: 'Org/Doc', githubInstallationId: 7 });
-    expect(lookup('org/doc')?.githubInstallationId).toBe(7);
+describe('BoundRepositories', () => {
+  const item = (repositoryId: number, repository: string, githubInstallationId?: number) => ({ repositoryId, repository, githubInstallationId });
+
+  it('serves a documentation repository that only an SF Manager registration bound, without doc-repository-not-registered', async () => {
+    const bound = new BoundRepositories<ReturnType<typeof item>>();
+    bound.add(item(1, 'o/code', 3));
+    const clientKind = (repository: string) => bound.clientKind('o/code', repository);
+    expect(clientKind('o/doc')).toBe('fallback');
+    bound.add(item(2, 'O/Doc', 7)); // registered after the broker started
+    expect(clientKind('o/doc')).toBe('doc-installation');
+    const events = await run({ clientKind });
+    expect(events.some(e => e.outcome === 'doc-repository-not-registered')).toBe(false);
+  });
+
+  it('reports a fallback while the documentation repository is not bound', async () => {
+    const bound = new BoundRepositories<ReturnType<typeof item>>();
+    bound.add(item(1, 'o/code', 3));
+    const events = await run({ head: async () => { throw new Error('x'); }, clientKind: repository => bound.clientKind('o/code', repository) });
+    expect(events.some(e => e.outcome === 'doc-repository-not-registered')).toBe(true);
+  });
+
+  it('replaces an earlier entry of the same repository id', () => {
+    const bound = new BoundRepositories<ReturnType<typeof item>>();
+    bound.add(item(2, 'o/doc', 7));
+    bound.add(item(2, 'o/doc', 9));
+    expect(bound.docInstallation('o/code', 'o/doc')?.githubInstallationId).toBe(9);
   });
 });

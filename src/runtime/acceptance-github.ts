@@ -20,6 +20,15 @@ export function findDocInstallation<T extends { repository: string; githubInstal
   return name === current.toLowerCase() ? undefined : repositories.find(r => r.repository.toLowerCase() === name && r.githubInstallationId);
 }
 
+/** The repositories bound so far, static registry and SF Manager registrations alike: the documentation repository is looked up here at run time, so a later registration counts. */
+export class BoundRepositories<T extends { repositoryId: number; repository: string; githubInstallationId?: number | undefined }> {
+  private readonly items = new Map<number, T>();
+  /** Adds a bound repository; a repeated registration of the same repository id replaces the earlier entry. */
+  add(item: T): void { this.items.set(item.repositoryId, item); }
+  docInstallation(current: string, repository: string): T | undefined { return findDocInstallation([...this.items.values()], current, repository); }
+  clientKind(current: string, repository: string): 'doc-installation' | 'fallback' { return this.docInstallation(current, repository) ? 'doc-installation' : 'fallback'; }
+}
+
 function errorText(error: unknown): string { return (error instanceof Error ? error.message : String(error)).slice(0, 200); }
 
 /** The acceptance run's GitHub access for one repository (software-factory#602). Only the broker holds these credentials. */
