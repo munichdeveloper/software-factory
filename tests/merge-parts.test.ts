@@ -125,12 +125,26 @@ it('refuses a requested path outside the repository but still reviews again', as
   const second = x.reviewer.review.mock.calls[1]![0];
   expect(second.baseFiles).toHaveLength(3); expect(second.baseFiles!.every(b => b.content === null && b.refused)).toBe(true);
 });
-it('runs no third round and defers with the missing paths when the second review still asks', async () => {
+it('defers with the reason per missing file when the review keeps asking for a file that cannot be delivered', async () => {
   const x = needsFixture([asks('a.sql'), asks('a.sql', 'b.sql')], [{ path: 'a.sql', content: 'x' }]);
   await x.run();
-  expect(x.reviewer.review).toHaveBeenCalledTimes(2); expect(x.api.merge).not.toHaveBeenCalled();
-  // a.sql was delivered: only the still missing b.sql is named (#668).
-  expect(x.f.comments.some(c => c.body.includes('defer') && c.body.includes('nicht bereitgestellt werden konnten: b.sql.'))).toBe(true);
+  expect(x.reviewer.review).toHaveBeenCalledTimes(3); expect(x.api.merge).not.toHaveBeenCalled();
+  // a.sql was delivered: only the still missing b.sql is named, with its reason (#668); marked as technical.
+  expect(x.f.comments.some(c => c.body.includes('review-incomplete:') && c.body.includes('nicht bereitgestellt werden konnten: b.sql (nicht verfügbar).'))).toBe(true);
+});
+it('loads a second file requested only in round two and ends without deferral', async () => {
+  const x = needsFixture([asks('a.sql'), asks('a.sql', 'b.sql'), part => ({ decision: part.baseFiles?.length === 2 ? 'merge' : 'defer' })],
+    [{ path: 'a.sql', content: 'x' }, { path: 'b.sql', content: 'y' }]);
+  expect((await x.run()).merged).toBe(1);
+  expect(x.reviewer.review).toHaveBeenCalledTimes(3);
+});
+it('stops at the round limit and names it per file', async () => {
+  const names = ['a', 'b', 'c', 'd', 'e'].map(n => `${n}.sql`);
+  const x = needsFixture([asks(names[0]!), asks(names[0]!, names[1]!), asks(names[0]!, names[1]!, names[2]!), asks(...names)],
+    names.map(path => ({ path, content: 'x' })));
+  await x.run();
+  expect(x.reviewer.review).toHaveBeenCalledTimes(4); expect(x.api.merge).not.toHaveBeenCalled();
+  expect(x.f.comments.some(c => c.body.includes('d.sql (Obergrenze der Nachladerunden erreicht), e.sql (Obergrenze der Nachladerunden erreicht)'))).toBe(true);
 });
 it('does not defer because a delivered file is asked for again (#664): the review decides', async () => {
   const x = needsFixture([asks('a.sql'), () => ({ decision: 'merge', needsFiles: ['a.sql'] })], [{ path: 'a.sql', content: 'x' }]);

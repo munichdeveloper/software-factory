@@ -20,6 +20,10 @@ export type MergeReview = z.infer<typeof mergeReviewSchema>;
 const findingLocation = { line: z.number().int().min(1).max(1000000).nullable(), excerpt: z.string().max(300).nullable() };
 /** Most unchanged base files a review may ask for. */
 export const maxNeedsFiles = 10;
+/** Rounds per head in which a review may ask for further unchanged base files. */
+export const maxReloadRounds = 3;
+/** Starts the reason of a technical deferral: the review lacked files and found nothing blocking (monitor, ops agent). */
+export const reviewIncompleteReason = 'review-incomplete:';
 /** What the model returns: the journaled review plus the location of every finding (all keys required for strict output). */
 export const reviewOutputSchema = z.strictObject({ ...mergeReviewSchema.shape,
   /** Up to 10 repository paths of unchanged base files the review needs to read before it can decide (empty: none). */
