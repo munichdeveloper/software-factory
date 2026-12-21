@@ -100,6 +100,30 @@ describe('task timeline', () => {
     expect(t.end).toBe(at(78));
   });
 
+  it('leaves out pull requests opened before the task origin, with their merge lane', () => {
+    const base = input();
+    const early = 'd'.repeat(40), earlyMerge = 'e'.repeat(40);
+    const withEarly = buildTimeline(input({
+      pulls: [{ number: 4, url: 'u', createdAt: at(-25), mergedAt: at(-15), closedAt: at(-15), mergeSha: earlyMerge, heads: [early], journal: [] }, ...base.pulls],
+      runs: [...base.runs,
+        { id: 20, url: 'u20', name: 'Test', event: 'pull_request', headSha: early, createdAt: at(-24), startedAt: at(-24), completedAt: at(-18), conclusion: 'success', executionId: null, jobs: [] },
+        { id: 21, url: 'u21', name: 'Test', event: 'push', headSha: earlyMerge, createdAt: at(-14), startedAt: at(-14), completedAt: at(-12), conclusion: 'success', executionId: null, jobs: [] }],
+    }));
+    const without = buildTimeline(base);
+    expect(withEarly.lanes.some(l => l.id === 'pr-4' || l.id === `deploy-${earlyMerge}`)).toBe(false);
+    expect(withEarly.busyMs).toBe(without.busyMs);
+    expect(withEarly.totals.ci).toBe(without.totals.ci);
+    expect(withEarly.end).toBe(without.end);
+  });
+
+  it('counts only the part of a bar inside the window', () => {
+    const base = input();
+    const t = buildTimeline(input({ runs: [...base.runs,
+      { id: 22, url: 'u22', name: 'Test', event: 'push', headSha: merge, createdAt: at(-20), startedAt: at(-20), completedAt: at(-5), conclusion: 'success', executionId: null, jobs: [] }] }));
+    expect(t.busyMs).toBeLessThanOrEqual(t.leadMs);
+    expect(t.totals.ci).toBe(buildTimeline(base).totals.ci + 5 * min);
+  });
+
   it('finds the stretches no interval covers', () => {
     expect(gaps([[5, 10], [8, 12], [20, 30]], 0, 40)).toEqual([[0, 5], [12, 20], [30, 40]]);
     expect(gaps([[0, 50]], 0, 40)).toEqual([]);
