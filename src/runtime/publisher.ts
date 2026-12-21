@@ -31,6 +31,8 @@ export function pullRequestTitle(issueTitle: string, issueNumber: number) {
 const missing = (error: unknown) => !!error && typeof error === 'object' && 'status' in error && error.status === 404;
 
 /** Trusted broker only: validates artifacts and publishes API data, never executes target code. */
+/** The run's tree equals the head of the continued pull request: nothing to publish; the run's own result still stands (#974). */
+export class NoChangesOnContinuation extends Error { constructor() { super('NO_CHANGES'); } }
 export class RuntimeCodingPublisher {
   constructor(private api: Octokit, private effects: EffectPort, private authorize: () => Promise<unknown>, private trustedActors: string[],
     /** Named in the commit and title; Codex runs keep their text unchanged. */
@@ -130,7 +132,7 @@ export class RuntimeCodingPublisher {
     if (!legacy && previousId && !replaced) {
       continued = await this.continuation(target, snapshot, previousId, baseBranch);
       if (continued) {
-        if (!held.length && await treeOf(continued.head) === newTree.sha) throw new Error('NO_CHANGES');
+        if (!held.length && await treeOf(continued.head) === newTree.sha) throw new NoChangesOnContinuation();
         branch = continued.branch;
       }
     }
