@@ -109,6 +109,8 @@ export const eventSchema = z.strictObject({
     // later pass completes a task closure that failed from this record.
     z.strictObject({ type: z.literal('merge_already_on_base'), prNumber: z.number().int().positive(), head: z.string().length(40), base: z.string().length(40),
       task: z.number().int().positive().nullable(), taskVersion: z.string().length(64).nullable() }),
+    // The ops run asked for a new AI review of this head and base (software-factory#977): the merge pass reviews it again, once.
+    z.strictObject({ type: z.literal('merge_rereview'), head: z.string().length(40), base: z.string().length(40), executionId: z.string().max(64) }),
     z.strictObject({ type: z.literal('merge_status'), head: z.string().length(40), base: z.string().length(40), reason: z.string().max(3000) }),
     z.strictObject({ type: z.literal('decision'), action: z.string().max(30000), outcome: z.enum(['allow', 'deny', 'approval', 'executed', 'refused']), reason: z.string().max(2000) })
   ])

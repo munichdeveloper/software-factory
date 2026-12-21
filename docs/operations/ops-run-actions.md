@@ -21,6 +21,19 @@ use the same format (`Action: <kind>` as the first line of the summary, workspac
 Guardrail in code: only these actions; the agent never merges, never approves and changes no configuration. Each action runs at most
 once per pull request head (a second proposal for the same head is not carried out). Each one is an `ops-action` entry of the audit log.
 
+**New AI review: `rereview`** (software-factory#977). The merge pass checks a rejected or deferred head only after a new commit, a changed task or
+changed configuration. That does not help when the review failed for a technical reason without a finding about the change (a missing base
+file, the context limit, a time limit, a model error). The run leaves the workspace unchanged and starts its summary with `Action: rereview`.
+It does not fit findings about the content: a code change solves those.
+- The broker journals a `merge_rereview` event on the pull request (status text: "Neues KI-Review auf Anforderung des Ops-Laufs"). The next
+  merge pass reviews the same head against the same base afresh; stored review results of that head are not reused. The risk assessment may be
+  reused. The fresh result is stored like any review.
+- At most one `rereview` per head and base. A further one is not carried out and is audited as `order-failed` ("nicht ausgeführt").
+  Each executed `rereview` is an `ops-action` entry of the audit log.
+- The hang context of a pull request names the last step reached (coding, validation, PR checks, AI review, merge), the AI review's decision with
+  its full reason, and the number and list of its findings, explicitly also "none (keine Befunde)". A review without findings is not solved by a code
+  change; this is context for the run's decision, not a lock.
+
 **Asking a person: `ask`** (software-factory#839). A hang that needs a person (a decision, a release, a missing detail) no longer ends as a
 dead end with standard text. The run leaves the workspace unchanged and writes its summary as
 ```
