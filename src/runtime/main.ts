@@ -37,7 +37,7 @@ import { githubOpsRepository } from './ops-agent-github.js';
 import { AcceptanceRunner, startAcceptanceSchedule, startDocsMergeSchedule } from './acceptance.js';
 import { AcceptanceStore } from './acceptance-store.js';
 import { postJson } from './acceptance-client.js';
-import { githubAcceptancePort } from './acceptance-github.js';
+import { githubAcceptancePort, findDocInstallation } from './acceptance-github.js';
 import { acceptanceLimits, serviceResponseSchema } from '../acceptance/contract.js';
 import type { MergeIntervention } from '../merge/contract.js';
 import { GitHubOutcomeReader } from './outcomes.js';
@@ -412,13 +412,16 @@ export async function main(args = process.argv.slice(2)) {
         if (holdAlerts && slack.enabled && rule?.enabled && channel) await holdAlerts.post(channel, text);
       };
       const ops = (queue: QueueBoard) => githubOpsRepository({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config, queue, merge, store, mergePort, notice: attention });
+      // Repository names are compared without case: GitHub treats `Owner/Repo` and `owner/repo` as the same repository.
+      const docInstallation = (repository: string) => findDocInstallation(registry.repositories, item.repository, repository);
       const acceptance = () => githubAcceptancePort({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config,
         // The documentation repository of a `docs` asset: the App's token for that repository (another registered repository of the same installation), otherwise this repository's client.
         apiFor: repository => {
-          const other = repository === item.repository ? undefined : registry.repositories.find(r => r.repository === repository && r.githubInstallationId);
+          const other = docInstallation(repository);
           return other?.githubInstallationId ? scopedRuntimeGitHub({ appId: z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID), privateKey: z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY),
             installationId: other.githubInstallationId, repositoryId: other.repositoryId }) : api;
         },
+        clientKind: repository => docInstallation(repository)?.githubInstallationId ? 'doc-installation' : 'fallback',
         factoryLogin: async () => (await appCommitIdentity(z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID), z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY), api)).name,
         // The neutral notice of a security finding that could not become an advisory: the channel of the attention_required messages, never with details.
         notice: async text => {

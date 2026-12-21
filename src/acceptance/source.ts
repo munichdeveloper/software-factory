@@ -15,7 +15,7 @@ export type SourceResult =
   | { status: 'loaded'; files: number; bytes: number }
   /** GitHub does not serve the archive without a token (a private repository, or a commit that is gone). */
   | { status: 'private' }
-  | { status: 'failed'; reason: string };
+  | { status: 'failed'; reason: string; httpStatus?: number; message?: string };
 
 const repositoryName = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/, commitSha = /^[0-9a-f]{40}$/;
 export const codeloadUrl = (repository: string, sha: string) => `https://codeload.github.com/${repository}/tar.gz/${sha}`;

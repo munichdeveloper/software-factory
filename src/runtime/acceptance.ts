@@ -71,6 +71,8 @@ const docMergeIntervalMs = 3600000, docMergeWindowMs = 7 * 86400000;
 export interface DocsPort {
   /** The head commit of the default branch of `owner/name`. */
   head(repository: string): Promise<string>;
+  /** Whether the client for `repository` is its own installation's or the fallback client of the code repository (diagnostics only). */
+  clientKind?(repository: string): 'doc-installation' | 'fallback';
   /** Loads the archive of the commit (GET /repos/{owner}/{repo}/tarball/{ref} with the App's token) into `dest`, with the limits of the source text. */
   archive(repository: string, sha: string, dest: string): Promise<SourceResult>;
   /** Open issues with the label sf:doku that the Factory's App created. */
@@ -205,6 +207,21 @@ export class AcceptanceRunner {
   private dailyTrigger: 'schedule' | 'catch-up' = 'schedule';
   constructor(private readonly deps: AcceptanceDeps) {}
   private now() { return (this.deps.now ?? (() => new Date()))(); }
+  /** The fields that make a failed documentation access diagnosable: repository, client, HTTP status and a shortened message. */
+  private docFailure(docsPort: DocsPort, docRepository: string, error?: unknown, failed?: { reason?: string; httpStatus?: number; message?: string }) {
+    const e = error as { status?: unknown; message?: unknown } | undefined;
+    const status = typeof e?.status === 'number' ? e.status : failed?.httpStatus;
+    const message = (typeof e?.message === 'string' ? e.message : failed?.message ?? (error === undefined ? failed?.reason : String(error)));
+    return { docRepository, ...(status !== undefined ? { httpStatus: status } : {}), ...(message ? { error: message.slice(0, 200) } : {}),
+      ...(docsPort.clientKind ? { client: docsPort.clientKind(docRepository) } : {}) };
+  }
+  /** Once per run: a documentation repository without an own client of the App would be read with the client of the code repository and fail. */
+  private warnFallback(port: AcceptancePort, docsPort: DocsPort, docRepository: string, warned: Set<string>) {
+    if (docRepository.toLowerCase() === port.repository.toLowerCase() || warned.has(docRepository.toLowerCase())) return;
+    if (docsPort.clientKind?.(docRepository) !== 'fallback') return;
+    warned.add(docRepository.toLowerCase());
+    this.log({ repository: port.repository, role: 'doc-check', outcome: 'doc-repository-not-registered', docRepository, client: 'fallback' });
+  }
   private log(event: Record<string, unknown>) { (this.deps.log ?? (e => console.log(JSON.stringify({ event: 'factory-acceptance', ...e }))))(event); }
   link(id: string) { return `${(this.deps.monitorUrl ?? defaultMonitorUrl).replace(/\/$/, '')}/${id}`; }
 
@@ -770,14 +787,16 @@ export class AcceptanceRunner {
     const records = (await this.deps.store.list(acceptanceLimits.retentionDays, now, port.repository)).filter(r => r.role === 'doc-check' && r.docCheck);
     // Issues that a crash left unwritten are finished first, without a new run.
     for (const r of records) if (r.status === 'completed' && !r.published.followUp) await this.publishDoc(port, r).catch(() => undefined);
+    const warned = new Set<string>();
     for (const asset of docs.assets) {
       const of = (r: RunRecord) => r.docCheck?.document === asset.id;
       // One attempt per document and Berlin day, whatever became of it.
       if (records.some(r => of(r) && r.day === day && r.docCheck?.trigger !== 'merge')) continue;
       const docRepository = asset.repository ?? port.repository;
       let codeSha: string, docSha: string;
+      this.warnFallback(port, docsPort, docRepository, warned);
       try { codeSha = await docsPort.head(port.repository); docSha = docRepository === port.repository ? codeSha : await docsPort.head(docRepository); }
-      catch { this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'head-unavailable' }); continue; }
+      catch (error) { this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'head-unavailable', ...this.docFailure(docsPort, docRepository, error) }); continue; }
       const lastValid = records.filter(r => of(r) && r.status === 'completed').sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0]?.docCheck;
       if (lastValid && lastValid.codeSha === codeSha && lastValid.docSha === docSha && lastValid.docRepository === docRepository && lastValid.codeRepository === port.repository) {
         this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'unchanged' }); continue;
@@ -835,11 +854,13 @@ export class AcceptanceRunner {
       if (fresh.length === 0) continue;
       plans.push({ asset, recent: relevant, fresh });
     }
+    const warned = new Set<string>();
     for (const { asset, recent } of plans) {
       const docRepository = asset.repository ?? port.repository;
       let codeSha: string, docSha: string;
+      this.warnFallback(port, docsPort, docRepository, warned);
       try { codeSha = await docsPort.head(port.repository); docSha = docRepository === port.repository ? codeSha : await docsPort.head(docRepository); }
-      catch { this.log({ repository: port.repository, role: 'doc-check', trigger: 'merge', document: asset.id, outcome: 'head-unavailable' }); continue; }
+      catch (error) { this.log({ repository: port.repository, role: 'doc-check', trigger: 'merge', document: asset.id, outcome: 'head-unavailable', ...this.docFailure(docsPort, docRepository, error) }); continue; }
       const mine = records.filter(r => r.docCheck?.document === asset.id);
       const lastValid = latest(mine.filter(r => r.status === 'completed'))?.docCheck;
       if (lastValid && lastValid.codeSha === codeSha && lastValid.docSha === docSha && lastValid.docRepository === docRepository && lastValid.codeRepository === port.repository) {
@@ -873,7 +894,8 @@ export class AcceptanceRunner {
       if (loaded.status !== 'loaded' || loadedDoc.status !== 'loaded') {
         // No archive, no check: nothing is spent and tomorrow is another attempt.
         await this.deps.store.write(finish({ status: 'deferred', reason: 'archive-failed' }));
-        this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'archive-failed', reason: loaded.status === 'loaded' ? (loadedDoc.status === 'failed' ? loadedDoc.reason : loadedDoc.status) : loaded.status === 'failed' ? loaded.reason : loaded.status });
+        this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'archive-failed', reason: loaded.status === 'loaded' ? (loadedDoc.status === 'failed' ? loadedDoc.reason : loadedDoc.status) : loaded.status === 'failed' ? loaded.reason : loaded.status,
+          ...this.docFailure(docsPort, a.docRepository, undefined, loaded.status === 'loaded' ? (loadedDoc.status === 'failed' ? loadedDoc : undefined) : loaded.status === 'failed' ? loaded : undefined) });
         return 'ok';
       }
       inProgress = await this.docsInProgress(docsPort, a.docRepository, asset);

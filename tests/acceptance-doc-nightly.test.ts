@@ -254,7 +254,7 @@ describe('doc-check: archive of the GitHub port', () => {
     expect(await readFile(join(dest, 'docs/a.md'), 'utf8')).toBe('hallo');
     expect(asked[0]).toEqual(['GET /repos/{owner}/{repo}/tarball/{ref}', { owner: 'o', repo: 'code-doku', ref: 'a'.repeat(40), request: { parseSuccessResponseBody: false } }]);
     const failing = githubAcceptancePort({ repositoryId: 1, repository: 'o/code', api: { request: async () => { throw Object.assign(new Error('x'), { status: 404 }); } } as never, config: async () => ({}) as never });
-    expect(await failing.docs!.archive('o/code', 'a'.repeat(40), join(dest, 'x'))).toEqual({ status: 'failed', reason: 'http-404' });
+    expect(await failing.docs!.archive('o/code', 'a'.repeat(40), join(dest, 'x'))).toEqual({ status: 'failed', reason: 'http-404', httpStatus: 404, message: 'x' });
     const { removeTree } = await import('../src/acceptance/source.js');
     await removeTree(dest);
   });

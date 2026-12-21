@@ -14,6 +14,14 @@ export function securityReasons(record: Pick<RiskRecord, 'factors' | 'ruleHits'>
   return [...reasons];
 }
 
+/** The registered repository (with an installation) that serves `repository`, compared without case; none for the code repository itself. */
+export function findDocInstallation<T extends { repository: string; githubInstallationId?: number | undefined }>(repositories: readonly T[], current: string, repository: string): T | undefined {
+  const name = repository.toLowerCase();
+  return name === current.toLowerCase() ? undefined : repositories.find(r => r.repository.toLowerCase() === name && r.githubInstallationId);
+}
+
+function errorText(error: unknown): string { return (error instanceof Error ? error.message : String(error)).slice(0, 200); }
+
 /** The acceptance run's GitHub access for one repository (software-factory#602). Only the broker holds these credentials. */
 export function githubAcceptancePort(a: { repositoryId: number; repository: string; api: Octokit; config(): Promise<Config>;
   /** Login of the Factory's GitHub App bot; only issues it created count as chain members. Without it, no chain is read. */
@@ -21,12 +29,15 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
   /** Posts a neutral notice to the repository's attention channel (Slack); absent where no channel is configured. */
   notice?: (text: string) => Promise<void>;
   /** The GitHub client for another repository (the documentation repository of a `docs` asset); without it the client of this repository is used. */
-  apiFor?: (repository: string) => Octokit }): AcceptancePort {
+  apiFor?: (repository: string) => Octokit;
+  /** Whether `apiFor` found an own client for the repository (`doc-installation`) or fell back to the client of this repository. */
+  clientKind?: (repository: string) => 'doc-installation' | 'fallback' }): AcceptancePort {
   const [owner, repo] = a.repository.split('/') as [string, string];
   return {
     repository: a.repository, repositoryId: a.repositoryId, config: a.config,
     ...(a.notice ? { notify: a.notice } : {}),
     docs: {
+      ...(a.clientKind ? { clientKind: a.clientKind } : {}),
       async head(repository) {
         const [o, r] = repository.split('/') as [string, string], client = (a.apiFor ?? (() => a.api))(repository);
         const { data: info } = await client.repos.get({ owner: o, repo: r });
@@ -42,7 +53,7 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
           return await unpackArchive(body as ReadableStream<Uint8Array>, dest);
         } catch (error) {
           const status = (error as { status?: number }).status;
-          return { status: 'failed', reason: status ? `http-${status}` : 'download-failed' };
+          return { status: 'failed', reason: status ? `http-${status}` : 'download-failed', ...(status ? { httpStatus: status } : {}), message: errorText(error) };
         }
       },
       async openIssues(repository) {
