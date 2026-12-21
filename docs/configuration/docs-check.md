@@ -21,6 +21,7 @@ docs:
 - `onMerge`, `nightly`, `maxCostUsd`, `assets` are required inside the block; there are no default values. `assets` has 1 to 10 entries.
 - `path` missing: the whole repository is meant (the agent gets `.`); for a `missing` result the issue asks for the document in the documentation repository.
 - `repository` missing: the document lives in the repository of the configuration. Issues are created in the repository of the document. The GitHub App must be installed on it.
+- **Registration of the documentation repository:** a `repository` that differs from the code repository is looked up at run time in the registry of the Factory (`findDocInstallation`), so a later registration counts. The names are compared without regard to upper and lower case. Only an entry with its own `githubInstallationId` counts. Without such an entry the broker falls back to the client of the code repository (`client: fallback`), and access to the documentation repository usually fails (see "Diagnosis in the broker log").
 
 ### Nightly run
 
@@ -43,6 +44,15 @@ With `docs.onMerge: true` the broker also checks after merges on the default bra
 - `up-to-date`: nothing is created.
 - Invalid answer: no issue, the next night checks again; after 3 days without a valid answer an `sf:ops` issue is opened in the code repository.
 - A limit (cost, timeout, usage) is no result; the next night checks again.
+
+### Diagnosis in the broker log
+
+If a document is never checked, the broker log (JSON lines `event: factory-acceptance`, `role: doc-check`) tells why:
+
+- `head-unavailable`: the head commit of the documentation repository could not be read. Written in the nightly run and in the merge run (`trigger: merge`); the document is skipped.
+- `archive-failed`: the archive of the code or documentation commit could not be loaded or unpacked; the run is deferred (`reason: archive-failed`) and the next night tries again. The event also has `reason`.
+- Both events carry `docRepository`, `httpStatus` (if known), `error` (the message, at most 200 characters) and `client` (`doc-installation` if the documentation repository is registered with its own installation, otherwise `fallback`).
+- `doc-repository-not-registered`: the documentation repository differs from the code repository and the client is a fallback. Logged once per run and documentation repository, with `docRepository` and `client: fallback`. Register the repository with its own installation of the GitHub App.
 
 ### Cost
 
