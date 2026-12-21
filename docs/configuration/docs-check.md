@@ -21,6 +21,7 @@ docs:
 - `onMerge`, `nightly`, `maxCostUsd`, `assets` are required inside the block; there are no default values. `assets` has 1 to 10 entries.
 - `path` missing: the whole repository is meant (the agent gets `.`); for a `missing` result the issue asks for the document in the documentation repository.
 - `repository` missing: the document lives in the repository of the configuration. Issues are created in the repository of the document. The GitHub App must be installed on it.
+- **Registration required:** the repository of the document must be registered in the registry of the Factory with its own installation. The broker looks it up with `findDocInstallation`; the name is compared without case, and only an entry with a `githubInstallationId` counts. Without such an entry the broker falls back to the client of the code repository, and access usually fails (the document is then never checked).
 
 ### Nightly run
 
@@ -43,6 +44,13 @@ With `docs.onMerge: true` the broker also checks after merges on the default bra
 - `up-to-date`: nothing is created.
 - Invalid answer: no issue, the next night checks again; after 3 days without a valid answer an `sf:ops` issue is opened in the code repository.
 - A limit (cost, timeout, usage) is no result; the next night checks again.
+
+### Diagnosis events
+
+Why a document is never checked shows in the broker log (role `doc-check`, event `factory-acceptance`):
+
+- `head-unavailable` (nightly and merge mode) and `archive-failed`: the fields `docRepository`, `httpStatus`, `error` (at most 200 characters) and `client` (`doc-installation` or `fallback`).
+- `doc-repository-not-registered`: if the documentation repository differs from the code repository and the client is the fallback, the broker logs this once per run and documentation repository (fields `docRepository`, `client: fallback`). Register the repository with its own installation, see `repository` above.
 
 ### Cost
 
