@@ -1033,11 +1033,22 @@ export class AcceptanceRunner {
     }
   }
 
+  private scheduleCache: { at: number; value: Promise<Array<{ port: AcceptancePort; config: Awaited<ReturnType<AcceptancePort['config']>> }>> } | undefined;
+  /** The repositories' configs for the schedule, read in parallel and kept for 5 minutes; concurrent callers share one read. */
+  private scheduleConfigs(now: Date) {
+    const cached = this.scheduleCache;
+    if (cached && now.getTime() - cached.at < 5 * 60_000 && now.getTime() >= cached.at) return cached.value;
+    const value = Promise.all(this.deps.ports().map(async port => ({ port, config: await port.config().catch(() => ({} as Awaited<ReturnType<AcceptancePort['config']>>)) })));
+    const entry = { at: now.getTime(), value };
+    this.scheduleCache = entry;
+    value.catch(() => { if (this.scheduleCache === entry) this.scheduleCache = undefined; });
+    return value;
+  }
+
   /** The schedule the monitor reads (GET /v1/acceptance/schedule): one job per repository and role that would run; the times are those of the broker's timers. */
   async schedule(times: { acceptanceAt?: string | undefined; docsAt?: string | undefined }) {
     const now = this.now(), records = await this.deps.store.list(acceptanceLimits.retentionDays, now), jobs: ScheduleJob[] = [];
-    for (const port of this.deps.ports()) {
-      const config = await port.config().catch(() => ({} as Awaited<ReturnType<AcceptancePort['config']>>));
+    for (const { port, config } of await this.scheduleConfigs(now)) {
       const last = (role: ScheduleJob['role'], merge?: boolean) => records.filter(r => r.repository.toLowerCase() === port.repository.toLowerCase() && (r.role ?? 'acceptance') === role && (!merge || r.trigger === 'merge' || r.docCheck?.trigger === 'merge') && (role !== 'doc-check' || merge || (r.trigger !== 'merge' && r.docCheck?.trigger !== 'merge')))
         .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
       const add = (role: ScheduleJob['role'], cadence: ScheduleJob['cadence'], at: string | undefined, weekday: ScheduleJob['weekday']) => {
