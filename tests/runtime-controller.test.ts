@@ -1,4 +1,6 @@
 import { Pool, type PoolClient } from 'pg';
+import { NoChangesOnContinuation } from '../src/runtime/publisher.js';
+import { opsActionOf } from '../src/runtime/ops-agent.js';
 import { describe, expect, it, vi } from 'vitest';
 import { WorkflowExecutionAlreadyStartedError, type Client } from '@temporalio/client';
 import { admissionFor, RuntimeController, workflowFailure, type RuntimeRepository } from '../src/runtime/controller.js';
@@ -453,6 +455,20 @@ describe('ops audit log: the result of a run the ops agent ordered (software-fac
     vi.spyOn(f.controller as unknown as { codingResult: () => WorkerResult }, 'codingResult').mockReturnValue(result);
     await f.controller.publish(row.snapshot, row.binding, result);
     expect(f.store.audit).toMatchObject([{ action: 'ops-run-result', prNumber: null, details: { status: 'blocked', marker: 'urn:sf-ops-run', files: [], pullRequest: null, runSummary: { untrusted: true, text: 'Blocker: needs a decision' } } }]);
+  });
+  it.each(['Action: wait\nChecks are still running.', 'Action: ask\nQuestion: A or B?'])('journals the own summary of a run that left the continued pull request unchanged (#974): %s', async summary => {
+    const { f, row } = await opsRun('urn:sf-ops-run');
+    vi.spyOn(f.controller, 'authorize').mockResolvedValue({} as never);
+    const artifact = artifactOf(f, summary);
+    f.store.codingArtifact = artifact;
+    const publish = vi.fn(async () => { throw new NoChangesOnContinuation(); });
+    f.repo.coding = { executor: { poll: vi.fn(), cancel: vi.fn() }, publish } as never;
+    const result = (f.controller as unknown as { codingResult(s: unknown, a: CodingArtifact, v: null): WorkerResult }).codingResult(row.snapshot, artifact, null);
+    const final = await f.controller.publish(row.snapshot, row.binding, result);
+    expect(publish).toHaveBeenCalledOnce();
+    expect(final.status).toBe('success'); expect(final.summary).toBe(result.summary); expect(final.summary).not.toContain('NO_CHANGES'); expect(final.artifacts).toEqual(result.artifacts);
+    expect(opsActionOf(final.summary)).toBe(summary.slice(8, 12).trim());
+    expect(f.store.audit).toMatchObject([{ details: { status: 'success', pullRequest: null, files: [], runSummary: { text: expect.stringContaining('Action:') } } }]);
   });
   it('records a run that was lost or timed out', async () => {
     for (const [workflow, status] of [['FAILED', 'lost'], ['TIMED_OUT', 'timed_out']] as const) {
