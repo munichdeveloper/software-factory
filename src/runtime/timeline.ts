@@ -111,7 +111,8 @@ export function buildTimeline(input: TimelineInput): Timeline {
   // Skipped runs did no work; a skipped deploy run triggered by a later commit would only stretch the lane (#707).
   const deployed = new Set<string>();
   // A pull request opened after the task was closed only mentions it (a release PR, say): not part of the task (#707 / #723).
-  const ownPulls = input.pulls.filter(p => !issue.closedAt || ms(p.createdAt) <= ms(issue.closedAt));
+  // A pull request opened before the origin is preparation by someone else, not the task's work.
+  const ownPulls = input.pulls.filter(p => ms(p.createdAt) >= ms(origin) && (!issue.closedAt || ms(p.createdAt) <= ms(issue.closedAt)));
   for (const pull of ownPulls.sort((a, b) => a.number - b.number)) {
     const lane: TimelineLane = { id: `pr-${pull.number}`, label: `PR #${pull.number}`, bars: [], markers: [] };
     lane.bars.push(...bar(`PR #${pull.number} offen`, 'pr', pull.createdAt, pull.mergedAt ?? pull.closedAt, { url: pull.url }));
@@ -141,8 +142,10 @@ export function buildTimeline(input: TimelineInput): Timeline {
   for (const lane of lanes) { lane.bars.sort((a, b) => ms(a.start) - ms(b.start)); lane.markers.sort((a, b) => ms(a.at) - ms(b.at)); }
   const all = lanes.flatMap(l => l.bars);
   const totals = Object.fromEntries(barKinds.map(k => [k, 0])) as Record<BarKind, number>;
-  for (const b of all) totals[b.kind] += ms(b.end) - ms(b.start);
-  const busy = union(all.filter(b => b.kind !== 'wait' && b.kind !== 'pr').map(b => [ms(b.start), ms(b.end)] as [number, number]));
+  // Only the part of a bar inside start..end counts.
+  const clipped = all.flatMap(b => { const a = Math.max(ms(b.start), ms(origin)), z = Math.min(ms(b.end), ms(end)); return z > a ? [{ kind: b.kind, span: [a, z] as [number, number] }] : []; });
+  for (const c of clipped) totals[c.kind] += c.span[1] - c.span[0];
+  const busy = union(clipped.filter(c => c.kind !== 'wait' && c.kind !== 'pr').map(c => c.span));
   const leadMs = Math.max(0, ms(end) - ms(origin));
   return { repository: input.repository, issueNumber: issue.number, title: issue.title, url: issue.url, start: origin, end, lanes, totals,
     leadMs, busyMs: busy, idleMs: Math.max(0, leadMs - busy), truncated: input.truncated, requests: input.requests };
