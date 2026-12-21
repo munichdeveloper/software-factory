@@ -95,3 +95,36 @@ describe('trigger', () => {
     expect(iso('2026-12-20T03:00:00Z')).toBe(at.toISOString());
   });
 });
+
+describe('schedule cache', () => {
+  const cfg = { acceptance, docs: { nightly: true } } as unknown as Awaited<ReturnType<AcceptancePort['config']>>;
+  async function fake() {
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    const counts: Record<string, number> = {}; let now = new Date('2026-12-20T15:00:00Z');
+    const mk = (repository: string, repositoryId: number, fail = false) => ({ repository, repositoryId, config: async () => { counts[repository] = (counts[repository] ?? 0) + 1; await new Promise(r => setTimeout(r, 5)); if (fail) throw new Error('x'); return cfg; } }) as unknown as AcceptancePort;
+    const runner = new AcceptanceRunner({ ports: () => [mk('o/a', 1), mk('o/b', 2), mk('o/c', 3, true)], store, service: async () => ({}), now: () => now, log: () => {} });
+    return { runner, store, counts, setNow: (d: string) => { now = new Date(d); } };
+  }
+  const times = { acceptanceAt: '06:00', docsAt: '02:30' };
+  it('reads configs once for parallel calls, caches for 5 minutes, then reads again', async () => {
+    const { runner, counts, setNow } = await fake();
+    const [x, y] = await Promise.all([runner.schedule(times), runner.schedule(times)]);
+    expect(counts).toEqual({ 'o/a': 1, 'o/b': 1, 'o/c': 1 });
+    expect(x).toEqual(y);
+    expect(new Set(x.jobs.map(j => j.repository))).toEqual(new Set(['o/a', 'o/b']));
+    setNow('2026-12-20T15:04:59Z'); await runner.schedule(times);
+    expect(counts['o/a']).toBe(1);
+    setNow('2026-12-20T15:05:00Z'); await runner.schedule(times);
+    expect(counts['o/a']).toBe(2);
+  });
+  it('keeps lastRunAt and nextRunAt current while cached', async () => {
+    const { runner, store, counts, setNow } = await fake();
+    expect((await runner.schedule(times)).jobs.every(j => j.lastRunAt === null)).toBe(true);
+    await store.create('new00001'); await store.write(record({ id: 'new00001', repository: 'o/a', startedAt: '2026-12-20T15:01:00.000Z' }));
+    setNow('2026-12-20T15:02:00Z');
+    const jobs = (await runner.schedule(times)).jobs.filter(j => j.repository === 'o/a' && j.role === 'acceptance');
+    expect(counts['o/a']).toBe(1);
+    expect(jobs[0]?.lastRunAt).toBe('2026-12-20T15:01:00.000Z');
+    expect(jobs[0]?.lastRunId).toBe('new00001');
+  });
+});
