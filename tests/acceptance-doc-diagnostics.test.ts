@@ -54,3 +54,13 @@ describe('findDocInstallation', () => {
     expect(findDocInstallation(repositories, 'org/code', 'org/other')).toBeUndefined();
   });
 });
+
+describe('findDocInstallation with later registrations', () => {
+  it('finds a repository registered after the lookup was created', () => {
+    const bound: { repository: string; githubInstallationId?: number }[] = [{ repository: 'org/code' }];
+    const lookup = (name: string) => findDocInstallation(bound, 'org/code', name);
+    expect(lookup('org/doc')).toBeUndefined();
+    bound.push({ repository: 'Org/Doc', githubInstallationId: 7 });
+    expect(lookup('org/doc')?.githubInstallationId).toBe(7);
+  });
+});

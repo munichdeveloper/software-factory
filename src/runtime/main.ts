@@ -264,8 +264,11 @@ export async function main(args = process.argv.slice(2)) {
         privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '', installationId: item.githubInstallationId, repositoryId: item.repositoryId,
         permissions: { administration: 'write', actions_variables: 'write' } })));
     };
+    // Every repository bound so far (static registry and SF Manager registrations): the doc repository is looked up here at run time.
+    const boundItems: Item[] = [];
     const bind = async (item: Item): Promise<RuntimeBinding> => {
       if (item.githubInstallationId && !(process.env.GITHUB_ALLOWED_INSTALLATION_IDS ?? '').split(',').includes(String(item.githubInstallationId))) throw new Error('INSTALLATION_NOT_ALLOWLISTED');
+      if (!boundItems.some(b => b.repositoryId === item.repositoryId)) boundItems.push(item);
       const token = item.githubTokenEnv ? z.string().min(1).parse(process.env[item.githubTokenEnv]) : '';
       const api = item.githubInstallationId ? scopedRuntimeGitHub({ appId: z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID),
         privateKey: z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY), installationId: item.githubInstallationId, repositoryId: item.repositoryId }) : new Octokit({ auth: token });
@@ -413,7 +416,7 @@ export async function main(args = process.argv.slice(2)) {
       };
       const ops = (queue: QueueBoard) => githubOpsRepository({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config, queue, merge, store, mergePort, notice: attention });
       // Repository names are compared without case: GitHub treats `Owner/Repo` and `owner/repo` as the same repository.
-      const docInstallation = (repository: string) => findDocInstallation(registry.repositories, item.repository, repository);
+      const docInstallation = (repository: string) => findDocInstallation(boundItems, item.repository, repository);
       const acceptance = () => githubAcceptancePort({ repositoryId: item.repositoryId, repository: item.repository, api, config: repository.config,
         // The documentation repository of a `docs` asset: the App's token for that repository (another registered repository of the same installation), otherwise this repository's client.
         apiFor: repository => {
