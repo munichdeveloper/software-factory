@@ -1,7 +1,7 @@
 import { decodeEvent } from '../state/events.js';
 import { hash } from '../state/identity.js';
 import { policyVersion } from '../policies/engine.js';
-import { locatedReviewSchema, maxNeedsFiles, mergeReviewSchema, plainReview, type LocatedReview, type MergeReview, type ReviewInput } from './contract.js';
+import { locatedReviewSchema, maxNeedsFiles, maxReloadRounds, reviewIncompleteReason, mergeReviewSchema, plainReview, type LocatedReview, type MergeReview, type ReviewInput } from './contract.js';
 import { pullRequestReview } from './review-comments.js';
 import { builtinCriticalPaths, classifyRisk, describeRisk, riskRank, ruleFloorClass, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
@@ -166,35 +166,53 @@ export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promis
     const combine = (reviews: LocatedReview[], total: number) => total > 1 ? locatedReviewSchema.parse(combineReviews(reviews, total)) : reviews[0]!;
     let round = await runParts(parts); let total = parts.length;
     const blockedElsewhere = round.reviews.some(r => !asksOnly(r) && rejects(r));
+    // Several rounds per head: every round may ask for further unchanged base files (not only the first), up to
+    // maxReloadRounds rounds and maxNeedsFiles files in all. A deferral only follows for a file that cannot be delivered.
+    const given = new Map<string, NonNullable<ReviewInput['baseFiles']>[number]>();
+    const noRoom = new Set<string>();
+    let lastAsked: string[] = [];
     if (round.wanted.length && !blockedElsewhere) {
-      // One extra round per head: the requested unchanged base files are loaded and the review runs once more.
       at.phase = 'Angeforderte Basisdateien laden';
       const base = await load();
-      const asked = round.wanted;
       const shown = new Set(base.changes.map(c => c.path));
-      const loaded = (await (this.api.baseFiles?.(current, asked.filter(p => safeRepoPath(p) !== null && !shown.has(safeRepoPath(p)!)), maxContextBytes / 2) ?? Promise.resolve([])));
-      const baseFiles: NonNullable<ReviewInput['baseFiles']> = asked.map(p => {
-        const safe = safeRepoPath(p);
-        if (!safe) return { path: p, content: null, refused: 'Pfad liegt außerhalb des Repositorys' };
-        if (shown.has(safe)) return { path: safe, content: null, refused: 'Datei ist Teil der Änderung und dort enthalten' };
-        return loaded.find(x => x.path === safe) ?? { path: safe, content: null, refused: 'nicht verfügbar' };
-      });
-      let second: typeof parts | undefined;
-      try { second = reviewParts({ ...base, baseFiles }, maxContextBytes, maxParts); } catch { second = undefined; }
-      const again = second ? await runParts(second) : { reviews: [], wanted: [] };
-      if (second && again.reviews.length) { round = again; total = second.length; }
-      // Cause of the deferral of PR #664: a second request for a file the Factory had delivered counted as "not provided".
-      // Only a file that is still missing (refused or not found) defers; the delivered ones stay no reason (#668).
-      const delivered = new Set(baseFiles.filter(x => x.content !== null).map(x => x.path));
-      const missing = second ? again.wanted.filter(p => !delivered.has(safeRepoPath(p) ?? p)) : asked;
-      if (!second || (missing.length && !again.reviews.some(r => !asksOnly(r) && rejects(r)))) {
-        // Still asking (or no room for the files): a deferral that names the missing paths.
-        const reason = `KI-Review braucht weitere Dateien der Basis, die nicht bereitgestellt werden konnten: ${missing.join(', ')}. Eine zweite Runde pro Head ist bereits verbraucht.`.slice(0, 3000);
-        located = { decision: 'defer', reason, findings: [] };
-        const result = mergeReviewSchema.parse(plainReview(located));
-        recordLlmVerdict('review', result.decision, true);
-        return result;
+      for (let n = 1; n <= maxReloadRounds; n++) {
+        const wantedNow = round.wanted;
+        const fresh = [...new Set(wantedNow.map(p => safeRepoPath(p) ?? p))].filter(p => !given.has(p));
+        if (!fresh.length || round.reviews.some(r => !asksOnly(r) && rejects(r))) break;
+        const asked = fresh.slice(0, Math.max(0, maxNeedsFiles - given.size));
+        if (!asked.length) break;
+        const loaded = (await (this.api.baseFiles?.(current, asked.filter(p => safeRepoPath(p) !== null && !shown.has(p)), maxContextBytes / 2) ?? Promise.resolve([])));
+        for (const p of asked) {
+          const safe = safeRepoPath(p);
+          given.set(p, !safe ? { path: p, content: null, refused: 'Pfad liegt außerhalb des Repositorys' }
+            : shown.has(safe) ? { path: safe, content: null, refused: 'Datei ist Teil der Änderung und dort enthalten' }
+            : loaded.find(x => x.path === safe) ?? { path: safe, content: null, refused: 'nicht verfügbar' });
+        }
+        let next: typeof parts | undefined;
+        try { next = reviewParts({ ...base, baseFiles: [...given.values()] }, maxContextBytes, maxParts); } catch { next = undefined; }
+        if (!next) { for (const p of asked) noRoom.add(p); break; }
+        const again = await runParts(next);
+        if (!again.reviews.length) break;
+        round = again; total = next.length;
       }
+      lastAsked = round.wanted.map(p => safeRepoPath(p) ?? p);
+    }
+    // Cause of the deferral of PR #664: a request for a file the Factory had delivered counted as "not provided".
+    // Only a file that is still missing defers, with its own reason (#668); delivered ones stay no reason.
+    // No room comes first: such a file was delivered by the Factory but never reached a review part.
+    const reasons = [...noRoom].map(p => `${p} (kein Platz in den Review-Teilen)`);
+    for (const p of new Set(lastAsked)) {
+      const g = given.get(p);
+      if (noRoom.has(p) || g?.content != null) continue;
+      reasons.push(`${p} (${g ? g.refused ?? 'nicht verfügbar' : 'Obergrenze der Nachladerunden erreicht'})`);
+    }
+    if (reasons.length && !round.reviews.some(r => !asksOnly(r) && rejects(r))) {
+      // Technical deferral (no finding): marked for monitor and ops agent, apart from a deferral on the merits.
+      const reason = `${reviewIncompleteReason} KI-Review braucht weitere Dateien der Basis, die nicht bereitgestellt werden konnten: ${reasons.join(', ')}.`.slice(0, 3000);
+      located = { decision: 'defer', reason, findings: [] };
+      const result = mergeReviewSchema.parse(plainReview(located));
+      recordLlmVerdict('review', result.decision, true);
+      return result;
     }
     located = combine(round.reviews, total);
     // Held-back files missing on the branch are no reason for a rework (#807): a rework would only write them again under a new id.

@@ -4,6 +4,7 @@ import { untrustedEdit } from '../state/content-trust.js';
 import { hash, taskVersion } from '../state/identity.js';
 import { permission } from '../policies/engine.js';
 import type { MergeFacts, MergeReview, ReviewInput } from './contract.js';
+import { reviewIncompleteReason } from './contract.js';
 import { aboveThreshold, isSensitive, riskRank, type RiskRecord } from './risk.js';
 import { reconstruct } from '../state/reconstruct.js';
 import { describeReason, followUpWarnings, normalizeAnswer, maxObjectionReasons, type ObjectionReason, type ObjectionResult } from './objection.js';
@@ -117,7 +118,8 @@ export async function verdictStep(this: MergeManager, c: Judged): Promise<Verdic
   if (heldCheck && !heldPushed && held && deferred) { await this.holdBack(f, held, owner, snapshot); return null; }
   const handOver = !!owner && !adopted && ((blocked && !this.config.execution.rework) || (review.decision === 'defer' && !overruledBy));
   if (handOver) await this.event(f, `merge-handover:${reviewKey}`, { type: 'merge_handover', prNumber: number, head: f.head, base: f.base,
-    reviewKey, decision: review.decision === 'defer' ? 'defer' : 'request_changes' });
+    reviewKey, decision: review.decision === 'defer' ? 'defer' : 'request_changes',
+    ...(review.decision === 'defer' && !blocked && review.reason.startsWith(reviewIncompleteReason) ? { cause: 'review-incomplete' as const } : {}) });
   // A rejection sets no sf:needs-human (software-factory#837): what no rework continues is a hang for the ops agent (step 'ops'), which
   // only escalates to a person with its dead end. The label marks an approval (below); the approval and merge path decides it for a review that lets the change through.
   if (rejects(review) && !overruledBy) { at.phase = 'Label zurücksetzen'; await this.needsHuman(f, false); }
