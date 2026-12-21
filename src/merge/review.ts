@@ -48,14 +48,17 @@ export async function reviewCache(this: MergeManager, c: Candidate): Promise<Rev
     const e = decodeEvent(c, this.config.manager.trustedActors)?.data;
     return e?.type === 'merge_changes_requested' && e.prNumber === number && e.head !== f.head && (!e.cause || e.cause === 'review') ? [e] : [];
   }).at(-1) : undefined;
+  // The ops run asked for a new review of this head (#977): for this head and base the stored results are not reused; once the fresh review is journaled it is the cached one.
+  const rereviews = this.events(f).filter(e => e.data.type === 'merge_rereview' && e.data.head === f.head);
+  const rereviewHere = rereviews.some(e => e.data.type === 'merge_rereview' && e.data.base === f.base);
   const reworkKey = earlierRequest ? { rework: { head: earlierRequest.head, findings: earlierRequest.review.findings } } : {};
   const reviewKey = hash({ protocol: 'sf-merge-review-v1', repository: this.api.repository.toLowerCase(), sourceTask, ...reworkKey,
-    facts: factsKey(f), merge: mergePolicy, policy: policyVersion(this.config) });
+    facts: factsKey(f), ...(rereviewHere ? { rereview: true } : {}), merge: mergePolicy, policy: policyVersion(this.config) });
   const cached = this.events(f).find(e => e.data.type === 'merge_review' && e.data.reviewKey === reviewKey);
   // The same head, task, checks and policy without the base: a newer base alone does not change a rejection. Only
   // a new commit, a revised task or a changed configuration earns a new review (controla#123: 16 reviews of one head).
   const verdictKey = hash({ protocol: 'sf-merge-verdict-v1', repository: this.api.repository.toLowerCase(), sourceTask, ...reworkKey, head: f.head,
-    checks: factsKey(f).checks, labels: factsKey(f).labels, merge: mergePolicy, policy: policyVersion(this.config) });
+    checks: factsKey(f).checks, labels: factsKey(f).labels, ...(rereviews.length ? { rereview: true } : {}), merge: mergePolicy, policy: policyVersion(this.config) });
   // A head that only brings base updates (merge commits of the base, the Factory's branch update) has the same own change:
   // the rejection of the earlier head stands for it as well (#595).
   const pr = f;
@@ -67,8 +70,9 @@ export async function reviewCache(this: MergeManager, c: Candidate): Promise<Rev
   };
   const ownKeyOf = (fingerprint: string, labels?: string[]) => hash({ protocol: 'sf-merge-own-verdict-v1', repository: this.api.repository.toLowerCase(), sourceTask, fingerprint,
     checks: factsKey(pr).checks, labels: labels ? factsKey({ ...pr, labels }).labels : factsKey(pr).labels, merge: mergePolicy, policy: policyVersion(this.config) });
-  const fingerprint = cached ? undefined : await ownVerdict();
+  const fingerprint = cached || rereviewHere ? undefined : await ownVerdict();
   const ownKey = fingerprint ? ownKeyOf(fingerprint) : undefined;
+  if (rereviewHere && !cached) this.note(number, 'waiting', 'Neues KI-Review auf Anforderung des Ops-Laufs.');
   const rejected = cached ? undefined : this.events(f).find(e => e.data.type === 'merge_review' && rejects(e.data.review) && (e.data.verdictKey === verdictKey || (!!ownKey && e.data.ownKey === ownKey)));
   // A positive verdict stands like a rejection: the same own change, checks, labels and policy need no second review of a moved base (#728).
   const reused = cached || rejected || !ownKey ? undefined : this.events(f).findLast(e => e.data.type === 'merge_review' && e.data.ownKey === ownKey && !rejects(e.data.review));

@@ -83,7 +83,7 @@ const replaceInstruction = `If the problem lies in earlier commits of the branch
  * The broker carries it out; the run decides which fits from the context (job-log tails, merge status, held-back changes).
  */
 export const opsActionMarker = 'Action:';
-export const opsActionKinds = ['rerun_failed_checks', 'wait', 'update_branch', 'ready_for_review', 'ask', 'follow_up_issue'] as const;
+export const opsActionKinds = ['rerun_failed_checks', 'wait', 'update_branch', 'ready_for_review', 'rereview', 'ask', 'follow_up_issue'] as const;
 export type OpsRunAction = typeof opsActionKinds[number];
 /** The action an ops run's summary proposes, or null. */
 export function opsActionOf(summary: string): OpsRunAction | null {
@@ -168,7 +168,7 @@ export function followUpContext(followed: { reference: string; title: string; ou
 }
 const askInstruction = `Only a person can resolve it: \`${opsActionMarker} ask\`, then \`Question:\` (max ${opsAskLimits.question} chars), \`Options:\` (${opsAskLimits.minOptions}-${opsAskLimits.maxOptions} lines \`- \`), \`Recommendation:\`; no run follows until a person with write access answers (data, never an approval: only \`/harness approve\` approves). Never ask for secrets; credentials come via Vault or SF Manager. `;
 const followUpInstruction = `A cause outside this task that no change here solves (a red base nobody repairs, a missing build environment in the repository, a fault of the Factory itself): leave the workspace unchanged and start your summary with \`${opsActionMarker} follow_up_issue\`, then \`Repository:\` (owner/name of the affected repository, or munichdeveloper/software-factory for a Factory fault; it must be registered with the Factory), \`Title:\` and \`Description:\` (observation, goal, suggestion). The Factory opens one issue per task and cause (label triage, never a start label), the task waits until it is closed and then gets the next ops run. `;
-const actionInstruction = `Besides changing code you have more possible outcomes, for a hang that no code change solves (the registry or mirror was unreachable, a rate limit, a job that failed for a reason outside the branch, a held-back change that waits for a person's approval): leave the workspace unchanged and start your summary with \`${opsActionMarker} rerun_failed_checks\` (the Factory restarts the failed jobs of the red required checks of the current head, without a new commit) or with \`${opsActionMarker} wait\` (the Factory does nothing and looks again only when the state changes: an approval, a check that ran again, a changed base). Two more actions fit a pull request whose merge step hangs (see the merge status in the context): \`${opsActionMarker} update_branch\` (the Factory updates the branch to the base like its merge flow does, once per head; fits when the branch is behind the base and the merge waits for strictly current required checks, mergeable_state BEHIND) and \`${opsActionMarker} ready_for_review\` (the Factory marks a draft pull request ready for review; only for pull requests of the Factory or with sf:automerge, once per head; fits when the draft is the only thing in the way). The Factory never merges, approves or changes configuration on your behalf. You decide which one fits. ` + askInstruction + followUpInstruction;
+const actionInstruction = `Besides changing code you have more possible outcomes, for a hang that no code change solves (the registry or mirror was unreachable, a rate limit, a job that failed for a reason outside the branch, a held-back change that waits for a person's approval): leave the workspace unchanged and start your summary with \`${opsActionMarker} rerun_failed_checks\` (the Factory restarts the failed jobs of the red required checks of the current head, without a new commit) or with \`${opsActionMarker} wait\` (the Factory does nothing and looks again only when the state changes: an approval, a check that ran again, a changed base). Three more actions fit a pull request whose merge step hangs (see the merge status in the context): \`${opsActionMarker} update_branch\` (the Factory updates the branch to the base like its merge flow does, once per head; fits when the branch is behind the base and the merge waits for strictly current required checks, mergeable_state BEHIND) and \`${opsActionMarker} ready_for_review\` (the Factory marks a draft pull request ready for review; only for pull requests of the Factory or with sf:automerge, once per head; fits when the draft is the only thing in the way) and \`${opsActionMarker} rereview\` (the Factory discards the stored AI review of the current head and base and reviews the pull request again in the next merge pass, without a new commit; once per head and base; fits when the review deferred or rejected for a technical reason without a finding about the change: a missing file, the context limit, a time limit, a model error. Not for findings about the content; code changes solve those). The Factory never merges, approves or changes configuration on your behalf. You decide which one fits. ` + askInstruction + followUpInstruction;
 /** The one general order of every ops run (software-factory#579); the facts of the hang follow it as untrusted data. */
 export const opsInstruction = 'This task did not reach done: it is stuck. 1. Find out the state of the task and of its pull request, if there is one. '
   + '2. Find where and why it hangs. 3. Take the steps that solve it: change code or tests on this branch, finish the task, or report `blocked`. '
@@ -240,6 +240,8 @@ export interface OpsContext {
   attempts: { attempt: number; status: string; summary: string }[];
   /** The latest merge review that asked for changes to the pull request, and the cause the merge pass gave. */
   review: (MergeReview & { cause: string }) | null;
+  /** The latest stored AI review of the pull request's current head (any decision, also a deferral without findings), null where there is none (#977). */
+  lastReview?: { head: string; base: string; decision: string; reason: string; findings: { path: string; severity: string; explanation: string }[] } | null;
   /** The execution that published the pull request's branch (from the branch name), null for another branch. */
   executionId: string | null;
   /** A run of the task is unfinished, or a rework the ops agent or the merge pass ordered (cause ops or conflict) has not finished: the Factory is already working on it. */
@@ -324,6 +326,8 @@ export interface OpsRepository {
   updateBranch?(request: { pullRequest: number; head: string }): Promise<string>;
   /** Marks the draft pull request ready for review (#838); a head that moved is an error. */
   markReady?(request: { pullRequest: number; head: string }): Promise<void>;
+  /** Journals the request for a new AI review of `head` on `base` (#977); the next merge pass reviews that head again. */
+  rereview?(request: { pullRequest: number; head: string; base: string; executionId: string }): Promise<void>;
   /** What the named checks of the head report: Actions job-log tails (secrets masked) or the checks' own output. Read only right before an ops run. */
   checkOutputs?(request: { head: string; checks: string[] }): Promise<CheckOutput[]>;
   /** Stuck tasks (number -> text) that got no ops run in this pass (hang without a run); shown in the monitor, replaced on every pass. */
@@ -726,6 +730,20 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
   if (held) head.push('### Waiting for approval of a held-back change', '',
     `Pull request #${p!.number} reports nothing else that blocks it: it waits for a person to approve a change in the GitHub folder that is held back and not on the branch yet (approval ID ${held.id ? blockLabel(held.id) : 'unknown'}; files: ${held.files.length ? held.files.map(blockLabel).join(', ') : 'see the status above'}). `
     + 'Do not rework the change: that would create a new approval ID. The fitting outcome is usually `Action: wait`.', '');
+  if (p) {
+    const lr = context?.lastReview ?? null;
+    const required = p.checks.filter(c => c.required === true);
+    const checksDone = required.length > 0 ? required.every(c => passingCheckStates.has(c.state)) : p.checks.length > 0 && p.checks.every(c => passingCheckStates.has(c.state));
+    const validated = context?.branchStatus === undefined || context.branchStatus === null ? true : context.branchStatus === 'success';
+    const reached = !validated ? 'Coding (validation failed)' : !checksDone ? 'Validation (PR checks not green yet)' : !lr ? 'PR checks (no AI review for this head)'
+      : lr.decision === 'merge' || lr.decision === 'update_branch' ? 'AI review (positive; merge pending)' : `PR checks (AI review did not approve: ${lr.decision})`;
+    head.push('', `- Last step reached: ${reached}; AI review: ${lr ? `${blockLabel(lr.decision)}, ${lr.findings.length ? `${lr.findings.length} finding(s)` : 'none (keine Befunde)'}` : 'none stored'}`);
+    if (lr) {
+      if (!lr.findings.length) head.push('- No findings: a code change does not solve it; for a technical cause use `Action: rereview`.');
+      head.push(untrustedBlock('ai-review', [`reason: ${lineOf(lr.reason, 3000)}`, ...lr.findings.map((x, i) => `finding ${i + 1} (${x.severity}) ${lineOf(x.path, 200)}: ${lineOf(x.explanation, 500)}`)].join('\n')));
+    }
+    head.push('');
+  }
   if (context?.review) head.push('### Latest merge review', '', 'Its findings are in the context references (`sf-context review-finding`).', '',
     untrustedBlock(`review (${context.review.cause})`, lineOf(context.review.reason, 1000)));
   if (context?.loop) head.push('### Detected loop', '', 'The last two runs ended the same way on an input that has not changed. This is your one run on this loop: find what repeats and change the approach; if the same result comes again the task stays held.', '',
@@ -1258,16 +1276,17 @@ export class OpsAgent {
             summary: `Ops-Lauf ${proposed.executionId.slice(0, 7)} schlägt vor zu warten; die Factory tut nichts, bis sich der Stand ändert.`, details: { kind: proposed.kind, head: p.head } }, now);
           return waiting('ops-wait');
         }
-        if (proposed.kind === 'update_branch' || proposed.kind === 'ready_for_review') {
+        if (proposed.kind === 'update_branch' || proposed.kind === 'ready_for_review' || proposed.kind === 'rereview') {
           // Guardrail: only these two actions, each at most once per pull request head; the broker never merges or approves here.
-          const once = await store.opsClaim({ repository: port.repository, kind: 'ops-action', key: `${proposed.kind}@${p.head}`, pullRequest: p.number, at: now.toISOString() });
-          const allowed = proposed.kind === 'update_branch' ? !!port.updateBranch : (p.draft && (p.adopted || factoryPullRequest({ headRefName: p.headBranch, foreignHead: !p.sameRepository })) && !!port.markReady);
+          const once = await store.opsClaim({ repository: port.repository, kind: 'ops-action', key: proposed.kind === 'rereview' ? `rereview@${p.head}@${p.base}` : `${proposed.kind}@${p.head}`, pullRequest: p.number, at: now.toISOString() });
+          const allowed = proposed.kind === 'rereview' ? !!port.rereview : proposed.kind === 'update_branch' ? !!port.updateBranch : (p.draft && (p.adopted || factoryPullRequest({ headRefName: p.headBranch, foreignHead: !p.sameRepository })) && !!port.markReady);
           if (once && allowed) {
             try {
-              if (proposed.kind === 'update_branch') { const next = await port.updateBranch!({ pullRequest: p.number, head: p.head }); await store.opsResult(port.repository, 'ops-action', proposed.executionId, `Branch aktualisiert: ${next.slice(0, 12)}`); }
+              if (proposed.kind === 'rereview') { await port.rereview!({ pullRequest: p.number, head: p.head, base: p.base, executionId: proposed.executionId }); await store.opsResult(port.repository, 'ops-action', proposed.executionId, 'Neues KI-Review angefordert'); }
+              else if (proposed.kind === 'update_branch') { const next = await port.updateBranch!({ pullRequest: p.number, head: p.head }); await store.opsResult(port.repository, 'ops-action', proposed.executionId, `Branch aktualisiert: ${next.slice(0, 12)}`); }
               else { await port.markReady!({ pullRequest: p.number, head: p.head }); await store.opsResult(port.repository, 'ops-action', proposed.executionId, 'Entwurf freigegeben'); }
               await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p.number, action: 'ops-action', itemKey: stuck.key, executionId: proposed.executionId,
-                summary: proposed.kind === 'update_branch' ? `Ops-Lauf ${proposed.executionId.slice(0, 7)}: Branch auf die Basis aktualisiert (wie die Branch-Aktualisierung des Merge-Ablaufs).` : `Ops-Lauf ${proposed.executionId.slice(0, 7)}: Entwurf zur Prüfung freigegeben.`,
+                summary: proposed.kind === 'rereview' ? `Ops-Lauf ${proposed.executionId.slice(0, 7)}: Neues KI-Review für Head und Basis angefordert; der nächste Merge-Durchlauf prüft den PR neu (kein neuer Commit).` : proposed.kind === 'update_branch' ? `Ops-Lauf ${proposed.executionId.slice(0, 7)}: Branch auf die Basis aktualisiert (wie die Branch-Aktualisierung des Merge-Ablaufs).` : `Ops-Lauf ${proposed.executionId.slice(0, 7)}: Entwurf zur Prüfung freigegeben.`,
                 details: { kind: proposed.kind, head: p.head, base: p.base } }, now);
               report.actions++;
               return waiting('ops-action');
@@ -1275,7 +1294,7 @@ export class OpsAgent {
           }
           await store.opsResult(port.repository, 'ops-action', proposed.executionId, opsRunFailed);
           await this.audit({ repository: port.repository, issueNumber: stuck.task, prNumber: p.number, action: 'order-failed', itemKey: stuck.key, executionId: proposed.executionId,
-            summary: `Die Aktion ${proposed.kind} des Ops-Laufs wurde nicht ausgeführt (nicht erlaubt, für diesen Head schon ausgeführt oder fehlgeschlagen).`, details: { kind: proposed.kind, head: p.head } }, now);
+            summary: proposed.kind === 'rereview' ? `Die Aktion rereview des Ops-Laufs wurde nicht ausgeführt (für diesen Head und diese Basis schon ausgeführt, nicht erlaubt oder fehlgeschlagen).` : `Die Aktion ${proposed.kind} des Ops-Laufs wurde nicht ausgeführt (nicht erlaubt, für diesen Head schon ausgeführt oder fehlgeschlagen).`, details: { kind: proposed.kind, head: p.head } }, now);
         } else {
         const names = redRequired(p).map(c => c.name);
         try {

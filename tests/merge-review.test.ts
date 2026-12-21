@@ -69,6 +69,16 @@ it.each(['request_changes', 'defer'] as const)('does not review an unchanged hea
   expect(x.f.comments.filter(c => c.body.includes('bereits abgelehnt'))).toHaveLength(1);
   x.f.head = '2'.repeat(40); x.own.patch = '-old\n+changed'; await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
 });
+it.each(['request_changes', 'defer'] as const)('reviews the same head and base again after an ops rereview, and not a second time without it (#977)', async decision => {
+  const x = fixture(decision);
+  await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+  await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+  x.f.comments.push({ id: 900, body: encodeEvent({ version: 1, key: `merge-rereview:${x.f.head}:${x.f.base}`, at: clock.toISOString(), correlationId: 'ops-agent',
+    data: { type: 'merge_rereview', head: x.f.head, base: x.f.base, executionId: 'e'.repeat(32) } }), author: x.cfg.manager.trustedActors[0]!, createdAt: clock.toISOString() });
+  await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
+  // The fresh result is the stored one now: the next pass reviews nothing again.
+  await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(2);
+});
 it('does not review a head again that only brings base updates after request_changes, but reviews a head with another own change', async () => {
   const x = fixture('request_changes');
   await x.run(); expect(x.reviewer.review).toHaveBeenCalledTimes(1);

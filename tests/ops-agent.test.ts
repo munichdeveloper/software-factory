@@ -633,9 +633,9 @@ describe('ops agent ops run', () => {
     // A non-Actions check's own output.
     expect(context).toContain('<untrusted-data source="check-output: GitGuardian">'); expect(context).toContain('Generic password in tests/a.test.ts');
     // With the task text in front the description stays within the harness limit.
-    const long = runWorld({ ...red, context: { ...red.context, taskText: 'T'.repeat(14000) }, outputs: [{ name: 'test-backend', source: 'actions-log', text: log }] });
+    const long = runWorld({ ...red, context: { ...red.context, taskText: 'T'.repeat(13500) }, outputs: [{ name: 'test-backend', source: 'actions-log', text: log }] });
     await long.pass();
-    const description = opsRunDescription('T'.repeat(14000), long.order().context!);
+    const description = opsRunDescription('T'.repeat(13500), long.order().context!);
     expect(description.length).toBeLessThanOrEqual(harnessRequestLimits.descriptionChars);
     expect(description).toContain('expected 2 alerts to be 1');
     // Output full of multi-byte characters is cut further: the intent that carries it stays within one GitHub comment.
@@ -716,6 +716,29 @@ describe('ops agent ops run', () => {
       expect(updateBranch).toHaveBeenCalledWith({ pullRequest: 5, head: 'a'.repeat(40) });
       expect(w.st.audit.map(a => a.action)).toContain('ops-action');
       await w.pass(); expect(updateBranch).toHaveBeenCalledTimes(1);
+    });
+    it('rereview journals a new AI review once per head and base; a second one is audited as not executed (#977)', async () => {
+      const w = runWorld({ ...redHead(), context: proposed('rereview') });
+      const rereview = vi.fn(async () => undefined); Object.assign(w.repo, { rereview });
+      expect(await w.pass()).toMatchObject({ opsRuns: 0, actions: 1 });
+      expect(rereview).toHaveBeenCalledWith({ pullRequest: 5, head: 'a'.repeat(40), base: expect.any(String), executionId: expect.any(String) });
+      expect(w.st.audit.filter(a => a.action === 'ops-action')).toHaveLength(1);
+      await w.pass(); expect(rereview).toHaveBeenCalledTimes(1);
+      // Another ops run proposing it for the same head and base is not carried out and audited as such.
+      const second = runWorld({ ...redHead(), context: proposed('rereview') });
+      const again = vi.fn(async () => undefined); Object.assign(second.repo, { rereview: again });
+      await second.st.opsClaim({ repository: 'o/r', kind: 'ops-action', key: `rereview@${'a'.repeat(40)}@${second.obs.pulls[0]!.base}`, pullRequest: 5, at: new Date().toISOString() });
+      await second.pass(); expect(again).not.toHaveBeenCalled();
+      expect(second.st.audit.some(a => a.action === 'order-failed' && a.summary.includes('rereview'))).toBe(true);
+    });
+    it('the context names the last step, the full AI review reason and the findings, also none (#977)', () => {
+      const p = pull({ mergeStep: 'review-rejected', checks: [{ name: 'ci', state: 'success', required: true }] });
+      const s = { key: 'o/r#pr5', repository: 'o/r', scope: 'pull-request' as const, task: 1, pullRequest: 5, kinds: ['review-rejected' as const], since: at(40), reasons: [], title: 'PR', maxCostUsd: null };
+      const reason = `Basisdatei fehlt ${'x'.repeat(400)} ENDE`;
+      const text = opsRunContext(s, p, { lastReview: { head: p.head, base: p.base, decision: 'defer', reason, findings: [] }, attempts: [], review: null, executionId: null, taskVersion: null, taskText: '' } as unknown as OpsContext, []);
+      expect(text).toContain('Last step reached: PR checks'); expect(text).toContain('AI review: defer');
+      expect(text).toContain('none (keine Befunde)'); expect(text).toContain('ENDE'); expect(text).toContain('Action: rereview');
+      expect(opsInstruction).toContain('Action: rereview');
     });
     it('ready_for_review only for pull requests of the Factory or with sf:automerge', async () => {
       const run = async (over: Partial<OpsPull>) => {

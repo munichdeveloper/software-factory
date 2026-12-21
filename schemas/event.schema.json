@@ -1894,6 +1894,36 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "merge_rereview"
+            },
+            "head": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40
+            },
+            "base": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40
+            },
+            "executionId": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "type",
+            "head",
+            "base",
+            "executionId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "merge_status"
             },
             "head": {

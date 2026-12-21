@@ -85,6 +85,16 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         const comments = await a.api.paginate(a.api.issues.listComments, { owner, repo, issue_number: task, per_page: 100 });
         for (const c of comments) { const e = decodeEvent({ id: c.id, body: c.body ?? '', author: c.user?.login ?? '', createdAt: c.created_at }, config.manager.trustedActors); if (e) events.push(e); }
       }
+      // The latest stored AI review of the pull request's current head (journaled on the pull request), also a deferral without findings (#977).
+      let lastReview: OpsContext['lastReview'] = null;
+      if (pullRequest !== null && head) {
+        try {
+          const comments = await a.api.paginate(a.api.issues.listComments, { owner, repo, issue_number: pullRequest, per_page: 100 });
+          const reviews = comments.flatMap(c => { const e = decodeEvent({ id: c.id, body: c.body ?? '', author: c.user?.login ?? '', createdAt: c.created_at }, config.manager.trustedActors); return e?.data.type === 'merge_review' && e.data.head === head.head.sha ? [e.data] : []; });
+          const r = reviews.at(-1);
+          if (r) lastReview = { head: r.head, base: r.base, decision: r.review.decision, reason: r.review.reason, findings: r.review.findings.map(x => ({ path: x.path, severity: x.severity, explanation: x.explanation })) };
+        } catch { lastReview = null; }
+      }
       const intents = events.flatMap(e => e.data.type === 'intent' ? [e.data] : []);
       const results = new Map(events.flatMap(e => e.data.type === 'result' ? [[e.data.result.executionId, e.data.result] as const] : []));
       // A rework publishes on the first attempt's branch: the attempt of the pull request is the newest one that published it.
@@ -160,7 +170,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       let costUsd: number | undefined;
       if (task !== null && versionIds.length) try { costUsd = await a.store.usageCost(a.repositoryId, task, versionIds); } catch { costUsd = undefined; }
       return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, opsRuns, opsMinutes, ...(opsRefusals ? { opsRefusals } : {}), ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
-        review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null };
+        review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null, lastReview };
     },
     /**
      * Journals the ops run on the task, like the merge pass does for a review: a `merge_changes_requested` event with cause `ops` for the
@@ -189,6 +199,11 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
     async updateBranch({ pullRequest, head }) { return a.mergePort(await a.config()).update(pullRequest, head); },
     /** The ops run proposed `ready_for_review` (#838): the merge flow's own release of a draft. */
     async markReady({ pullRequest, head }) { await a.mergePort(await a.config()).ready!(pullRequest, head); },
+    /** The ops run proposed `rereview` (#977): a `merge_rereview` event on the pull request; the next merge pass reviews the head again. */
+    async rereview({ pullRequest, head, base, executionId }) {
+      const journal = encodeEvent({ version: 1, key: `merge-rereview:${head}:${base}`, at: new Date().toISOString(), correlationId: 'ops-agent', data: { type: 'merge_rereview', head, base, executionId } });
+      await a.mergePort(await a.config()).comment(pullRequest, `${journal}\n\n### Software Factory – Mergeprüfung\n\nNeues KI-Review auf Anforderung des Ops-Laufs ${executionId.slice(0, 7)}: Der nächste Merge-Durchlauf prüft Head \`${head}\` gegen die Basis \`${base}\` neu, ohne neuen Commit.`);
+    },
     /** The ops run proposed `rerun_failed_checks` (#817): the failed jobs of the head's workflow runs that hold a named check are restarted; no commit. */
     async rerunFailedChecks({ pullRequest, head, checks }) {
       const runs = await a.api.paginate(a.api.actions.listWorkflowRunsForRepo, { owner, repo, head_sha: head, event: 'pull_request', per_page: 100 });
