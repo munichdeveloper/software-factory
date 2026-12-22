@@ -9,6 +9,7 @@ import { safeRepoPath } from './base-files.js';
 import { generatedHint, isBuiltinGenerated } from './parts.js';
 import { isLockfile, lockfileSummary } from './lockfile.js';
 import { validationPlanSchema } from '../runtime/validation-contract.js';
+import { checkRunName } from './check-run.js';
 import { stackBranch, stackBranchOrigin } from '../state/stack.js';
 
 type ThreadAuthor = { login: string; __typename: string } | null;
@@ -16,6 +17,9 @@ type ThreadPage = { nodes: { isResolved: boolean; comments: { nodes: { body: str
 const threadFields = 'nodes { isResolved comments(first:10) { nodes { body author { login __typename } } } } pageInfo { hasNextPage endCursor }';
 /** At most this many pages of 100 review threads are read; beyond that the evidence counts as incomplete. */
 const maxThreadPages = 10;
+type CheckRun = { name: string; status: string; conclusion: string | null; app?: { slug?: string } | null; output?: { title?: string | null; summary?: string | null; text?: string | null } };
+/** A check run of an app other than GitHub Actions and the Factory itself. */
+const externalRun = (c: CheckRun) => !!c.app?.slug && c.app.slug !== 'github-actions' && c.name !== checkRunName;
 const forbidden = (error: unknown) => !!error && typeof error === 'object' && 'status' in error && error.status === 403;
 
 export class GitHubMergePort implements MergePort {
@@ -23,6 +27,8 @@ export class GitHubMergePort implements MergePort {
   /** Per pull request, from the last facts(): whether a ruleset requires resolved conversations before merging. */
   private threadResolution = new Map<number, boolean>();
   private target: { owner: string; repo: string };
+  /** The missing right to read checks is logged once per port. */
+  private checksReadLogged = false;
   /**
    * `token` is an Actions token or an already scoped client (the Temporal broker's installation client).
    * `settledAfterMs`: closed pull requests last updated longer ago are no candidates; only needed while a merge's
@@ -35,7 +41,9 @@ export class GitHubMergePort implements MergePort {
     /** A client whose token may also write workflow files; only pushHeldBack uses it (software-factory#320). */
     private workflowsApi?: Octokit,
     /** merge.additionalBaseBranches: side branches whose pull requests take the same path as those on the default branch. */
-    private additionalBaseBranches: string[] = []) {
+    private additionalBaseBranches: string[] = [],
+    /** A client whose token may only read checks; the check runs of external apps are read with it (the main token has no checks:read). */
+    private checksApi?: Octokit) {
     const [owner, repo] = repository.split('/') as [string, string]; this.target = { owner, repo };
     this.api = typeof token === 'string' ? new Octokit({ auth: token, request: { timeout: 30000, fetch: fetcher }, log: { debug() {}, info() {}, warn() {}, error() {} } }) : token;
   }
@@ -47,6 +55,10 @@ export class GitHubMergePort implements MergePort {
       .map(p => p.number);
   }
   async facts(number: number): Promise<MergeFacts> {
+    const checkOf = (c: CheckRun) => ({ name: c.name, state: c.status === 'completed' ? c.conclusion ?? 'unknown' : c.status,
+      // What the check itself reports; the rework of a red check quotes it.
+      ...(c.output?.summary || c.output?.title ? { summary: [c.output.title, c.output.summary].filter(Boolean).join('\n') } : {}),
+      ...(externalRun(c) ? { external: true, detail: { title: c.output?.title ?? '', summary: c.output?.summary ?? '', text: c.output?.text ?? '' } } : {}) });
     const [{ data: pr }, { data: repo }, comments] = await Promise.all([
       this.api.pulls.get({ ...this.target, pull_number: number }), this.api.repos.get(this.target),
       this.api.paginate(this.api.issues.listComments, { ...this.target, issue_number: number, per_page: 100 })
@@ -65,10 +77,8 @@ export class GitHubMergePort implements MergePort {
       }),
       // A token without checks:read (the Temporal broker's) reads the same states from the Actions jobs of the exact head.
       this.api.paginate(this.api.checks.listForRef, { ...this.target, ref: pr.head.sha, filter: 'latest', per_page: 100 })
-        .then(runs => runs.map(c => ({ name: c.name, state: c.status === 'completed' ? c.conclusion ?? 'unknown' : c.status,
-          // What the check itself reports; the rework of a red check quotes it.
-          ...(c.output?.summary || c.output?.title ? { summary: [c.output.title, c.output.summary].filter(Boolean).join('\n') } : {}) })))
-        .catch(async (error: unknown) => { if (!forbidden(error)) throw error; return this.actionJobs(pr.head.sha); }),
+        .then(runs => runs.map(c => checkOf(c)))
+        .catch(async (error: unknown) => { if (!forbidden(error)) throw error; return [...await this.actionJobs(pr.head.sha), ...await this.externalChecks(pr.head.sha)]; }),
       // Without statuses:read no legacy commit status is visible; required checks are still enforced by name.
       this.api.paginate(this.api.repos.listCommitStatusesForRef, { ...this.target, ref: pr.head.sha, per_page: 100 })
         .catch((error: unknown) => { if (forbidden(error)) return [] as { context: string; state: string }[]; throw error; }),
@@ -130,6 +140,22 @@ export class GitHubMergePort implements MergePort {
       // 422: GitHub refuses a line it does not show in the diff of this head; the findings then go into the body.
       if (!(comments.length && error && typeof error === 'object' && 'status' in error && error.status === 422)) throw error;
       await post(fallbackBody, []);
+    }
+  }
+  /** The check runs of external apps on `head`, read with the checks-only token; none (logged once) when the installation lacks the right. */
+  private async externalChecks(head: string) {
+    if (!this.checksApi) return [];
+    try {
+      const runs = await this.checksApi.paginate(this.checksApi.checks.listForRef, { ...this.target, ref: head, filter: 'latest', per_page: 100 });
+      return runs.filter(externalRun).map(c => ({ name: c.name, state: c.status === 'completed' ? c.conclusion ?? 'unknown' : c.status,
+        ...(c.output?.summary || c.output?.title ? { summary: [c.output.title, c.output.summary].filter(Boolean).join('\n') } : {}),
+        external: true, detail: { title: c.output?.title ?? '', summary: c.output?.summary ?? '', text: c.output?.text ?? '' } }));
+    } catch (error) {
+      const status = error && typeof error === 'object' && 'status' in error ? error.status : null;
+      if (status !== 403 && status !== 422 && status !== 401) throw error;
+      if (!this.checksReadLogged) { this.checksReadLogged = true;
+        console.warn(JSON.stringify({ event: 'merge-external-checks-unreadable', repository: this.repository, status })); }
+      return [];
     }
   }
   /** The latest attempt of every Actions job on `head`, named and reported like its check run. */
