@@ -23,9 +23,16 @@ export function rateLimitWait(error: unknown): number | null | undefined {
   const at = cause.details?.[0];
   return typeof at === 'number' && Number.isFinite(at) ? at : null;
 }
+/** A broker call that found no broker (a restart by a deploy); the type is worker.ts's brokerUnreachableType. */
+function brokerUnreachable(error: unknown): boolean {
+  const cause = error instanceof ActivityFailure ? error.cause : error;
+  return cause instanceof ApplicationFailure && cause.type === 'BROKER_UNREACHABLE';
+}
+/** An unreachable broker is waited for this long per call, with at most this much between two tries (software-factory#1007). */
+const brokerOutageMs = 600000, brokerMaxDelayMs = 15000;
 /** Waits at most this long per rate-limit wait, and at most this often per run in total: the limit window is an hour. */
 const rateLimitMaxWaitMs = 3600000, rateLimitMaxWaits = 4;
-/** What a rate-limit wait returns when the run was cancelled meanwhile. */
+/** What a wait returns when the run was cancelled meanwhile. */
 const cancelledRun = Symbol('cancelled');
 export async function factoryExecution(snapshot: RunSnapshot, binding: string): Promise<WorkerResult | null> {
   const { authorize, gateApproved } = proxyActivities<RuntimeActivities>({
@@ -46,12 +53,23 @@ export async function factoryExecution(snapshot: RunSnapshot, binding: string): 
   setHandler(approvalChanged, () => { wake = true; });
   setHandler(cancelRequested, () => { cancelled = true; wake = true; });
   // Rate-limit waits of this run (software-factory#530): at most rateLimitMaxWaits in total, each ended by a cancellation.
+  // An unreachable broker is waited for too (software-factory#1007), ended by a cancellation like the other wait.
   let rateLimitWaits = 0;
   const afterReset = async <T>(work: () => Promise<T>): Promise<T | typeof cancelledRun> => {
+    let outageSince: number | undefined, delay = 1000;
     for (;;) {
       if (cancelled) return cancelledRun;
       try { return await work(); }
       catch (error) {
+        if (brokerUnreachable(error)) {
+          outageSince ??= Date.now();
+          const left = outageSince + brokerOutageMs - Date.now();
+          if (left <= 0) throw error;
+          await condition(() => cancelled, Math.min(delay, left));
+          delay = Math.min(brokerMaxDelayMs, delay * 2);
+          continue;
+        }
+        outageSince = undefined; delay = 1000;
         const reset = rateLimitWait(error);
         if (reset === undefined || rateLimitWaits >= rateLimitMaxWaits) throw error;
         rateLimitWaits++;

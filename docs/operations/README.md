@@ -3,7 +3,7 @@
 This collection document is split into topic files, so that changes to different topics touch different files.
 
 - [Operations and recovery](overview.md) (64 lines)
-- [What a runtime deploy does to running runs](deploy-and-running-runs.md) (8 lines)
+- [What a runtime deploy does to running runs](deploy-and-running-runs.md) (9 lines)
 - [A failed attempt while the task's own pull request is open](a-failed-attempt-while-the-tasks-own-pull-request.md) (29 lines)
 - [Stacks: where the executor workflow comes from](stacks-where-the-executor-workflow-comes-from.md) (22 lines)
 - [Uncertain dispatch](uncertain-dispatch.md) (21 lines)
