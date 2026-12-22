@@ -22,8 +22,8 @@ export const acceptanceEnvName = z.string().regex(/^SF_ACCEPTANCE_[A-Z0-9_]{1,12
  */
 const loginName = (repositoryId: number, kind: 'USERNAME' | 'PASSWORD') => ['SF_ACCEPTANCE', String(repositoryId), kind].join('_');
 export const acceptanceLoginNames = (repositoryId: number) => ({ usernameEnv: loginName(repositoryId, 'USERNAME'), passwordEnv: loginName(repositoryId, 'PASSWORD') });
-export const acceptanceLoginBound = (repositoryId: number, usernameEnv: string, passwordEnv: string) => {
-  const expected = acceptanceLoginNames(repositoryId);
+export const acceptanceLoginBound = (repositoryId: number, usernameEnv: string, passwordEnv: string, instance?: string) => {
+  const expected = instance ? instanceLoginNames(repositoryId, instance) : acceptanceLoginNames(repositoryId);
   return usernameEnv === expected.usernameEnv && passwordEnv === expected.passwordEnv;
 };
 /**
@@ -32,6 +32,8 @@ export const acceptanceLoginBound = (repositoryId: number, usernameEnv: string, 
  */
 export const acceptanceLoginLabel = z.string().regex(/^[A-Z0-9]{1,20}$/);
 export const extraLoginNames = (repositoryId: number, name: string) => ({ usernameEnv: ['SF_ACCEPTANCE', String(repositoryId), name, 'USERNAME'].join('_'), passwordEnv: ['SF_ACCEPTANCE', String(repositoryId), name, 'PASSWORD'].join('_') });
+/** Login of an additional test instance (`acceptance.instances`): `SF_ACCEPTANCE_<repository id>_<ID>_USERNAME` / `…_PASSWORD`, `<ID>` as an extra login name. */
+export const instanceLoginNames = (repositoryId: number, id: string) => extraLoginNames(repositoryId, id);
 export const extraLoginBound = (repositoryId: number, login: { name: string; usernameEnv: string; passwordEnv: string }) => {
   if (!acceptanceLoginLabel.safeParse(login.name).success) return false;
   const expected = extraLoginNames(repositoryId, login.name);
@@ -49,6 +51,8 @@ export const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday',
 export const weekdayName = z.enum(weekdays);
 export const bugHuntRoleSchema = z.strictObject({
   kind: z.literal('bug-hunt'),
+  /** Id of an additional test instance (`acceptance.instances`); without it the default instance. */
+  instance: acceptanceLoginLabel.optional(),
   weekday: weekdayName,
   maxMinutes: z.number().int().min(5).max(60),
   maxCostUsd: z.number().positive().max(10),
@@ -67,6 +71,8 @@ const browsersList = z.array(browserEngine).min(1).max(3).refine(list => new Set
 const viewportsList = z.array(z.number().int().min(200).max(3840)).min(1).max(6).refine(list => new Set(list).size === list.length, { message: 'viewports must be unique' });
 export const uiReviewRoleSchema = z.strictObject({
   kind: z.literal('ui-review'),
+  /** Id of an additional test instance (`acceptance.instances`); without it the default instance. */
+  instance: acceptanceLoginLabel.optional(),
   weekday: weekdayName,
   maxMinutes: z.number().int().min(5).max(60),
   maxCostUsd: z.number().positive().max(10),
@@ -88,6 +94,8 @@ export const pentestArea = z.enum(pentestAreas);
 export type PentestArea = z.infer<typeof pentestArea>;
 export const pentestRoleSchema = z.strictObject({
   kind: z.literal('pentest'),
+  /** Id of an additional test instance (`acceptance.instances`); without it the default instance. */
+  instance: acceptanceLoginLabel.optional(),
   weekday: weekdayName,
   maxMinutes: z.number().int().min(5).max(90),
   maxCostUsd: z.number().positive().max(15),
@@ -117,7 +125,9 @@ export const acceptanceApiSchema = z.strictObject({
 }).refine(api => !(api.login && api.tokenEnv), { message: 'login and tokenEnv exclude each other', path: ['login'] });
 /** The only API-token name a repository may use: `SF_ACCEPTANCE_<repository id>_API_TOKEN`, bound to the repository like the login. */
 export const acceptanceApiTokenName = (repositoryId: number) => ['SF_ACCEPTANCE', String(repositoryId), 'API_TOKEN'].join('_');
-export const acceptanceApiBound = (repositoryId: number, tokenEnv: string | undefined) => tokenEnv === undefined || tokenEnv === acceptanceApiTokenName(repositoryId);
+/** With an instance id (`acceptance.instances`): `SF_ACCEPTANCE_<repository id>_<ID>_API_TOKEN`. */
+export const instanceApiTokenName = (repositoryId: number, id: string) => ['SF_ACCEPTANCE', String(repositoryId), id, 'API_TOKEN'].join('_');
+export const acceptanceApiBound = (repositoryId: number, tokenEnv: string | undefined, instance?: string) => tokenEnv === undefined || tokenEnv === (instance ? instanceApiTokenName(repositoryId, instance) : acceptanceApiTokenName(repositoryId));
 /** The only database-URL name a repository may use: `SF_ACCEPTANCE_<repository id>_DATABASE_URL`, bound to the repository like the login. */
 export const acceptanceDatabaseUrlName = (repositoryId: number) => ['SF_ACCEPTANCE', String(repositoryId), 'DATABASE_URL'].join('_');
 export const acceptanceDatabaseBound = (repositoryId: number, urlEnv: string | undefined) => urlEnv === undefined || urlEnv === acceptanceDatabaseUrlName(repositoryId);
@@ -228,6 +238,8 @@ const requestBase = z.strictObject({
   /** Required for every role but doc-check (no app, no login). */
   url: z.url({ protocol: /^https?$/ }).max(500).optional(),
   usernameEnv: acceptanceEnvName.optional(), passwordEnv: acceptanceEnvName.optional(),
+  /** Id of the additional test instance (`acceptance.instances`) the run is for; absent: the default instance. The login and API token names must be bound to it. */
+  instance: acceptanceLoginLabel.optional(),
   notes: z.string().max(2000).optional(),
   /** Role acceptance: `may-change` extends the rules of the system prompt (trusted, from the repository configuration). */
   testData: z.enum(['read-only', 'may-change']).optional(),
@@ -412,3 +424,5 @@ export const pentestLabel = 'sf:pentest';
 export const maxFollowUpChain = 5;
 /** Set by a person: check the task again although its merge is older than the 7-day window (still within the 30 days the GitHub port reads). Remove the result label as well. */
 export const repeatLabel = 'sf:abnahme-wiederholen';
+/** Set by a person: the task is checked against the additional test instance `<id>` (`acceptance.instances`); wins over every `match`. */
+export const instanceLabelPrefix = 'sf:abnahme-ziel-';

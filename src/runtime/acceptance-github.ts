@@ -177,9 +177,9 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
         };
       },
       async isPublic() { return (await a.api.repos.get({ owner, repo })).data.private === false; },
-      async deployedCommit() {
+      async deployedCommit(override) {
         // The same rule as `deployed`: the newest successful production deployment whose commit is on the default branch.
-        const environment = (await a.config()).acceptance?.deploymentEnvironment ?? 'production';
+        const environment = override ?? (await a.config()).acceptance?.deploymentEnvironment ?? 'production';
         const { data: info } = await a.api.repos.get({ owner, repo });
         const deployments = await a.api.repos.listDeployments({ owner, repo, environment, per_page: 30 });
         let checked = 0;
@@ -270,9 +270,9 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
       }
       return out;
     },
-    async deployed(mergeSha) {
+    async deployed(mergeSha, override) {
       // Only deployments of the configured environment (default production) count (not the previews of pull request branches), and only commits on the default branch.
-      const environment = (await a.config()).acceptance?.deploymentEnvironment ?? 'production';
+      const environment = override ?? (await a.config()).acceptance?.deploymentEnvironment ?? 'production';
       const { data: info } = await a.api.repos.get({ owner, repo });
       const deployments = await a.api.repos.listDeployments({ owner, repo, environment, per_page: 30 });
       const onMain = async (sha: string) => {
@@ -297,9 +297,9 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
       }
       return false;
     },
-    async deployContext(mergeSha) {
+    async deployContext(mergeSha, override) {
       // GitHub's view (software-factory#778): the newest deployments of the environment with their latest status, also failed and hanging ones.
-      const environment = (await a.config()).acceptance?.deploymentEnvironment ?? 'production';
+      const environment = override ?? (await a.config()).acceptance?.deploymentEnvironment ?? 'production';
       const { data } = await a.api.repos.listDeployments({ owner, repo, environment, per_page: 10 });
       const deployments: { sha: string; createdAt: string; state: string }[] = [];
       for (const d of data.slice(0, 10)) {

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { parseDocument } from 'yaml';
 import { globPattern, riskClassSchema } from '../merge/risk.js';
-import { acceptanceApiSchema, acceptanceDatabaseSchema, acceptanceEnvName, acceptanceExtraLoginsSchema, acceptanceRolesSchema, docKind } from '../acceptance/contract.js';
+import { acceptanceApiSchema, acceptanceDatabaseSchema, acceptanceEnvName, acceptanceExtraLoginsSchema, acceptanceLoginLabel, acceptanceRolesSchema, docKind } from '../acceptance/contract.js';
 
 export const actionKinds = ['transition', 'close_issue', 'create_followup', 'prioritize', 'approve_task',
   'start_worker', 'retry_worker', 'cancel_worker', 'expand_scope', 'merge_pr'] as const;
@@ -112,6 +112,22 @@ export const maxDispatchGraceMinutes = 60;
  * against the running app. Optional without a default: without this section there is no acceptance run, and configurations
  * that leave it out keep their hash. The login values never stand here, only the names of environment variables of the acceptance service; the names carry the prefix SF_ACCEPTANCE_ so a configuration can never point at a Factory secret.
  */
+export const acceptanceInstanceSchema = z.strictObject({
+  /** 1 to 20 characters of A–Z and 0–9; binds the login names (`SF_ACCEPTANCE_<repository id>_<ID>_…`) and the label `sf:abnahme-ziel-<id>`. */
+  id: acceptanceLoginLabel,
+  url: z.url({ protocol: /^https?$/ }).max(500),
+  login: z.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
+  /** When a task goes to this instance: issue labels and/or globs on the changed files of the merged pull request; at least one of them. */
+  match: z.strictObject({ labels: z.array(z.string().min(1).max(100)).min(1).max(20).optional(), paths: z.array(globPattern).min(1).max(20).optional() })
+    .refine(m => m.labels !== undefined || m.paths !== undefined, { message: 'match needs labels or paths' }),
+  /** Without it a task counts as deployed for this instance as soon as it does for the default instance. */
+  deploymentEnvironment: z.string().min(1).max(200).optional(),
+  versionUrl: z.string().regex(/^\/(?!\/)[^\s\\]{0,299}$/).optional(),
+  notes: z.string().min(1).max(2000).optional(),
+  testData: z.enum(['read-only', 'may-change']).optional(),
+  api: acceptanceApiSchema.optional()
+});
+export type AcceptanceInstance = z.infer<typeof acceptanceInstanceSchema>;
 export const acceptanceSchema = z.strictObject({
   url: z.url({ protocol: /^https?$/ }).max(500),
   login: z.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
@@ -132,8 +148,10 @@ export const acceptanceSchema = z.strictObject({
   /** Additional test accounts for the roles (software-factory#716); the names are bound to the repository (acceptanceLogins). */
   logins: acceptanceExtraLoginsSchema.optional(),
   /** Further roles of the acceptance service (the first: bug-hunt, weekly). Without it only the acceptance runs. */
-  roles: acceptanceRolesSchema.optional()
-});
+  roles: acceptanceRolesSchema.optional(),
+  /** Additional, named test instances (e.g. one with premium backend); the fields above stay the default instance. Without a default, so configurations without it keep their hash. */
+  instances: z.array(acceptanceInstanceSchema).min(1).max(3).refine(list => new Set(list.map(i => i.id)).size === list.length, { message: 'instance ids must be unique' }).optional()
+}).refine(a => (a.roles ?? []).every(r => r.instance === undefined || (a.instances ?? []).some(i => i.id === r.instance)), { message: 'a role names an instance that does not exist', path: ['roles'] });
 export type AcceptanceConfig = z.infer<typeof acceptanceSchema>;
 /**
  * Documentation check (software-factory#804): which documents are compared with the code, and when. Optional without any default: without this
