@@ -33,10 +33,15 @@ flowchart LR
   issue when a task is a dead end. It never merges, approves or sets approval
   labels.
 - **Acceptance service** (`src/acceptance/`): a separate service that runs one
-  Claude Code session at a time against the deployed app with browser tools
-  only (no shell, no GitHub token). It checks acceptance criteria and also
-  serves bug hunts, UI reviews, pentests and documentation checks; the broker
-  calls it through `src/runtime/acceptance-client.ts`.
+  Claude Code session at a time (no shell, no GitHub token). It checks
+  acceptance criteria and also serves bug hunts, UI reviews, pentests and
+  documentation checks; the broker calls it through
+  `src/runtime/acceptance-client.ts`. The tools depend on the role and the
+  request: against the deployed app a browser (Playwright), plus API, HTTP,
+  database and source-code tools where the request calls for them. The
+  `doc-check` role runs without browser, login, API or database: it only reads
+  the unpacked archives of code and documentation through the read-only source
+  tool.
 - **Manager engine** (`src/manager/`): the Factory's reconciliation, planning,
   report and status view. It has no user interface.
 - **SF Manager**: an optional, separate control plane with a UI, not part of
