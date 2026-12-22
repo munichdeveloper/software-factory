@@ -62,6 +62,7 @@
   "## Documentation check (`docs`)",
   "### Nightly run",
   "### Result",
-  "### Cost"
+  "### Cost",
+  "### Diagnosis in the broker log"
  ]
 }
