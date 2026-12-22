@@ -54,6 +54,7 @@ import { CostEvaluator, costEvalSettings, weeklyCostReport } from './cost-eval.j
 import { SubscriptionCap, subscriptionMaxRunsPerDay } from './subscription.js';
 import { LlmCallMeter, setLlmCallMeter } from '../llm/meter.js';
 import { listenAddresses } from './listen.js';
+import { codexSubscriptionOption } from './codex-wiring.js';
 import { runtimeServer, type RuntimeBinding } from './server.js';
 import { startRuntimeWorker, type WorkerPackage } from './worker.js';
 import { appCommitIdentity, appInstallationId, companionGitHub, scopedRuntimeGitHub } from './github-app.js';
@@ -506,7 +507,8 @@ export async function main(args = process.argv.slice(2)) {
     // The nightly documentation check (software-factory#804): needs FACTORY_DOCS_AT (HH:MM, Europe/Berlin) and the service's address; without them nothing runs.
     const docsAt = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional().parse(process.env.FACTORY_DOCS_AT || undefined);
     const serverOptions = { acceptance: { runner: acceptance, store: acceptanceStore, times: { acceptanceAt, docsAt } }, limits: { reactivate: (account: Account, actor: string) => providerHolds.reactivate(account, actor) }, monitor, queue, analytics, events, incidents, nudge, managerToken: process.env.FACTORY_MANAGER_TOKEN ?? '', workerToken: process.env.FACTORY_WORKER_TOKEN ?? '', bindings, store, register,
-      monitorToken: process.env.FACTORY_MONITOR_TOKEN ?? '', ...(notifications ? { notifications } : {}), ...(runnerFallback?.runnerPool ? { runnerPool: runnerFallback.runnerPool } : {}) };
+      monitorToken: process.env.FACTORY_MONITOR_TOKEN ?? '', ...(notifications ? { notifications } : {}), ...(runnerFallback?.runnerPool ? { runnerPool: runnerFallback.runnerPool } : {}),
+      ...codexSubscriptionOption(codexLogin, store, () => bindings) };
     let serving: Promise<{ port: number; addresses: string[]; servers: ReturnType<typeof runtimeServer>[] }> | undefined;
     // The HTTP API listens before the first GitHub call that may have to wait for the quota (software-factory#588), else at the latest here.
     const serve = () => serving ??= (async () => {

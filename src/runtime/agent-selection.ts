@@ -181,7 +181,7 @@ const brokerAudience = 'software-factory-broker';
  * the job's GitHub OIDC token, the way the Harness will. Without the OIDC permission (`id-token: write`) the job has no
  * request URL and the entry counts as missing-key. 200 = available (the token itself is not read), 409 (busy with
  * another execution) and 429 (usage limit, with `resetAt` where named) = exhausted, 401/403 = rejected. Anything else
- * (unreachable broker, 5xx, route off) keeps the agent: the run itself then decides.
+ * (unreachable broker or timeout, 404 route off, 5xx) counts as missing-key: the broker cannot give a token, so the next agent runs.
  */
 export async function probeCodexSubscription(broker: { brokerUrl?: string; executionId: string }, env: Record<string, string | undefined>, fetcher: Fetcher = fetch): Promise<ProbeAnswer> {
   const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL, requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
@@ -194,12 +194,12 @@ export async function probeCodexSubscription(broker: { brokerUrl?: string; execu
     const value = ((await answer.json()) as { value?: unknown }).value;
     if (typeof value !== 'string' || !value) return 'missing-key';
     oidc = value;
-  } catch { return 'available'; }
+  } catch { return 'missing-key'; }
   let response: Response;
   try {
     response = await fetcher(`${broker.brokerUrl.replace(/\/+$/, '')}/v1/codex-subscription/token`, { method: 'POST', signal: AbortSignal.timeout(probeTimeout),
       headers: { authorization: `Bearer ${oidc}`, 'content-type': 'application/json' }, body: JSON.stringify({ executionId: broker.executionId }) });
-  } catch { return 'available'; }
+  } catch { return 'missing-key'; }
   if (response.ok) return 'available';
   if (response.status === 401 || response.status === 403) return 'rejected';
   if (response.status === 409) return 'exhausted';
@@ -210,7 +210,8 @@ export async function probeCodexSubscription(broker: { brokerUrl?: string; execu
     } catch { /* no readable body: no reset time */ }
     return 'exhausted';
   }
-  return 'available';
+  // Anything else (404 from an unwired route, 5xx, ...): the broker cannot give a token, so the next agent of the list runs.
+  return 'missing-key';
 }
 
 export function providerProbe(env: Record<string, string | undefined>, broker: { brokerUrl?: string; executionId?: string } = {}): Probe {

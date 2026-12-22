@@ -116,6 +116,8 @@ CMD []
 FROM base-runtime AS broker
 COPY --from=claude-code /opt/claude-code /opt/claude-code
 COPY --from=codex-cli /opt/codex /opt/codex
+# The Codex CLI is a native binary and reads the system certificate store (Node brings its own list); base-runtime has none.
+COPY --from=worker-tools /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 # Used only with the deploy secrets BROKER_CODEX_AUTH_JSON and BROKER_CODEX_AUTH_KEY (CODEX_AUTH_JSON, CODEX_AUTH_KEY); without them nothing runs.
 ENV CODEX_BIN=/opt/codex/node_modules/.bin/codex
 # Used only with the deploy secret BROKER_CLAUDE_CODE_OAUTH_TOKEN (CLAUDE_CODE_OAUTH_TOKEN); without it nothing runs.

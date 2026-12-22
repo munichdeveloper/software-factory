@@ -103,7 +103,14 @@ export interface CodingExecutionPort {
   cancel(snapshot: RunSnapshot, binding: string): Promise<void>;
   /** Where the executor run is (dispatch wait, coding, validation, collect); null where that cannot be told. */
   stage?(snapshot: RunSnapshot, binding: string): Promise<ExecutorStage | null>;
+  /** The GitHub Actions run id of the running executor run (null: none); the Codex subscription token route compares it with the job's `run_id` claim. */
+  executorRunId?(snapshot: RunSnapshot, binding: string): Promise<number | null>;
 }
+/** The effect that stores, with the dispatch, whether the request names the ChatGPT subscription: what the token route reads as `assigned`. */
+export const codexAssignmentKey = 'coding-assignment';
+export const codexAssignmentSchema = z.strictObject({ codexSubscription: z.boolean() });
+export const codexAssignedOf = (request: { worker: string; credential?: string; fallbacks?: { worker: string; credential?: string }[] }) =>
+  [request, ...(request.fallbacks ?? [])].some(a => a.worker === 'codex' && a.credential === 'subscription');
 export type ExecutorStage = 'dispatch wait' | 'coding' | 'validation' | 'collect';
 /**
  * The stage of an unfinished executor run from its jobs: the independent validation's jobs (`independent-validation`
@@ -730,6 +737,9 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         if (value.object.sha !== origin) throw new Error('EXECUTOR_REF_CONFLICT'); return { sha: value.object.sha };
       } catch (error) { if (error && typeof error === 'object' && 'status' in error && error.status === 404) return null; throw error; } },
       apply: async () => ({ sha: (await this.api.git.createRef({ ...target, ref: `refs/heads/${ref}`, sha: origin })).data.object.sha }) });
+    // Stored before the dispatch: the token route trusts this record of the request, not the repository's current configuration.
+    await effects.perform({ key: codexAssignmentKey, payload: { executionId: input.executionId }, authorize, contentAddressed: true,
+      validate: codexAssignmentSchema.parse, reconcile: async () => null, apply: async () => ({ codexSubscription: codexAssignedOf(request) }) });
     const runs = [];
     for await (const page of this.api.paginate.iterator(this.api.actions.listWorkflowRuns, { ...target, workflow_id: workflow, branch: ref, event: 'workflow_dispatch', per_page: 100 })) {
       runs.push(...page.data); if (runs.length > 1000) throw new Error('EXECUTOR_RUN_SCAN_LIMIT');
