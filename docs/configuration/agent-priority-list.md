@@ -6,7 +6,7 @@ workers:
     enabled: true
     agents:
       - agent: claude
-        model: claude-opus-5-5
+        model: claude-opus-5-6
         reasoningEffort: high
       - agent: codex
         model: gpt-6.1-sol
@@ -50,10 +50,10 @@ list. A single `agent` keeps the earlier behaviour without any check.
 ```yaml
     agents:
       - agent: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         reasoningEffort: medium
       - agent: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         reasoningEffort: medium
         credential: subscription
 ```
@@ -65,11 +65,11 @@ used up. The entry may also stand first, so the subscription runs before the API
 ```yaml
     agents:
       - agent: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         reasoningEffort: medium
         credential: subscription
       - agent: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         reasoningEffort: medium
 ```
  Create the token once with `claude setup-token` and store it as the repository secret

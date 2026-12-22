@@ -15,8 +15,8 @@ export interface ClaudeModels { planner: string; review: string; risk: string }
  */
 export const claudeRiskModel = 'claude-haiku-5-5';
 export const claudeModels = (env: Record<string, string | undefined>): ClaudeModels => ({
-  planner: env.FACTORY_CLAUDE_PLANNER_MODEL || 'claude-opus-5-5',
-  review: env.FACTORY_CLAUDE_REVIEW_MODEL || 'claude-opus-5-5',
+  planner: env.FACTORY_CLAUDE_PLANNER_MODEL || 'claude-opus-5-6',
+  review: env.FACTORY_CLAUDE_REVIEW_MODEL || 'claude-opus-5-6',
   risk: claudeRiskModel
 });
 export type ClaudeEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';

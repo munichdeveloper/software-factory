@@ -127,7 +127,7 @@ acceptance:
       weekday: wednesday      # monday … sunday (Berliner Tag); einmal je Repository und Woche
       maxMinutes: 30          # 5 bis 60
       maxCostUsd: 5           # bis 10; zusätzlich gilt der gemeinsame Tagesdeckel von 15 USD
-      model: claude-opus-5-5  # optional, Standard Opus
+      model: claude-opus-5-6  # optional, Standard Opus
       reasoningEffort: high   # optional (low, medium, high, xhigh, max), Standard high
       notes: "Konto ADMIN ist Admin, USER ein normaler Nutzer."   # optional, bis 2000 Zeichen, nicht vertrauenswürdige Hinweise
     - kind: ui-review         # fest: die UI-Prüfung (software-factory#717)
@@ -136,14 +136,14 @@ acceptance:
       maxCostUsd: 3
       browsers: [chromium, firefox, webkit]   # optional, Teilmenge, Standard alle drei (je aktuelle Version)
       viewports: [390, 768, 1280]             # optional, Breiten in px (200 bis 3840, höchstens 6), Standard 390, 768, 1280
-      # model / reasoningEffort / notes wie bei bug-hunt; Standard Sonnet (claude-sonnet-5-5), medium
+      # model / reasoningEffort / notes wie bei bug-hunt; Standard Sonnet (claude-sonnet-5-6), medium
     - kind: pentest           # fest: der Penetrationstest (software-factory#822)
       weekday: sunday
       maxMinutes: 60          # 5 bis 90
       maxCostUsd: 10          # bis 15; zusätzlich gilt der gemeinsame Tagesdeckel von 15 USD
       target: test            # Pflicht, nur der Wert test erlaubt (Testinstanz, nie Produktion)
       focus: [access-control, xss]   # optional, Prüfbereiche; ohne Angabe wechselt der Broker die Bereiche durch
-      # model / reasoningEffort / notes wie bei bug-hunt; Standard Opus (claude-opus-5-5), high
+      # model / reasoningEffort / notes wie bei bug-hunt; Standard Opus (claude-opus-5-6), high
 ```
 
 - `kind: bug-hunt`: die wöchentliche Fehlersuche mit Quelltext (öffentliche Repositories) und den Konten aus `acceptance.logins`. Sie braucht `acceptance.url`, `login` und `maxTasksPerDay` wie die Abnahme; `acceptance.api` (Test-API) wird mitgenutzt, `acceptance.database` nicht.

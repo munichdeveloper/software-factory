@@ -8,7 +8,7 @@ workers:
         model: gpt-6.1-sol
         credential: subscription
       - agent: claude
-        model: claude-opus-5-5
+        model: claude-opus-5-6
 ```
 
 An entry `{ agent: codex, credential: subscription }` runs Codex on the broker's ChatGPT subscription (concept #440)

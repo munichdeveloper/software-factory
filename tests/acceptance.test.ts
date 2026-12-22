@@ -585,7 +585,7 @@ describe('acceptance service', () => {
     expect(args[args.indexOf('--allowedTools') + 1]).toBe('mcp__playwright');
     expect(args).toContain('--strict-mcp-config');
     expect(args[args.indexOf('--max-budget-usd') + 1]).toBe('2');
-    expect(args[args.indexOf('--model') + 1]).toBe('claude-sonnet-5-5');
+    expect(args[args.indexOf('--model') + 1]).toBe('claude-sonnet-5-6');
     expect(args[args.indexOf('--effort') + 1]).toBe('medium');
     const mcp = mcpArgs('https://app.example.test', '/out', '/secrets');
     expect(mcp[mcp.indexOf('--allowed-origins') + 1]).toBe('https://app.example.test');
@@ -1536,7 +1536,7 @@ describe('bug hunt: service', () => {
     expect(response).toMatchObject({ status: 'findings', costUsd: 1.2 });
     expect(urls).toEqual([`https://codeload.github.com/o/r/tar.gz/${sha}`]);
     const run = seen[0]!;
-    expect(run.args[run.args.indexOf('--model') + 1]).toBe('claude-opus-5-5');
+    expect(run.args[run.args.indexOf('--model') + 1]).toBe('claude-opus-5-6');
     expect(run.args[run.args.indexOf('--effort') + 1]).toBe('high');
     expect(run.args[run.args.indexOf('--tools') + 1]).toBe('');
     expect(run.args[run.args.indexOf('--allowedTools') + 1]).toBe('mcp__playwright');
