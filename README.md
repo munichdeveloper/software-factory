@@ -1,8 +1,13 @@
 # Software Factory
 
-Optional [Slack notifications](docs/slack.md) route individually enabled SF issue
-creation and bot-performed SF PR merge events to configurable channels. Use a
-`chat:write` bot connection through `SLACK_BOT_TOKEN`; default is disabled.
+Optional [Slack notifications](docs/slack.md) route individually enabled events to
+configurable channels: `issue_created`, `pr_merged` (bot-performed SF PR merges),
+`run_started`, `approval_required`, `grant_required`, `handover_required`,
+`risk_handover_required`, `validation_failed`, `start_refused` and
+`attention_required`. Use a `chat:write` bot connection through `SLACK_BOT_TOKEN`;
+the Temporal broker sends with its own `SLACK_BOT_TOKEN`, including the runtime
+events `validation_failed`, `start_refused` and `attention_required`. Default is
+disabled.
 
 GitHub-native orchestration extracted from Dev Agent Harness v0.1 (source commit
 `615fbee4775c3eea46270531d8a13648d998d835`). SF owns planning, project autonomy,
@@ -117,7 +122,12 @@ ausrollen"), see [docs/temporal-runtime.md](docs/temporal-runtime.md). The GitHu
 `coding-deploy`) was removed; installations pinned to an older release keep working, their wrappers reference the
 reusable workflow at their own commit. `scripts/install.ts --coding` now needs `--no-manager` (configuration only).
 
-Maximum policy autonomy is `profile: autonomous` with `expand_scope: allow`
-(all other supported actions already allow by default). Resource budgets still
-apply; autonomy does not imply unlimited parallelism or API spending. Protected
-configuration and automatic merging are not granted to the coding agent.
+Maximum policy autonomy is `profile: autonomous` with the overrides
+`expand_scope: allow` and `merge_pr: allow`: both default to `deny` even in this
+profile, all other actions default to `allow` (see
+[policy defaults](docs/configuration/policy-defaults.md)). Without `merge_pr: allow`
+the Factory does not merge on its own, which includes risk-based auto-merge; with
+`deny` the merge pass stops without doing anything. Merging also requires
+`merge.enabled: true`. Resource budgets still apply; autonomy does not imply
+unlimited parallelism or API spending. Protected configuration and automatic
+merging are not granted to the coding agent.
