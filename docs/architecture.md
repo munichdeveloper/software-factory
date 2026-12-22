@@ -37,8 +37,11 @@ flowchart LR
   only (no shell, no GitHub token). It checks acceptance criteria and also
   serves bug hunts, UI reviews, pentests and documentation checks; the broker
   calls it through `src/runtime/acceptance-client.ts`.
-- **SF Manager** (`src/manager/`): the control plane and UI. It supplies the
-  actor for human gates and installs repositories (see manager-contract.md).
+- **Manager engine** (`src/manager/`): the Factory's reconciliation, planning,
+  report and status view. It has no user interface.
+- **SF Manager**: an optional, separate control plane with a UI, not part of
+  `src/manager/`. It supplies the actor for human gates and installs repositories
+  (see manager-contract.md).
 - **Harness**: a separate repository and process, described below.
 
 Coding runs only in the Temporal runtime. `install.ts` refuses a coding

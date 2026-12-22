@@ -1,6 +1,6 @@
-# Temporal execution runtime – migration in progress
+# Temporal execution runtime
 
-The existing Factory planner, permission policy, immutable delegation intents and Harness contracts remain the authority. `execution.engine: temporal` replaces worker dispatch and observation with the durable runtime; it never falls back to GitHub Actions if unavailable. Omitted `engine` retains the existing installation behavior. This is preview `0.7.0-temporal.0`, not a released or deployed replacement for v0.6.0.
+The existing Factory planner, permission policy, immutable delegation intents and Harness contracts remain the authority. `execution.engine: temporal` replaces worker dispatch and observation with the durable runtime; it never falls back to GitHub Actions if unavailable. Omitted `engine` retains the existing installation behavior. The runtime is in production use, with the stack in `operations/temporal-runtime/compose.production.yaml`. Coding, agent priority lists (`workers.coding.agents`, `retryAgents`) and `router.coding` require `execution.engine: temporal`.
 
 The private broker owns repository-scoped GitHub credentials and PostgreSQL receipts. A separate PINNED worker owns a verified workflow bundle and pinned Harness entrypoint. Worker subprocesses receive no GitHub, planning or broker credentials. The deterministic executor uses the real pinned Harness. The coding executor uses a tightly bound reusable Actions workflow for disposable compute; Temporal and the broker retain dispatch, gate, recovery and publication authority. The pinned Harness keeps Codex under its existing unprivileged account/API-proxy boundary. Do not interpret a digest-worker or deterministic artifact fixture as a completed model run.
 

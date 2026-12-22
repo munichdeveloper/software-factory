@@ -26,8 +26,10 @@ concrete approvals and budgets. Trusted journal authors and native label timelin
 events distinguish automatic block provenance from later human blocks.
 
 Advisory, dry run, global disable, retry/action/parallelism limits, protected
-branches and explicit denials remain active. Merge and standalone scope actions
-remain unsupported. Audit logging may be disabled; recovery journals are mandatory.
+branches and explicit denials remain active. Pull requests are merged only by the
+optional merge pass (`merge.enabled`), with a commit-bound AI review and the risk
+gate (`merge.risk`, see [merging](merging/README.md)); the planner action `merge_pr`
+is always denied by the policy. Standalone scope actions remain unsupported. Audit logging may be disabled; recovery journals are mandatory.
 
 SF was made public with owner approval for its v0.1.0 release. Public and private
 targets can use its SHA-pinned Action, subject to their Actions policies. No

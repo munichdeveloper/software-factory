@@ -1,17 +1,23 @@
 # Slack notifications
 
 Notifications belong to Software Factory, never to the execution Harness. They
-are optional and disabled by default. Configure one Slack bot connection using
-the target repository Actions secret `SLACK_BOT_TOKEN` and pass it to the SF Action
-as `slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}`. It is supplied only to trusted
-manager/notify execution, never to Codex, repository code, or the planner.
+are optional and disabled by default. Who delivers them, and with which token,
+depends on `execution.engine`:
+
+- **GitHub Actions:** configure one Slack bot connection using the target repository
+  Actions secret `SLACK_BOT_TOKEN` and pass it to the SF Action as
+  `slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}`. It is supplied only to trusted
+  manager/notify execution, never to Codex, repository code, or the planner.
+- **Temporal:** the broker also delivers notifications, after each reconciliation,
+  with its own bot token `SLACK_BOT_TOKEN` (see [Temporal runtime](temporal-runtime.md)).
+  The Actions secret covers only the Actions path.
 
 ## Slack app setup
 
 Create a Slack app, add **Bot Token Scope `chat:write`**, install it in the desired
 workspace, and invite the bot to the destination channel. No User Token Scopes,
 history access, or channel-listing scopes are needed. Store the Bot User OAuth
-Token as the Actions secret, never in YAML. Prefer the channel ID from Slack's
+Token as the Actions secret (for the broker: as its `SLACK_BOT_TOKEN`), never in YAML. Prefer the channel ID from Slack's
 channel details; a `#channel-name` is also accepted by configuration.
 
 ```yaml
@@ -35,6 +41,15 @@ notifications:
         enabled: true
         channel: null
       handover_required: # Optional; leave it out to keep it off.
+        enabled: true
+        channel: null
+      validation_failed: # Optional; leave it out to keep it off. Posted by the broker.
+        enabled: false
+        channel: null
+      start_refused: # Optional; leave it out to keep it off. Posted by the broker.
+        enabled: true
+        channel: null
+      attention_required: # Optional; leave it out to keep it off. Posted by the broker.
         enabled: true
         channel: null
       issue_created:
@@ -121,6 +136,16 @@ authorization. Existing installations continue with notifications disabled.
   are adopted (see `execution.rework` in the configuration reference). Leaving it out
   keeps it off and the configuration hash unchanged.
   Requires Factory 0.10.2 in the repository, since older releases reject the key.
+- `validation_failed`, `start_refused`, `attention_required`: runtime events that the
+  broker derives after each reconciliation and posts itself (see
+  [failure events](failure-events.md)). `validation_failed` reports a failed
+  independent validation. `start_refused` is posted only for refusals that hold for the
+  whole repository, once per repository, code and day. `attention_required` reports that
+  no automatic step is left. Its rule also carries other notices that need a person,
+  among them the [provider hold](operations/provider-hold-every-account-is-used-up.md)
+  (start and end), tasks held back for 30 minutes and questions of ops runs. Events
+  older than 6 hours are stored but not posted; `since` does not apply. Each message is
+  sent at most once and a lost one is not repeated.
 - `issue_created`: a follow-up actually created by the SF bot, correlated with a
   mandatory trusted creation intent on the parent Issue. No notifications for
   plans, dry runs, denied actions, manually created Issues, or historical Issues
@@ -150,7 +175,12 @@ or successful message delivery, and requires no additional scopes.
 
 ## Delivery and recovery
 
-Notification jobs need both `issues: write` and `pull-requests: write`: adopted
+Under `execution.engine: temporal` the broker delivers after each reconciliation with its
+own `SLACK_BOT_TOKEN`; without the token an enabled notification is reported as missing
+connection. The runtime events (`validation_failed`, `start_refused`,
+`attention_required`) are sent at most once, without the journal receipts described below.
+
+On the Actions path, notification jobs need both `issues: write` and `pull-requests: write`: adopted
 PRs keep their receipts directly on the PR. With only PR read permission, GitHub
 can reject PR comments with HTTP 403 despite issue write permission. Install the
 updated wrapper as well as the Action pin.
