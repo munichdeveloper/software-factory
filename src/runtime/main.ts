@@ -56,7 +56,7 @@ import { LlmCallMeter, setLlmCallMeter } from '../llm/meter.js';
 import { listenAddresses } from './listen.js';
 import { runtimeServer, type RuntimeBinding } from './server.js';
 import { startRuntimeWorker, type WorkerPackage } from './worker.js';
-import { appCommitIdentity, appInstallationId, scopedRuntimeGitHub } from './github-app.js';
+import { appCommitIdentity, appInstallationId, companionGitHub, scopedRuntimeGitHub } from './github-app.js';
 import { persistentPoolLog, RemoteRunnerPool, RunnerDispenser, RunnerFallback, startRunnerFallback, type RunnerRepositoryPort } from './runners.js';
 import { runnerRepository } from './runner-github.js';
 import { ActionsCodingExecutor, codingWorkflow, storedSelection } from './coding-executor.js';
@@ -430,6 +430,9 @@ export async function main(args = process.argv.slice(2)) {
             installationId: other.githubInstallationId, repositoryId: other.repositoryId }) : api;
         },
         clientKind: repository => boundItems.clientKind(item.repository, repository),
+        // The private companion repository: an own token for that repository only (issues: write), its installation found at run time and allow-listed.
+        privateApi: slug => companionGitHub({ appId: z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID), privateKey: z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY),
+          slug, allowedInstallationIds: process.env.GITHUB_ALLOWED_INSTALLATION_IDS }),
         factoryLogin: async () => (await appCommitIdentity(z.string().regex(/^[0-9]+$/).parse(process.env.GITHUB_APP_ID), z.string().min(1).parse(process.env.GITHUB_APP_PRIVATE_KEY), api)).name,
         // The neutral notice of a security finding that could not become an advisory: the channel of the attention_required messages, never with details.
         notice: async text => {
