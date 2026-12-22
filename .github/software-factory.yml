@@ -44,23 +44,24 @@ workers:
     enabled: true
     agents:
       - agent: codex
+        enabled: false
         model: gpt-6.1-sol
         reasoningEffort: high
       - agent: claude
         model: claude-sonnet-5-5
         reasoningEffort: medium
       - agent: claude
+        credential: subscription
         model: claude-sonnet-5-5
         reasoningEffort: medium
-        credential: subscription
     retryAgents:
       - agent: claude
         model: claude-sonnet-5-5
         reasoningEffort: high
       - agent: claude
+        credential: subscription
         model: claude-sonnet-5-5
         reasoningEffort: high
-        credential: subscription
     validationWorkflow: null
   review: false
 reporting:
