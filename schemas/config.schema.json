@@ -522,7 +522,6 @@
             "test-frontend",
             "test-docker"
           ],
-          "minItems": 1,
           "maxItems": 30,
           "type": "array",
           "items": {
