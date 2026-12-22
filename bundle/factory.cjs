@@ -64896,11 +64896,13 @@ var defaultModelPrices = {
   "claude-fable-5-2": [8, 40, 0.2, 10],
   "claude-fable-5-1": [10, 50, 1, 12.5],
   "claude-fable-5": [10, 50, 1, 12.5],
+  "claude-opus-5-6": [4, 20, 0.2, 5],
   "claude-opus-5-5": [4, 20, 0.2, 5],
   "claude-opus-5": [5, 25, 0.5, 6.25],
   "claude-opus-4-8": [5, 25, 0.5, 6.25],
   "claude-opus-4-7": [5, 25, 0.5, 6.25],
   "claude-opus-4-6": [5, 25, 0.5, 6.25],
+  "claude-sonnet-5-6": [2, 10, 0.1, 2.5],
   "claude-sonnet-5-5": [2, 10, 0.1, 2.5],
   "claude-sonnet-5": [2, 10, 0.2, 2.5],
   "claude-sonnet-4-6": [3, 15, 0.3, 3.75],
@@ -65224,7 +65226,7 @@ async function probeCodexSubscription(broker, env, fetcher = fetch) {
     if (typeof value !== "string" || !value) return "missing-key";
     oidc = value;
   } catch {
-    return "available";
+    return "missing-key";
   }
   let response;
   try {
@@ -65235,7 +65237,7 @@ async function probeCodexSubscription(broker, env, fetcher = fetch) {
       body: JSON.stringify({ executionId: broker.executionId })
     });
   } catch {
-    return "available";
+    return "missing-key";
   }
   if (response.ok) return "available";
   if (response.status === 401 || response.status === 403) return "rejected";
@@ -65248,7 +65250,7 @@ async function probeCodexSubscription(broker, env, fetcher = fetch) {
     }
     return "exhausted";
   }
-  return "available";
+  return "missing-key";
 }
 function providerProbe(env, broker = {}) {
   return (agent) => agent.credential === "subscription" ? agent.worker === "codex" ? probeCodexSubscription({ brokerUrl: broker.brokerUrl, executionId: broker.executionId ?? "" }, env) : probeClaudeSubscription(env.CLAUDE_CODE_OAUTH_TOKEN, agent.model, env.CLAUDE_CODE_VERSION ?? "") : agent.worker === "claude" ? probeClaude(env.ANTHROPIC_API_KEY, agent.model) : probeCodex(env.OPENAI_API_KEY, agent.model);
