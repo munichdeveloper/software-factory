@@ -27,6 +27,27 @@ merge:
   postMergeWorkflows: [] # Explicit workflow_dispatch hooks, e.g. docker-publish.yml.
 ```
 
+**Required checks (`merge.requiredChecks`)**
+
+`merge.requiredChecks` lists the checks that must be green on the exact head before the Factory merges. Put
+**only names of Actions jobs** there. The broker's token reads the jobs of the Actions workflows, not the check runs of
+external apps (GitGuardian, code-scanning services and the like). A required check of an external app is never seen
+and counts as missing for good: the pull request waits for it ("Prüfung … fehlt oder läuft noch") and never merges.
+
+`requiredChecks: []` is valid and means: this repository deliberately has **no required check**, for example a
+documentation repository without a test on pull requests. The default (`test-backend`, `test-frontend`, `test-docker`)
+and the upper bound of 30 entries stay as they are.
+
+- With `protection: factory` a validated pull request without any visible check goes through the checks step, the AI
+  review and the merge without waiting for a check. The review is told that the repository has no required check by
+  design; missing checks alone are then no reason to defer. Independent validation, the AI review, the risk class and
+  the approval rules stay prerequisites of every merge.
+- With `protection: github` the required checks of the branch rules remain mandatory, as before: without server-side
+  rules with strictly up-to-date required checks the Factory does not merge, whatever the list says.
+- A check the broker can see that is running or red still holds the merge, with or without a list. A red check run of an
+  external app that is not readable does not: GitHub then reports `UNSTABLE`, and the Factory merges as long as every
+  visible check is green and its own check run is set.
+
 Every pass reads every candidate pull request (#381). Branch updates, re-runs of failed
 checks, hand-overs and status notes are not limited, so one pull request can never hold the
 others back. Only fresh AI reviews (`maxReviewsPerRun`) and merges (`maxActionsPerRun`) are
