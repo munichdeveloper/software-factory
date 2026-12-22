@@ -43,6 +43,9 @@ workers:
   coding:
     enabled: true
     agents:
+      - agent: codex
+        model: gpt-6.1-sol
+        reasoningEffort: high
       - agent: claude
         model: claude-sonnet-5-5
         reasoningEffort: medium
