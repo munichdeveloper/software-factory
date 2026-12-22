@@ -11,7 +11,7 @@ type Slots = { services: Record<string, { extends?: { service: string }; network
 async function slots(env: string) {
   const dir = await mkdtemp(join(tmpdir(), 'sf-pool-slots-'));
   await writeFile(join(dir, '.env'), env);
-  execFileSync('bash', [script, dir], { stdio: 'pipe' });
+  execFileSync('bash', [script, dir], { stdio: 'pipe', env: { ...process.env, SF_POOL_SLOTS_ONLY: '1' } });
   // The !reset tag is Compose syntax; a plain YAML parser reads it as a custom tag.
   return parse(await readFile(join(dir, 'compose.slots.yaml'), 'utf8'), { customTags: [{ tag: '!reset', resolve: () => null }] }) as Slots;
 }

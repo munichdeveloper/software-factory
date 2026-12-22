@@ -5,6 +5,7 @@
 # volume the agent writes the slot's just-in-time configuration into. Slot names reach the broker and must be unique
 # across all machines of the pool, so a second machine needs its own SF_POOL_NAME.
 # Usage: slots.sh <pool directory>   (reads <pool directory>/.env, writes <pool directory>/compose.slots.yaml)
+# Then runs sandbox.sh, unless SF_POOL_SLOTS_ONLY=1 (tests).
 set -euo pipefail
 pool=${1:?pool directory}
 count=2 name=''
@@ -43,3 +44,6 @@ SLOT
 } > "$tmp"
 mv "$tmp" "$out"
 echo "$count slot(s): $(for ((n = 1; n <= count; n++)); do printf '%s ' "${name:+$name-}$n"; done)"
+# Called from here, not from setup.sh: on an update, a setup.sh from before sandbox.sh runs on with its own text after
+# the checkout, and this script is what it calls from the new one.
+[[ ${SF_POOL_SLOTS_ONLY:-} == 1 ]] || bash "$(dirname "$0")/sandbox.sh" "$pool"
