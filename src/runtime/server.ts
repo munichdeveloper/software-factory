@@ -170,7 +170,7 @@ async function codexToken(request: IncomingMessage, response: ServerResponse, be
   if (claims.repositoryVisibility !== 'private') { done(403, 'repository-not-private', { code: 'REPOSITORY_NOT_PRIVATE' }); return; }
   const run = await options.store.get(binding.repository.repositoryId, executionId);
   if (!run) { done(403, 'execution-unknown', { code: 'EXECUTION_NOT_FOUND' }); return; }
-  if (run.terminal || run.cancelled) { done(403, 'execution-ended', { code: 'EXECUTION_NOT_RUNNING' }); return; }
+  if (run.terminal || run.cancelled) { await codex.login.release(executionId).catch(() => {}); done(403, 'execution-ended', { code: 'EXECUTION_NOT_RUNNING' }); return; }
   if (!await codex.assigned(run)) { done(403, 'not-assigned', { code: 'CODEX_SUBSCRIPTION_NOT_ASSIGNED' }); return; }
   // Bound to the execution's own executor run: the registered wrapper on its executor ref, in the run the broker dispatched.
   // Any other workflow or run of the repository (a pull_request run on the Factory branch, too) is refused.
@@ -189,7 +189,8 @@ async function codexToken(request: IncomingMessage, response: ServerResponse, be
       const exhaustion = await codex.login.exhaustion().catch(() => null);
       done(429, 'exhausted', { code: 'CODEX_SUBSCRIPTION_EXHAUSTED', ...(exhaustion?.resetAt ? { resetAt: exhaustion.resetAt } : {}) }); return;
     }
-    done(503, `unavailable:${code}`, { code: 'CODEX_SUBSCRIPTION_UNAVAILABLE' });
+    // 409, not 503: released versions of the probe treat 409 as not usable; the real reason stays in the log line.
+    done(409, `unavailable:${code}`, { code: 'CODEX_SUBSCRIPTION_UNAVAILABLE' });
   }
 }
 

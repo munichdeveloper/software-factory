@@ -161,7 +161,13 @@ describe('the ChatGPT subscription (codex, credential subscription)', () => {
       .toEqual({ outcome: 'exhausted', resetAt: '2026-12-09T15:15:00.000Z' });
     expect(await probeCodexSubscription(broker, env, fetcher(401))).toBe('rejected');
     expect(await probeCodexSubscription(broker, env, fetcher(403))).toBe('rejected');
-    expect(await probeCodexSubscription(broker, env, fetcher(503))).toBe('available');
+  });
+  it.each([404, 500, 503])('counts a %i answer as not usable', async status => {
+    expect(await probeCodexSubscription(broker, env, fetcher(status))).toBe('missing-key');
+  });
+  it('counts a network error or timeout of the broker as not usable', async () => {
+    const down = (async (url: string) => { if (url.startsWith('https://actions.example')) return Response.json({ value: 'test-oidc-token' }); throw new TypeError('fetch failed'); }) as unknown as Parameters<typeof probeCodexSubscription>[2];
+    expect(await probeCodexSubscription(broker, env, down)).toBe('missing-key');
   });
   it('counts the entry as missing-key without OIDC permission or a broker address', async () => {
     expect(await probeCodexSubscription(broker, {}, fetcher(200))).toBe('missing-key');
