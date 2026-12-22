@@ -28,7 +28,9 @@ dispatched request; an execution dispatched before keeps none.
 **Probe.** In the `validate` job the entry is probed by fetching that token with the job's OIDC token (audience
 `software-factory-broker`; the job needs `id-token: write`, without it the entry counts as `missing-key`). 200 means
 available, 409 (the account is busy with another execution) and 429 (usage limit, with the reset time when the answer names
-it) mean exhausted, 401/403 rejected; the next agent is tried in the last three cases. When it is chosen, the selection
+it) mean exhausted, 401/403 rejected; the next agent is tried in the last three cases. Any other answer (for example 404
+from a route that is not wired, or 5xx), a network error and a timeout count as `missing-key`, and the next agent of the list
+runs as well. When it is chosen, the selection
 artifact reports `credential: subscription` and the `credential` output of the `validate` job is `subscription`, as with the
 Claude subscription.
 
