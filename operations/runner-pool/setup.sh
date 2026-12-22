@@ -23,13 +23,14 @@ if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1; t
   systemctl enable --now docker
 fi
 command -v git >/dev/null || apt-get install -y git
-for tool in curl jq; do command -v "$tool" >/dev/null || { apt-get update && apt-get install -y ca-certificates "$tool"; }; done
 
+# This script's content before the checkout: run from the checkout, $0 and $pool/setup.sh are the same file afterwards.
+self=$(sha256sum < "$0" || true)
 if [[ -d $dir/.git ]]; then git -C "$dir" fetch --quiet origin "$ref"; else git clone --quiet "$repo" "$dir"; git -C "$dir" fetch --quiet origin "$ref"; fi
 git -C "$dir" checkout --quiet --detach FETCH_HEAD
 pool=$dir/operations/runner-pool
 # An update can bring a new version of this script; run that one instead of the rest of the old one.
-if [[ -z ${SF_POOL_SETUP_REEXEC:-} ]] && ! cmp -s "$0" "$pool/setup.sh"; then
+if [[ -z ${SF_POOL_SETUP_REEXEC:-} && $self != "$(sha256sum < "$pool/setup.sh")" ]]; then
   SF_POOL_SETUP_REEXEC=1 exec bash "$pool/setup.sh" "${args[@]}"
 fi
 echo "runner pool at $(git -C "$dir" rev-parse --short HEAD)"
@@ -53,16 +54,8 @@ chown 1000:1000 "$pool/pool-token"; chmod 0400 "$pool/pool-token"
 
 # Plain "docker compose" in the pool directory then uses both files.
 grep -q '^COMPOSE_FILE=' "$pool/.env" || printf 'COMPOSE_FILE=compose.yaml:compose.slots.yaml\n' >> "$pool/.env"
+# Also sets up what the Codex sandbox needs (sandbox.sh); a failure there stops here, before any container is touched.
 bash "$pool/slots.sh" "$pool"
-# The Codex sandbox (bubblewrap) needs both of these (README.md). The profile comes first: if it cannot be built, the
-# script stops here, before any container is touched.
-bash "$pool/seccomp.sh" "$pool"
-# Ubuntu 24.04 keeps unprivileged user namespaces from configuring their network; Debian has no such setting.
-if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
-  echo 'kernel.apparmor_restrict_unprivileged_userns=0' > /etc/sysctl.d/60-sf-runner-pool.conf
-  chmod 0644 /etc/sysctl.d/60-sf-runner-pool.conf
-  sysctl -p /etc/sysctl.d/60-sf-runner-pool.conf
-fi
 cd "$pool"
 # --remove-orphans also stops slots beyond a lowered SF_POOL_SLOTS.
 docker compose up -d --build --remove-orphans
