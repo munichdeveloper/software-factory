@@ -46,6 +46,20 @@ Change the value and run setup.sh again; fewer slots stop the surplus ones. The 
 configurations by slot name, so every machine that joins the pool with the same token needs its own `SF_POOL_NAME`
 (for example `nuc` and `vm2`); two machines with the same slot names can get two runners for one job.
 
+## Codex sandbox
+
+Codex runs every shell command in a bubblewrap sandbox. setup.sh opens two things for it:
+
+- **Sysctl** (Ubuntu 24.04 only): `kernel.apparmor_restrict_unprivileged_userns=0` in
+  `/etc/sysctl.d/60-sf-runner-pool.conf`, else the sandbox fails with `loopback: Failed RTM_NEWADDR`. It applies to the
+  whole machine: every unprivileged process may then use user namespaces fully.
+- **Seccomp profile** of the runners: `seccomp-runner.json` (seccomp.sh) is Docker's default profile at a fixed commit
+  plus `pivot_root` for containers with `SYS_ADMIN`, else the sandbox fails with `pivot_root: Operation not permitted`.
+
+To undo both, run `sudo bash setup.sh --ref <release from before this change>` (it restarts the runners with Docker's
+default profile), then `sudo rm /etc/sysctl.d/60-sf-runner-pool.conf && sudo sysctl -w
+kernel.apparmor_restrict_unprivileged_userns=1` (the second command only where the setting exists).
+
 ## Checks
 
 - `cd /opt/sf-runner-pool/operations/runner-pool && docker compose logs agent`: `pool-agent-started`, then

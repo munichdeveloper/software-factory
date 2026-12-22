@@ -59,7 +59,8 @@ services:
     # As on the runtime host before #361: the Factory's coding job mounts and filters its coding account with sudo,
     # which needs SYS_ADMIN, NET_ADMIN and no AppArmor profile.
     cap_add: [SYS_ADMIN, NET_ADMIN]
-    security_opt: [apparmor:unconfined]
+    # seccomp-runner.json is Docker's default profile plus pivot_root for the Codex sandbox, written by seccomp.sh.
+    security_opt: [apparmor:unconfined, 'seccomp:./seccomp-runner.json']
     environment: { DOCKER_HOST: 'tcp://127.0.0.1:2375' }
     tmpfs: ['/tmp:size=2g']
     logging: { driver: json-file, options: { max-size: 10m, max-file: '3' } }

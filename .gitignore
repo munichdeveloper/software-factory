@@ -10,3 +10,4 @@ coverage/
 operations/runner-pool/.env
 operations/runner-pool/pool-token
 operations/runner-pool/compose.slots.yaml
+operations/runner-pool/seccomp-runner.json

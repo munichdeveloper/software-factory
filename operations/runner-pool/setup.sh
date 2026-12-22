@@ -23,6 +23,7 @@ if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1; t
   systemctl enable --now docker
 fi
 command -v git >/dev/null || apt-get install -y git
+for tool in curl jq; do command -v "$tool" >/dev/null || { apt-get update && apt-get install -y ca-certificates "$tool"; }; done
 
 if [[ -d $dir/.git ]]; then git -C "$dir" fetch --quiet origin "$ref"; else git clone --quiet "$repo" "$dir"; git -C "$dir" fetch --quiet origin "$ref"; fi
 git -C "$dir" checkout --quiet --detach FETCH_HEAD
@@ -53,6 +54,15 @@ chown 1000:1000 "$pool/pool-token"; chmod 0400 "$pool/pool-token"
 # Plain "docker compose" in the pool directory then uses both files.
 grep -q '^COMPOSE_FILE=' "$pool/.env" || printf 'COMPOSE_FILE=compose.yaml:compose.slots.yaml\n' >> "$pool/.env"
 bash "$pool/slots.sh" "$pool"
+# The Codex sandbox (bubblewrap) needs both of these (README.md). The profile comes first: if it cannot be built, the
+# script stops here, before any container is touched.
+bash "$pool/seccomp.sh" "$pool"
+# Ubuntu 24.04 keeps unprivileged user namespaces from configuring their network; Debian has no such setting.
+if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+  echo 'kernel.apparmor_restrict_unprivileged_userns=0' > /etc/sysctl.d/60-sf-runner-pool.conf
+  chmod 0644 /etc/sysctl.d/60-sf-runner-pool.conf
+  sysctl -p /etc/sysctl.d/60-sf-runner-pool.conf
+fi
 cd "$pool"
 # --remove-orphans also stops slots beyond a lowered SF_POOL_SLOTS.
 docker compose up -d --build --remove-orphans

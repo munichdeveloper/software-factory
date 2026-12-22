@@ -48,6 +48,11 @@ rules. The runner containers therefore have the capabilities `SYS_ADMIN` and `NE
 accounts, what the job mounted into their homes and their egress rules; the rules live in the network namespace of
 the slot's Docker daemon, which outlives the job.
 
+The Codex coding agent runs shell commands in a bubblewrap sandbox. For it the pool's setup script sets
+`kernel.apparmor_restrict_unprivileged_userns=0` on the machine where that setting exists (Ubuntu 24.04, which otherwise
+refuses the sandbox's network setup) and gives the runner containers Docker's default seccomp profile plus `pivot_root`
+(which the default does not list). How to undo both: [operations/runner-pool/README.md](../operations/runner-pool/README.md#codex-sandbox).
+
 Independent validation runs a project's checks as an account without `sudo` and with an empty environment. Two things
 a hosted runner provides are therefore part of the pool: the image carries Google Chrome (browser tests that select
 it, and the system libraries of Playwright's own Chromium), and the validation account is handed the runner's
