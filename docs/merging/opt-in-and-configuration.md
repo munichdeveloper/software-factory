@@ -27,7 +27,7 @@ merge:
   postMergeWorkflows: [] # Explicit workflow_dispatch hooks, e.g. docker-publish.yml.
 ```
 
-### Required checks (`merge.requiredChecks`)
+**Required checks (`merge.requiredChecks`)**
 
 `merge.requiredChecks` lists the checks that must be green on the exact head before the Factory merges. Put
 **only names of Actions jobs** there. The broker's token reads the jobs of the Actions workflows, not the check runs of
