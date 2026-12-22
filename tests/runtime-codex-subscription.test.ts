@@ -148,12 +148,22 @@ describe('POST /v1/codex-subscription/token', () => {
     const response = await f.call(sign(claimsOf({ run_id: '999' }, id)), { executionId: id });
     expect(response.status).toBe(403); expect(await response.json()).toEqual({ code: 'EXECUTION_RUN_MISMATCH' });
   });
+  it('releases the lease once the execution that holds it has ended', async () => {
+    const runs: Record<string, StoredRun | null> = { [idA]: run(idA), [idB]: run(idB) };
+    const f = await fixture(runs);
+    expect((await f.call(sign(claimsOf()))).status).toBe(200);
+    expect(f.memory.lease?.holder).toBe(idA);
+    runs[idA] = run(idA, { terminal: true });
+    expect((await f.call(sign(claimsOf()))).status).toBe(403);
+    expect(f.memory.lease).toBeNull();
+    expect((await f.call(sign(claimsOf({}, idB)), { executionId: idB })).status).toBe(200);
+  });
   it('keeps the lease when a repeated call of the same execution fails', async () => {
     const f = await fixture();
     expect((await f.call(sign(claimsOf()))).status).toBe(200);
     const login = f.memory.login;
     f.memory.login = { ...login!, ciphertext: encryptLogin('{}', key) };
-    expect((await f.call(sign(claimsOf()))).status).toBe(503);
+    expect((await f.call(sign(claimsOf()))).status).toBe(409);
     expect(f.memory.lease?.holder).toBe(idA);
     expect((await f.call(sign(claimsOf({}, idB)), { executionId: idB })).status).toBe(409);
   });

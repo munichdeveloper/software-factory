@@ -68,7 +68,7 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          CLAUDE_CODE_VERSION: '2.1.318' # keep equal to the harness's Claude Code version
+          CLAUDE_CODE_VERSION: '2.1.355' # keep equal to the harness's Claude Code version
         run: node bundle/factory.cjs validate-coding-execution --output coding-agent.json
       - name: Hand the validated request to the next jobs as a file
         env:

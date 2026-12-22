@@ -7,7 +7,7 @@ COPY tsconfig.json ./
 COPY src ./src
 COPY scripts/bundle.ts ./scripts/bundle.ts
 RUN npm run build && npm run bundle && npm prune --omit=dev --ignore-scripts
-RUN git init /harness && cd /harness && git remote add origin https://github.com/munichdeveloper/dev-agent-harness.git && git fetch --depth=1 origin 9ccc4debaa8900054809b9b6ecb3ad9f93ac3828 && git checkout --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = 9ccc4debaa8900054809b9b6ecb3ad9f93ac3828 && npm ci --ignore-scripts && npm run build && npm prune --omit=dev --ignore-scripts
+RUN git init /harness && cd /harness && git remote add origin https://github.com/munichdeveloper/dev-agent-harness.git && git fetch --depth=1 origin a4ac93afab828b4b86c666a1e4ce0e1645dfa9bd && git checkout --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = a4ac93afab828b4b86c666a1e4ce0e1645dfa9bd && npm ci --ignore-scripts && npm run build && npm prune --omit=dev --ignore-scripts
 
 FROM mirror.gcr.io/library/node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS base-runtime
 WORKDIR /app
@@ -85,7 +85,7 @@ CMD ["worker", "--file", "/app/package/worker-package.json"]
 # Claude Code for the broker's subscription fallback (llm/claude-code.ts): pinned like the executor's CLAUDE_CODE_VERSION.
 # Its install script fetches the native binary of the image's platform, so it is installed with scripts.
 FROM mirror.gcr.io/library/node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS claude-code
-ARG CLAUDE_CODE_VERSION=2.1.318
+ARG CLAUDE_CODE_VERSION=2.1.355
 RUN npm install --prefix /opt/claude-code --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
   && HOME=/tmp /opt/claude-code/node_modules/@anthropic-ai/claude-code/bin/claude.exe --version
 
@@ -116,6 +116,8 @@ CMD []
 FROM base-runtime AS broker
 COPY --from=claude-code /opt/claude-code /opt/claude-code
 COPY --from=codex-cli /opt/codex /opt/codex
+# The Codex CLI is a native binary and reads the system certificate store (Node brings its own list); base-runtime has none.
+COPY --from=worker-tools /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 # Used only with the deploy secrets BROKER_CODEX_AUTH_JSON and BROKER_CODEX_AUTH_KEY (CODEX_AUTH_JSON, CODEX_AUTH_KEY); without them nothing runs.
 ENV CODEX_BIN=/opt/codex/node_modules/.bin/codex
 # Used only with the deploy secret BROKER_CLAUDE_CODE_OAUTH_TOKEN (CLAUDE_CODE_OAUTH_TOKEN); without it nothing runs.

@@ -5,7 +5,7 @@
   "snapshotSchemaVersion": 1,
   "harness": {
     "repository": "munichdeveloper/dev-agent-harness",
-    "ref": "9ccc4debaa8900054809b9b6ecb3ad9f93ac3828",
+    "ref": "a4ac93afab828b4b86c666a1e4ce0e1645dfa9bd",
     "codingContractVersion": "3.0"
   },
   "dockerfile": "operations/temporal-runtime/Dockerfile",

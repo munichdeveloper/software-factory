@@ -48,16 +48,16 @@ export const noteLlmSelection = (selection: ModelSelection, routerChoice: string
  * with the call, so earlier calls keep theirs. Order: FACTORY_MODEL_PRICES (explicit override), the live list, the table
  * below (fallback while the list is unreachable or lacks a model). Without a price the cost stays unknown.
  *
- * Fallback table: Anthropic list prices in USD per million tokens (platform.claude.com pricing, 2026-11): input,
+ * Fallback table: Anthropic list prices in USD per million tokens (platform.claude.com pricing, 2026-12): input,
  * output, cache read, cache write (5-minute writes: 1.25 × input).
  */
 export type ModelPrice = [input: number, output: number, cacheRead: number, cacheWrite: number];
 export type PriceSource = 'configured' | 'live' | 'table';
 export const defaultModelPrices: Record<string, ModelPrice> = {
   'claude-fable-5-2': [8, 40, 0.2, 10], 'claude-fable-5-1': [10, 50, 1, 12.5], 'claude-fable-5': [10, 50, 1, 12.5],
-  'claude-opus-5-5': [4, 20, 0.2, 5], 'claude-opus-5': [5, 25, 0.5, 6.25], 'claude-opus-4-8': [5, 25, 0.5, 6.25],
+  'claude-opus-5-6': [4, 20, 0.2, 5], 'claude-opus-5-5': [4, 20, 0.2, 5], 'claude-opus-5': [5, 25, 0.5, 6.25], 'claude-opus-4-8': [5, 25, 0.5, 6.25],
   'claude-opus-4-7': [5, 25, 0.5, 6.25], 'claude-opus-4-6': [5, 25, 0.5, 6.25],
-  'claude-sonnet-5-5': [2, 10, 0.1, 2.5], 'claude-sonnet-5': [2, 10, 0.2, 2.5], 'claude-sonnet-4-6': [3, 15, 0.3, 3.75],
+  'claude-sonnet-5-6': [2, 10, 0.1, 2.5], 'claude-sonnet-5-5': [2, 10, 0.1, 2.5], 'claude-sonnet-5': [2, 10, 0.2, 2.5], 'claude-sonnet-4-6': [3, 15, 0.3, 3.75],
   'claude-haiku-5-5': [0.1, 0.5, 0.01, 0.125], 'claude-haiku-4-5': [1, 5, 0.1, 1.25]
 };
 /**
