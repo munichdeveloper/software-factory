@@ -121,7 +121,7 @@ export interface CostEvalStore {
 export interface CostEvalSettings { model: string; shadowModel: string | null; alertUsd: number; enabled: boolean }
 export const costEvalSettings = (env: Record<string, string | undefined>): CostEvalSettings => ({
   enabled: env.FACTORY_COST_EVAL !== 'off',
-  model: z.string().regex(/^claude-[a-z0-9.-]{1,80}$/).parse(env.FACTORY_COST_EVAL_MODEL || 'claude-sonnet-5-5'),
+  model: z.string().regex(/^claude-[a-z0-9.-]{1,80}$/).parse(env.FACTORY_COST_EVAL_MODEL || 'claude-sonnet-5-6'),
   shadowModel: env.FACTORY_COST_EVAL_SHADOW_MODEL ? z.string().regex(/^claude-[a-z0-9.-]{1,80}$/).parse(env.FACTORY_COST_EVAL_SHADOW_MODEL) : null,
   alertUsd: z.coerce.number().min(0).max(1000).parse(env.FACTORY_COST_EVAL_ALERT_USD ?? '3')
 });
@@ -195,7 +195,7 @@ const previousWeek = (now: Date) => {
   return new Date(monday - 7 * 86400000);
 };
 /** Once per week, Monday after 06:00 UTC: the Opus report of the previous week, stored and posted. */
-export async function weeklyCostReport(store: CostReportStore, claude: ClaudeCall | undefined, now: Date, model = 'claude-opus-5-5',
+export async function weeklyCostReport(store: CostReportStore, claude: ClaudeCall | undefined, now: Date, model = 'claude-opus-5-6',
   sink?: UsageAlertSink, channel?: string): Promise<boolean> {
   if (!claude || now.getUTCDay() !== 1 || now.getUTCHours() < 6) return false;
   const from = previousWeek(now), to = new Date(from.getTime() + 7 * 86400000), week = from.toISOString().slice(0, 10);

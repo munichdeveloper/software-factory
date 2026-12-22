@@ -112,7 +112,7 @@ export type PentestRole = z.infer<typeof pentestRoleSchema>;
 export const acceptanceRolesSchema = z.array(z.discriminatedUnion('kind', [bugHuntRoleSchema, uiReviewRoleSchema, pentestRoleSchema])).max(5)
   .refine(list => new Set(list.map(r => r.kind)).size === list.length, { message: 'each role kind may appear once' });
 /** The default model and effort of the bug hunt (Opus, high). */
-export const bugHuntModel = 'claude-opus-5-5', bugHuntEffort = 'high';
+export const bugHuntModel = 'claude-opus-5-6', bugHuntEffort = 'high';
 
 /**
  * Test API of the repository (`acceptance.api`, software-factory#708). With `login` the API tool signs in itself with the test login (`acceptance.login`):
@@ -413,7 +413,7 @@ export type ServiceResponse = z.infer<typeof serviceResponseSchema>;
 
 /** The limits, enforced in code on both sides. */
 export const acceptanceLimits = { runMs: 15 * 60000, runUsd: 2, /** For all roles together. */ dayUsd: 15, bugHuntMaxMs: 60 * 60000, bugHuntMaxUsd: 10, pentestMaxMs, pentestMaxUsd, retentionDays: 30, maxInvalidDays: 3, mergedWithinDays: 7 } as const;
-export const acceptanceModel = 'claude-sonnet-5-5', acceptanceEffort = 'medium';
+export const acceptanceModel = 'claude-sonnet-5-6', acceptanceEffort = 'medium';
 /** Labels of the ui-review role: defects (with harness:managed) and design suggestions (a person decides). */
 export const uiDefectLabel = 'sf:ui-pruefung', uiSuggestionLabel = 'sf:ui-vorschlag';
 export const acceptanceLabels = { passed: 'sf:abgenommen', partial: 'sf:teilweise-abgenommen', failed: 'sf:abnahme-fehlgeschlagen', not_testable: 'sf:abnahme-nicht-pruefbar' } as const;

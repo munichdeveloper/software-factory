@@ -32,7 +32,7 @@ const codingModel = z.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
 const codingEffort = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 function agentRules(entry: { agent: 'codex' | 'claude'; model: string; reasoningEffort: string }, context: z.RefinementCtx) {
   if (entry.agent === 'claude' && !/^claude-/.test(entry.model)) {
-    context.addIssue({ code: 'custom', path: ['model'], message: 'agent claude needs a Claude model, for example claude-opus-5-5' });
+    context.addIssue({ code: 'custom', path: ['model'], message: 'agent claude needs a Claude model, for example claude-opus-5-6' });
   }
   if (entry.agent === 'codex' && /^claude-/.test(entry.model)) {
     context.addIssue({ code: 'custom', path: ['model'], message: 'a Claude model needs agent claude' });
@@ -259,7 +259,7 @@ export const configSchema = z.strictObject({
        * after the runner failed before the agent started keeps agents. Without it every attempt uses agents (or agent). Optional without a default, so configurations that leave it out keep their hash.
        */
       retryAgents: codingAgentList().optional(),
-      /** The default is a Codex model; with agent claude name a Claude model such as claude-opus-5-5 or claude-sonnet-5-5. */
+      /** The default is a Codex model; with agent claude name a Claude model such as claude-opus-5-6 or claude-sonnet-5-6. */
       model: codingModel.default('gpt-6.1-sol'),
       /** max is available for Claude only. */
       reasoningEffort: codingEffort.default('high'),

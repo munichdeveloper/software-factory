@@ -10,24 +10,24 @@ router:
     candidates:
       - id: sonnet-medium
         agent: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         reasoningEffort: medium
         description: Clearly specified, contained changes in one area; bug fixes, small features, texts, tests.
       - id: opus-high
         agent: claude
-        model: claude-opus-5-5
+        model: claude-opus-5-6
         reasoningEffort: high
         description: Changes across several modules, new architecture, migrations, security or hard debugging.
   review:                       # merge review; likewise planner (llm.provider openai); the merge risk is never routed
     candidates:
       - id: sonnet-medium
         provider: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         reasoningEffort: medium
         description: Small pull requests with few files and a clear purpose.
       - id: opus-high
         provider: claude
-        model: claude-opus-5-5
+        model: claude-opus-5-6
         reasoningEffort: high
         description: Large pull requests, security-relevant or behaviour-changing code.
 ```

@@ -6,14 +6,14 @@ workers:
     enabled: true
     agents:
       - agent: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         reasoningEffort: medium
       - agent: codex
         model: gpt-6.1-sol
         reasoningEffort: high
     retryAgents:
       - agent: claude
-        model: claude-opus-5-5
+        model: claude-opus-5-6
         reasoningEffort: high
       - agent: codex
         model: gpt-6.1-sol

@@ -92,7 +92,7 @@ describe('ui-review: browser configuration of the service', () => {
       expect(a[a.indexOf('--output-dir') + 1]).toBe(join(dataDir, base.runId, b));
       expect(a).toContain('--save-trace'); expect(a).toContain('--save-video=1280x720');
     }
-    expect(seen.args[seen.args.indexOf('--model') + 1]).toBe('claude-sonnet-5-5'); expect(seen.args[seen.args.indexOf('--effort') + 1]).toBe('medium');
+    expect(seen.args[seen.args.indexOf('--model') + 1]).toBe('claude-sonnet-5-6'); expect(seen.args[seen.args.indexOf('--effort') + 1]).toBe('medium');
   });
   it('starts only the configured engines and honours model and effort', async () => {
     const { seen } = await play({ browsers: ['webkit'], model: 'claude-opus-5-5', reasoningEffort: 'high' });

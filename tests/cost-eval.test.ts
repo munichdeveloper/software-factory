@@ -81,9 +81,9 @@ describe('cost evaluator', () => {
     expect(prompt).toContain('No trace was recorded');
   });
   it('reads its settings from the environment', () => {
-    expect(costEvalSettings({})).toEqual({ enabled: true, model: 'claude-sonnet-5-5', shadowModel: null, alertUsd: 3 });
+    expect(costEvalSettings({})).toEqual({ enabled: true, model: 'claude-sonnet-5-6', shadowModel: null, alertUsd: 3 });
     expect(costEvalSettings({ FACTORY_COST_EVAL: 'off', FACTORY_COST_EVAL_SHADOW_MODEL: 'claude-haiku-5-5', FACTORY_COST_EVAL_ALERT_USD: '5' }))
-      .toEqual({ enabled: false, model: 'claude-sonnet-5-5', shadowModel: 'claude-haiku-5-5', alertUsd: 5 });
+      .toEqual({ enabled: false, model: 'claude-sonnet-5-6', shadowModel: 'claude-haiku-5-5', alertUsd: 5 });
     expect(() => costEvalSettings({ FACTORY_COST_EVAL_MODEL: 'gpt-5' })).toThrow();
   });
 });
@@ -105,7 +105,7 @@ describe('weekly cost report', () => {
     expect(await weeklyCostReport(store, claude, new Date('2026-11-30T08:00:00Z'), undefined, sink, 'C1')).toBe(false);
     expect(inputs).toHaveLength(1);
     expect(inputs[0]!.split('\n')).toHaveLength(1);
-    expect(saved).toEqual([['2026-11-23', 'claude-opus-5-5', report, null]]);
+    expect(saved).toEqual([['2026-11-23', 'claude-opus-5-6', report, null]]);
     expect(posts[0]).toContain('SF Kosten-Eval Woche ab 2026-11-23: 1 Läufe, 1.50 $ ausgegeben, angemessen wären etwa 0.30 $.');
     expect(posts[0]).toContain('• zu starkes Modell: 0.80 $ in 1 Läufen. Router-Schwelle anheben.');
   });

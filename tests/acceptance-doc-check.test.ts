@@ -83,7 +83,7 @@ describe('doc-check: briefing and call', () => {
       serviceRequestSchema.parse({ ...request, maxCostUsd: 5, docCheck: { ...docCheck, codeDir: code, docDir: code } }));
     expect(response).toMatchObject({ status: 'doc-check', costUsd: 0.4 });
     const call = calls[0]!;
-    expect(call[call.indexOf('--model') + 1]).toBe('claude-sonnet-5-5');
+    expect(call[call.indexOf('--model') + 1]).toBe('claude-sonnet-5-6');
     expect(call[call.indexOf('--effort') + 1]).toBe('medium');
     expect(call[call.indexOf('--max-budget-usd') + 1]).toBe('5');
   });

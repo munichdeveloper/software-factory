@@ -589,7 +589,7 @@ export async function main(args = process.argv.slice(2)) {
     watch.unref();
     const report = setInterval(() => {
       if (usageSink && usageChannel) void dailyUsageReport(store, usageSink, usageChannel, new Date()).catch(() => undefined);
-      if (costEvalSettings(process.env).enabled) void weeklyCostReport(store, claude, new Date(), process.env.FACTORY_COST_REPORT_MODEL || 'claude-opus-5-5', usageSink, usageChannel).catch(() => undefined);
+      if (costEvalSettings(process.env).enabled) void weeklyCostReport(store, claude, new Date(), process.env.FACTORY_COST_REPORT_MODEL || 'claude-opus-5-6', usageSink, usageChannel).catch(() => undefined);
     }, 600000);
     report.unref();
     // Deactivated API accounts are asked again once an hour and come back by themselves after a top-up (provider-hold.ts).
