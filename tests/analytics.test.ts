@@ -17,6 +17,8 @@ describe('model prices', () => {
     // Opus 5.5: 4 $ in, 20 $ out, 0.20 $ cache read per million tokens.
     expect(priceOf('claude-opus-5-5', tokens)).toBeCloseTo((1000 * 4 + 2000 * 20 + 100000 * 0.2) / 1e6, 10);
     expect(priceOf('gpt-6.1-sol', tokens)).toBeNull();
+    expect(priceOf('claude-opus-5-6', tokens)).toBe(priceOf('claude-opus-5-5', tokens));
+    expect(priceOf('claude-sonnet-5-6', tokens)).toBe(priceOf('claude-sonnet-5-5', tokens));
     expect(priceOf('claude-opus-5-5', null)).toBeNull();
     const table = modelPrices({ FACTORY_MODEL_PRICES: '{"gpt-6.1-sol":[1,8,0.1,0],"bad":[1]}' });
     expect(priceOf('gpt-6.1-sol', tokens, table)).toBeCloseTo((1000 + 16000 + 10000) / 1e6, 10);
