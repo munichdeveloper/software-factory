@@ -40,7 +40,9 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
   /** The GitHub client for another repository (the documentation repository of a `docs` asset); without it the client of this repository is used. */
   apiFor?: (repository: string) => Octokit;
   /** Whether `apiFor` found an own client for the repository (`doc-installation`) or fell back to the client of this repository. */
-  clientKind?: (repository: string) => 'doc-installation' | 'fallback' }): AcceptancePort {
+  clientKind?: (repository: string) => 'doc-installation' | 'fallback';
+  /** The own client of the private companion repository (`owner/name`), looked up at run time; may throw an error with `reason`. Without it the client of this repository is used. */
+  privateApi?: (slug: string) => Promise<Octokit> }): AcceptancePort {
   const [owner, repo] = a.repository.split('/') as [string, string];
   return {
     repository: a.repository, repositoryId: a.repositoryId, config: a.config,
@@ -163,17 +165,20 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
       privateRepository(slug) {
         const [pOwner, pRepo] = slug.split('/') as [string, string];
         const target = { owner: pOwner, repo: pRepo };
-        const findings = (state: 'open' | 'closed', since?: string, labels = 'sf:fehlersuche') => a.api.paginate(a.api.issues.listForRepo, { ...target, state, labels, ...(since ? { since } : {}), per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; });
+        // Only a success is remembered: a failed lookup is made again on the next access, so a later App approval works without a restart.
+        let client: Octokit | undefined;
+        const api = async () => client ??= a.privateApi ? await a.privateApi(slug) : a.api;
+        const findings = async (state: 'open' | 'closed', since?: string, labels = 'sf:fehlersuche') => { const c = await api(); return c.paginate(c.issues.listForRepo, { ...target, state, labels, ...(since ? { since } : {}), per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; }); };
         return {
-          async isPrivate() { return (await a.api.repos.get(target)).data.private === true; },
+          async isPrivate() { return (await (await api()).repos.get(target)).data.private === true; },
           async openIssueTitles(label) { return (await findings('open', undefined, label)).filter(i => !i.pull_request).map(i => i.title); },
           async closedFindings(since, label) {
             // `since` filters by update time: a closing after the last run is an update, so the issue is listed; the closing time decides.
             return (await findings('closed', since.toISOString(), label)).filter(i => !i.pull_request && i.closed_at && Date.parse(i.closed_at) >= since.getTime()).map(i => ({ number: i.number, title: i.title, body: i.body ?? '' }));
           },
-          async createIssue(title, body, labels) { return (await a.api.issues.create({ ...target, title, body, labels })).data.number; },
-          async comment(issue, body) { await a.api.issues.createComment({ ...target, issue_number: issue, body }); },
-          async reopen(issue) { await a.api.issues.update({ ...target, issue_number: issue, state: 'open' }); }
+          async createIssue(title, body, labels) { return (await (await api()).issues.create({ ...target, title, body, labels })).data.number; },
+          async comment(issue, body) { await (await api()).issues.createComment({ ...target, issue_number: issue, body }); },
+          async reopen(issue) { await (await api()).issues.update({ ...target, issue_number: issue, state: 'open' }); }
         };
       },
       async isPublic() { return (await a.api.repos.get({ owner, repo })).data.private === false; },
