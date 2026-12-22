@@ -48,19 +48,19 @@ workers:
         model: gpt-6.1-sol
         reasoningEffort: high
       - agent: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         reasoningEffort: medium
       - agent: claude
         credential: subscription
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         reasoningEffort: medium
     retryAgents:
       - agent: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         reasoningEffort: high
       - agent: claude
         credential: subscription
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         reasoningEffort: high
     validationWorkflow: null
   review: false
