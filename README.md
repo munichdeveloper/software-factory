@@ -104,11 +104,11 @@ The Factory consists of these parts (overview: [architecture](docs/architecture.
   [configuration](docs/configuration/acceptance-run-acceptance.md).
 - **SF Manager**: the tool to roll out and configure the Factory in a repository (for example "Mit Temporal
   ausrollen") and the place of human approvals. See [manager contract](docs/manager-contract.md).
-- **Monitor** ([software-factory-monitor](https://github.com/munichdeveloper/software-factory-monitor)): view of
-  the broker's data. Its monitor token reads the queue, timelines, acceptance results, events, cost analytics,
-  metrics, the incident log and intervention rate, and the ops audit and weekly ops review. It is read-only with one
-  exception: `POST /v1/limits/reactivate` reactivates a provider account remembered as exhausted, and the broker
-  records `monitor` as the actor.
+- **Monitor** ([software-factory-monitor](https://github.com/munichdeveloper/software-factory-monitor)): view of the
+  broker's data. Its monitor token reads the queue, timelines, acceptance results (with report files and run
+  schedule), events, cost analytics, metrics, the incident log and intervention rate, and the ops audit and weekly
+  ops review. It is read-only with one exception: `POST /v1/limits/reactivate` reactivates a provider account
+  remembered as exhausted, and the broker records `monitor` as the actor.
 
 Operations and recovery are described in [docs/operations/](docs/operations/README.md).
 
