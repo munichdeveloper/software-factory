@@ -16,9 +16,23 @@ The merge pass resolves these itself instead of handing the PR to a person (issu
   code rework any more. If the same check is red on the base as well (`base-red`), the PR stays red like any other
   and the status names that ("Dieselbe Prüfung ist auf der Basis ebenfalls rot"); it reaches the ops agent as an
   ordinary hang with this in its context.
-- **Other red checks** (not required, e.g. a secret scanner). They go back to rework like `request_changes`; the task
-  carries the check name and what it reports. A secret-scanner alert (e.g. GitGuardian) asks the worker to replace the
-  flagged value with an obvious placeholder; the Factory never dismisses or marks a finding itself. Without rework
+- **Red checks of external apps** (software-factory#999; not GitHub Actions, not the Factory's own check run, not in
+  `merge.requiredChecks` and not in the branch rules, e.g. a secret scanner such as GitGuardian). They start **no**
+  rework, block no gate and do not hold the merge as `UNSTABLE`. Instead the AI review (and, where it runs, the objection
+  check) gets name, title, summary and text of each failed external check as untrusted data (length limited) and must give
+  a reasoned verdict per check in its review text on the PR. Obviously invented test values are a false alarm: the merge
+  goes on. A possibly real secret or another real finding is a blocking finding and goes to rework like any other review
+  finding. The red check alone is no reason to `defer`. The Factory never closes or dismisses a finding at the scanner.
+  The check runs are read with an own token limited to `checks:read`; an installation without that right keeps working as
+  before, and the Factory logs this once (`merge-external-checks-unreadable`). A required check, red or not, and a red
+  Actions job act as before.
+  - **Still running.** An external check that still runs on the head makes the review wait for it for at most 5 minutes;
+    then the pass goes on without it.
+  - **Turns red later.** The review is repeated for a head whose external check turns red (changed result) after the
+    review; the same red check does not trigger another review. A check that turns red between the review and the merge
+    stops that merge and the next pass reviews again.
+- **Other red checks** (Actions jobs and other non-external checks that are not required). They go back to rework like
+  `request_changes`; the task carries the check name and what it reports. Without rework
   (`execution.rework` off, `execution.maxRetries` used up, not the latest attempt, not a Factory PR) the PR gets the
   merge step `ops` (a hang for the ops agent at once, without the 30 minutes, no `sf:needs-human`) with the check named.
 - **Open review threads.** Unresolved review comments go back to rework with their texts; the Factory resolves no

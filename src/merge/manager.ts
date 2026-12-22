@@ -1,3 +1,4 @@
+import { judgedOnly, requiredNames } from './external-checks.js';
 import type { Config } from '../config/index.js';
 import type { Snapshot } from '../types.js';
 import type { GitHubPort } from '../github/port.js';
@@ -95,7 +96,8 @@ export class MergeManager {
     // GitHub counts that check run into mergeStateStatus: while it is in progress the pull request reads UNSTABLE. Every
     // review then saw the state change under it and the gate never saw CLEAN (geschaeftsideen-web#57). UNSTABLE with every
     // other check passing is the Factory's own check run alone.
-    if (own && f.mergeState === 'UNSTABLE' && f.checks.every(c => passingStates.has(c.state))) f.mergeState = 'CLEAN';
+    const required = requiredNames(f, this.config);
+    if (own && f.mergeState === 'UNSTABLE' && f.checks.filter(c => !judgedOnly(c, required)).every(c => passingStates.has(c.state))) f.mergeState = 'CLEAN';
     this.heads.set(number, f.head);
     return f;
   }

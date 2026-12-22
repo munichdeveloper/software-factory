@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Config } from '../config/index.js';
 import type { LocatedReview, MergeReview, ReviewInput } from './contract.js';
 import type { RiskRecord } from './risk.js';
+import { externalCheckRules, externalChecksInput, withoutDetails } from './external-checks.js';
 import { claudeEffort, logFallback, type ClaudeCall, type FallbackTarget } from '../llm/claude.js';
 import { openaiTokens, recordLlmCall } from '../llm/analytics.js';
 import { chainFailure, openaiFailure } from '../llm/exhaustion.js';
@@ -52,13 +53,17 @@ Answer in German with objection true and at least one complete reason (change, m
 
 /** Added to the instructions when the head is a rework of an earlier reviewed head (`review.rework` is set). */
 export const reworkObjectionRules = `This head is a rework of an earlier reviewed head. The input carries rework: the findings of the earlier review and of earlier objection checks (findings) and the diff since the earlier reviewed head (changesSince). An objection is allowed ONLY if (a) an earlier finding or objection is not fixed, (b) the change since the earlier head introduces the problem, or (c) the pull request contains a fatal defect anywhere, also a new one in code the rework did not touch: irreversible data loss or corruption, a security hole, or a production outage. Every other new concern is NOT an objection: report it as a warning (field warnings) starting with "Folgeaufgabe:" and answer objection false. If changesSince is null or lists incomplete files, judge the whole pull request as for a first check. Set earlierFixed true ONLY when the earlier findings or objections are fixed by the change since the earlier head, which you state affirmatively after checking the diff; a check that merely finds nothing new leaves earlierFixed false.`;
-export const instructionsFor = (input: ObjectionInput) => input.review.rework ? `${objectionInstructions}\n${reworkObjectionRules}` : objectionInstructions;
+const externalObjectionRules = `${externalCheckRules} For you: a failed external check whose finding is real (a possibly real secret, another real defect) is a valid objection; an obviously invented test value is a false alarm and no objection. Give your verdict per failed external check in the reasons or, for a false alarm, in a warning.`;
+export const instructionsFor = (input: ObjectionInput) => {
+  const base = input.review.rework ? `${objectionInstructions}\n${reworkObjectionRules}` : objectionInstructions;
+  return externalChecksInput(input.review.facts).length ? `${base}\n${externalObjectionRules}` : base;
+};
 
 /** The model input: the review context of one part plus the review result and the risk record. */
 export function objectionPrompt({ review, mergeReview, risk }: ObjectionInput): string {
-  const { comments: _comments, ...facts } = review.facts; void _comments;
+  const { comments: _comments, ...facts } = withoutDetails(review.facts); void _comments;
   return JSON.stringify({ trustedScope: review.trustedScope, trustedInstructions: review.trustedInstructions,
-    untrustedFacts: facts, untrustedSourceTask: review.sourceTask ?? null, untrustedChanges: review.changes,
+    untrustedFacts: facts, untrustedExternalChecks: externalChecksInput(review.facts), untrustedSourceTask: review.sourceTask ?? null, untrustedChanges: review.changes,
     ...(review.baseFiles ? { untrustedBaseFiles: review.baseFiles } : {}), ...(review.part ? { reviewPart: review.part } : {}),
     ...(review.rework ? { rework: { reviewedHead: review.rework.reviewedHead, findings: review.rework.findings, changesSince: review.rework.changesSince } } : {}),
     reviewResult: { decision: mergeReview.decision, reason: mergeReview.reason, findings: mergeReview.findings },
