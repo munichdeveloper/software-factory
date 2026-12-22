@@ -182,6 +182,38 @@ export function scopedRuntimeGitHub(options: { appId: string; privateKey: string
   return scoped;
 }
 
+/** Why the private companion repository cannot be used; `reason` is what the acceptance log names. */
+export class CompanionUnavailable extends Error {
+  constructor(readonly reason: 'app-not-installed' | 'installation-not-allowed' | 'unreachable', message: string) { super(message); this.name = 'CompanionUnavailable'; }
+}
+/** The permissions of the companion repository's token: issues only (reading the metadata is included). */
+export const companionPermissions = { issues: 'write' } as const;
+/**
+ * The client for the private companion repository of `acceptance.privateRepository` (software-factory#995): the installation is looked up at run time with the
+ * App's JWT (the repository is no Factory repository and not registered), must be on the allow list, and the token is limited to the repository's numeric id and
+ * `issues: write`. Nothing is remembered: a later installation or allow-listing works on the next call.
+ */
+export async function companionGitHub(options: { appId: string; privateKey: string; slug: string; allowedInstallationIds: string | undefined }, fetcher: typeof fetch = fetch): Promise<Octokit> {
+  const [owner, repo] = options.slug.split('/') as [string, string];
+  let installationId: number;
+  try { installationId = await appInstallationId(options, owner, repo, fetcher); }
+  catch (error) {
+    if ((error as { status?: number }).status === 404) throw new CompanionUnavailable('app-not-installed', 'App not installed on the companion repository');
+    throw new CompanionUnavailable('unreachable', 'installation lookup failed');
+  }
+  if (!(options.allowedInstallationIds ?? '').split(',').map(x => x.trim()).includes(String(installationId))) throw new CompanionUnavailable('installation-not-allowed', 'installation not allow-listed');
+  let repositoryId: number;
+  try {
+    // The numeric id is needed for the scoped token; it is read with a token for this one repository that may only read metadata.
+    const silent = { debug() {}, info() {}, warn() {}, error() {} };
+    const app = new Octokit({ authStrategy: createAppAuth, auth: { appId: options.appId, privateKey: options.privateKey.replaceAll('\\n', '\n') }, request: { timeout: 20000, fetch: fetcher }, log: silent });
+    const { token } = z.object({ token: z.string().min(1) }).parse(await app.auth({ type: 'installation', installationId, repositoryNames: [repo], permissions: { metadata: 'read' } }));
+    const reader = new Octokit({ auth: token, request: { timeout: 20000, fetch: fetcher }, log: silent });
+    repositoryId = z.number().int().positive().safe().parse((await reader.repos.get({ owner, repo })).data.id);
+  } catch { throw new CompanionUnavailable('unreachable', 'repository id lookup failed'); }
+  return scopedRuntimeGitHub({ appId: options.appId, privateKey: options.privateKey, installationId, repositoryId, permissions: companionPermissions }, fetcher);
+}
+
 /**
  * The commit identity GitHub attributes to this App's bot user (`<id>+<slug>[bot]@users.noreply.github.com`), resolved
  * once per process: the slug from the App itself, the bot user's id from the public user record. A Factory commit

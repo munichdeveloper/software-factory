@@ -230,6 +230,15 @@ export interface AcceptanceDeps {
 }
 /** How many areas the broker names as the focus of a pentest run when no `focus` is configured. */
 const pentestFocusCount = 4;
+/** Why the private companion repository could not be used, in plain words for the neutral Slack notice (no details of a finding). */
+const privateReasonText: Record<string, string> = {
+  'app-not-installed': 'die GitHub-App ist dort nicht installiert',
+  'installation-not-allowed': 'die Installation ist nicht freigegeben',
+  'not-private': 'das Repo ist nicht privat',
+  'issue-not-permitted': 'die App darf dort keine Issues anlegen',
+  'unreachable': 'es ist aus einem anderen Grund nicht erreichbar',
+  'not-supported': 'es ist nicht erreichbar'
+};
 const defaultMonitorUrl = 'https://sf-monitor.srv2127002.hstgr.cloud/abnahmen';
 
 export class AcceptanceRunner {
@@ -269,6 +278,8 @@ export class AcceptanceRunner {
         try { if (await this.runRepository(port) === 'stop') { stopped = true; break; } }
         catch (error) { this.log({ repository: port.repository, outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
       }
+      // Security findings that only reached the monitor are passed on to the private companion repository, also when no role is due today.
+      for (const port of this.deps.ports()) await this.catchUpFindings(port).catch(error => this.log({ repository: port.repository, outcome: 'catch-up-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
       // The bug hunt comes after the acceptance and not when the acceptance stopped for a limit (account, cost, service): it shares the day's budget and the account.
       if (!stopped) for (const port of this.deps.ports()) {
         try { if (await this.runBugHunt(port) === 'stop') { rolesStopped = true; break; } }
@@ -285,6 +296,14 @@ export class AcceptanceRunner {
         catch (error) { this.log({ repository: port.repository, role: 'pentest', outcome: 'error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }); }
       }
     } finally { this.busy = false; }
+  }
+
+  /** The stored completed runs of bug hunt and pentest whose findings wait in the monitor: each is offered to the private companion repository again. Sends no Slack message. */
+  private async catchUpFindings(port: AcceptancePort): Promise<void> {
+    if (!(await port.config()).acceptance?.privateRepository) return;
+    const records = (await this.deps.store.list(acceptanceLimits.retentionDays, this.now(), port.repository))
+      .filter(r => (r.role === 'bug-hunt' || r.role === 'pentest') && r.status === 'completed' && r.findings?.some(f => f.published === 'monitor' && (f.security || r.role === 'pentest')));
+    for (const r of records) await this.publishFindings(port, r, true).catch(error => this.log({ repository: port.repository, role: r.role, outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
   }
 
   /** The names of logins, API token and database URL must be this repository's own (the Factory's names); otherwise no run starts and nothing is spent. */
@@ -720,7 +739,7 @@ export class AcceptanceRunner {
    * finding becomes a private draft of a repository security advisory. Without the App's permission (403/404) nothing public is written: the finding stays in the monitor
    * and Slack gets a neutral notice with the monitor link only. No public text names details of a security finding.
    */
-  async publishFindings(port: AcceptancePort, record: RunRecord): Promise<void> {
+  async publishFindings(port: AcceptancePort, record: RunRecord, catchUp = false): Promise<void> {
     if (record.role !== 'bug-hunt' && record.role !== 'pentest' || record.status !== 'completed' || !record.findings) return;
     // A pentest finding is always a security finding and only takes the private way (software-factory#822): private repository (label sf:pentest), advisory draft, monitor.
     const pentest = record.role === 'pentest', title = pentest ? 'Pentest' : 'Fehlersuche', privateLabel = pentest ? pentestLabel : 'sf:fehlersuche';
@@ -730,12 +749,14 @@ export class AcceptanceRunner {
       await this.deps.store.write(current);
     };
     const monitor = this.link(record.id);
-    let failure: unknown, withheld = false;
+    let failure: unknown, withheld = false, unavailable: string | undefined;
     // The private companion repository (software-factory#796) is checked once, and only when a security finding or a re-check needs it.
     let priv: PrivateRepositoryPort | null | undefined;
-    const privateRepo = async () => priv !== undefined ? priv : priv = await this.privateRepository(port, (await port.config()).acceptance, pentest ? 'pentest' : 'bug-hunt');
+    const privateRepo = async () => priv !== undefined ? priv : priv = await this.privateRepository(port, (await port.config()).acceptance, pentest ? 'pentest' : 'bug-hunt', reason => { unavailable = reason; });
     for (const [index, f] of record.findings.entries()) {
-      if (f.published !== 'pending') continue;
+      // The catch-up (software-factory#995): a security finding that only reached the monitor is tried again for the private repository, and for nothing else.
+      const retry = catchUp && f.published === 'monitor' && (f.security || pentest);
+      if (f.published !== 'pending' && !retry) continue;
       try {
         if (!f.security && !pentest) {
           const body = `Die Fehlersuche hat auf der Testinstanz einen Fehler gefunden.\n\nGefunden von: Fehlersuche ${record.id}\n\nSchwere: ${f.severity}\n\n## Schritte\n\n${f.steps.map((s, i) => `${i + 1}. ${line(s, 500)}`).join('\n')}\n\n` +
@@ -750,15 +771,24 @@ export class AcceptanceRunner {
         const companion = await privateRepo();
         if (companion) {
           try {
-            const number = await companion.createIssue(`${title}: ${line(f.title, 200)}`.slice(0, 250), description, [privateLabel]);
+            // Each finding once: an open issue with the same title and label is the finding's issue already (a run that crashed after creating it).
+            const wanted = `${title}: ${line(f.title, 200)}`.slice(0, 250);
+            if ((await companion.openIssueTitles(privateLabel)).includes(wanted)) {
+              this.log({ repository: port.repository, role: record.role, outcome: 'private-issue-exists' });
+              await save(index, { published: 'private-issue', reference: String((await port.config()).acceptance?.privateRepository) });
+              continue;
+            }
+            const number = await companion.createIssue(wanted, description, [privateLabel]);
             await save(index, { published: 'private-issue', reference: `${(await port.config()).acceptance?.privateRepository}#${number}` });
             continue;
           } catch (error) {
             const status = (error as { status?: number }).status;
             if (status !== 403 && status !== 404) throw error;
-            this.log({ repository: port.repository, role: record.role, outcome: 'private-repository-unavailable', reason: 'issue-not-permitted' });
+            unavailable = 'issue-not-permitted';
+            this.log({ repository: port.repository, role: record.role, outcome: 'private-repository-unavailable', reason: unavailable });
           }
         }
+        if (retry) continue;
         try {
           if (!hunt) throw Object.assign(new Error('no advisory port'), { status: 404 });
           const id = await hunt.createAdvisory({ summary: line(f.title, 1024), description, severity: f.severity });
@@ -786,21 +816,22 @@ export class AcceptanceRunner {
         } catch (error) { failure ??= error; }
       }
     }
-    if (withheld) await port.notify?.(`${title} ${record.repository}: Ein Befund liegt nur im Monitor vor (keine private Security Advisory möglich). Bitte dort prüfen: ${monitor}`).catch(() => undefined);
+    const why = unavailable ? privateReasonText[unavailable] : undefined;
+    if (withheld && !catchUp) await port.notify?.(`${title} ${record.repository}: Ein Befund liegt nur im Monitor vor (keine private Security Advisory möglich${why ? `; das private Begleit-Repo ist nicht nutzbar: ${why}` : ''}). Bitte dort prüfen: ${monitor}`).catch(() => undefined);
     if (failure) throw failure;
   }
 
   /** The verified private companion repository of the configuration, else null with the reason in the log (the earlier behavior then applies). */
-  private async privateRepository(port: AcceptancePort, acceptance: AcceptanceConfig | undefined, role: 'bug-hunt' | 'pentest' = 'bug-hunt'): Promise<PrivateRepositoryPort | null> {
+  private async privateRepository(port: AcceptancePort, acceptance: AcceptanceConfig | undefined, role: 'bug-hunt' | 'pentest' = 'bug-hunt', failed?: (reason: string) => void): Promise<PrivateRepositoryPort | null> {
     const slug = acceptance?.privateRepository;
     if (!slug) return null;
-    const log = (reason: string) => this.log({ repository: port.repository, role, outcome: 'private-repository-unavailable', reason });
+    const log = (reason: string) => { failed?.(reason); this.log({ repository: port.repository, role, outcome: 'private-repository-unavailable', reason }); };
     const repo = port.bugHunt?.privateRepository?.(slug);
     if (!repo) { log('not-supported'); return null; }
     try {
       if (await repo.isPrivate()) return repo;
       log('not-private');
-    } catch { log('unreachable'); }
+    } catch (error) { const reason = (error as { reason?: unknown }).reason; log(typeof reason === 'string' && reason in privateReasonText ? reason : 'unreachable'); }
     return null;
   }
 
