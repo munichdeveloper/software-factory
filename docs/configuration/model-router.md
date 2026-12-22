@@ -56,7 +56,7 @@ before the per-account choice keep their former shape (routed agent first, the l
 `retryAgents`. Broker-side candidates run with the broker's keys: `provider: claude` needs its Anthropic key, `openai`
 its OpenAI key; a candidate that cannot run, or fails, falls back to the configured chain (Claude first, OpenAI second).
 A static configuration (`provider: llm` with `llm.provider: static`) is never routed. A purpose without `candidates` is not
-routed, and each purpose takes 2 to 6 candidates with unique ids; the candidates are also the floor, so leave out cheap
+routed, and each purpose (`coding`, `review`, `planner`) takes 2 to 16 candidates with unique ids; the candidates are also the floor, so leave out cheap
 options where a cheap answer is not acceptable (e.g. no `low` effort for reviews).
 
 The router never blocks. Without the broker's key for the chosen endpoint (deploy secrets in the environment
