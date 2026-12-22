@@ -8,7 +8,7 @@ This collection document is split into topic files, so that changes to different
 - [Stacks: where the executor workflow comes from](stacks-where-the-executor-workflow-comes-from.md) (22 lines)
 - [Uncertain dispatch](uncertain-dispatch.md) (21 lines)
 - [A pool job is not served](a-pool-job-is-not-served.md) (37 lines)
-- [Provider hold: every account is used up](provider-hold-every-account-is-used-up.md) (47 lines)
+- [Provider hold: every account is used up](provider-hold-every-account-is-used-up.md) (68 lines)
 - [ChatGPT subscription login (Codex)](chatgpt-subscription-login-codex.md) (16 lines)
 - [Intervention rate (Eingriffsquote)](intervention-rate-eingriffsquote.md) (45 lines)
 - [GitHub request limit: who uses it, and the reserve](github-request-limit-who-uses-it-and-the-reserve.md) (23 lines)

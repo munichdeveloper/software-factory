@@ -26,15 +26,23 @@ The broker keeps GitHub's last answer per URL for conditional requests (ETag, a 
 
 After every reconciliation the broker keeps, in memory, the queue of each bound repository: every open managed task
 with its stage (`starting`, `running`, `awaiting-approval`, `awaiting-subscription-approval`, `retry`, `queued`, `awaiting-grant`, `refused`, `blocked`,
-`awaiting-pr`, `failed`), the active run, attempts, priority, `Depends on:` issues, pull requests, the fixed reason code
+`awaiting-pr`, `awaiting-person` (a documentation pull request that waits for a person to merge it), `failed`, `closed`),
+the active run, attempts, priority, `Depends on:` issues, pull requests, the fixed reason code
 where one applies, and the repository's worker slots. The stage is the same fact the task's status comment states
 (`statusView` in `src/manager/status.ts`). The view is built from the state the reconciliation already read, so it costs
 no GitHub request. A failed reconciliation keeps the last view and adds its fixed reason code; after a broker restart a
-repository shows up again after its next pass.
+repository shows up again after its next pass. A closed task stays in the view (stage `closed`) for another 24 hours,
+counted from the issue's last update, if it ran at least once.
 
-`GET /v1/queue` returns the view of all repositories. It accepts `FACTORY_MONITOR_TOKEN` (read-only, at least 32
-characters and distinct from the manager and worker tokens; it opens nothing else) or the manager token. Unset, only the
-manager token opens it. The view contains issue titles, so it is for authenticated operators only: its consumer is
+Besides the repositories, the view carries the global account limits in `accountLimits[]` (see
+[Provider hold](operations/provider-hold-every-account-is-used-up.md)): `account`, `label`, `kind` (`subscription` or
+`api`), `state` (`exhausted` for a subscription, `disabled` for an API account), `since`, `resetAt` (the reported reset
+time, else `null`) and `resumesAt` (when the account is expected back; `null` for a deactivated API account).
+
+`GET /v1/queue` returns the view of all repositories. It accepts `FACTORY_MONITOR_TOKEN` (at least 32
+characters and distinct from the manager and worker tokens) or the manager token. Unset, only the manager token opens it.
+Besides the queue, the monitor token opens the broker's other read-only views (for example `GET /v1/events` and
+`GET /v1/analytics`) and one write, `POST /v1/limits/reactivate`. The view contains issue titles, so it is for authenticated operators only: its consumer is
 [software-factory-monitor](https://github.com/munichdeveloper/software-factory-monitor), which joins `sf-runtime-api` like
 the SF Manager. In production the token comes from the GitHub secret `BROKER_MONITOR_TOKEN` of this repository's
 `production` environment through the deploy wrapper's `deploy-env`.
