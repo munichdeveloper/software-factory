@@ -14,7 +14,8 @@ export const safe = (s: string) => s.replaceAll('@', '@\u200b').replaceAll('<', 
 // The broker's own display-only risk and hand-over labels are no input of a review: setting them must not invalidate it.
 export const factsKey = (f: MergeFacts) => ({ ...f, comments: [], labels: f.labels.filter(l => !l.startsWith('sf:risk-') && l !== needsHumanLabel).sort(),
   nativeRequiredChecks: [...f.nativeRequiredChecks].sort(),
-  checks: [...f.checks].sort((a, b) => `${a.name}:${a.state}`.localeCompare(`${b.name}:${b.state}`)) });
+  // An external check that is not red counts the same whether it runs or passes: only a red one changes what the review judges.
+  checks: f.checks.map(c => c.external && !failedCheck(c.state) ? { ...c, state: 'nicht-rot', summary: undefined, detail: undefined } : c).sort((a, b) => `${a.name}:${a.state}`.localeCompare(`${b.name}:${b.state}`)) });
 /** A review that stops the merge of its head: changes requested, deferred to a person, or a blocking finding. */
 export const rejects = (review: MergeReview | LocatedReview) => review.findings.some(x => x.severity === 'blocking') || ['request_changes', 'defer'].includes(review.decision);
 export const failedCheck = (state: string) => ['failure', 'timed_out', 'cancelled', 'startup_failure', 'error'].includes(state);

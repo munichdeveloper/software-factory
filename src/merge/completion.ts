@@ -5,6 +5,7 @@ import { stackBranch, stackBranchOrigin, stackComplete, stackOf } from '../state
 import type { MergeFacts } from './contract.js';
 import type { MergeManager } from './manager.js';
 import { followUps } from './review.js';
+import { externalFailures } from './external-checks.js';
 import { mergeGate } from './gate.js';
 import { dokuLow } from './doku.js';
 import { safe, blockedLabel, behind, type AlreadyOnBase, type Work, type Finishing } from './shared.js';
@@ -128,6 +129,13 @@ export async function finishStep(this: MergeManager, c: Finishing): Promise<void
   }
   // Whatever got here (a branch update was the only action left), a documentation pull request above `low` (or without a risk class) is never merged by the Factory.
   if (this.dokuPull(live, liveOwner) && !dokuLow(c.riskRecord)) { await this.dokuHold(live, number); return; }
+  // An external check that turned red on this head after the review was made: nobody judged it, so the pass reviews again before any merge.
+  const judged = new Set(externalFailures(f, this.config).map(x => JSON.stringify([x.name, x.state, x.detail ?? null])));
+  const late = externalFailures(live, this.config).filter(x => !judged.has(JSON.stringify([x.name, x.state, x.detail ?? null])));
+  if (late.length) {
+    const why = `Die externe Prüfung ${late.map(x => x.name).join(', ')} ist nach dem Review fehlgeschlagen; vor dem Merge folgt ein neues Review.`;
+    this.note(number, 'checks', why); await this.explain(live, why); return;
+  }
   const gate = mergeGate(live, this.config);
   if (gate) { this.note(number, 'gate', gate); await this.explain(live, gate); return; }
   // One merge moves the base: further merges wait for the next pass, which checks them against the new base (#381).

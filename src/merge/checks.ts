@@ -2,6 +2,7 @@ import { hash } from '../state/identity.js';
 import { needsHumanLabel } from './contract.js';
 import type { MergeManager } from './manager.js';
 import { checksReview, threadsReview } from './conflict.js';
+import { externalWaitMs, judgedOnly } from './external-checks.js';
 import { failedCheck, blockedLabel, passingStates, behind, baseChanged, type Candidate } from './shared.js';
 
 /** A required check that is missing while nothing runs may still be created by a workflow that starts later; a person takes over after this grace. */
@@ -41,7 +42,8 @@ export async function checksStep(this: MergeManager, c: Candidate): Promise<bool
       await this.explain(f, `Pflichtprüfung ${failed.map(c => c.name).join(', ')} ist fehlgeschlagen; kein Review und kein Merge für diesen Stand.${baseText} Die Factory startet hier keine Nacharbeit und keinen Neustart: der Ops-Agent entscheidet, ob der Code nachgearbeitet, die Jobs neu gestartet werden oder gewartet wird.`); return true;
     }
     // Any other red check goes back to rework with what it reports (issue #251); the Factory never dismisses a scanner finding.
-    const red = f.checks.filter(c => failedCheck(c.state));
+    // A red check of an external app that is not required goes to the review instead (and the objection check): no rework from here.
+    const red = f.checks.filter(c => failedCheck(c.state) && !judgedOnly(c, required));
     if (red.length && canRework) {
       at.phase = 'Nacharbeit wegen fehlgeschlagener Prüfung';
       const key = hash({ protocol: 'sf-merge-checks-rework-v1', repository: this.api.repository.toLowerCase(), head: f.head, checks: red.map(c => `${c.name}:${c.state}`).sort() });
@@ -60,7 +62,7 @@ export async function checksStep(this: MergeManager, c: Candidate): Promise<bool
     }
     // A review of a state whose checks are still running would only defer, and be repeated for each check. A workflow
     // waiting in action_required is the exception: it never ends by itself, the review explains the gate and defers.
-    const running = f.checks.filter(c => !passingStates.has(c.state) && !failedCheck(c.state) && c.state !== 'action_required').map(c => c.name);
+    const running = f.checks.filter(c => !judgedOnly(c, required) && !passingStates.has(c.state) && !failedCheck(c.state) && c.state !== 'action_required').map(c => c.name);
     const pending = [...new Set([...running, ...required.filter(name => !f.checks.some(c => c.name === name))])];
     if (pending.length && !actionRequired) {
       // Up to date and waiting for its checks: this pull request is the front; the others stay where they are.
@@ -85,6 +87,18 @@ export async function checksStep(this: MergeManager, c: Candidate): Promise<bool
       }
       this.note(number, 'checks', `Prüfung ${pending.join(', ')} fehlt oder läuft noch.`);
       await this.explain(f, `Prüfung ${pending.join(', ')} fehlt oder läuft noch; Review und Merge folgen danach.`); return true;
+    }
+    // A check of an external app that still runs on this head: the review waits for it at most 5 minutes, then goes on without it.
+    const externalRunning = f.checks.filter(c => judgedOnly(c, required) && !passingStates.has(c.state) && !failedCheck(c.state)).map(c => c.name);
+    if (externalRunning.length && !actionRequired) {
+      const waitKey = `merge-external-wait:${hash({ head: f.head, names: [...externalRunning].sort() })}`;
+      const since = this.events(f).find(e => e.key === waitKey)?.at;
+      if (!since) await this.event(f, waitKey, { type: 'merge_status', head: f.head, base: f.base, reason: `Prüfung ${externalRunning.join(', ')} einer externen App läuft noch; das Review wartet höchstens 5 Minuten.` });
+      if (!since || Date.now() - Date.parse(since) < externalWaitMs) {
+        this.occupyFront(c.pass, f);
+        this.note(number, 'checks', `Externe Prüfung ${externalRunning.join(', ')} läuft noch.`);
+        await this.explain(f, `Externe Prüfung ${externalRunning.join(', ')} läuft noch; das Review wartet höchstens 5 Minuten darauf und folgt danach.`); return true;
+      }
     }
   }
   if (f.state !== 'open' || f.draft || !f.sameRepository || f.labels.some(l => ['sf:blocked', 'harness:blocked'].includes(l))) {
