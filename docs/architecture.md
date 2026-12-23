@@ -65,7 +65,7 @@ its own per-run limits. Process separation is not an OS sandbox for hostile code
 The digest test worker and isolated Codex coding adapter are implemented solely
 in the Harness repository. Coding uses request/artifact contract 3.0 and a
 prepare/execution/publish workflow of the Temporal runtime. Only SF (the broker)
-owns GitHub publication; see README.
+owns GitHub publication; see [Temporal runtime](temporal-runtime.md).
 
 For deterministic (non-coding) installations the target's wrapper owns cron and
 concurrency and calls a pinned SF composite Action. SF is public; GitHub downloads the pinned action and its checked-in deterministic
