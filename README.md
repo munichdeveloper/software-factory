@@ -211,3 +211,7 @@ npm run check      # build, lint, tests, workflow validation
 
 [Development](docs/development.md) covers integration tests, generated files and releases. Bug reports and questions are
 welcome as [issues](https://github.com/munichdeveloper/software-factory/issues).
+
+## License
+
+[MIT](LICENSE)
