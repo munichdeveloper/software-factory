@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { runProcess, type ProcessRunner } from '../llm/claude-code.js';
-import { acceptanceApiBound, acceptanceDatabaseBound, acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, bugHuntAnswerSchema, bugHuntEffort, docCheckAnswerSchema, docCheckMaxUsd, pentestAnswerSchema, pentestAreas, pentestHintLimits, type DocKind, bugHuntModel, browserEngines, defaultViewports, extraLoginBound, maxFindings, maxUiDefects, maxUiSuggestions, uiReviewAnswerSchema, type BrowserEngine, serviceRequestSchema, type ServiceRequest, type ServiceResponse } from './contract.js';
+import { acceptanceApiBound, acceptanceDatabaseBound, acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, bugHuntAnswerSchema, bugHuntEffort, docCheckAnswerSchema, docCheckMaxUsd, pentestAnswerSchema, pentestAreas, pentestHintLimits, type DocKind, bugHuntModel, browserEngines, defaultViewports, extraLoginBound, maxFindings, maxUiDefects, maxUiSuggestions, uiReviewAnswerSchema, type BrowserEngine, serviceRequestSchema, type ServiceRequest, type ServiceResponse, type InvalidReason } from './contract.js';
 import { realpath } from 'node:fs/promises';
 import { loadSource, removeTree, type SourceResult } from './source.js';
 
@@ -380,17 +380,45 @@ export async function settleVideo(outputDir: string, videoTmp: string, waitMs = 
   }
 }
 
+/** Environment variables whose values never reach the log, besides the model credentials and the test-login namespace. */
+const secretEnvNames = /TOKEN|KEY|SECRET|PASSW|DATABASE|PROXY/i;
+/**
+ * The answer `invalid` with its reason, and why in the service log (event `invalid`): exit code and the CLI's own messages, each cut to
+ * 300 characters, with every credential of the service and anything shaped like a key or a login in a URL removed.
+ */
+function invalid(settings: ServiceSettings, request: ServiceRequest, reason: InvalidReason, costUsd: number, details: Record<string, string | number | null> = {}): ServiceResponse {
+  const secrets = [...settings.credentials.flatMap(c => Object.values(c)),
+    ...Object.entries(settings.env).flatMap(([name, value]) => value && (secretEnvNames.test(name) || acceptanceEnvName.safeParse(name).success) ? [value] : [])]
+    // Longest first, so a secret that contains another one leaves no rest behind.
+    .filter(value => value.length >= 3).sort((a, b) => b.length - a.length);
+  const clean = (text: string) => secrets.reduce((out, secret) => out.split(secret).join('[secret]'), text)
+    .replace(/sk-ant-[A-Za-z0-9_-]+/g, '[key]').replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[token]').replace(/(:\/\/)[^\s/@]+@/g, '$1[login]@')
+    .replace(/\s+/g, ' ').trim().slice(-300);
+  console.warn(JSON.stringify({ service: 'factory-acceptance', event: 'invalid', runId: request.runId, reason,
+    ...Object.fromEntries(Object.entries(details).map(([k, v]) => [k, typeof v === 'string' ? clean(v) : v])) }));
+  return { status: 'invalid', reason, costUsd };
+}
+
+/** The CLI's output has no result object: an exit with an error is a CLI error, else the output cannot be read. */
+const unreadable = (settings: ServiceSettings, request: ServiceRequest, costUsd: number, result: { code: number; stdout: string; stderr?: string }) =>
+  invalid(settings, request, result.code === 0 ? 'unreadable-output' : 'cli-error', costUsd, { exitCode: result.code, stdoutBytes: result.stdout.length, message: result.stdout, stderr: result.stderr ?? '' });
+const cliError = (settings: ServiceSettings, request: ServiceRequest, costUsd: number, result: { code: number; stderr?: string }, parsed: z.infer<typeof resultSchema>) =>
+  invalid(settings, request, 'cli-error', costUsd, { exitCode: result.code, subtype: parsed.subtype ?? null, apiStatus: parsed.api_error_status ?? null,
+    message: typeof parsed.result === 'string' ? parsed.result : null, stderr: result.stderr ?? '' });
+const mismatch = (settings: ServiceSettings, request: ServiceRequest, costUsd: number, result: { code: number; stderr?: string }, error: z.ZodError) =>
+  invalid(settings, request, 'schema-mismatch', costUsd, { exitCode: result.code, message: error.issues.map(i => `${i.path.join('.') || '(answer)'}: ${i.message}`).join('; '), stderr: result.stderr ?? '' });
+
 /** Role doc-check: the two unpacked archives are served read-only by the source tool; no browser, login, API or database. */
 async function docCheckRun(settings: ServiceSettings, request: ServiceRequest, run: ProcessRunner): Promise<ServiceResponse> {
   const check = request.docCheck;
-  if (!check) return { status: 'invalid', costUsd: 0 };
+  if (!check) return invalid(settings, request, 'invalid-request', 0, { message: 'doc-check without documents' });
   const outputDir = join(settings.dataDir, request.runId), work = await mkdtemp(join(settings.tmp ?? tmpdir(), 'sf-acceptance-'));
   try {
     await mkdir(outputDir, { recursive: true });
     if (!settings.credentials.length) return { status: 'limit', reason: 'usage', costUsd: 0 };
     // Both directories must exist (the broker unpacked the archives before the call).
     const codeDir = await realpath(check.codeDir).catch(() => null), docDir = await realpath(check.docDir).catch(() => null);
-    if (!codeDir || !docDir) return { status: 'invalid', costUsd: 0 };
+    if (!codeDir || !docDir) return invalid(settings, request, 'invalid-request', 0, { message: 'code or document directory missing' });
     const [sourceCommand, ...sourceFixed] = settings.sourceToolCommand ?? [process.execPath, fileURLToPath(new URL('./source-tool.js', import.meta.url))];
     const mcpConfig = join(work, 'mcp.json');
     await writeFile(mcpConfig, JSON.stringify({ mcpServers: { source: { command: sourceCommand, args: [...sourceFixed, `code=${codeDir}`, `doc=${docDir}`], env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin' } } } }));
@@ -413,14 +441,14 @@ async function docCheckRun(settings: ServiceSettings, request: ServiceRequest, r
         .catch(() => null);
       if (!result || result.code === 128 && !result.stdout) return { status: 'limit', reason: 'timeout', costUsd: Math.max(spent, budgetUsd) };
       let parsed: z.infer<typeof resultSchema>;
-      try { parsed = resultSchema.parse(JSON.parse(result.stdout.trim().split('\n').pop() ?? '')); } catch { return { status: 'invalid', costUsd: spent }; }
+      try { parsed = resultSchema.parse(JSON.parse(result.stdout.trim().split('\n').pop() ?? '')); } catch { return unreadable(settings, request, spent, result); }
       spent += parsed.total_cost_usd ?? 0;
       const message = parsed.is_error && typeof parsed.result === 'string' ? parsed.result : '';
       if (parsed.subtype === 'error_max_budget_usd') return { status: 'limit', reason: 'cost', costUsd: spent };
       if (parsed.api_error_status === 429 || parsed.api_error_status === 402 || usageText.test(message)) { last = { status: 'limit', reason: 'usage', costUsd: spent }; continue; }
-      if (parsed.is_error) return { status: 'invalid', costUsd: spent };
+      if (parsed.is_error) return cliError(settings, request, spent, result, parsed);
       const answer = docCheckAnswerSchema.safeParse(parsed.structured_output);
-      if (!answer.success) return { status: 'invalid', costUsd: spent };
+      if (!answer.success) return mismatch(settings, request, spent, result, answer.error);
       if (spent > budgetUsd + 0.005) return { status: 'limit', reason: 'cost', costUsd: spent };
       return { status: 'doc-check', answer: answer.data, costUsd: spent, files: await walk(outputDir) };
     }
@@ -431,7 +459,7 @@ async function docCheckRun(settings: ServiceSettings, request: ServiceRequest, r
 export async function acceptanceRun(settings: ServiceSettings, request: ServiceRequest): Promise<ServiceResponse> {
   const run = settings.run ?? runProcess;
   if (request.role === 'doc-check') return docCheckRun(settings, request, run);
-  if (!request.url || !request.usernameEnv || !request.passwordEnv) return { status: 'invalid', costUsd: 0 };
+  if (!request.url || !request.usernameEnv || !request.passwordEnv) return invalid(settings, request, 'invalid-request', 0, { message: 'url or login names missing' });
   const pentest = request.role === 'pentest', bugHunt = request.role === 'bug-hunt' || pentest, uiReview = request.role === 'ui-review', roleRun = bugHunt || uiReview;
   const outputDir = join(settings.dataDir, request.runId), work = await mkdtemp(join(settings.tmp ?? tmpdir(), 'sf-acceptance-'));
   try {
@@ -439,17 +467,17 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     // Without model credentials the service stays healthy and answers like an exhausted account: the broker defers the task to the next day.
     if (!settings.credentials.length) return { status: 'limit', reason: 'usage', costUsd: 0 };
     // Only variables of the test-login namespace can be typed into a page; never a model credential or another secret of the stack.
-    if (!acceptanceEnvName.safeParse(request.usernameEnv).success || !acceptanceEnvName.safeParse(request.passwordEnv).success) return { status: 'invalid', costUsd: 0 };
+    if (!acceptanceEnvName.safeParse(request.usernameEnv).success || !acceptanceEnvName.safeParse(request.passwordEnv).success) return invalid(settings, request, 'invalid-request', 0, { message: 'login names outside the test-login namespace' });
     // Only the login of the repository the run is for: never another repository's login sent to this repository's URL.
-    if (!acceptanceLoginBound(request.repositoryId, request.usernameEnv, request.passwordEnv, request.instance)) return { status: 'invalid', costUsd: 0 };
+    if (!acceptanceLoginBound(request.repositoryId, request.usernameEnv, request.passwordEnv, request.instance)) return invalid(settings, request, 'invalid-request', 0, { message: 'login not bound to the repository' });
     const username = settings.env[request.usernameEnv], password = settings.env[request.passwordEnv];
     // A login that is not configured makes the run unusable (visible after three days as an ops issue), not a model limit.
-    if (!username || !password) return { status: 'invalid', costUsd: 0 };
+    if (!username || !password) return invalid(settings, request, 'missing-credentials', 0, { message: `login not configured: ${request.usernameEnv} / ${request.passwordEnv}` });
     const secretsFile = join(work, 'secrets.env');
     // The agent types the names; the browser server substitutes the values and masks them in its output.
     const quotedUser = dotenvValue(username), quotedPassword = dotenvValue(password);
     // A login that cannot be written to the secrets file unchanged would fail in the form for a reason nobody sees: the run is unusable.
-    if (quotedUser === null || quotedPassword === null) return { status: 'invalid', costUsd: 0 };
+    if (quotedUser === null || quotedPassword === null) return invalid(settings, request, 'missing-credentials', 0, { message: `login cannot be written to the secrets file: ${request.usernameEnv} / ${request.passwordEnv}` });
     const httpAccounts: Record<string, { username: string; password: string }> = { DEFAULT: { username, password } };
     const secrets = [`USERNAME=${quotedUser}`, `PASSWORD=${quotedPassword}`];
     // Which logins the run used, never a password: a rejected login can then be told apart from a wrong value in the secrets.
@@ -457,11 +485,11 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     console.log(JSON.stringify({ service: 'factory-acceptance', event: 'login', runId: request.runId, repositoryId: request.repositoryId, username, passwordLength: password.length }));
     // The additional test accounts of the bug hunt: bound to the repository like the base login, typed as <NAME>_USERNAME / <NAME>_PASSWORD.
     for (const login of bugHunt ? request.logins ?? [] : []) {
-      if (!acceptanceEnvName.safeParse(login.usernameEnv).success || !acceptanceEnvName.safeParse(login.passwordEnv).success || !extraLoginBound(request.repositoryId, login)) return { status: 'invalid', costUsd: 0 };
+      if (!acceptanceEnvName.safeParse(login.usernameEnv).success || !acceptanceEnvName.safeParse(login.passwordEnv).success || !extraLoginBound(request.repositoryId, login)) return invalid(settings, request, 'invalid-request', 0, { message: `additional login ${login.name} not allowed` });
       const extraUser = settings.env[login.usernameEnv], extraPassword = settings.env[login.passwordEnv];
-      if (!extraUser || !extraPassword) return { status: 'invalid', costUsd: 0 };
+      if (!extraUser || !extraPassword) return invalid(settings, request, 'missing-credentials', 0, { message: `login not configured: ${login.usernameEnv} / ${login.passwordEnv}` });
       const quotedExtraUser = dotenvValue(extraUser), quotedExtraPassword = dotenvValue(extraPassword);
-      if (quotedExtraUser === null || quotedExtraPassword === null) return { status: 'invalid', costUsd: 0 };
+      if (quotedExtraUser === null || quotedExtraPassword === null) return invalid(settings, request, 'missing-credentials', 0, { message: `login cannot be written to the secrets file: ${login.usernameEnv} / ${login.passwordEnv}` });
       httpAccounts[login.name] = { username: extraUser, password: extraPassword };
       secrets.push(`${login.name}_USERNAME=${quotedExtraUser}`, `${login.name}_PASSWORD=${quotedExtraPassword}`);
       used.push(`Konto ${login.name}: Benutzername ${extraUser}, Passwort nicht protokolliert (${extraPassword.length} Zeichen)\n`);
@@ -487,9 +515,9 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     } else mcpServers.playwright = { command, args: [...fixed, ...mcpArgs(origin, outputDir, secretsFile)], env: browserEnv(videoTmp) };
     if (request.api) {
       // The token is the repository's own and reaches only the API server's environment, never the agent.
-      if (!acceptanceApiBound(request.repositoryId, request.api.tokenEnv, request.instance)) return { status: 'invalid', costUsd: 0 };
+      if (!acceptanceApiBound(request.repositoryId, request.api.tokenEnv, request.instance)) return invalid(settings, request, 'invalid-request', 0, { message: 'API token not bound to the repository' });
       const token = request.api.tokenEnv ? settings.env[request.api.tokenEnv] : undefined;
-      if (request.api.tokenEnv && !token) return { status: 'invalid', costUsd: 0 };
+      if (request.api.tokenEnv && !token) return invalid(settings, request, 'missing-credentials', 0, { message: `API token not configured: ${request.api.tokenEnv}` });
       const [apiCommand, ...apiFixed] = settings.apiToolCommand ?? [process.execPath, fileURLToPath(new URL('./api-tool.js', import.meta.url))];
       // With login the tool signs in itself with the test login of the run; the values reach only its environment.
       const apiLogin = request.api.login ? { path: request.api.login.path, tokenField: request.api.login.tokenField, username, password } : undefined;
@@ -502,9 +530,9 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     }
     if (request.database) {
       // The database URL is the repository's own and reaches only the database server's environment, never the agent.
-      if (!acceptanceDatabaseBound(request.repositoryId, request.database.urlEnv)) return { status: 'invalid', costUsd: 0 };
+      if (!acceptanceDatabaseBound(request.repositoryId, request.database.urlEnv)) return invalid(settings, request, 'invalid-request', 0, { message: 'database not bound to the repository' });
       const url = settings.env[request.database.urlEnv];
-      if (!url) return { status: 'invalid', costUsd: 0 };
+      if (!url) return invalid(settings, request, 'missing-credentials', 0, { message: `database URL not configured: ${request.database.urlEnv}` });
       const [dbCommand, ...dbFixed] = settings.dbToolCommand ?? [process.execPath, fileURLToPath(new URL('./db-tool.js', import.meta.url))];
       mcpServers.db = { command: dbCommand, args: [...dbFixed, request.database.schemas.join(','), outputDir], env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', SF_DATABASE_URL: url } };
     }
@@ -545,14 +573,14 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
       // Killed by the time limit: the cost is unknown, so the whole budget counts.
       if (!result || result.code === 128 && !result.stdout) return { status: 'limit', reason: 'timeout', costUsd: Math.max(spent, budgetUsd) };
       let parsed: z.infer<typeof resultSchema>;
-      try { parsed = resultSchema.parse(JSON.parse(result.stdout.trim().split('\n').pop() ?? '')); } catch { return { status: 'invalid', costUsd: spent }; }
+      try { parsed = resultSchema.parse(JSON.parse(result.stdout.trim().split('\n').pop() ?? '')); } catch { return unreadable(settings, request, spent, result); }
       spent += parsed.total_cost_usd ?? 0;
       const message = parsed.is_error && typeof parsed.result === 'string' ? parsed.result : '';
       if (parsed.subtype === 'error_max_budget_usd') return { status: 'limit', reason: 'cost', costUsd: spent };
       if (parsed.api_error_status === 429 || parsed.api_error_status === 402 || usageText.test(message)) { last = { status: 'limit', reason: 'usage', costUsd: spent }; continue; }
-      if (parsed.is_error) return { status: 'invalid', costUsd: spent };
+      if (parsed.is_error) return cliError(settings, request, spent, result, parsed);
       const answer = pentest ? pentestAnswerSchema.safeParse(parsed.structured_output) : bugHunt ? bugHuntAnswerSchema.safeParse(parsed.structured_output) : uiReview ? uiReviewAnswerSchema.safeParse(parsed.structured_output) : agentAnswerSchema.safeParse(parsed.structured_output);
-      if (!answer.success) return { status: 'invalid', costUsd: spent };
+      if (!answer.success) return mismatch(settings, request, spent, result, answer.error);
       // The cost limit is also enforced here, whatever the CLI reported.
       if (spent > budgetUsd + 0.005) return { status: 'limit', reason: 'cost', costUsd: spent };
       await settleVideo(outputDir, videoTmp);

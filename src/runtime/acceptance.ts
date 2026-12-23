@@ -186,6 +186,9 @@ export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidat
   return out;
 }
 
+/** Why the run record is `invalid`: the service's reason, else (no readable or an unexpected response) `invalid-answer`. */
+function invalidReason(response: ServiceResponse | null): string { return response?.status === 'invalid' && response.reason || 'invalid-answer'; }
+
 /** The short result comment of an escalation (no valid answer on several days); the ops issue is named when there is one. */
 function escalationComment(r: RunRecord): string {
   return `### Abnahme nicht prüfbar\n\nDie automatische Abnahme von #${r.issue} (Pull Request #${r.pullRequest}) lieferte an mehreren Tagen keine gültige Antwort des Agenten. Grund: keine gültige Antwort. Die Aufgabe wird nicht mehr automatisch abgenommen.${r.followUpIssue ? `\n\nOps-Issue: #${r.followUpIssue}` : ''}\n`;
@@ -210,6 +213,19 @@ export function weekStart(day: string): string {
 const securityHint = /\b(?:xss|csrf|ssrf|idor|injection|privilege|authori[sz]ation|bypass|credential|secret|password|passwort|token|vulnerab|sicherheit|schwachstelle|berechtigung|mandant|tenant|fremde[nrms]? (?:daten|konto|nutzer|benutzer)|leak)/i;
 /** The key of a UI report: the title without the prefix the broker puts before it. */
 const uiTitleKey = (title: string) => titleKey(title.replace(/^UI-(?:Prüfung|Vorschlag):\s*/i, ''));
+const daysBetween = (from: string, to: string) => Math.round((Date.parse(`${to}T12:00:00Z`) - Date.parse(`${from}T12:00:00Z`)) / 86400000);
+/**
+ * Whether a weekly role runs today: on its weekday once per Berlin week, and after an invalid run again on a later day until
+ * `maxInvalidDays` runs of that attempt were invalid. A retry carries the day of the run it repeats (`retryOf`) and counts for that week.
+ */
+function weeklyRun(records: RunRecord[], day: string, weekday: (typeof weekdays)[number]): { due: false; done: boolean } | { due: true; retryOf?: string } {
+  const attempt = (r: RunRecord) => r.retryOf ?? r.day;
+  const newest = [...records].sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
+  if (newest?.status === 'invalid' && newest.day < day && daysBetween(attempt(newest), day) < 7
+    && new Set(records.filter(r => r.status === 'invalid' && attempt(r) === attempt(newest)).map(r => r.day)).size < acceptanceLimits.maxInvalidDays) return { due: true, retryOf: attempt(newest) };
+  if (weekdayOf(day) !== weekday) return { due: false, done: false };
+  return records.some(r => weekStart(attempt(r)) === weekStart(day)) ? { due: false, done: true } : { due: true };
+}
 const titleKey = (title: string) => title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
 const cell = (s: string) => s.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim();
@@ -427,7 +443,7 @@ export class AcceptanceRunner {
         const number = await port.createIssue(`Abnahme nicht auswertbar: ${task.issue.title}`.slice(0, 250),
           `Die automatische Abnahme von #${task.issue.number} (PR #${task.pullRequest.number}) lieferte an ${invalidDays} Tagen keine gültige Antwort des Agenten. Die Aufgabe wird nicht mehr automatisch abgenommen und trägt \`${acceptanceLabels.not_testable}\`; bitte von Hand prüfen oder die Abnahme prüfen.`, [opsLabel]);
         // The issue number is stored before the label is set, so a failing label never leads to a second ops issue.
-        const escalated: RunRecord = { ...finished, status: 'escalated', reason: 'invalid-answer', costUsd: cost, followUpIssue: number };
+        const escalated: RunRecord = { ...finished, status: 'escalated', reason: invalidReason(response), costUsd: cost, followUpIssue: number };
         await this.deps.store.write(escalated);
         // The result comment comes first: the label is never set without it.
         await port.comment(task.issue.number, escalationComment(escalated));
@@ -435,8 +451,8 @@ export class AcceptanceRunner {
         await port.addLabel(task.issue.number, acceptanceLabels.not_testable);
         if (task.issue.labels.includes(repeatLabel)) await port.removeLabel(task.issue.number, repeatLabel);
         await this.deps.store.write({ ...escalated, published: { ...escalated.published, comment: true, label: true } });
-      } else await this.deps.store.write({ ...finished, status: 'invalid', reason: 'invalid-answer', costUsd: cost });
-      this.log({ repository: port.repository, issue: task.issue.number, outcome: 'invalid', invalidDays });
+      } else await this.deps.store.write({ ...finished, status: 'invalid', reason: invalidReason(response), costUsd: cost });
+      this.log({ repository: port.repository, issue: task.issue.number, outcome: 'invalid', reason: invalidReason(response), invalidDays });
       return 'ok';
     }
     if (response.status === 'limit') {
@@ -512,8 +528,8 @@ export class AcceptanceRunner {
     const records = (await this.deps.store.list(pentest ? 30 : 8, now, port.repository)).filter(r => r.role === kind);
     // Findings that a crash left unpublished are finished first, without a new run.
     for (const r of records) if (r.status === 'completed') await this.publishFindings(port, r).catch(() => undefined);
-    if (weekdayOf(day) !== role.weekday) return 'done';
-    if (records.some(r => weekStart(r.day) === weekStart(day))) { this.log({ repository: port.repository, role: kind, outcome: 'weekly-done' }); return 'done'; }
+    const weekly = weeklyRun(records, day, role.weekday);
+    if (!weekly.due) { if (weekly.done) this.log({ repository: port.repository, role: kind, outcome: 'weekly-done' }); return 'done'; }
     if (pentest && !(await this.pentestAllowed(port, acceptance.url))) return 'done';
     this.log({ repository: port.repository, role: kind, outcome: 'instance-chosen', instance: chosen.id ?? 'default' });
     const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;
@@ -521,7 +537,7 @@ export class AcceptanceRunner {
     const budget = Math.min(role.maxCostUsd, remaining);
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-${pentest ? 'pentest' : 'fehlersuche'}-${randomBytes(4).toString('hex')}`;
     const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: kind, issue: 0, issueTitle: title, pullRequest: 0, status: 'running', outcome: null, trigger: this.dailyTrigger,
-      day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], instance: chosen.id ?? 'default', published: { followUp: true, comment: true, label: true } };
+      day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], instance: chosen.id ?? 'default', ...(weekly.retryOf ? { retryOf: weekly.retryOf } : {}), published: { followUp: true, comment: true, label: true } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
     let response: ServiceResponse | null = null, unavailable = false, recheck: { number: number; title: string; body: string }[] = [], priv: PrivateRepositoryPort | null = null;
@@ -534,7 +550,8 @@ export class AcceptanceRunner {
       const known = (pentest ? [...await priv?.openIssueTitles(pentestLabel).catch(() => []) ?? [], ...await hunt.openAdvisoryTitles().catch(() => [])]
         : [...await hunt.openIssueTitles().catch(() => []), ...await hunt.openAdvisoryTitles().catch(() => []), ...await priv?.openIssueTitles().catch(() => []) ?? []]).map(t => t.slice(0, 300)).slice(0, 200);
       // Closed findings of the private repository since the last run are checked again.
-      const lastRun = records.map(r => Date.parse(r.startedAt)).filter(Number.isFinite).sort((a, b) => b - a)[0];
+      // An invalid run checked nothing, so its retry looks back to the run before it.
+      const lastRun = records.filter(r => r.status !== 'invalid').map(r => Date.parse(r.startedAt)).filter(Number.isFinite).sort((a, b) => b - a)[0];
       const closed = priv ? (await (pentest ? priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000), pentestLabel) : priv.closedFindings(new Date(lastRun ?? now.getTime() - 8 * 86400000))).catch(() => [])).slice(0, 10) : [];
       recheck = closed.map(c => ({ number: c.number, title: c.title.slice(0, 300), body: c.body.slice(0, 6000) }));
       const deployCtx = await this.deployContextOf(port, undefined, chosen.environment);
@@ -562,8 +579,8 @@ export class AcceptanceRunner {
         this.log({ repository: port.repository, role: kind, outcome: 'limit', reason: response.reason });
         return response.reason === 'usage' ? 'stop' : 'done';
       }
-      await this.deps.store.write({ ...finished, status: 'invalid', reason: 'invalid-answer', costUsd: cost });
-      this.log({ repository: port.repository, role: kind, outcome: 'invalid' });
+      await this.deps.store.write({ ...finished, status: 'invalid', reason: invalidReason(response), costUsd: cost });
+      this.log({ repository: port.repository, role: kind, outcome: 'invalid', reason: invalidReason(response) });
       return 'done';
     }
     const answer = result.answer;
@@ -641,14 +658,14 @@ export class AcceptanceRunner {
     const now = this.now(), { day } = berlinTime(now);
     const records = (await this.deps.store.list(8, now, port.repository)).filter(r => r.role === 'ui-review');
     for (const r of records) if (r.status === 'completed') await this.publishUiReview(port, r).catch(() => undefined);
-    if (weekdayOf(day) !== role.weekday) return 'done';
-    if (records.some(r => weekStart(r.day) === weekStart(day))) { this.log({ repository: port.repository, role: 'ui-review', outcome: 'weekly-done' }); return 'done'; }
+    const weekly = weeklyRun(records, day, role.weekday);
+    if (!weekly.due) { if (weekly.done) this.log({ repository: port.repository, role: 'ui-review', outcome: 'weekly-done' }); return 'done'; }
     const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;
     if (remaining <= 0.01) { this.log({ repository: port.repository, role: 'ui-review', outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
     const budget = Math.min(role.maxCostUsd, remaining);
     const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-ui-pruefung-${randomBytes(4).toString('hex')}`;
     const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, role: 'ui-review', issue: 0, issueTitle: 'UI-Prüfung', pullRequest: 0, status: 'running', outcome: null, trigger: this.dailyTrigger,
-      day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], suggestions: [], instance: chosen.id ?? 'default', published: { followUp: true, comment: true, label: true } };
+      day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], suggestions: [], instance: chosen.id ?? 'default', ...(weekly.retryOf ? { retryOf: weekly.retryOf } : {}), published: { followUp: true, comment: true, label: true } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
     let response: ServiceResponse | null = null, unavailable = false;
@@ -674,8 +691,8 @@ export class AcceptanceRunner {
         this.log({ repository: port.repository, role: 'ui-review', outcome: 'limit', reason: response.reason });
         return response.reason === 'usage' ? 'stop' : 'done';
       }
-      await this.deps.store.write({ ...finished, status: 'invalid', reason: 'invalid-answer', costUsd: cost });
-      this.log({ repository: port.repository, role: 'ui-review', outcome: 'invalid' });
+      await this.deps.store.write({ ...finished, status: 'invalid', reason: invalidReason(response), costUsd: cost });
+      this.log({ repository: port.repository, role: 'ui-review', outcome: 'invalid', reason: invalidReason(response) });
       return 'done';
     }
     const known = new Set((await review.openIssueTitles().catch(() => [] as string[])).map(uiTitleKey));
@@ -1006,9 +1023,9 @@ export class AcceptanceRunner {
       if (invalidDays >= docLimits.maxInvalidDays) {
         const number = await port.createIssue(`Doku-Prüfung nicht auswertbar: ${asset.id}`.slice(0, 250),
           `Die automatische Doku-Prüfung des Dokuments \`${asset.id}\` (Repository ${a.docRepository}) lieferte an ${invalidDays} Tagen keine gültige Antwort des Agenten. Bitte die Doku-Prüfung prüfen.`, [opsLabel]);
-        await this.deps.store.write(finish({ status: 'escalated', reason: 'invalid-answer', costUsd: cost, followUpIssue: number }));
-      } else await this.deps.store.write(finish({ status: 'invalid', reason: 'invalid-answer', costUsd: cost }));
-      this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'invalid', invalidDays });
+        await this.deps.store.write(finish({ status: 'escalated', reason: invalidReason(response), costUsd: cost, followUpIssue: number }));
+      } else await this.deps.store.write(finish({ status: 'invalid', reason: invalidReason(response), costUsd: cost }));
+      this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'invalid', reason: invalidReason(response), invalidDays });
       return 'ok';
     }
     const answer = response.answer;

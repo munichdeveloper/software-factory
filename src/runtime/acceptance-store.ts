@@ -64,6 +64,8 @@ export const runRecordSchema = z.strictObject({
   reason: z.string().optional(),
   outcome: acceptanceResult.nullable(),
   day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  /** Weekly roles: the day of the invalid run that this run repeats; it counts for that week. */
+  retryOf: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   startedAt: z.string(), finishedAt: z.string().nullable(),
   costUsd: z.number().min(0),
   criteria: z.array(z.strictObject({ criterion: z.string(), kind: criterionKind.optional(), result: criterionResult, observed: z.string(), screenshots: z.array(z.string()) })),

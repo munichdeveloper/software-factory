@@ -92,8 +92,8 @@ describe('doc-check: briefing and call', () => {
     const code = await mkdtemp(join(tmpdir(), 'doc-code-'));
     const run: ProcessRunner = async () => ({ code: 0, stdout: JSON.stringify({ total_cost_usd: 0.2, structured_output: { status: 'drift', summary: 's', deviations: [] } }), stderr: '' });
     const settings = { dataDir, claudeBin: 'claude', mcpCommand: ['x'], credentials: [{ T: 'dummy' }], env: {}, run } as never;
-    expect(await acceptanceRun(settings, serviceRequestSchema.parse({ ...request, docCheck: { ...docCheck, codeDir: code, docDir: code } }))).toEqual({ status: 'invalid', costUsd: 0.2 });
-    expect(await acceptanceRun(settings, serviceRequestSchema.parse({ ...request, docCheck: { ...docCheck, codeDir: join(code, 'missing'), docDir: code } }))).toEqual({ status: 'invalid', costUsd: 0 });
+    expect(await acceptanceRun(settings, serviceRequestSchema.parse({ ...request, docCheck: { ...docCheck, codeDir: code, docDir: code } }))).toEqual({ status: 'invalid', reason: 'schema-mismatch', costUsd: 0.2 });
+    expect(await acceptanceRun(settings, serviceRequestSchema.parse({ ...request, docCheck: { ...docCheck, codeDir: join(code, 'missing'), docDir: code } }))).toEqual({ status: 'invalid', reason: 'invalid-request', costUsd: 0 });
   });
 });
 

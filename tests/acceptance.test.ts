@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, writeFile, symlink, readdir, readFile } from 'node:fs/p
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config/index.js';
 import { AcceptanceRunner, berlinTime, selectAcceptanceTasks, type AcceptanceCandidate, type AcceptancePort, type PrivateRepositoryPort } from '../src/runtime/acceptance.js';
 import { githubAcceptancePort } from '../src/runtime/acceptance-github.js';
@@ -712,7 +712,7 @@ describe('acceptance service', () => {
       env: { SF_ACCEPTANCE_1_USERNAME: 'u', SF_ACCEPTANCE_1_PASSWORD: "a'b`c" }, run: async () => { ran++; return { code: 0, stdout: '{}' }; } });
     const socket = await listen(service);
     try {
-      expect((await call(socket, '/v1/run', { method: 'POST', body: JSON.stringify(request) })).json()).toEqual({ status: 'invalid', costUsd: 0 });
+      expect((await call(socket, '/v1/run', { method: 'POST', body: JSON.stringify(request) })).json()).toEqual({ status: 'invalid', reason: 'missing-credentials', costUsd: 0 });
       expect(ran).toBe(0);
     } finally { service.close(); }
   });
@@ -720,7 +720,7 @@ describe('acceptance service', () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'acc-data-'));
     const request = { runId: '20261209-1-1-abcd1235', repositoryId: 1, url: 'https://app.example.test', usernameEnv: 'SF_ACCEPTANCE_1_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_PASSWORD', maxCostUsd: 2, timeoutMs: 60000,
       task: { issue: { number: 1, title: 't', body: 'b' }, pullRequest: { number: 2, title: 'pr', body: '', files: [] } } };
-    const post = async (output: { code: number; stdout: string }, credentials = [{ ANTHROPIC_API_KEY: 'test-key' }]) => {
+    const post = async (output: { code: number; stdout: string; stderr?: string }, credentials = [{ ANTHROPIC_API_KEY: 'test-key' }]) => {
       const service = acceptanceServer({ dataDir, claudeBin: '/claude', mcpCommand: ['node', '/mcp.js'], credentials, env: { SF_ACCEPTANCE_1_USERNAME: 'u', SF_ACCEPTANCE_1_PASSWORD: 'p' }, run: async () => output });
       const socket = await listen(service);
       try { return (await call(socket, '/v1/run', { method: 'POST', body: JSON.stringify(request) })).json() as ServiceResponse; } finally { service.close(); }
@@ -728,8 +728,22 @@ describe('acceptance service', () => {
     expect(await post({ code: 0, stdout: JSON.stringify({ subtype: 'error_max_budget_usd', is_error: true, total_cost_usd: 2.1 }) })).toEqual({ status: 'limit', reason: 'cost', costUsd: 2.1 });
     expect(await post({ code: 128, stdout: '' })).toEqual({ status: 'limit', reason: 'timeout', costUsd: 2 });
     expect(await post({ code: 0, stdout: JSON.stringify({ is_error: true, result: 'Claude AI usage limit reached', api_error_status: 429 }) })).toMatchObject({ status: 'limit', reason: 'usage' });
-    expect(await post({ code: 0, stdout: JSON.stringify({ is_error: false, structured_output: { outcome: 'passed' }, total_cost_usd: 0.2 }) })).toEqual({ status: 'invalid', costUsd: 0.2 });
-    expect(await post({ code: 0, stdout: 'not json' })).toEqual({ status: 'invalid', costUsd: 0 });
+    expect(await post({ code: 0, stdout: JSON.stringify({ is_error: false, structured_output: { outcome: 'passed' }, total_cost_usd: 0.2 }) })).toEqual({ status: 'invalid', reason: 'schema-mismatch', costUsd: 0.2 });
+    expect(await post({ code: 0, stdout: 'not json' })).toEqual({ status: 'invalid', reason: 'unreadable-output', costUsd: 0 });
+    // The log says why, without any credential.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const login = ['dummy', 'login', 'value'].join('-');
+      expect(await post({ code: 1, stdout: '', stderr: `boom test-key Bearer ${login} https://user:${login}@proxy.example.test` })).toEqual({ status: 'invalid', reason: 'cli-error', costUsd: 0 });
+      expect(await post({ code: 1, stdout: JSON.stringify({ is_error: true, subtype: 'error_during_execution', result: `Not logged in test-key ${'x'.repeat(500)}` }) })).toMatchObject({ reason: 'cli-error' });
+      const [first, second] = warn.mock.calls.map(c => JSON.parse(String(c[0])) as Record<string, string | number>);
+      expect(first).toMatchObject({ event: 'invalid', runId: request.runId, reason: 'cli-error', exitCode: 1 });
+      expect(first!.stderr).toContain('boom [secret]');
+      expect(second).toMatchObject({ exitCode: 1, subtype: 'error_during_execution' });
+      expect(String(second!.message).length).toBeLessThanOrEqual(300);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('test-key');
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(login);
+    } finally { warn.mockRestore(); }
     // A run over the cost limit is no result, whatever the CLI says.
     expect(await post({ code: 0, stdout: JSON.stringify({ is_error: false, total_cost_usd: 2.5, structured_output: { outcome: 'passed', summary: 's', criteria: [{ criterion: 'c', result: 'passed', observed: 'o', screenshots: [] }] } }) })).toMatchObject({ status: 'limit', reason: 'cost' });
   });
@@ -1334,6 +1348,37 @@ describe('bug hunt: publication', () => {
     await new AcceptanceRunner({ ports: () => [port], store, service: async () => ({ status: 'findings', costUsd: 1, files: [], answer: { summary: 's', findings: [{ title: 'x' }] } }), now: () => wednesday, log: () => {} }).runDaily();
     expect((await store.list(1, wednesday))[0]).toMatchObject({ status: 'invalid' });
   });
+  it('repeats an invalid weekly run on the following days, at most maxInvalidDays times, and keeps the next week\'s run', async () => {
+    const { port } = huntPort();
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    let runs = 0;
+    const pass = async (offset: number) => {
+      const at = new Date(wednesday.getTime() + offset * 86400000);
+      const r = new AcceptanceRunner({ ports: () => [port], store, service: async () => { runs++; return { status: 'invalid', reason: 'cli-error', costUsd: 0 }; }, now: () => at, log: () => {} });
+      await r.runBugHunt(port);
+      return r;
+    };
+    await pass(0); await pass(0);
+    expect(runs).toBe(1);
+    await pass(1); const last = await pass(2); await pass(3);
+    expect(runs).toBe(3);
+    expect((await last.list(10)).map(x => x.reason)).toEqual(['cli-error', 'cli-error', 'cli-error']);
+    await pass(7);
+    expect(runs).toBe(4);
+  });
+  it('ends the retries with a valid answer; a retry after the week changed leaves the next weekly run', async () => {
+    const config = huntConfig(); config.roles[0]!.weekday = 'sunday' as never;
+    const { port } = huntPort({}, {}, config);
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    let runs = 0;
+    // Sunday, 4 days after the Wednesday.
+    const pass = async (offset: number, response: unknown) => new AcceptanceRunner({ ports: () => [port], store, service: async () => { runs++; return response; }, now: () => new Date(wednesday.getTime() + (4 + offset) * 86400000), log: () => {} }).runBugHunt(port);
+    const ok = { status: 'findings', costUsd: 1, files: [], answer: { summary: 's', findings: [] } };
+    await pass(0, { status: 'invalid', costUsd: 0 }); await pass(1, ok); await pass(2, ok);
+    expect(runs).toBe(2);
+    await pass(7, ok);
+    expect(runs).toBe(3);
+  });
   it('lists the role and the findings in /v1/acceptance, and the acceptance runs as role acceptance', async () => {
     const { runner: r } = await hunt([huntFinding()]);
     const list = await r.list(1);
@@ -1590,11 +1635,11 @@ describe('bug hunt: service', () => {
   it('starts no run when an additional login is not bound to the repository or is missing', async () => {
     const foreign = [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_2_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_2_ADMIN_PASSWORD' }];
     const { response, seen } = await play({ logins: foreign }, { env: { ...env, [envName(2, 'USERNAME', 'ADMIN')]: placeholder('USERNAME', 'other'), [envName(2, 'PASSWORD', 'ADMIN')]: placeholder('PASSWORD') } });
-    expect(response).toEqual({ status: 'invalid', costUsd: 0 }); expect(seen).toEqual([]);
+    expect(response).toEqual({ status: 'invalid', reason: 'invalid-request', costUsd: 0 }); expect(seen).toEqual([]);
     const crossed = [{ name: 'ADMIN', usernameEnv: 'SF_ACCEPTANCE_1_ADMIN_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_PASSWORD' }];
-    expect((await play({ logins: crossed })).response).toEqual({ status: 'invalid', costUsd: 0 });
+    expect((await play({ logins: crossed })).response).toEqual({ status: 'invalid', reason: 'invalid-request', costUsd: 0 });
     const without = { ...env }; delete without[envName(1, 'PASSWORD', 'ADMIN')];
-    expect((await play({}, { env: without })).response).toEqual({ status: 'invalid', costUsd: 0 });
+    expect((await play({}, { env: without })).response).toEqual({ status: 'invalid', reason: 'missing-credentials', costUsd: 0 });
   });
   it('rejects an answer that does not fit the findings schema and an acceptance answer for the bug hunt', async () => {
     expect((await play({}, { stdout: { summary: 's', findings: [{ title: 'x' }] } })).response).toMatchObject({ status: 'invalid' });

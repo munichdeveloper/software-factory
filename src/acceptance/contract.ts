@@ -394,6 +394,13 @@ export const uiReviewAnswerSchema = z.strictObject({
 });
 export type UiReviewAnswer = z.infer<typeof uiReviewAnswerSchema>;
 
+/**
+ * Why a run is `invalid`: the CLI's output cannot be read, the CLI reported an error (or exited with one without output), the answer does not
+ * fit the schema, a login, token or database URL of the run is missing or unusable, or the request itself does not fit the service.
+ */
+export const invalidReasons = ['unreadable-output', 'cli-error', 'schema-mismatch', 'missing-credentials', 'invalid-request'] as const;
+export type InvalidReason = (typeof invalidReasons)[number];
+
 export const serviceResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('ok'), answer: agentAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
   /** Role bug-hunt: a valid list of findings (possibly empty). */
@@ -406,8 +413,8 @@ export const serviceResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('ui-review'), answer: uiReviewAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
   /** A limit ended the run without a result: cost (budget), timeout, or the model account (usage). The task is chosen again the next day. */
   z.strictObject({ status: z.literal('limit'), reason: z.enum(['cost', 'timeout', 'usage']), costUsd: z.number().min(0) }),
-  /** The agent's answer did not fit the schema. */
-  z.strictObject({ status: z.literal('invalid'), costUsd: z.number().min(0) })
+  /** The run gave no usable answer; `reason` says why (absent from a service of an earlier version). */
+  z.strictObject({ status: z.literal('invalid'), reason: z.enum(invalidReasons).optional(), costUsd: z.number().min(0) })
 ]);
 export type ServiceResponse = z.infer<typeof serviceResponseSchema>;
 
