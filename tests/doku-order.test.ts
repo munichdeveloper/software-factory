@@ -8,7 +8,11 @@ import { factsKey } from '../src/merge/shared.js';
 import { evaluate, policyVersion } from '../src/policies/engine.js';
 import { encodeEvent } from '../src/state/events.js';
 import { hash } from '../src/state/identity.js';
-import { MergeManager } from '../src/merge/manager.js';
+import { MergeManager, type MergeOptions } from '../src/merge/manager.js';
+import { Manager } from '../src/manager/index.js';
+import { StaticPlanner } from '../src/llm/provider.js';
+import { protectedPathBlockPrefix } from '../src/state/protected-paths.js';
+import { validateChanges, type CodingArtifact } from '../src/workers/coding.js';
 import { clock, config, issue, MemoryGitHub } from './helpers.js';
 import { reconciliationPlan } from '../src/manager/plan.js';
 import { addIntent, addResult, temporal } from './merge-helpers.js';
@@ -84,15 +88,15 @@ describe('documentation order end (#805)', () => {
 });
 
 describe('the merge pass treats a documentation pull request like any other (#1070)', () => {
-  type Setup = { owner?: Issue; labels?: string[]; cls?: 'low' | 'medium' | 'high' | 'error'; configure?: (x: ReturnType<typeof temporal>) => void };
-  const setup = ({ owner = doku(), labels = [], cls, configure }: Setup = {}) => {
+  type Setup = { owner?: Issue; labels?: string[]; cls?: 'low' | 'medium' | 'high' | 'error'; configure?: (x: ReturnType<typeof temporal>) => void; objection?: MergeOptions['objection'] };
+  const setup = ({ owner = doku(), labels = [], cls, configure, objection }: Setup = {}) => {
     const x = temporal(); x.f.draft = false; x.f.labels = labels; x.snapshot.issues = [owner];
     x.cfg.manager.trustedActors = ['github-actions[bot]', app]; x.cfg.merge.risk.enabled = !!cls; x.cfg.merge.risk.mode = 'enforce';
     const addLabel = vi.fn(async (_number: number, label: string) => { x.f.labels = [...x.f.labels, label]; });
     Object.assign(x.api, { addLabel, riskLabel: vi.fn(async () => {}) });
     const assessor = { assess: async () => { if (cls === 'error') throw new Error('unavailable'); return { class: cls, reason: 'doku', factors: [] }; } };
     configure?.(x);
-    const run = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor: assessor as never }).run(structuredClone(x.snapshot));
+    const run = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor: assessor as never, objection }).run(structuredClone(x.snapshot));
     return { x, addLabel, run };
   };
   it.each(['low', 'medium', 'high'] as const)('labels and merges a documentation order pull request of risk class %s', async cls => {
@@ -114,6 +118,12 @@ describe('the merge pass treats a documentation pull request like any other (#10
     const documentation = await outcome(doku());
     expect(documentation).toEqual(await outcome(issue(7)));
     expect(documentation.merged).toBe(cls === 'medium' ? 1 : 0);
+  });
+  it('runs the objection check above autoMergeUpTo and merges without an approval when objectionCheckFrom allows it', async () => {
+    const check = vi.fn(async () => ({ objection: false, reasons: [] }));
+    const { x, run } = setup({ cls: 'high', objection: { model: 'test-model', check: check as never }, configure: x => { x.cfg.merge.risk.autoMergeUpTo = 'medium'; x.cfg.merge.risk.objectionCheckFrom = 'high'; } });
+    await run();
+    expect(check).toHaveBeenCalledTimes(1); expect(x.api.merge).toHaveBeenCalled();
   });
   it('does not label an ordinary pull request', async () => {
     const { x, addLabel, run } = setup({ owner: issue(7) });
@@ -182,5 +192,59 @@ describe('the ops agent and a pull request only a person merges (#754)', () => {
   });
   it('still orders a run for a rejected or handed-over pull request', () => {
     for (const mergeStep of ['ops', 'review-rejected', 'handover']) expect(found({ mergeStep, mergeDetail: 'x' }).length, mergeStep).toBeGreaterThan(0);
+  });
+});
+
+describe('documentation orders that only mention protected files (#1049)', () => {
+  const cfg = () => { const c = config(); c.manager.trustedActors = ['github-actions[bot]', app]; return c; };
+  const criteria = '\n\n## Acceptance criteria\n- The documentation matches the code\n';
+  // In the manner of #1046 and #1050: protected files are named as an observation, no change to them is asked for.
+  const texts = [
+    ['#1046', `The documentation names a check command that differs from the one AGENTS.md lists. Update docs/.${criteria}`],
+    ['#1050', `docs/configuration.md does not mention the checks that \`.github/software-factory.validation.json\` runs.${criteria}`],
+  ] as const;
+  const taskOf = (over: Partial<Issue>) => {
+    const x = new MemoryGitHub(); x.state.issues = [doku(over)]; x.state.readyIsGrant = true;
+    return reconstruct(x.state, cfg(), clock)[0]!;
+  };
+  it.each(texts)('does not block the order with a text like %s', (_name, body) => {
+    const task = taskOf({ body });
+    expect(task.blockReason).toBeUndefined(); expect(task.desiredStatus).toBe('ready');
+  });
+  it.each(texts)('still blocks any other task with a text like %s, also with sf:doku set by a person', (_name, body) => {
+    for (const over of [{ labels: ['harness:managed', 'harness:ready'] }, { dokuLabelActors: ['maintainer'] }, { authorType: 'User' as const, authorLogin: 'maintainer' }]) {
+      const task = taskOf({ body, ...over });
+      expect(task.blockReason).toContain(protectedPathBlockPrefix); expect(task.desiredStatus).toBe('blocked');
+    }
+  });
+  it.each(texts)('lifts the block of an order with a text like %s and merges its open pull request', async (_name, body) => {
+    const x = temporal(), exec = 'e'.repeat(32), github = new MemoryGitHub();
+    x.cfg.manager.trustedActors = ['github-actions[bot]', app]; x.f.draft = false;
+    // Blocked and journaled by the Manager the way any task is: without evidence of the App's label the text check applies.
+    x.snapshot.issues = [doku({ body, dokuLabelActors: undefined })]; x.snapshot.readyIsGrant = true;
+    addIntent(x, exec, []); addResult(x, exec, 'success', ['https://github.com/owner/target/pull/52']);
+    x.snapshot.prs = [{ number: 52, state: 'open', merged: false, closingIssues: [7], referencedIssues: [], headRefName: x.f.headBranch } as never];
+    github.state = x.snapshot;
+    const reconcile = () => new Manager(github, x.cfg, new StaticPlanner(), { correlationId: 'doku', now: () => clock }).run();
+    const assessor = { assess: async () => ({ class: 'low', reason: 'doku', factors: [] }) };
+    x.cfg.merge.risk.enabled = true; x.cfg.merge.risk.mode = 'enforce';
+    Object.assign(x.api, { addLabel: vi.fn(async (_number: number, label: string) => { x.f.labels = [...x.f.labels, label]; }), riskLabel: vi.fn(async () => {}) });
+    const merge = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor: assessor as never }).run(structuredClone(github.state));
+    await reconcile();
+    expect(github.state.issues[0]!.labels).toContain('harness:blocked');
+    await merge();
+    expect(x.reviewer.review).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
+    github.state.issues[0]!.dokuLabelActors = [app];
+    await reconcile();
+    expect(github.state.issues[0]!.labels).not.toContain('harness:blocked');
+    expect(github.state.issues[0]!.labels).toContain('harness:awaiting-pr');
+    await merge();
+    expect(x.reviewer.review).toHaveBeenCalled(); expect(x.api.merge).toHaveBeenCalled();
+  });
+  it('still refuses a result that changes a protected file', () => {
+    for (const path of ['AGENTS.md', '.github/software-factory.validation.json']) {
+      const artifact = { changes: [{ path, content: Buffer.from('changed').toString('base64') }] } as unknown as CodingArtifact;
+      expect(() => validateChanges(artifact)).toThrow('Protected or invalid artifact path');
+    }
   });
 });

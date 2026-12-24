@@ -119,6 +119,9 @@ carries `harness:managed` is a documentation order. `sf:doku` set by a person or
 - **Start right:** such an order counts as released in every `autonomy.startGrant` mode (`ready-label`, `managed-label`, `none`); it needs no
   `harness:ready`. The proof is the order itself (task number, the App, creation time). A text change by an account without write access
   after the creation revokes it (`READY_CONTENT_CHANGED`), like for any grant.
+- **Protected paths:** the text check that does not start a task asking for protected paths does not apply to an order, because its text names
+  such files as observations (#1049). A result that actually changes a protected file is still refused. An order that was blocked by this check
+  loses `harness:blocked` with the next reconciliation.
 - **Pull request:** the merge pass labels the pull request of the order `sf:doku` (the documentation check uses the label as loop protection).
   The label has no effect on the merge: checks, AI review, risk assessment (also a failed one), `autoMergeUpTo`, `objectionCheckFrom`, approvals and
   the merge itself are those of any pull request.

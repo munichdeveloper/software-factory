@@ -67,8 +67,8 @@ export async function reviewCache(this: MergeManager, c: Candidate): Promise<Rev
       .then(i => changeFingerprint(i.changes), () => undefined);
     return fingerprint;
   };
-  const ownKeyOf = (fingerprint: string, labels?: string[]) => hash({ protocol: 'sf-merge-own-verdict-v2', repository: this.api.repository.toLowerCase(), sourceTask, fingerprint,
-    checks: factsKey(pr).checks, labels: labels ? factsKey({ ...pr, labels }).labels : factsKey(pr).labels, merge: mergePolicy, policy: policyVersion(this.config) });
+  const ownKeyOf = (fingerprint: string) => hash({ protocol: 'sf-merge-own-verdict-v2', repository: this.api.repository.toLowerCase(), sourceTask, fingerprint,
+    checks: factsKey(pr).checks, labels: factsKey(pr).labels, merge: mergePolicy, policy: policyVersion(this.config) });
   const fingerprint = cached || rereviewHere ? undefined : await ownVerdict();
   const ownKey = fingerprint ? ownKeyOf(fingerprint) : undefined;
   if (rereviewHere && !cached) this.note(number, 'waiting', 'Neues KI-Review auf Anforderung des Ops-Laufs.');

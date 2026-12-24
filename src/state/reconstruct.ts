@@ -324,8 +324,9 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     const automaticBlock = currentAutomaticBlock(issue, events, config.manager.trustedActors);
     const explicitBlock = issue.labels.includes('harness:blocked') && !automaticBlock;
     const semanticBlock = automaticBlock?.cause === 'planner' && automaticBlock.taskVersion === version;
-    // A task asking for changes the coding worker may not make (CI workflows, agent files) is never started.
-    const protectedPaths = issue.state === 'open' ? protectedPathBlockReason(issue.title, issue.body) : undefined;
+    // A task asking for changes the coding worker may not make (agent files, Factory files) is never started. A documentation
+    // order only names such files as observations (#1049); `validateChanges` still refuses an actual change to them.
+    const protectedPaths = issue.state === 'open' && !dokuOrder(issue, config.manager.trustedActors) ? protectedPathBlockReason(issue.title, issue.body) : undefined;
     const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(', ')}`
       : !criteria.length ? 'Missing Acceptance criteria section'
       : protectedPaths ? protectedPaths
