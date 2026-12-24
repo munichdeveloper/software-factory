@@ -10,7 +10,7 @@ import type { Snapshot, Status } from '../types.js';
 import type { Execution } from '../state/reconstruct.js';
 import { reworkOf, retryOf } from './coding-context.js';
 import type { MergeProgress } from './merge.js';
-import { providerHoldCode, type AccountLimitView, type ProviderHoldView } from './provider-hold.js';
+import { chatgptBusyCode, chatgptBusyReason, providerHoldCode, type AccountLimitView, type ProviderHoldView } from './provider-hold.js';
 
 /**
  * The Factory's job queue as the broker last saw it: every open managed task of every bound repository, with where it
@@ -194,6 +194,7 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     : stage === 'awaiting-subscription-approval' ? subscriptionApprovalCode
     // Held by the provider hold (SF #393): the Factory's own reason naming the exhausted accounts.
     : stage === 'queued' && rejection === providerHoldCode ? providerHold ?? providerHoldCode
+    : stage === 'queued' && rejection === chatgptBusyCode ? chatgptBusyReason
     : stage === 'queued' && prLimit ? prLimitText(prLimit)
     : stage === 'queued' && overlapHold ? overlapHold
     : stage === 'queued' && !waitsForSlot ? fixedCode(hold)

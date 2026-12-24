@@ -42,5 +42,12 @@ an error of type `usage_limit_reached`; the phrase quoted elsewhere in the log d
 did) and marks the account as used up in the broker until the named reset time (otherwise for an hour). Probe answers never
 mark it: a 409 only means another execution holds the login, and a 429 already comes from the broker's mark.
 
+**Busy and used up.** The released probe reports every 409 as `exhausted`, but the broker knows which of its 409 answers
+meant `busy` and never treats that as used up: no provider hold, no alert, no account limit. A start whose lease is held
+by another run leaves the entry out when another account of the list is usable; otherwise it is refused with
+`CHATGPT_BUSY` (no run, no attempt) and starts once the lease is released. A free or expired lease, a lease of the same
+execution and a public repository change nothing. A usage limit (429) starts the provider hold as before. Details:
+[provider hold](../operations/provider-hold-every-account-is-used-up.md).
+
 Setting up the ChatGPT login and the broker's token route: see [docs/operations.md](../operations/README.md) (ChatGPT subscription,
 secrets `BROKER_CODEX_AUTH_JSON` and `BROKER_CODEX_AUTH_KEY`).

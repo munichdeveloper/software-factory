@@ -2,7 +2,7 @@ import { Octokit } from '@octokit/rest';
 import { zipSync, strToU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
 import { registryAllowlist } from '../src/runtime/coding-context.js';
-import { ActionsCodingExecutor, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, executorWrapperMatches, legacyValidationGuidance, noChecksValidationGuidance, untargetedValidationGuidance, routedAgents, routedAccounts, withAccountChoice, storedSelection, validationGuidance, registryValidationGuidance, planChecksGuidance } from '../src/runtime/coding-executor.js';
+import { ActionsCodingExecutor, codexBusyKey, codexBusySchema, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, executorWrapperMatches, legacyValidationGuidance, noChecksValidationGuidance, untargetedValidationGuidance, routedAgents, routedAccounts, withAccountChoice, storedSelection, validationGuidance, registryValidationGuidance, planChecksGuidance } from '../src/runtime/coding-executor.js';
 import type { AgentSelection } from '../src/runtime/agent-selection.js';
 import { smallPullRequestGuidance, testSecretGuidance } from '../src/workers/coding.js';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
@@ -1111,5 +1111,71 @@ describe('a Claude subscription run that ends at the limit (SF #590)', () => {
     // Where all are out, the start is a probe: the subscription stays to be asked, a deactivated API account never comes back by itself.
     expect(all.requests[0]).toMatchObject({ worker: 'claude', credential: 'subscription' });
     expect(all.requests[0]).not.toHaveProperty('fallbacks');
+  });
+});
+
+describe('a busy ChatGPT subscription', () => {
+  const id = snapshot.admission.input.executionId;
+  const codexSub = { agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high', credential: 'subscription' };
+  const claude = { agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' };
+  const entry = { worker: 'codex' as const, model: 'gpt-6.1-sol', effort: 'high' as const, credential: 'subscription' as const };
+  const setup = (agents: unknown[], options: { inUse?: boolean; skipped?: ('anthropic' | 'chatgpt')[]; selection?: AgentSelection } = {}) => {
+    const seen: Parameters<CodingHoldPort['observe']>[1][] = [], alerts: AgentSelection[] = [], asked: string[] = [];
+    const port: CodingHoldPort = { held: () => false, observe: async (_s, answers) => { seen.push(answers); }, skipped: () => options.skipped ?? [],
+      chatgptInUse: async executionId => { asked.push(executionId); return options.inUse ?? false; } };
+    const selection = options.selection;
+    const f = fixture(snapshot, path => path === '' ? { id: 42, default_branch: 'main', private: true } : !selection ? undefined
+      : path.endsWith('/runs') ? { total_count: 1, workflow_runs: [{ id: 12, display_title: `SF Temporal ${id} ${hash(snapshot)}`, head_sha: snapshot.baseSha,
+        actor: { login: 'factory[bot]' }, run_attempt: 1, event: 'workflow_dispatch', status: 'completed', conclusion: 'failure' }] }
+      : path === '/actions/runs/12/artifacts' ? { total_count: 1, artifacts: [{ id: 17, name: `coding-agent-${id}`, size_in_bytes: 400, expired: false }] }
+      : path === '/actions/artifacts/17/zip' ? new Response(zipSync({ 'coding-agent.json': strToU8(JSON.stringify(selection)) }) as BodyInit)
+      : path === '/actions/runs/12/jobs' ? { total_count: 0, jobs: [] } : undefined,
+      undefined, async (_s, value) => { alerts.push(value); }, undefined, undefined, undefined, undefined, port, 'https://broker.example');
+    f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), agent: undefined, agents } as typeof f.cfg.workers.coding;
+    const busy = () => f.effects.perform({ key: codexBusyKey, payload: { executionId: id }, authorize: async () => {}, reconcile: async () => null,
+      apply: async () => ({ busy: true as const }), validate: codexBusySchema.parse });
+    return { f, seen, alerts, asked, busy };
+  };
+  it('leaves the entry out of the request when another account is usable', async () => {
+    const { f, asked } = setup([codexSub, claude], { inUse: true });
+    await f.poll();
+    expect(f.requests[0]).toMatchObject({ worker: 'claude' });
+    expect(f.requests[0]).not.toHaveProperty('fallbacks'); expect(f.requests[0]).not.toHaveProperty('brokerUrl');
+    expect(asked).toEqual([id]);
+    expect(f.effects.claims.get('coding-assignment')!.receipt).toEqual({ codexSubscription: false });
+  });
+  it.each([
+    ['no other account is configured', [codexSub], []],
+    ['the other account is used up', [codexSub, claude], ['anthropic' as const]],
+  ])('keeps the entry when %s', async (_n, agents, skipped) => {
+    const { f } = setup(agents, { inUse: true, skipped });
+    await f.poll();
+    expect(f.requests[0]).toMatchObject({ worker: 'codex', credential: 'subscription' });
+  });
+  it('keeps the entry while the lease is free', async () => {
+    const { f } = setup([codexSub, claude]);
+    await f.poll();
+    expect(f.requests[0]).toMatchObject({ worker: 'codex', fallbacks: [{ worker: 'claude' }] });
+  });
+  it('the race of two starts: the busy answer costs no attempt and marks nothing', async () => {
+    const { f, seen, alerts, busy } = setup([codexSub], { selection: { version: 1, executionId: id, selected: null, skipped: [{ ...entry, reason: 'exhausted' }] } });
+    await busy();
+    expect(await f.poll()).toEqual({ failed: true, exhausted: true, busy: true });
+    expect(seen).toEqual([]);
+    expect(alerts.flatMap(a => a.skipped)).toEqual([]);
+  });
+  it('still reports the other accounts that are really used up beside a busy one', async () => {
+    const { f, seen, busy } = setup([codexSub, claude], { selection: { version: 1, executionId: id, selected: null,
+      skipped: [{ ...entry, reason: 'exhausted' }, { worker: 'claude', model: 'claude-opus-5-5', effort: 'high', reason: 'exhausted' }] } });
+    await busy();
+    expect(await f.poll()).toEqual({ failed: true, exhausted: true });
+    expect(seen).toEqual([[{ account: 'anthropic', outcome: 'exhausted', resetAt: null }]]);
+  });
+  it('leaves a real usage limit of the token route (no busy answer) as it was, with its reset time', async () => {
+    const resetAt = '2026-12-26T10:00:00.000Z';
+    const { f, seen, alerts } = setup([codexSub], { selection: { version: 1, executionId: id, selected: null, skipped: [{ ...entry, reason: 'exhausted', resetAt }] } });
+    expect(await f.poll()).toEqual({ failed: true, exhausted: true });
+    expect(seen).toEqual([[{ account: 'chatgpt', outcome: 'exhausted', resetAt }]]);
+    expect(alerts.flatMap(a => a.skipped)).toHaveLength(1);
   });
 });

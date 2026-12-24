@@ -6,6 +6,7 @@ import { usageNoteEn } from '../runtime/usage.js';
 import { protectedPathBlockPrefix } from '../state/protected-paths.js';
 import { harnessRequestLimits, requestLimitBlockSuffix } from '../runtime/coding-contract.js';
 import { subscriptionApprovalId, subscriptionApprovalLine } from '../state/subscription-approval.js';
+import { chatgptBusyCode, chatgptBusyReason } from '../runtime/provider-hold.js';
 
 export const statusMarker = '<!-- software-factory:status -->';
 
@@ -138,6 +139,10 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     stage = 'awaiting-subscription-approval';
     state = [`**Wartet auf Freigabe für einen Lauf über das Claude-Abo-Tageslimit**${runs === null ? '' : ` (${runs} von ${max} Läufen in 24 Stunden)`}. Es wurde kein Versuch verbraucht.`];
     needs = `Eine Person mit Schreibrecht gibt genau diesen einen Lauf frei: Button im SF Monitor oder dieser Kommentar am Issue: \`${subscriptionApprovalLine(subscriptionApprovalId(context.repository, task.issue.number, task.version, task.subscriptionApproval.executionId))}\``;
+  } else if (rejection === chatgptBusyCode) {
+    // Busy is not used up: the task stays queued until the other run releases the subscription.
+    state = [`**${chatgptBusyReason}.** Die Factory startet keinen Lauf, bis es frei ist; es wird kein Versuch verbraucht.`];
+    needs = 'Nichts; die Factory startet die Aufgabe von selbst, sobald der andere Lauf das Abo freigegeben hat.';
   } else if (rejection === 'PROVIDER_HOLD') {
     // Every configured provider account is used up (SF #393): the task stays queued, nothing ran and no attempt is spent.
     state = [`**${context.providerHold ?? 'Alle konfigurierten Konten erschöpft'}.** Die Factory startet keinen Lauf, bis ein Konto wieder antwortet; es wird kein Versuch verbraucht.`];

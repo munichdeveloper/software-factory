@@ -99,7 +99,7 @@ export interface CodingExecutionPort {
    * deterministic, so it is no infrastructure failure and no retry repairs it.
    * `exhausted`: every agent met a used-up provider account (credit, quota, usage limit; SF #393): no attempt is spent.
    */
-  poll(snapshot: RunSnapshot, binding: string, config: Config): Promise<{ artifact: CodingArtifact; validation?: ValidationReport } | { failed: true; beforeAgent?: boolean; dependencies?: boolean; rejected?: string; exhausted?: boolean; subscriptionApproval?: { runs: number; max: number; approvalId: string } } | null>;
+  poll(snapshot: RunSnapshot, binding: string, config: Config): Promise<{ artifact: CodingArtifact; validation?: ValidationReport } | { failed: true; beforeAgent?: boolean; dependencies?: boolean; rejected?: string; exhausted?: boolean; busy?: boolean; subscriptionApproval?: { runs: number; max: number; approvalId: string } } | null>;
   cancel(snapshot: RunSnapshot, binding: string): Promise<void>;
   /** Where the executor run is (dispatch wait, coding, validation, collect); null where that cannot be told. */
   stage?(snapshot: RunSnapshot, binding: string): Promise<ExecutorStage | null>;
@@ -109,6 +109,9 @@ export interface CodingExecutionPort {
 /** The effect that stores, with the dispatch, whether the request names the ChatGPT subscription: what the token route reads as `assigned`. */
 export const codexAssignmentKey = 'coding-assignment';
 export const codexAssignmentSchema = z.strictObject({ codexSubscription: z.boolean() });
+/** The effect the token route stores when it answered this execution with busy (another execution holds the lease). */
+export const codexBusyKey = 'coding-codex-busy';
+export const codexBusySchema = z.strictObject({ busy: z.literal(true) });
 export const codexAssignedOf = (request: { worker: string; credential?: string; fallbacks?: { worker: string; credential?: string }[] }) =>
   [request, ...(request.fallbacks ?? [])].some(a => a.worker === 'codex' && a.credential === 'subscription');
 export type ExecutorStage = 'dispatch wait' | 'coding' | 'validation' | 'collect';
@@ -203,6 +206,8 @@ export interface CodingHoldPort {
   runExhausted?(account: Account, resetAt: string | null): Promise<void>;
   /** The accounts the global limit state says to leave out of a request now (SF #590); without it none are. */
   skipped?(): Account[];
+  /** Whether another execution holds the ChatGPT subscription's lease now; its entry then leaves a request that has another usable account. */
+  chatgptInUse?(executionId: string): Promise<boolean>;
 }
 /** The step of the code job that installs the locked npm dependencies before the network is closed. */
 export const dependenciesStep = 'Prepare locked npm dependencies before network-isolated coding';
@@ -514,9 +519,9 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
    * `dropped`: entries the broker left out of the request (ChatGPT subscription in a public repository), stored as skipped
    * with reason private-only, so the choice names why they did not run.
    */
-  private async selection(snapshot: RunSnapshot, binding: string, target: { owner: string; repo: string }, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[], dropped: CodingAgent[] = [], single?: CodingAgent) {
+  private async selection(snapshot: RunSnapshot, binding: string, target: { owner: string; repo: string }, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[], dropped: CodingAgent[] = [], single?: CodingAgent, busy = false) {
     const id = snapshot.admission.input.executionId;
-    const selection = await storedSelection(this.effects(snapshot, binding), id, () => this.authorize(snapshot, binding), async () => {
+    const stored = await storedSelection(this.effects(snapshot, binding), id, () => this.authorize(snapshot, binding), async () => {
       const read = async (): Promise<AgentSelection | null> => {
         if (single) return { version: 1, executionId: id, selected: { worker: single.agent, model: single.model, effort: single.reasoningEffort, ...(single.credential ? { credential: single.credential } : {}) }, skipped: [] };
         const match = artifacts.filter(a => a.name === `coding-agent-${id}`);
@@ -529,6 +534,8 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       const value = await read();
       return value && dropped.length ? { ...value, skipped: [...value.skipped, ...dropped.map(d => ({ worker: d.agent, model: d.model, effort: d.reasoningEffort, credential: 'subscription' as const, reason: 'private-only' as const }))] } : value;
     });
+    // The probe reports the broker's busy answer as exhausted: that entry counts for no alert, hold or account limit.
+    const selection = stored && busy ? { ...stored, skipped: stored.skipped.filter(s => !(accountOf(s) === 'chatgpt' && s.reason === 'exhausted')) } : stored;
     if (selection && this.onSelection) await this.onSelection(snapshot, selection);
     // The run's own choice for the caller: the entries left out before the run took no part in it.
     return single ? null : selection && dropped.length ? { ...selection, skipped: selection.skipped.filter(s => s.reason !== 'private-only') } : selection;
@@ -670,7 +677,11 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
           try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { accounts: [] }; }
           catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
           const skipped = this.providerHold?.skipped?.() ?? [];
-          return { accounts: agents.some(a => !skipped.includes(accountOf(a))) ? skipped : skipped.filter(a => accountKind(a) === 'api') };
+          const accounts = agents.some(a => !skipped.includes(accountOf(a))) ? skipped : skipped.filter(a => accountKind(a) === 'api');
+          // A busy ChatGPT subscription leaves the request too, but only where another account can take the run.
+          if (agents.some(isCodexSubscription) && !accounts.includes('chatgpt') && agents.some(a => accountOf(a) !== 'chatgpt' && !skipped.includes(accountOf(a)))
+            && await this.providerHold?.chatgptInUse?.(input.executionId)) return { accounts: [...accounts, 'chatgpt' as const] };
+          return { accounts };
         } })).accounts;
       if (skip.length) agents = agents.filter(a => !skip.includes(accountOf(a)));
       // Only deactivated API accounts were left: nothing to run, no attempt spent.
@@ -760,7 +771,8 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     if (!run || run.status !== 'completed') return null;
     const artifacts = run.conclusion === 'success' || request.fallbacks || request.probe || request.credential || this.onUsage ? await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: run.id, per_page: 100 }) : [];
     const chosen = !!(request.fallbacks || request.probe || request.credential);
-    const selection = chosen || dropped.length ? await this.selection(snapshot, binding, target, artifacts, dropped, chosen ? undefined : first!) : null;
+    const busy = codexAssignedOf(request) && !!await effects.stored?.(codexBusyKey, { executionId: input.executionId }, codexBusySchema.parse);
+    const selection = chosen || dropped.length ? await this.selection(snapshot, binding, target, artifacts, dropped, chosen ? undefined : first!, busy) : null;
     await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api');
     // The accounts this run found used up or working, for the provider hold (SF #393): the credit probe's answers, and the
     // agent that ran. A probed run whose choice is unreadable names no agent.
@@ -774,13 +786,17 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       // No agent could run because every provider reported used-up credit: nothing started, so no attempt is spent.
       const noAgent = !!selection && !selection.selected;
       // Every other agent reported used-up credit, and only the cap left the subscription out (wherever it stood): hold for approval.
-      if (noAgent && capped && selection!.skipped.length > 0 && selection!.skipped.every(s => s.reason === 'exhausted')) {
+      // A busy ChatGPT subscription is no reason to ask for an approval: the task waits for it instead.
+      if (noAgent && !busy && capped && selection!.skipped.length > 0 && selection!.skipped.every(s => s.reason === 'exhausted')) {
         const approvalId = subscriptionApprovalId(snapshot.repository, input.issueNumber, input.taskVersion, input.executionId);
         try { await this.subscription?.approvalRequested?.({ repository: snapshot.repository, issueNumber: input.issueNumber, approvalId, ...capped }); } catch { /* a notice never fails a run */ }
         return { failed: true as const, subscriptionApproval: { ...capped, approvalId } };
       }
       // Every probed agent answered that its account is used up: nothing ran, and no attempt is spent (SF #393).
-      if (noAgent && selection!.skipped.length > 0 && selection!.skipped.every(s => s.reason === 'exhausted')) { await observe(); return { failed: true as const, exhausted: true }; }
+      if (noAgent && (busy || selection!.skipped.length > 0) && selection!.skipped.every(s => s.reason === 'exhausted')) {
+        await observe();
+        return { failed: true as const, exhausted: true, ...(busy && !selection!.skipped.length ? { busy: true } : {}) };
+      }
       const cause = noAgent || await this.beforeAgent(target, run.id);
       // The agent ran and its provider answered that the account is used up (one turn at $0): no attempt either.
       // A run may stop midway at its account's limit, whatever the account and however much the run did (SF #590): the provider's own
