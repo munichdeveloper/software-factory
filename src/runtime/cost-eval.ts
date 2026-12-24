@@ -13,8 +13,8 @@ import type { UsageAlertSink, UsageEntry, UsageInsight, UsageRecord } from './us
  * context, change size, harness #19), the metrics below and the earlier attempts of the issue, and returns a verdict,
  * a fair cost and the waste by fixed categories. Once a week Opus looks at all verdicts for recurring waste.
  *
- * Optionally a shadow model (FACTORY_COST_EVAL_SHADOW_MODEL, e.g. Haiku) judges the same run for calibration: if it
- * agrees with the main model and with Johannes' judgement as well, it can replace it.
+ * Both calls run on the Claude subscription (Johannes, 2026-12-24); without one they are skipped. Stored rows with
+ * `shadow` come from the former calibration model and are only read.
  */
 export const wasteCategories = ['unnecessary-reads', 'repeated-tests', 'model-too-strong', 'restart-after-deterministic-failure',
   'documentation-reading', 'dead-end', 'fixed-context'] as const;
@@ -72,12 +72,15 @@ export interface CostEvalInput {
   entry: UsageEntry; task: { description: string; acceptanceCriteria: string[] } | null;
   previous: { model: string; effort: string; costUsd: number | null; outcome: string | null }[];
 }
-export const costEvalSystem = `You review the cost of one autonomous coding run of a software factory. The agent (Claude Code or Codex) got a GitHub issue as its task, worked offline in a sandbox and produced a change. You get the task, the run's numbers, a trace of the tools it used (tool name, file path or the first word of a shell command; no contents), the size of the change and earlier attempts at the same task.
+export const costEvalSystem = `You review the cost of one autonomous coding run of a software factory. The agent (Claude Code or Codex) got a GitHub issue as its task, worked in a sandbox and produced a change. You get the task, the run's numbers, a trace of the tools it used (tool name, file path or the first word of a shell command; no contents), the size of the change and earlier attempts at the same task.
 
 Judge against an absolute yardstick: what would an experienced developer with this repository open have read and done for THIS task, and what would a run doing just that have cost with the same price per token? Do not compare with other runs; a habit every run shares is still waste.
 
 Rules:
-- The factory validates changes independently after the run; the agent should not run the full test suite or builds repeatedly. One focused check is fine.
+- The factory validates changes independently after the run. The "Network" line says what the agent could reach.
+- Without the package registries the agent should not run the full test suite or builds repeatedly. One focused check is fine.
+- With the package registries the agent was told to build and test like the repository's CI: installing dependencies, building and running the relevant tests is not waste.
+- In both cases, identical repetitions of an install, build or test with no change in between are waste.
 - Reading files the change does not touch is fine when it is needed to understand the task; repeated reads of the same file, broad crawling, or reading framework documentation for a routine change is waste.
 - fixed-context is the context every request carries (tool definitions, system prompt); name it only when it is a large share of the cost.
 - model-too-strong: a strong model (opus, high effort) for a task a cheaper model would reliably have done.
@@ -94,6 +97,7 @@ export function costEvalPrompt(input: CostEvalInput, metrics: CostMetrics): stri
   return [
     `Repository: ${input.entry.repository}, issue #${input.entry.issueNumber}`,
     `Agent: ${r.worker}, model ${r.model}, effort ${r.effort}, outcome ${r.outcome ?? 'none (killed or crashed)'}${r.budgetReached ? ', stopped by its spend cap' : ''}`,
+    `Network: ${input.entry.registries ? 'the agent could reach the package registries' : 'the agent had no access to the package registries'}`,
     `Numbers: ${JSON.stringify(metrics)}`,
     `Tokens: ${JSON.stringify(r.tokens)}`,
     input.previous.length ? `Earlier attempts at this issue: ${input.previous.map(p => `${p.model}/${p.effort} ${p.costUsd === null ? '?' : `${p.costUsd.toFixed(2)} $`} ${p.outcome ?? 'no result'}`).join('; ')}` : 'Earlier attempts: none',
@@ -118,11 +122,10 @@ export interface CostEvalStore {
   /** Earlier recorded attempts at the same issue (before this execution), oldest first. */
   previousAttempts(repositoryId: number, issueNumber: number, executionId: string): Promise<CostEvalInput['previous']>;
 }
-export interface CostEvalSettings { model: string; shadowModel: string | null; alertUsd: number; enabled: boolean }
+export interface CostEvalSettings { model: string; alertUsd: number; enabled: boolean }
 export const costEvalSettings = (env: Record<string, string | undefined>): CostEvalSettings => ({
   enabled: env.FACTORY_COST_EVAL !== 'off',
   model: z.string().regex(/^claude-[a-z0-9.-]{1,80}$/).parse(env.FACTORY_COST_EVAL_MODEL || 'claude-sonnet-5-6'),
-  shadowModel: env.FACTORY_COST_EVAL_SHADOW_MODEL ? z.string().regex(/^claude-[a-z0-9.-]{1,80}$/).parse(env.FACTORY_COST_EVAL_SHADOW_MODEL) : null,
   alertUsd: z.coerce.number().min(0).max(1000).parse(env.FACTORY_COST_EVAL_ALERT_USD ?? '3')
 });
 
@@ -134,7 +137,7 @@ const categoryDe: Record<(typeof wasteCategories)[number], string> = {
 };
 export const wasteLabel = (category: string) => categoryDe[category as keyof typeof categoryDe] ?? category;
 
-/** Evaluates each recorded coding run once per model; never throws (an evaluation never fails a run). */
+/** Evaluates each recorded coding run once; never throws (an evaluation never fails a run). */
 export class CostEvaluator {
   constructor(private store: CostEvalStore, private claude: ClaudeCall | undefined, private settings: CostEvalSettings,
     private sink?: UsageAlertSink, private channel?: string) {}
@@ -144,25 +147,24 @@ export class CostEvaluator {
     try {
       const previous = await this.store.previousAttempts(entry.repositoryId, entry.issueNumber, id);
       const metrics = costMetrics(entry.record), input = { entry, task, previous };
-      const main = await this.judge(input, metrics, this.settings.model, false);
-      if (this.settings.shadowModel) await this.judge(input, metrics, this.settings.shadowModel, true);
-      if (main) await this.alert(entry, main);
+      const judgement = await this.judge(input, metrics, this.settings.model);
+      if (judgement) await this.alert(entry, judgement);
     } catch {
       console.warn(JSON.stringify({ event: 'factory-cost-eval', repository: entry.repository, executionId: id, outcome: 'failed' }));
     }
   }
-  private async judge(input: CostEvalInput, metrics: CostMetrics, model: string, shadow: boolean): Promise<CostJudgement | null> {
+  private async judge(input: CostEvalInput, metrics: CostMetrics, model: string): Promise<CostJudgement | null> {
     const r = input.entry.record;
-    if (!await this.store.claimCostEval(r.executionId, model, shadow)) return null;
+    if (!await this.store.claimCostEval(r.executionId, model, false)) return null;
     let judgement: CostJudgement | null = null, error: string | null = null;
     try {
       judgement = await withLlmContext({ repository: input.entry.repository, issueNumber: input.entry.issueNumber, prNumber: null, step: 'cost-eval', selection: 'configured' },
         () => this.claude!({ model, effort: 'medium', maxTokens: 4000, timeoutMs: 120000, system: costEvalSystem, input: costEvalPrompt(input, metrics), schema: costJudgementSchema }));
     } catch (e) { error = e instanceof Error ? e.message.slice(0, 80) : 'CLAUDE_FAILED'; }
     await this.store.saveCostEval({ repository: input.entry.repository, issueNumber: input.entry.issueNumber, executionId: r.executionId, model: r.model, effort: r.effort,
-      costUsd: r.costUsd, outcome: r.outcome, metrics, judgement, evalModel: model, shadow, error });
+      costUsd: r.costUsd, outcome: r.outcome, metrics, judgement, evalModel: model, shadow: false, error });
     console.log(JSON.stringify({ event: 'factory-cost-eval', repository: input.entry.repository, issue: input.entry.issueNumber, executionId: r.executionId,
-      evalModel: model, shadow, verdict: judgement?.verdict ?? null, fairCostUsd: judgement?.fairCostUsd ?? null, costUsd: r.costUsd, error }));
+      evalModel: model, verdict: judgement?.verdict ?? null, fairCostUsd: judgement?.fairCostUsd ?? null, costUsd: r.costUsd, error }));
     return judgement;
   }
   private async alert(entry: UsageEntry, judgement: CostJudgement): Promise<void> {
