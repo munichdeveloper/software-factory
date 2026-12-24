@@ -397,20 +397,24 @@ export type UiReviewAnswer = z.infer<typeof uiReviewAnswerSchema>;
 /**
  * Why a run is `invalid`: the CLI's output cannot be read, the CLI reported an error (or exited with one without output), the answer does not
  * fit the schema, a login, token or database URL of the run is missing or unusable, or the request itself does not fit the service.
+ * `response-rejected` is set by the broker: the service's response does not fit `serviceResponseSchema`.
  */
-export const invalidReasons = ['unreadable-output', 'cli-error', 'schema-mismatch', 'missing-credentials', 'invalid-request'] as const;
+export const invalidReasons = ['unreadable-output', 'cli-error', 'schema-mismatch', 'missing-credentials', 'invalid-request', 'response-rejected'] as const;
 export type InvalidReason = (typeof invalidReasons)[number];
 
+/** At most this many evidence files in one response. */
+export const maxEvidenceFiles = 500;
+
 export const serviceResponseSchema = z.discriminatedUnion('status', [
-  z.strictObject({ status: z.literal('ok'), answer: agentAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
+  z.strictObject({ status: z.literal('ok'), answer: agentAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(maxEvidenceFiles) }),
   /** Role bug-hunt: a valid list of findings (possibly empty). */
-  z.strictObject({ status: z.literal('findings'), answer: bugHuntAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
+  z.strictObject({ status: z.literal('findings'), answer: bugHuntAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(maxEvidenceFiles) }),
   /** Role doc-check: the verdict on one document. */
-  z.strictObject({ status: z.literal('doc-check'), answer: docCheckAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
+  z.strictObject({ status: z.literal('doc-check'), answer: docCheckAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(maxEvidenceFiles) }),
   /** Role pentest: valid findings (possibly none) and the coverage of every area. */
-  z.strictObject({ status: z.literal('pentest'), answer: pentestAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
+  z.strictObject({ status: z.literal('pentest'), answer: pentestAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(maxEvidenceFiles) }),
   /** Role ui-review: valid lists of defects and suggestions (possibly empty). */
-  z.strictObject({ status: z.literal('ui-review'), answer: uiReviewAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(500) }),
+  z.strictObject({ status: z.literal('ui-review'), answer: uiReviewAnswerSchema, costUsd: z.number().min(0), files: z.array(z.string().max(300)).max(maxEvidenceFiles) }),
   /** A limit ended the run without a result: cost (budget), timeout, or the model account (usage). The task is chosen again the next day. */
   z.strictObject({ status: z.literal('limit'), reason: z.enum(['cost', 'timeout', 'usage']), costUsd: z.number().min(0) }),
   /** The run gave no usable answer; `reason` says why (absent from a service of an earlier version). */
