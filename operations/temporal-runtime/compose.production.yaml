@@ -123,9 +123,6 @@ services:
       FACTORY_USAGE_RUN_ALERT_USD: '6'
       FACTORY_USAGE_DAY_ALERT_USD: '30'
       FACTORY_LLM_CALLS_ALERT_PER_HOUR: '20'
-      # Cost evaluation of every coding run (#231): Sonnet per run, Opus weekly; Haiku judges the same runs alongside for
-      # calibration (stored only). Remove the shadow model once the calibration is decided.
-      FACTORY_COST_EVAL_SHADOW_MODEL: claude-haiku-5-5
       # Acceptance run (software-factory#602, docs/operations.md): daily at this time (Europe/Berlin) for repositories with an
       # `acceptance` section. Without FACTORY_ACCEPTANCE_AT nothing runs. The evidence volume is shared with runtime-acceptance.
       FACTORY_ACCEPTANCE_AT: '06:00'
