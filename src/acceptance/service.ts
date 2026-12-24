@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { runProcess, type ProcessRunner } from '../llm/claude-code.js';
-import { acceptanceApiBound, acceptanceDatabaseBound, acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, bugHuntAnswerSchema, bugHuntEffort, docCheckAnswerSchema, docCheckMaxUsd, pentestAnswerSchema, pentestAreas, pentestHintLimits, type DocKind, bugHuntModel, browserEngines, defaultViewports, extraLoginBound, maxFindings, maxUiDefects, maxUiSuggestions, uiReviewAnswerSchema, type BrowserEngine, serviceRequestSchema, type ServiceRequest, type ServiceResponse, type InvalidReason } from './contract.js';
+import { acceptanceApiBound, acceptanceDatabaseBound, acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, bugHuntAnswerSchema, bugHuntEffort, docCheckAnswerSchema, docCheckMaxUsd, pentestAnswerSchema, pentestAreas, pentestHintLimits, type DocKind, bugHuntModel, browserEngines, defaultViewports, extraLoginBound, maxEvidenceFiles, maxFindings, maxUiDefects, maxUiSuggestions, uiReviewAnswerSchema, type BrowserEngine, serviceRequestSchema, type ServiceRequest, type ServiceResponse, type InvalidReason } from './contract.js';
 import { realpath } from 'node:fs/promises';
 import { loadSource, removeTree, type SourceResult } from './source.js';
 
@@ -358,6 +358,26 @@ async function walk(dir: string, prefix = ''): Promise<string[]> {
   return out;
 }
 
+/**
+ * The evidence list of a response: without the parts of the Playwright trace (`traces/`, one file per screen change; they stay on the volume), and at
+ * most `maxEvidenceFiles`, the files the answer names first (by path, `__` form or base name, as the broker resolves them): a finished run is never
+ * lost because of the number of its files.
+ */
+async function evidence(outputDir: string, named: string[] = []): Promise<string[]> {
+  const files = (await walk(outputDir)).filter(path => !path.split('/').slice(0, -1).includes('traces'));
+  if (files.length <= maxEvidenceFiles) return files;
+  const names = new Set(named);
+  const isNamed = (path: string) => names.has(path) || names.has(path.replace(/\//g, '__')) || names.has(path.slice(path.lastIndexOf('/') + 1));
+  return [...files.filter(isNamed), ...files.filter(path => !isNamed(path))].slice(0, maxEvidenceFiles);
+}
+
+/** The evidence file names of an answer of any role. */
+function namedFiles(answer: unknown): string[] {
+  if (Array.isArray(answer)) return answer.flatMap(namedFiles);
+  if (!answer || typeof answer !== 'object') return [];
+  return Object.entries(answer).flatMap(([key, value]) => (key === 'screenshots' || key === 'evidenceFiles') && Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : namedFiles(value));
+}
+
 /** The .webm files below a directory (recursive), with their paths relative to it. */
 async function videos(dir: string): Promise<string[]> { return (await walk(dir)).filter(name => name.endsWith('.webm')); }
 
@@ -450,7 +470,7 @@ async function docCheckRun(settings: ServiceSettings, request: ServiceRequest, r
       const answer = docCheckAnswerSchema.safeParse(parsed.structured_output);
       if (!answer.success) return mismatch(settings, request, spent, result, answer.error);
       if (spent > budgetUsd + 0.005) return { status: 'limit', reason: 'cost', costUsd: spent };
-      return { status: 'doc-check', answer: answer.data, costUsd: spent, files: await walk(outputDir) };
+      return { status: 'doc-check', answer: answer.data, costUsd: spent, files: await evidence(outputDir) };
     }
     return last;
   } finally { await removeTree(work); }
@@ -584,7 +604,7 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
       // The cost limit is also enforced here, whatever the CLI reported.
       if (spent > budgetUsd + 0.005) return { status: 'limit', reason: 'cost', costUsd: spent };
       await settleVideo(outputDir, videoTmp);
-      const files = await walk(outputDir);
+      const files = await evidence(outputDir, namedFiles(answer.data));
       if (uiReview) return { status: 'ui-review', answer: uiReviewAnswerSchema.parse(answer.data), costUsd: spent, files };
       if (pentest) return { status: 'pentest', answer: pentestAnswerSchema.parse(answer.data), costUsd: spent, files };
       return bugHunt ? { status: 'findings', answer: bugHuntAnswerSchema.parse(answer.data), costUsd: spent, files } : { status: 'ok', answer: agentAnswerSchema.parse(answer.data), costUsd: spent, files };

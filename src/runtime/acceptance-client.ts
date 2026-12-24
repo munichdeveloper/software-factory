@@ -1,5 +1,6 @@
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { serviceResponseSchema, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 
 /**
  * The broker's call to the acceptance service. Not `fetch`: Node's built-in fetch (undici) ends a request after 300 seconds without
@@ -19,4 +20,18 @@ export function postJson(url: string, body: unknown, timeoutMs: number, socketPa
     req.on('error', reject);
     req.end(payload);
   });
+}
+
+/**
+ * The service's response, checked against the contract. One that does not fit is logged with the field paths and messages of the check and
+ * becomes `invalid` with reason `response-rejected`; the cost the service reported still counts, else the run's budget.
+ */
+export function readServiceResponse(body: unknown, request: Pick<ServiceRequest, 'runId' | 'maxCostUsd'>, log: (line: string) => void = line => console.error(line)): ServiceResponse {
+  const parsed = serviceResponseSchema.safeParse(body);
+  if (parsed.success) return parsed.data;
+  const reported = (body as { costUsd?: unknown } | null | undefined)?.costUsd;
+  const costUsd = typeof reported === 'number' && Number.isFinite(reported) && reported >= 0 ? reported : request.maxCostUsd;
+  log(JSON.stringify({ service: 'factory-runtime', event: 'acceptance-response-rejected', runId: request.runId, costUsd,
+    issues: parsed.error.issues.slice(0, 10).map(i => ({ path: i.path.join('.') || '(response)', message: i.message.slice(0, 300) })) }));
+  return { status: 'invalid', reason: 'response-rejected', costUsd };
 }
