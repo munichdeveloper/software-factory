@@ -36,9 +36,9 @@ import { ClaudeOpsReviewer, FallbackOpsReviewer, OpenAIOpsReviewer, OpsReviewSer
 import { githubOpsRepository } from './ops-agent-github.js';
 import { AcceptanceRunner, startAcceptanceSchedule, startDocsMergeSchedule } from './acceptance.js';
 import { AcceptanceStore } from './acceptance-store.js';
-import { postJson } from './acceptance-client.js';
+import { postJson, readServiceResponse } from './acceptance-client.js';
 import { githubAcceptancePort, BoundRepositories } from './acceptance-github.js';
-import { acceptanceLimits, serviceResponseSchema } from '../acceptance/contract.js';
+import { acceptanceLimits } from '../acceptance/contract.js';
 import type { MergeIntervention } from '../merge/contract.js';
 import { GitHubOutcomeReader } from './outcomes.js';
 import { GitHubTimelineReader } from './timeline.js';
@@ -509,7 +509,7 @@ export async function main(args = process.argv.slice(2)) {
       service: async request => {
         const response = await postJson(new URL('/v1/run', acceptanceService).toString(), request, Math.max(acceptanceLimits.runMs, request.timeoutMs) + 60000);
         if (response.status !== 200) throw new Error('ACCEPTANCE_SERVICE_UNAVAILABLE');
-        return serviceResponseSchema.safeParse(response.json()).data ?? { status: 'invalid', costUsd: 0 };
+        return readServiceResponse(response.json(), request);
       } });
     // The nightly documentation check (software-factory#804): needs FACTORY_DOCS_AT (HH:MM, Europe/Berlin) and the service's address; without them nothing runs.
     const docsAt = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional().parse(process.env.FACTORY_DOCS_AT || undefined);

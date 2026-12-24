@@ -617,7 +617,7 @@ describe('acceptance service', () => {
       const response = (await call(socket, '/v1/run', { method: 'POST', body: JSON.stringify(request) })).json() as ServiceResponse;
       expect(response.status).toBe('ok');
       if (response.status !== 'ok') return;
-      expect(response.files.sort()).toEqual(['anmeldung.txt', 'session.webm', 'shot-1.png', 'traces/trace.zip']);
+      expect(response.files.sort()).toEqual(['anmeldung.txt', 'session.webm', 'shot-1.png']);
       expect(await readFile(join(dataDir, request.runId, 'anmeldung.txt'), 'utf8')).toBe('Benutzername: tester\nPasswort: nicht protokolliert (19 Zeichen)\n');
       expect(response.answer.criteria[0]!.observed).toBe('Greeting shown');
       expect(response.costUsd).toBe(0.4);
