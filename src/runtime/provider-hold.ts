@@ -20,6 +20,12 @@ import type { Account, Exhaustion } from '../llm/exhaustion.js';
 export type HoldPurpose = 'coding' | 'review';
 /** Queue and status code of a start the hold kept back; nothing was dispatched and no attempt counted. */
 export const providerHoldCode = 'PROVIDER_HOLD';
+/**
+ * The ChatGPT subscription serves one run at a time. While another run holds its lease the account is busy, never used
+ * up: nothing is remembered and no hold starts. A start without another usable account is refused with this code.
+ */
+export const chatgptBusyCode = 'CHATGPT_BUSY';
+export const chatgptBusyReason = 'Das ChatGPT-Abo wird gerade von einem anderen Lauf genutzt';
 export const holdProbeIntervalMs = 15 * 60000;
 /** How often a deactivated API account is asked again with the minimal probe request. */
 export const apiReactivationProbeIntervalMs = 60 * 60000;
@@ -46,6 +52,12 @@ export const accountOf = (agent: { agent?: string; worker?: string; credential?:
   agent.credential === 'subscription' ? (agent.agent ?? agent.worker) === 'codex' ? 'chatgpt' : 'subscription' : (agent.agent ?? agent.worker) === 'claude' ? 'anthropic' : 'openai';
 const label = (mark: AccountMark & { resetAt?: string | null }) => mark.account !== 'subscription' ? accountLabels[mark.account]
   : mark.capped ? 'Abo (Tageslimit)' : mark.resetAt ? `Abo (Nutzungslimit bis ${mark.resetAt.slice(11, 16)} UTC)` : 'Abo (Nutzungslimit)';
+/**
+ * Whether a start must wait for the busy ChatGPT subscription: the list names it, it is not used up (that is the hold's
+ * case), and no other account of the list is usable (capped, or left out of the request as used up).
+ */
+export const waitsForChatgpt = (listed: AccountMark[], skipped: (account: Account) => boolean) =>
+  listed.some(m => m.account === 'chatgpt') && !skipped('chatgpt') && !listed.some(m => m.account !== 'chatgpt' && !m.capped && !skipped(m.account));
 /** The hold reason a held task shows, e.g. "Alle konfigurierten Konten erschöpft: Anthropic API, Abo (Tageslimit), OpenAI". */
 export const holdReason = (marks: (AccountMark & { resetAt?: string | null })[]) => `Alle konfigurierten Konten erschöpft: ${marks.map(label).join(', ')}`;
 

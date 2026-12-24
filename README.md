@@ -1,123 +1,217 @@
 # Software Factory
 
-Optional [Slack notifications](docs/slack.md) route individually enabled SF issue
-creation and bot-performed SF PR merge events to configurable channels. Use a
-`chat:write` bot connection through `SLACK_BOT_TOKEN`; default is disabled.
+[![CI](https://github.com/munichdeveloper/software-factory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/munichdeveloper/software-factory/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/munichdeveloper/software-factory)](https://github.com/munichdeveloper/software-factory/releases/latest)
 
-GitHub-native orchestration extracted from Dev Agent Harness v0.1 (source commit
-`615fbee4775c3eea46270531d8a13648d998d835`). SF owns planning, project autonomy,
-approval, Issue/PR lifecycle, dependencies, priority, persistent journals, worker
-selection/dispatch/supervision, global concurrency, retries and reporting.
+Software Factory turns GitHub issues into merged pull requests. You describe a task in an issue and release it with a
+label. The Factory hands it to a coding agent (Claude Code or Codex), validates the result in a separate job, opens the
+pull request, has it reviewed, and merges it if your rules allow that. If something fails, it sends the work back for
+another attempt or tells you what it needs from you.
 
-[Dev Agent Harness](https://github.com/munichdeveloper/dev-agent-harness) executes
-one supplied test run through contract 2.0 or coding run through contract 3.0. SF validates authorization before invoking
-its standalone CLI, strips credentials from its subprocess environment, validates
-the result and persists it. SF never implements the digest worker itself.
+GitHub stays the place where everything happens: tasks are issues, state is labels and comments, results are pull
+requests. The rules live in one YAML file per repository.
 
-## Install
+The Factory is also built with itself. A typical run looks like this: [issue #1007](https://github.com/munichdeveloper/software-factory/issues/1007)
+became [pull request #1024](https://github.com/munichdeveloper/software-factory/pull/1024), written, validated, reviewed
+and merged by the Factory. (Many issues here are in German; code and documentation are mostly in English.)
 
-Run `npm ci --ignore-scripts`, then
-`npx tsx scripts/install.ts --directory TARGET --ref FULL_FACTORY_COMMIT_SHA`.
-This preserves existing files and installs `.github/software-factory.yml` and
-`.github/workflows/factory-manager.yml`. Merge into the target default branch.
-The bundled composite Action is pinned by the wrapper; `runtime.json` records
-the independently pinned public Harness. No checkout of private SF code with a
-target token is needed. The checked-in bundle is rebuilt only for releases, see
-[Development](#development).
+## How it works
 
-This repository is public. Public and private targets can consume its pinned
-Action when their Actions policy permits it, without a cross-repository PAT or
-private-action sharing setup. Pin the full commit SHA of the
-[latest release](https://github.com/munichdeveloper/software-factory/releases/latest):
-`git ls-remote https://github.com/munichdeveloper/software-factory refs/tags/vX.Y.Z`
-prints it. After CI passes on the default branch, a GitHub release `vX.Y.Z` is
-published automatically for the version in `package.json` if it does not exist
-yet. The SF Manager offers only published releases that are not prereleases.
+```mermaid
+flowchart LR
+  issue[Issue] -->|released by a person| code[Coding agent]
+  code --> validate[Independent validation]
+  validate --> pr[Pull request]
+  pr --> review[AI review and risk class]
+  review -->|within your threshold| merge[Merge]
+  review -->|above it| person[Your approval]
+  person --> merge
+  merge --> deploy[Deploy and acceptance check]
+  validate -.->|failed| code
+  review -.->|changes requested| code
+```
 
-Dispatch bootstrap once to create missing labels, then manager. Defaults are
-supervised and static planning (deterministic, no model: every startable issue
-by priority label, then number; the former name `mock` is still accepted). To enable OpenAI, set `llm.provider: openai` and
-the target Actions secret `OPENAI_API_KEY`. All project-level settings, including
-`factory.enabled`, `factory.scope`, autonomy overrides, worker limits and retries,
-belong in the SF configuration. The Harness has no such configuration.
+A task is an ordinary issue with a list of acceptance criteria:
 
-For persisted-state compatibility, SF retains existing `harness:*` GitHub labels,
-follow-up keys and SF delegation envelope 1.0. New journals use
-`software-factory:v1`; legacy `dev-agent-harness:v1` comments and old worker run
-names are accepted. These are SF's storage compatibility, not Harness features.
-See [migration](docs/migration.md) and [configuration](docs/configuration/README.md).
+```markdown
+The invoice list can only be read on screen. Accounting needs it as a file.
+
+## Acceptance criteria
+- The invoice list has a button "Export as CSV".
+- The file contains the rows of the current filter, not all invoices.
+- An empty list produces a file with the header row only.
+
+Depends on: #41
+```
+
+`harness:managed` puts the issue under the Factory's control. In the self-hosted setup, `harness:ready` from someone with
+write access then starts the work by default. A status comment on the issue shows where the task stands and whether anything is needed from you.
+
+## What you can do with it
+
+- **Work through a backlog.** Tasks run by priority, wait for the issues they depend on, and share a limited number of
+  parallel workers. Tasks that are too large can be [split into smaller ones](docs/configuration/jev-planner.md#size-split).
+- **Choose the agents.** Set up a [priority list](docs/configuration/agent-priority-list.md) of Claude Code and Codex, on
+  an API key or a subscription, with a stronger model for retries. A [model router](docs/configuration/model-router.md)
+  can pick the model per task.
+- **Decide how much runs without you.** From proposals only (`advisory`) to fully autonomous, with
+  [overrides per action](docs/configuration/policy-defaults.md). [Merging](docs/merging/README.md) is off until you turn
+  it on, and [risk classes](docs/merging/risk-based-auto-merge.md) decide which pull requests still need a person.
+- **Deploy after the merge.** Ship the default branch to a [Docker host over SSH](docs/deploy.md), with health checks and
+  rollback.
+- **Check the running app.** An [acceptance agent](docs/operations/acceptance-run-abnahmelauf.md) opens the deployed
+  app in a browser and tests the acceptance criteria. The same service can hunt for bugs, review the UI, run
+  penetration tests and compare documentation with the code.
+- **Get stuck work moving again.** The [ops agent](docs/operations/ops-agent.md) looks for failed, blocked or stalled
+  tasks and starts a run to resolve them. If only a person can help, it opens an issue that says why.
+- **Keep an eye on it.** [Slack messages](docs/slack.md), cost per task and model, and a
+  [web dashboard](https://github.com/munichdeveloper/software-factory-monitor) for the queue.
+
+## Getting started
+
+There are two ways to run the Factory:
+
+| | GitHub Actions only | Self-hosted runtime |
+|---|---|---|
+| Planning, labels, status comments | yes | yes |
+| AI review and merging of pull requests | yes | yes |
+| Deployment, Slack | yes | yes |
+| Coding agents | no | yes |
+| Ops agent, acceptance checks, dashboard | no | yes |
+| You need | a GitHub repository | additionally a Docker host, PostgreSQL, Temporal and a GitHub App |
+
+### Try it with GitHub Actions
+
+This installs the planner in a repository. It does not write code yet, but shows how tasks, labels and approvals work.
+You need Node.js 22.12 or newer, or 24.
+
+```sh
+git clone --branch v0.43.0 https://github.com/munichdeveloper/software-factory
+cd software-factory
+npm ci --ignore-scripts
+npx tsx scripts/install.ts --directory /path/to/your/repo --ref "$(git rev-parse HEAD)"
+```
+
+The installer adds two files and leaves existing ones untouched: the configuration `.github/software-factory.yml` and the
+workflow `.github/workflows/factory-manager.yml`, pinned to the exact commit of the release. Use the
+[latest release](https://github.com/munichdeveloper/software-factory/releases/latest) for `--branch`.
+
+Then, in your repository:
+
+1. Describe in `factory.scope` what the Factory is there for, and merge both files into the default branch.
+2. Create the labels once: `gh workflow run factory-manager.yml -f mode=bootstrap`
+3. Label an issue `harness:managed` and start the manager: `gh workflow run factory-manager.yml`
+
+The run summary lists what the manager decided. Where it needs your approval, it shows the `/harness approve <id>` line
+to post on the issue. The only worker in this setup is a harmless test worker that computes a checksum.
+
+After that the manager runs every two hours. The defaults are cautious: the profile is `supervised`, planning needs no
+model or API key, and coding, merging and deployment are off. Add `-f dry_run=true` to see what a run would do without
+changing anything.
+
+### Run coding agents
+
+Coding needs the self-hosted runtime: a broker that holds the GitHub credentials, Temporal for durable workflows, and
+workers without access to either GitHub or the broker's secrets. The coding jobs themselves run in GitHub Actions of
+the target repository. Setup is described in [Temporal runtime](docs/temporal-runtime.md); the production stack is in
+[`operations/temporal-runtime`](operations/temporal-runtime).
+
+Expect some work here. The author's installation is managed with SF Manager, a web interface for rollouts and
+configuration that is not public. It is optional, and its [contract](docs/manager-contract.md) is documented, but
+without it you register repositories with the broker yourself.
+
+Independent validation supports npm projects (optionally with Docker Compose) and Maven projects, see
+[validation](docs/temporal-validation.md).
+
+## Configuration
+
+Everything is set in `.github/software-factory.yml` on the default branch. An excerpt of a repository in which the
+Factory writes code and merges low- and medium-risk changes on its own:
+
+```yaml
+autonomy:
+  profile: autonomous
+  overrides:
+    merge_pr: allow          # denied by default, even in the autonomous profile
+execution:
+  engine: temporal
+  maxParallelWorkers: 2
+  rework: true               # failed validations and rejected reviews go back to the agent
+workers:
+  coding:
+    enabled: true
+    agents:                  # tried in this order
+      - { agent: claude, model: claude-sonnet-5-6, reasoningEffort: medium }
+      - { agent: codex, model: gpt-6.1-sol, reasoningEffort: high }
+merge:
+  enabled: true
+  requiredChecks: [test]     # names of your CI jobs
+  validationWorkflow: null   # your CI already runs on every push
+  review:
+    provider: openai
+  risk:
+    enabled: true
+    autoMergeUpTo: medium
+    assessor:
+      provider: openai
+```
+
+The [configuration reference](docs/configuration/README.md) lists all settings and defaults.
+
+## Safety
+
+Coding agents work on text that others may have written, so the Factory does not trust their output:
+
+- The agent never holds GitHub credentials. Only the broker publishes branches and pull requests.
+- Validation runs in a separate job, on a clean checkout and without model or broker secrets.
+- Only people with write access can release a task. If someone without it edits the issue afterwards, the release is
+  withdrawn.
+- Attempts, parallel runs and run time are limited, and `factory.enabled: false` stops all new activity.
+
+This reduces risk but is not a sandbox for hostile code. Read the [security notes](docs/security.md) before you let the
+Factory merge or deploy on its own.
+
+## Architecture
+
+| Part | Task | Where |
+|---|---|---|
+| Manager engine | Reads issues, plans, checks the rules, writes status and journal | [`src/manager`](src/manager) |
+| Broker and Temporal runtime | Holds the credentials, starts and tracks runs, publishes results | [`src/runtime`](src/runtime) |
+| Merge pass | Checks, AI review, risk class, merge | [`src/merge`](src/merge) |
+| Ops agent | Finds stuck tasks and orders runs to resolve them | [`src/runtime/ops-agent.ts`](src/runtime/ops-agent.ts) |
+| Acceptance service | Tests the deployed app and checks documentation | [`src/acceptance`](src/acceptance) |
+| Dev Agent Harness | Executes a single run in its own process | [dev-agent-harness](https://github.com/munichdeveloper/dev-agent-harness) |
+| Monitor | Dashboard for queue, timelines, costs and approvals | [software-factory-monitor](https://github.com/munichdeveloper/software-factory-monitor) |
+| SF Manager | Installs and configures the Factory in repositories | not public |
+
+More in [architecture](docs/architecture.md).
+
+## Documentation
+
+- [Configuration](docs/configuration/README.md)
+- [Merging and risk classes](docs/merging/README.md)
+- [Temporal runtime](docs/temporal-runtime.md) and [validation](docs/temporal-validation.md)
+- [Deployment](docs/deploy.md)
+- [Operations and recovery](docs/operations/README.md)
+- [Self-hosted runners](docs/self-hosted-runners.md)
+- [Security](docs/security.md)
+- [Migration from older versions](docs/migration.md)
+
+## Status
+
+The Factory is in daily use on the author's own projects. It is still before 1.0, so configuration and internals can
+change between releases. Pin a release and read its notes before you update.
 
 ## Development
 
-`npm run check`, `npm run test:coverage`, `npm run schemas`, `npm run bundle`.
-Build the pinned Harness separately, set `HARNESS_ENTRYPOINT` to its absolute
-`dist/cli.js` path, then run `npm run test:integration`. CI checks out that exact
-runtime and runs the real cross-repository protocol test.
+```sh
+npm ci --ignore-scripts
+npm run check      # build, lint, tests, workflow validation
+```
 
-CI neither builds nor commits the bundle for you. Ordinary pull requests leave
-`bundle/` untouched, so between releases the bundle on `main` may lag behind the
-source. A release pull request (version bump) rebuilds it with `npm run bundle`
-and checks it in. CI rejects changes to `bundle/` without a version bump, and
-with a version bump requires `bundle/factory.cjs` to equal a fresh build. Drift
-in `schemas/` or `installation-contract.json` (`npm run schemas`,
-`npm run contract`) is always rejected.
+[Development](docs/development.md) covers integration tests, generated files and releases. Bug reports and questions are
+welcome as [issues](https://github.com/munichdeveloper/software-factory/issues).
 
-Optional [AI-reviewed PR merging](docs/merging/README.md) is disabled by default.
-It requires a real code-review decision and native GitHub gates; green CI alone
-does not authorize a merge. Existing PRs can be explicitly enrolled by label.
-A [concept for per-PR preview environments](docs/preview-environments.md) on Coolify
-(not implemented) describes an additional E2E gate before merging. Optional
-[risk-based auto-merge](docs/merging/risk-based-auto-merge.md#risk-based-auto-merge) lets the Factory merge
-low- and medium-risk PRs on its own and ask for approval above a threshold.
-A [concept for failure events](docs/failure-events.md) (in progress) publishes failed
-validation steps and refused starts and resumes a refused start once its cause is gone.
-Event derivation and storage, read endpoints, Slack notifications, signed webhooks, resuming
-refused starts (`start_resumed` with `trigger: cause_cleared`) and the rescue attempt
-(`rescue_started`) are implemented; only the Claude subscriber is open.
+## License
 
-## Deployment after pushes (v0.5.0)
-
-Optional [docker-ssh deployment](docs/deploy.md) ships the default branch to a
-Docker host such as a Hostinger VPS: after the configured CI workflows succeeded
-(or directly after the push), SF uploads the exact commit over SSH with a pinned
-host key, runs `docker compose up --build --wait`, verifies health, switches the
-release and rolls back on failure. Disabled by default; install the wrapper with
-`--deploy` (optionally `--no-manager` for deployment only).
-
-Which credentials and settings live where (Factory runs vs. the deployed application, GitHub vs. host)
-is summarised in [security: where credentials live](docs/security.md#where-credentials-live).
-
-## Architecture today
-
-The Factory consists of these parts (overview: [architecture](docs/architecture.md)):
-
-- **Broker with Temporal runtime**: the private broker owns the repository-scoped GitHub credentials and PostgreSQL
-  receipts, reconciles all bound repositories and starts durable Temporal workflows; pinned workers execute the
-  runs. See [docs/temporal-runtime.md](docs/temporal-runtime.md).
-- **Ops agent** (`src/runtime/ops-agent.ts`): the proactive part of the broker. It looks deterministically for stuck
-  work (conflicting or red pull requests, tasks without progress), orders ops runs and writes an audit log. See
-  [Ops agent](docs/operations/ops-agent.md), [run actions](docs/operations/ops-run-actions.md) and
-  [audit log](docs/operations/ops-audit-log.md).
-- **Acceptance service** (`src/acceptance/`): checks recently merged tasks against the deployed app, with the roles
-  `acceptance`, `bug-hunt`, `pentest` and `doc-check` (and `ui-review`). Failures become ordinary tasks. See
-  [Acceptance run](docs/operations/acceptance-run-abnahmelauf.md) and its
-  [configuration](docs/configuration/acceptance-run-acceptance.md).
-- **SF Manager**: the tool to roll out and configure the Factory in a repository (for example "Mit Temporal
-  ausrollen") and the place of human approvals. See [manager contract](docs/manager-contract.md).
-- **Monitor** ([software-factory-monitor](https://github.com/munichdeveloper/software-factory-monitor)): read-only
-  view of the broker's queue, timelines and acceptance results.
-
-Operations and recovery are described in [docs/operations/](docs/operations/README.md).
-
-## Coding worker
-
-Since 0.27.0 coding runs only in the Temporal runtime: install it through the SF Manager ("Mit Temporal
-ausrollen"), see [docs/temporal-runtime.md](docs/temporal-runtime.md). The GitHub Actions coding wrapper
-(`templates/factory-manager-coding.yml`, reusable `coding-worker.yml`, installation variants `coding` and
-`coding-deploy`) was removed; installations pinned to an older release keep working, their wrappers reference the
-reusable workflow at their own commit. `scripts/install.ts --coding` now needs `--no-manager` (configuration only).
-
-Maximum policy autonomy is `profile: autonomous` with `expand_scope: allow`
-(all other supported actions already allow by default). Resource budgets still
-apply; autonomy does not imply unlimited parallelism or API spending. Protected
-configuration and automatic merging are not granted to the coding agent.
+[MIT](LICENSE)

@@ -34,7 +34,8 @@ export class CreditAlerts {
     // Every run the subscription takes over is announced: it uses Johannes' own Claude limits.
     if (selection.selected?.credential === 'subscription' && selection.selected.worker === 'claude')
       await this.sink.post(this.channel, [`SF Claude-Abo springt ein: der Lauf in ${repository} läuft mit dem Claude-Abo (${selection.selected.model}, ${selection.selected.effort}),`,
-        `weil ${selection.skipped.map(s => `${names[key(s)]} (${s.reason === 'exhausted' ? 'kein Guthaben' : s.reason === 'missing-key' ? 'kein Schlüssel' : s.reason === 'private-only' ? 'ChatGPT-Abo nur für private Repos' : 'Schlüssel abgelehnt'})`).join(' und ')} nicht laufen konnte.`,
+        selection.skipped.length ? `weil ${selection.skipped.map(s => `${names[key(s)]} (${s.reason === 'exhausted' ? 'kein Guthaben' : s.reason === 'missing-key' ? 'kein Schlüssel' : s.reason === 'private-only' ? 'ChatGPT-Abo nur für private Repos' : 'Schlüssel abgelehnt'})`).join(' und ')} nicht laufen konnte.`
+          : 'als nächster nutzbarer Eintrag der Liste.',
         'Der Lauf zählt gegen dein 5-Stunden- und Wochenlimit; die Kosten im Verbrauchsbericht sind nur rechnerisch.'].join('\n'));
   }
 }

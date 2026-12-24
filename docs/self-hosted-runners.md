@@ -30,10 +30,13 @@ A repository's own CI workflows (for example `test.yml`) need the same `runs-on`
 
 In production the pool runs on a machine of its own, away from the runtime host (`operations/runner-pool/`, see
 [Remote pool](#remote-pool-software-factory359)); the runtime host runs no runners since software-factory#361. The
-pool has two runner slots. Each slot is a runner container (`operations/runner/Dockerfile`, the official
+pool has a configurable number of runner slots per machine: `SF_POOL_SLOTS` in the pool's `.env` (default 2, 1 to 99).
+`SF_POOL_NAME` prefixes the slot names (`<name>-<n>`, without it just `<n>`). Slot names must be unique across the whole
+pool, so another machine in the same pool needs its own `SF_POOL_NAME`. Each slot is a runner container (`operations/runner/Dockerfile`, the official
 `actions-runner` image) and its own Docker daemon (`docker:dind`) sharing one network namespace, so jobs can use
 `docker`, `docker compose` and services on `localhost` as on a hosted runner. Per slot the daemon is limited to 2 CPUs
-and 5 GB memory. Two slots means at most two jobs at a time; further jobs wait in GitHub's queue until a slot is free.
+and 5 GB memory. At most as many jobs run at a time as all machines
+together have slots; further jobs wait in GitHub's queue until a slot is free.
 
 Runners are ephemeral just-in-time runners: each takes exactly one job and is then removed by GitHub. Between jobs
 the slot wipes its workspace, temporary files and everything in its Docker daemon, running service containers
@@ -47,6 +50,11 @@ rules. The runner containers therefore have the capabilities `SYS_ADMIN` and `NE
 (Docker's default profile denies `mount`) and `iptables` in their image. Between jobs the slot also removes the coding
 accounts, what the job mounted into their homes and their egress rules; the rules live in the network namespace of
 the slot's Docker daemon, which outlives the job.
+
+The Codex coding agent runs shell commands in a bubblewrap sandbox. For it the pool's setup script sets
+`kernel.apparmor_restrict_unprivileged_userns=0` on the machine where that setting exists (Ubuntu 24.04, which otherwise
+refuses the sandbox's network setup) and gives the runner containers Docker's default seccomp profile plus `pivot_root`
+(which the default does not list). How to undo both: [operations/runner-pool/README.md](../operations/runner-pool/README.md#codex-sandbox).
 
 Independent validation runs a project's checks as an account without `sudo` and with an empty environment. Two things
 a hosted runner provides are therefore part of the pool: the image carries Google Chrome (browser tests that select
