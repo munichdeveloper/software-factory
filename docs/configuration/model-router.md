@@ -80,7 +80,10 @@ The merge risk is not routed (Johannes, 2026-11-22). Jev picks models for coding
 assesses the risk nor chooses who does: a mistake there means an automatic merge. The class comes from hard rules first
 and a fixed model second:
 
-1. Built-in critical paths (workflows, Factory configuration, AGENTS.md, CODEOWNERS) are `critical` without a model call.
+1. Built-in paths (Factory configuration, AGENTS.md, CODEOWNERS, own actions) and workflow files do not decide the class.
+   They count as sensitive areas: the floor is `high`, the risk comment carries a hint, and the model still assesses
+   (unless configured areas cover every changed file). For workflow files the content counts: a change that only touches
+   neutral content has the floor `medium` (see [merging](../merging/risk-based-auto-merge.md#risk-based-auto-merge)).
 2. Hard rules make a change at least `high`, whatever the model or a configured area says: database migrations
    (`migrations/`, `db/migrate/`, `schema.prisma`), authentication and permissions (path segments such as `auth`,
    `login`, `session`, `permissions`, `rbac`, `jwt`), and new interfaces to the outside (a new file under `api/`,
