@@ -7,7 +7,6 @@ import type { MergeManager } from './manager.js';
 import { followUps } from './review.js';
 import { externalFailures } from './external-checks.js';
 import { mergeGate } from './gate.js';
-import { dokuLow } from './doku.js';
 import { safe, blockedLabel, behind, type AlreadyOnBase, type Work, type Finishing } from './shared.js';
 
 export async function postMerge(this: MergeManager, f: MergeFacts, sha: string) {
@@ -127,8 +126,6 @@ export async function finishStep(this: MergeManager, c: Finishing): Promise<void
     if (await this.updateBranch(live, snapshot, ownership, adopted, 'KI hat eine Branch-Aktualisierung veranlasst. Neue Tests und eine neue KI-Entscheidung sind vor dem Merge erforderlich.')) report.updated++;
     return;
   }
-  // Whatever got here (a branch update was the only action left), a documentation pull request above `low` (or without a risk class) is never merged by the Factory.
-  if (this.dokuPull(live, liveOwner) && !dokuLow(c.riskRecord)) { await this.dokuHold(live, number); return; }
   // An external check that turned red on this head after the review was made: nobody judged it, so the pass reviews again before any merge.
   const judged = new Set(externalFailures(f, this.config).map(x => JSON.stringify([x.name, x.state, x.detail ?? null])));
   const late = externalFailures(live, this.config).filter(x => !judged.has(JSON.stringify([x.name, x.state, x.detail ?? null])));

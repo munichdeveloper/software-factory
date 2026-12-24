@@ -11,7 +11,6 @@ import { recordLlmVerdict } from '../llm/analytics.js';
 import { isGitHubFolderPath } from '../workers/coding.js';
 import { exhaustionOf, type Exhaustion } from '../llm/exhaustion.js';
 import type { MergeManager } from './manager.js';
-import { dokuMergeText } from '../manager/status.js';
 import { heldBackNote, heldChanges, withoutHeldAbsence } from './held.js';
 import { safe, rejects, behind, factsKey, type ReviewKeys, type Reviewed, type Candidate, type Reviewable } from './shared.js';
 
@@ -68,7 +67,7 @@ export async function reviewCache(this: MergeManager, c: Candidate): Promise<Rev
       .then(i => changeFingerprint(i.changes), () => undefined);
     return fingerprint;
   };
-  const ownKeyOf = (fingerprint: string, labels?: string[]) => hash({ protocol: 'sf-merge-own-verdict-v1', repository: this.api.repository.toLowerCase(), sourceTask, fingerprint,
+  const ownKeyOf = (fingerprint: string, labels?: string[]) => hash({ protocol: 'sf-merge-own-verdict-v2', repository: this.api.repository.toLowerCase(), sourceTask, fingerprint,
     checks: factsKey(pr).checks, labels: labels ? factsKey({ ...pr, labels }).labels : factsKey(pr).labels, merge: mergePolicy, policy: policyVersion(this.config) });
   const fingerprint = cached || rereviewHere ? undefined : await ownVerdict();
   const ownKey = fingerprint ? ownKeyOf(fingerprint) : undefined;
@@ -79,8 +78,7 @@ export async function reviewCache(this: MergeManager, c: Candidate): Promise<Rev
   // A pull request whose only next step is a person's merge is neither updated nor reviewed again while its own change stays the same.
   const waitsForPerson = !!ownKey && !cached && !rejected && this.events(f).some(e => e.data.type === 'merge_human_wait' && e.data.ownKey === ownKey);
   if (waitsForPerson) {
-    if (f.labels.includes('sf:doku')) this.note(number, 'waiting', dokuMergeText);
-    else this.note(number, 'handover', 'Nur ein Mensch kann diesen PR mergen; die Factory aktualisiert und begutachtet ihn erst nach einer eigenen Änderung wieder.');
+    this.note(number, 'handover', 'Nur ein Mensch kann diesen PR mergen; die Factory aktualisiert und begutachtet ihn erst nach einer eigenen Änderung wieder.');
     return null;
   }
   if (rejected?.data.type === 'merge_review') {

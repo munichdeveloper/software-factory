@@ -1,6 +1,6 @@
 import type { Config } from '../config/index.js';
 import type { Task } from '../state/reconstruct.js';
-import { dokuOrder, hasReadyGrant } from '../state/lifecycle.js';
+import { hasReadyGrant } from '../state/lifecycle.js';
 import { routeNoteEn } from '../llm/router.js';
 import { usageNoteEn } from '../runtime/usage.js';
 import { protectedPathBlockPrefix } from '../state/protected-paths.js';
@@ -59,7 +59,7 @@ function blocked(task: Task, repository: string, readyIsGrant: boolean, config: 
  * Where a managed task stands in the Factory's queue, the same fact the status comment states in words
  * (the queue view of the broker, software-factory-monitor).
  */
-export const queueStages = ['starting', 'running', 'awaiting-approval', 'awaiting-subscription-approval', 'queued', 'awaiting-grant', 'retry', 'refused', 'blocked', 'awaiting-pr', 'awaiting-person', 'failed', 'closed'] as const;
+export const queueStages = ['starting', 'running', 'awaiting-approval', 'awaiting-subscription-approval', 'queued', 'awaiting-grant', 'retry', 'refused', 'blocked', 'awaiting-pr', 'failed', 'closed'] as const;
 export type QueueStage = typeof queueStages[number];
 export type StatusContext = { repository: string; readyIsGrant: boolean; rejection?: string; queued?: boolean;
   /** The task waits because the repository holds its limit of open Factory pull requests (execution.maxOpenPullRequests). */
@@ -97,10 +97,6 @@ export function statusComment(task: Task, config: Config, context: StatusContext
  * The status comment together with whether the task waits for nothing but a person's `harness:ready` grant. That flag
  * is the same fact the comment states, so a notice about the wait (software-factory#127) can never contradict it.
  */
-/** A documentation order's pull request (software-factory#805): the Factory validates and reviews it, but a person merges it. */
-export const dokuMergeText = 'Eine Person mergt diesen PR: nur Doku-PRs mit Risikoklasse low mergt die Factory selbst, Doku-PRs über low (oder ohne Risikobewertung) warten auf eine Person.';
-const dokuWaiting = ['Implemented and independently validated. **A documentation pull request** (`sf:doku`) with risk class `low` goes the normal merge way; only one above `low` (or without a risk class) waits for a person to merge it.'];
-const dokuNeeds = 'A person reviews and merges the pull request; closing it ends the order without a restart.';
 export function statusView(task: Task, config: Config, context: StatusContext): { body: string; awaitsGrant: boolean; stage: QueueStage; reason?: string } {
   const running = task.executions.find(e => e.active && e.runtime?.status === 'running' && e.runtime.phase !== 'awaiting-approval') ?? task.executions.find(e => e.active && e.run);
   const waiting = task.executions.some(e => e.active && e.runtime?.phase === 'awaiting-approval');
@@ -180,8 +176,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     stage = 'failed'; reason = 'REVIEW_REJECTED_NO_REWORK';
     state = ['**The independent merge review rejected the pull request and no rework is left.** It will not be merged as it is.'];
     needs = 'Nothing is merging. A person decides: rework the pull request by hand, close it, or revise the task text to start over. The ops agent has been notified.';
-  } else if (result?.status === 'success' && dokuOrder(task.issue, config.manager.trustedActors)) { stage = 'awaiting-person'; state = dokuWaiting; needs = dokuNeeds; }
-  else if (result?.status === 'success') { stage = 'awaiting-pr'; state = ['Implemented and independently validated.']; needs = 'Review and merge the pull request. The Factory does not merge on its own in this installation.'; }
+  } else if (result?.status === 'success') { stage = 'awaiting-pr'; state = ['Implemented and independently validated.']; needs = 'Review and merge the pull request. The Factory does not merge on its own in this installation.'; }
   else if (result?.status === 'blocked') {
     ({ state, needs } = blocked(task, context.repository, context.readyIsGrant, config)); stage = 'blocked';
     // Same facts, different consequence: the Factory repairs this itself and needs nobody yet.
@@ -218,8 +213,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
       state.push('', `The next attempt waits: ${prLimitText(context.prLimit)}. It starts after one of them is merged or closed.`);
       needs = 'Nothing; the Factory retries on its own once an open Factory pull request is merged or closed.';
     }
-  } else if (task.hasOpenPR && dokuOrder(task.issue, config.manager.trustedActors)) { stage = 'awaiting-person'; state = dokuWaiting; needs = dokuNeeds; }
-  else if (task.hasOpenPR) { stage = 'awaiting-pr'; state = ['A pull request for this task is open.']; needs = 'Review and merge the pull request.'; }
+  } else if (task.hasOpenPR) { stage = 'awaiting-pr'; state = ['A pull request for this task is open.']; needs = 'Review and merge the pull request.'; }
   else if (context.readyIsGrant && !hasReadyGrant(task.issue, config.manager.trustedActors)) { state = ['Ready to run. **Waiting only for the grant.**']; needs = grant; awaitsGrant = true; stage = 'awaiting-grant'; }
   else if (context.prLimit) { state = [`Queued: ${prLimitText(context.prLimit)}. It starts after one of them is merged or closed.`]; }
   else if (context.overlapHold) { state = [`Queued: ${context.overlapHold}. It starts on the new base once that work has merged or closed.`]; }
