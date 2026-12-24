@@ -487,14 +487,14 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
    * agent that ran and the broker alerts once about agents skipped for used-up credit. Absent or unreadable: null.
    */
   /** Hands the run's usage record (coding-usage-<id>, uploaded also for failed runs) to onUsage and returns it; never fails the poll. */
-  private async usage(snapshot: RunSnapshot, target: { owner: string; repo: string }, runId: number, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[], billing: 'api' | 'subscription'): Promise<UsageRecord | null> {
+  private async usage(snapshot: RunSnapshot, target: { owner: string; repo: string }, runId: number, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[], billing: 'api' | 'subscription', registries: boolean): Promise<UsageRecord | null> {
     if (!this.onUsage) return null;
     try {
       const match = artifacts.filter(a => a.name === `coding-usage-${snapshot.admission.input.executionId}`);
       // usage.json carries the run's insight (trace, change size) since harness #19, bounded there to 150 kB.
       if (match.length !== 1 || match[0]!.expired || match[0]!.size_in_bytes > usageArchiveLimit) return null;
       const entry = usageEntry(snapshot, runId, decodeSingleJson(await this.download(target, match[0]!.id, usageArchiveLimit, 'USAGE_ARCHIVE_LIMIT'), 'usage.json', usageArchiveLimit), billing);
-      if (entry) await this.onUsage(entry);
+      if (entry) await this.onUsage({ ...entry, registries });
       return entry?.record ?? null;
     } catch (error) {
       console.warn(JSON.stringify({ event: 'factory-usage', repository: snapshot.repository, executionId: snapshot.admission.input.executionId,
@@ -773,7 +773,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     const chosen = !!(request.fallbacks || request.probe || request.credential);
     const busy = codexAssignedOf(request) && !!await effects.stored?.(codexBusyKey, { executionId: input.executionId }, codexBusySchema.parse);
     const selection = chosen || dropped.length ? await this.selection(snapshot, binding, target, artifacts, dropped, chosen ? undefined : first!, busy) : null;
-    await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api');
+    await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api', extra.entries.includes(registriesEntry));
     // The accounts this run found used up or working, for the provider hold (SF #393): the credit probe's answers, and the
     // agent that ran. A probed run whose choice is unreadable names no agent.
     const ran = selection ? selection.selected : request.fallbacks || request.probe || request.credential ? null : { worker: first!.agent, credential: first!.credential };
