@@ -3,7 +3,9 @@ import type { Client } from '@temporalio/client';
 import { apiReactivationProbeIntervalMs, holdProbeIntervalMs, ProviderHolds, type AccountProbe } from '../src/runtime/provider-hold.js';
 import { RuntimeController, type RuntimeRepository } from '../src/runtime/controller.js';
 import { RuntimeAdmissionRejected } from '../src/runtime/contract.js';
-import type { RuntimeStore } from '../src/runtime/store.js';
+import { RuntimeStore as RealRuntimeStore, type RuntimeStore } from '../src/runtime/store.js';
+import { chatgptPort } from '../src/runtime/codex-wiring.js';
+import type { Pool } from 'pg';
 import { Manager } from '../src/manager/index.js';
 import { StaticPlanner } from '../src/llm/provider.js';
 import { queueEntries } from '../src/runtime/queue.js';
@@ -116,6 +118,75 @@ describe('the runtime preflight', () => {
     expect(exhaustionOf(new ClaudeError('CLAUDE_HTTP_429', 429, { account: 'subscription', resetAt: '2026-12-02T07:00:00.000Z' }))).toEqual([{ account: 'subscription', resetAt: '2026-12-02T07:00:00.000Z' }]);
     const chain = chainFailure(new ProvidersExhausted([{ account: 'anthropic', resetAt: null }]), await openaiFailure({ status: 429, json: async () => ({ error: { code: 'insufficient_quota' } }) }, 'x'));
     expect(exhaustionOf(chain)).toEqual([{ account: 'anthropic', resetAt: null }, { account: 'openai', resetAt: null }]);
+  });
+});
+
+describe('a start while the ChatGPT subscription is busy', () => {
+  const codexSub = { agent: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high', credential: 'subscription' };
+  const claude = { agent: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' };
+  /** A controller over a real lease store: `holder` holds the subscription's lease until it is released. */
+  const setup = (agents: unknown[], h = holds(), isPrivate = true) => {
+    const cfg = config(); cfg.execution.engine = 'temporal';
+    cfg.workers.coding = { enabled: true, agents, validationWorkflow: null, loopback: false, smallPullRequests: true } as unknown as Config['workers']['coding'];
+    const lease: { holder: string | null } = { holder: null }, waiting = vi.fn();
+    const chatgpt = chatgptPort({ codexLeaseHolder: async () => lease.holder }, async () => isPrivate, account => h.store.skip(account), waiting);
+    const repo = { repositoryId: 42, repository: 'owner/target', config: async () => cfg, coding: {}, chatgpt,
+      providerHold: (marks: Parameters<ProviderHolds['coding']>[1]) => h.store.coding(target, marks) } as unknown as RuntimeRepository;
+    return { h, lease, waiting, chatgpt, controller: new RuntimeController(repo, {} as RuntimeStore, {} as Client) };
+  };
+  it('starts when another account of the list is usable', async () => {
+    const f = setup([codexSub, claude]); f.lease.holder = 'other';
+    await expect(f.controller.preflight(1)).resolves.toBeUndefined();
+    expect(f.waiting).not.toHaveBeenCalled();
+  });
+  it('refuses a start without one, and starts it once the lease is free, with no hold and no notice', async () => {
+    const f = setup([codexSub]); f.lease.holder = 'other';
+    await expect(f.controller.preflight(1)).rejects.toMatchObject({ code: 'CHATGPT_BUSY', detail: 'Das ChatGPT-Abo wird gerade von einem anderen Lauf genutzt' });
+    expect(f.waiting).toHaveBeenCalledTimes(1);
+    expect(f.h.store.skipped()).toEqual([]); expect(f.h.store.view(42)).toEqual([]); expect(f.h.notices).toEqual([]);
+    f.lease.holder = null;
+    await expect(f.controller.preflight(1)).resolves.toBeUndefined();
+  });
+  it('refuses a start whose other accounts are used up', async () => {
+    const f = setup([codexSub, claude]); f.lease.holder = 'other';
+    f.h.store.exhaustedAnswer(target, 'coding', { account: 'anthropic', resetAt: null });
+    await expect(f.controller.preflight(1)).rejects.toMatchObject({ code: 'CHATGPT_BUSY' });
+  });
+  it('changes nothing for the execution that holds the lease, a public repository or a free lease', async () => {
+    const f = setup([codexSub]); f.lease.holder = 'same';
+    expect(await f.chatgpt.inUse('same')).toBe(false);
+    expect(await f.chatgpt.inUse('new')).toBe(true);
+    const open = setup([codexSub], holds(), false); open.lease.holder = 'other';
+    await expect(open.controller.preflight(1)).resolves.toBeUndefined();
+  });
+  it('keeps the hold, with its reset time, for a subscription that is really used up', async () => {
+    const f = setup([codexSub]); f.lease.holder = 'other';
+    f.h.store.exhaustedAnswer(target, 'coding', { account: 'chatgpt', resetAt: new Date(f.h.now() + 3600000).toISOString() });
+    await expect(f.controller.preflight(1)).rejects.toMatchObject({ code: 'PROVIDER_HOLD' });
+  });
+  it('tells the release of a held lease, and only of a held one', async () => {
+    let rowCount = 0;
+    const store = new RealRuntimeStore({ query: async () => ({ rowCount, rows: [] }) } as unknown as Pool), released = vi.fn();
+    store.onCodexLeaseReleased = released;
+    await store.releaseCodexLease('other'); expect(released).not.toHaveBeenCalled();
+    rowCount = 1;
+    await store.releaseCodexLease('holder'); expect(released).toHaveBeenCalledTimes(1);
+  });
+  it('writes no intent, spends no attempt and keeps the task queued with the busy reason', async () => {
+    const github = new MemoryGitHub(), cfg = config(); cfg.execution.engine = 'temporal';
+    github.state.issues.push({ ...issue(), readyAt: clock.toISOString() });
+    const reason = 'Das ChatGPT-Abo wird gerade von einem anderen Lauf genutzt';
+    const start = vi.fn(async () => { throw new Error('must not start'); });
+    const manager = new Manager(github, cfg, new StaticPlanner(), { correlationId: 'busy-test', now: () => clock,
+      workerRuntime: { start, preflight: async () => { throw new RuntimeAdmissionRejected('CHATGPT_BUSY', reason); }, readyIsGrant: true, observations: async () => [], cancel: vi.fn(async () => {}) } });
+    const report = await manager.run();
+    expect(start).not.toHaveBeenCalled();
+    const task = reconstruct(manager.settledSnapshot!, cfg, clock)[0]!;
+    expect(task.attemptsUsed).toBe(0); expect(task.issue.labels).not.toContain('harness:failed');
+    const status = (github.state.comments.get(1) ?? []).find(c => c.body.startsWith('<!-- software-factory:status -->'))!.body;
+    expect(status).toContain(reason); expect(status).not.toContain('erschöpft');
+    const [entry] = queueEntries(manager.settledSnapshot!, cfg, report, github.repository, manager.lastRejections, clock, new Map(), manager.lastHolds);
+    expect(entry).toMatchObject({ stage: 'queued', reason });
   });
 });
 
