@@ -180,7 +180,12 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
     const { rows } = await this.pool.query<{ holder: string }>('SELECT holder FROM factory_runtime_codex_lease WHERE id=1 AND expires_at > $1', [now]);
     return rows[0]?.holder ?? null;
   }
-  async releaseCodexLease(holder: string): Promise<void> { await this.pool.query('DELETE FROM factory_runtime_codex_lease WHERE id=1 AND holder=$1', [holder]); }
+  /** Told when a held lease was released, so a task that waited for the ChatGPT subscription starts at once. */
+  onCodexLeaseReleased?: () => void;
+  async releaseCodexLease(holder: string): Promise<void> {
+    const { rowCount } = await this.pool.query('DELETE FROM factory_runtime_codex_lease WHERE id=1 AND holder=$1', [holder]);
+    if (rowCount) this.onCodexLeaseReleased?.();
+  }
   /** The broker's own start (software-factory#194); the previous instance when it ended without a clean shutdown. */
   async brokerStarted(instance: string, at: Date): Promise<{ startedAt: Date; seenAt: Date } | null> {
     const { rows } = await this.pool.query<{ started_at: Date; seen_at: Date; ended: boolean }>(

@@ -49,6 +49,8 @@ export interface UsageEntry {
   priceSource?: PriceSource | 'agent' | null;
   /** The agent's own estimate (Claude Code), kept when the tokens were priced instead. */
   agentEstimateUsd?: number | null;
+  /** Whether the run's worker could reach the package registries, for the cost evaluation (#231); not stored with the usage. */
+  registries?: boolean;
   /** The task of the run, for the cost evaluation (#231); not stored with the usage. */
   task?: { description: string; acceptanceCriteria: string[] };
 }

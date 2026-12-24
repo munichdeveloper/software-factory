@@ -49,14 +49,14 @@ class Memory implements CodexLoginStore {
 }
 const run = (id: string, extra: Partial<StoredRun> = {}) => ({ snapshot: { admission: { input: { executionId: id, limits: { timeoutMinutes: 30 } } } }, terminal: false, cancelled: false, ...extra }) as unknown as StoredRun;
 
-async function fixture(runs: Record<string, StoredRun | null> = { [idA]: run(idA), [idB]: run(idB) }, assigned = true) {
+async function fixture(runs: Record<string, StoredRun | null> = { [idA]: run(idA), [idB]: run(idB) }, assigned = true, busy?: (run: StoredRun) => Promise<void>) {
   const memory = new Memory();
   const jwks = vi.fn(async () => ({ keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'test-key', alg: 'RS256', use: 'sig' }] }));
   const login = new CodexLogin(memory, { authJson: '{}', key, bin: 'codex' });
   const store = { get: vi.fn(async (_r: number, id: string) => runs[id] ?? null) };
   const binding = { repository: { repositoryId: 42, repository: 'acme/app' } } as unknown as RuntimeBinding;
   const server = runtimeServer({ managerToken: 'm'.repeat(32), workerToken: 'w'.repeat(32), bindings: [binding], store: store as unknown as RuntimeStore,
-    codexSubscription: { verifier: new GithubOidcVerifier({ fetchJwks: jwks }), login, assigned: () => assigned,
+    codexSubscription: { verifier: new GithubOidcVerifier({ fetchJwks: jwks }), login, assigned: () => assigned, ...(busy ? { busy } : {}),
       executorRun: async (r: StoredRun) => executorRuns[r.snapshot.admission.input.executionId] ?? null } });
   servers.push(server); await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
   const address = server.address(); if (!address || typeof address === 'string') throw new Error('No test listener');
@@ -175,6 +175,21 @@ describe('POST /v1/codex-subscription/token', () => {
     expect(response.status).toBe(429);
     expect(await response.json()).toEqual({ code: 'CODEX_SUBSCRIPTION_EXHAUSTED', resetAt: until.toISOString() });
     expect(f.memory.lease).toBeNull();
+  });
+});
+
+describe('the busy answer', () => {
+  it('is recorded for the execution that met it, and only for that answer', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const met: string[] = [];
+    const f = await fixture(undefined, true, async r => { met.push(r.snapshot.admission.input.executionId); });
+    expect((await f.call(sign(claimsOf()))).status).toBe(200);
+    expect((await f.call(sign(claimsOf()))).status).toBe(200);
+    expect(met).toEqual([]);
+    const second = await f.call(sign(claimsOf({}, idB)), { executionId: idB });
+    expect(second.status).toBe(409); expect(await second.json()).toEqual({ code: 'CODEX_SUBSCRIPTION_BUSY' });
+    expect(met).toEqual([idB]);
+    expect(f.memory.login?.exhaustedAt).toBeNull();
   });
 });
 

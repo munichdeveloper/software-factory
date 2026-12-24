@@ -36,9 +36,9 @@ import { ClaudeOpsReviewer, FallbackOpsReviewer, OpenAIOpsReviewer, OpsReviewSer
 import { githubOpsRepository } from './ops-agent-github.js';
 import { AcceptanceRunner, startAcceptanceSchedule, startDocsMergeSchedule } from './acceptance.js';
 import { AcceptanceStore } from './acceptance-store.js';
-import { postJson } from './acceptance-client.js';
+import { postJson, readServiceResponse } from './acceptance-client.js';
 import { githubAcceptancePort, BoundRepositories } from './acceptance-github.js';
-import { acceptanceLimits, serviceResponseSchema } from '../acceptance/contract.js';
+import { acceptanceLimits } from '../acceptance/contract.js';
 import type { MergeIntervention } from '../merge/contract.js';
 import { GitHubOutcomeReader } from './outcomes.js';
 import { GitHubTimelineReader } from './timeline.js';
@@ -54,7 +54,7 @@ import { CostEvaluator, costEvalSettings, weeklyCostReport } from './cost-eval.j
 import { SubscriptionCap, subscriptionMaxRunsPerDay } from './subscription.js';
 import { LlmCallMeter, setLlmCallMeter } from '../llm/meter.js';
 import { listenAddresses } from './listen.js';
-import { codexSubscriptionOption } from './codex-wiring.js';
+import { chatgptPort, codexSubscriptionOption } from './codex-wiring.js';
 import { runtimeServer, type RuntimeBinding } from './server.js';
 import { startRuntimeWorker, type WorkerPackage } from './worker.js';
 import { appCommitIdentity, appInstallationId, companionGitHub, scopedRuntimeGitHub } from './github-app.js';
@@ -167,7 +167,8 @@ export async function main(args = process.argv.slice(2)) {
   // The broker's own Anthropic key (deploy secret BROKER_ANTHROPIC_API_KEY): planner, merge review and risk ask Claude first.
   const claude = process.env.ANTHROPIC_API_KEY ? claudeStructured(process.env.ANTHROPIC_API_KEY) : undefined, models = claudeModels(process.env);
   // The Claude subscription (deploy secret BROKER_CLAUDE_CODE_OAUTH_TOKEN) through the Claude Code CLI in the image: the
-  // last fallback of every broker model call, after the API key and OpenAI (Johannes, 2026-12-02). Not for cost reports.
+  // last fallback of every broker model call, after the API key and OpenAI (Johannes, 2026-12-02).
+  // The cost evaluation and the weekly cost report run on it alone, never on the API key (Johannes, 2026-12-24).
   const claudeCode = claudeCodeSettings(process.env), subscription = claudeCode ? claudeCodeStructured(claudeCode) : undefined;
   const creditChannel = process.env.FACTORY_CREDIT_ALERT_CHANNEL;
   // The ChatGPT login (deploy secrets BROKER_CODEX_AUTH_JSON and BROKER_CODEX_AUTH_KEY): kept valid by the Codex CLI; without both nothing runs.
@@ -194,8 +195,8 @@ export async function main(args = process.argv.slice(2)) {
   const usageChannel = process.env.FACTORY_USAGE_ALERT_CHANNEL, usageSink = process.env.SLACK_BOT_TOKEN && usageChannel ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined;
   const usageAlerts = new UsageAlerts(store, usageSink, usageChannel, usageThresholds(process.env));
   // Cost evaluation of every coding run (#231): Sonnet per run against absolute yardsticks, Opus once a week across all
-  // verdicts; FACTORY_COST_EVAL=off turns it off, FACTORY_COST_EVAL_SHADOW_MODEL adds a calibration model (e.g. Haiku).
-  const costEvaluator = new CostEvaluator(store, claude, costEvalSettings(process.env), usageSink, usageChannel);
+  // verdicts, both on the Claude subscription and skipped without it; FACTORY_COST_EVAL=off turns it off.
+  const costEvaluator = new CostEvaluator(store, subscription, costEvalSettings(process.env), usageSink, usageChannel);
   // Cost analytics: the broker's own model calls (review, risk, planner) are stored with their step, pull request and
   // issue; prices are list prices, FACTORY_MODEL_PRICES adds or overrides models (e.g. OpenAI fallbacks).
   configurePrices(process.env);
@@ -252,6 +253,8 @@ export async function main(args = process.argv.slice(2)) {
   console.log(JSON.stringify({ event: 'factory-router-endpoint', api: endpoint.api, key: !!endpoint.key }));
   const routing = new Routing(new ModelRouter(endpoint),
     process.env.SLACK_BOT_TOKEN && routerChannel ? new RouterAlerts(new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN), routerChannel) : undefined);
+  // Repositories with a start waiting for the busy ChatGPT subscription: reconciled when its lease is released.
+  const chatgptWaiting = new Set<number>();
   try {
     await store.migrate();
     await providerHolds.restore();
@@ -298,6 +301,9 @@ export async function main(args = process.argv.slice(2)) {
       };
       holdConfigs.set(item.repositoryId, repository.config);
       repository.providerHold = marks => providerHolds.coding(item, marks);
+      const chatgpt = codexLogin ? chatgptPort(store, async () => (await api.repos.get({ owner, repo })).data.private === true,
+        account => providerHolds.skip(account), () => { chatgptWaiting.add(item.repositoryId); }) : undefined;
+      if (chatgpt) repository.chatgpt = chatgpt;
       repository.subscriptionCapped = () => subscriptionCap.capped();
       repository.executorWrapper = async () => {
         try {
@@ -335,6 +341,7 @@ export async function main(args = process.argv.slice(2)) {
         // broker's key; without the key only the overlap facts. FACTORY_RECONCILE=off turns it off.
         process.env.FACTORY_RECONCILE === 'off' ? undefined : new Reconciler(api, claudeWithSubscription(claude, subscription)),
         { held: () => providerHolds.held(item, 'coding'), skipped: () => providerHolds.skipped(),
+          ...(chatgpt ? { chatgptInUse: (executionId: string) => chatgpt.inUse(executionId) } : {}),
           observe: async (_snapshot, answers, at) => {
             for (const a of answers) if (a.outcome === 'exhausted') providerHolds.exhaustedAnswer(item, 'coding', a, at); else await providerHolds.workingAnswer(item, 'coding', a.account, at);
           },
@@ -479,6 +486,7 @@ export async function main(args = process.argv.slice(2)) {
     // The schedule starts after the servers listen; a nudge that arrives before is refused and the next webhook or pass catches up.
     const scheduled: { current?: ReconcileSchedule } = {};
     const nudge = (repositoryId: number) => scheduled.current?.nudge(repositoryId) ?? false;
+    store.onCodexLeaseReleased = () => { for (const id of chatgptWaiting) nudge(id); chatgptWaiting.clear(); };
     // Self-hosted runner fallback (software-factory#110): off unless the deployment turns it on, because the App needs
     // Administration and Variables write for it. Local slots share a volume with the broker; a remote pool claims its
     // configurations over HTTPS with FACTORY_RUNNER_POOL_TOKEN (software-factory#359) and drains the local slots.
@@ -502,7 +510,7 @@ export async function main(args = process.argv.slice(2)) {
       service: async request => {
         const response = await postJson(new URL('/v1/run', acceptanceService).toString(), request, Math.max(acceptanceLimits.runMs, request.timeoutMs) + 60000);
         if (response.status !== 200) throw new Error('ACCEPTANCE_SERVICE_UNAVAILABLE');
-        return serviceResponseSchema.safeParse(response.json()).data ?? { status: 'invalid', costUsd: 0 };
+        return readServiceResponse(response.json(), request);
       } });
     // The nightly documentation check (software-factory#804): needs FACTORY_DOCS_AT (HH:MM, Europe/Berlin) and the service's address; without them nothing runs.
     const docsAt = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional().parse(process.env.FACTORY_DOCS_AT || undefined);
@@ -589,7 +597,7 @@ export async function main(args = process.argv.slice(2)) {
     watch.unref();
     const report = setInterval(() => {
       if (usageSink && usageChannel) void dailyUsageReport(store, usageSink, usageChannel, new Date()).catch(() => undefined);
-      if (costEvalSettings(process.env).enabled) void weeklyCostReport(store, claude, new Date(), process.env.FACTORY_COST_REPORT_MODEL || 'claude-opus-5-6', usageSink, usageChannel).catch(() => undefined);
+      if (costEvalSettings(process.env).enabled) void weeklyCostReport(store, subscription, new Date(), process.env.FACTORY_COST_REPORT_MODEL || 'claude-opus-5-6', usageSink, usageChannel).catch(() => undefined);
     }, 600000);
     report.unref();
     // Deactivated API accounts are asked again once an hour and come back by themselves after a top-up (provider-hold.ts).

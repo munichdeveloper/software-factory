@@ -99,7 +99,7 @@ export interface CodingExecutionPort {
    * deterministic, so it is no infrastructure failure and no retry repairs it.
    * `exhausted`: every agent met a used-up provider account (credit, quota, usage limit; SF #393): no attempt is spent.
    */
-  poll(snapshot: RunSnapshot, binding: string, config: Config): Promise<{ artifact: CodingArtifact; validation?: ValidationReport } | { failed: true; beforeAgent?: boolean; dependencies?: boolean; rejected?: string; exhausted?: boolean; subscriptionApproval?: { runs: number; max: number; approvalId: string } } | null>;
+  poll(snapshot: RunSnapshot, binding: string, config: Config): Promise<{ artifact: CodingArtifact; validation?: ValidationReport } | { failed: true; beforeAgent?: boolean; dependencies?: boolean; rejected?: string; exhausted?: boolean; busy?: boolean; subscriptionApproval?: { runs: number; max: number; approvalId: string } } | null>;
   cancel(snapshot: RunSnapshot, binding: string): Promise<void>;
   /** Where the executor run is (dispatch wait, coding, validation, collect); null where that cannot be told. */
   stage?(snapshot: RunSnapshot, binding: string): Promise<ExecutorStage | null>;
@@ -109,6 +109,9 @@ export interface CodingExecutionPort {
 /** The effect that stores, with the dispatch, whether the request names the ChatGPT subscription: what the token route reads as `assigned`. */
 export const codexAssignmentKey = 'coding-assignment';
 export const codexAssignmentSchema = z.strictObject({ codexSubscription: z.boolean() });
+/** The effect the token route stores when it answered this execution with busy (another execution holds the lease). */
+export const codexBusyKey = 'coding-codex-busy';
+export const codexBusySchema = z.strictObject({ busy: z.literal(true) });
 export const codexAssignedOf = (request: { worker: string; credential?: string; fallbacks?: { worker: string; credential?: string }[] }) =>
   [request, ...(request.fallbacks ?? [])].some(a => a.worker === 'codex' && a.credential === 'subscription');
 export type ExecutorStage = 'dispatch wait' | 'coding' | 'validation' | 'collect';
@@ -139,7 +142,7 @@ export const noChecksValidationGuidance = '\n\nFactory execution context: your e
  */
 /** Sent to executions that stored it before the worker was told to check only in a targeted way; kept verbatim. */
 export const untargetedValidationGuidance = '\n\nFactory execution context: your environment has no network access. After coding, a separate hosted validation job installs the dependencies, runs the project\'s build, tests, browser and configured Docker checks on your change, and its result decides whether the change is accepted. Never install or update dependencies and never use the network; skip browser, Docker and any command that needs the network. If `node_modules` exists in the workspace, run the project\'s offline checks from its `package.json` scripts (type check and unit tests, for example `typecheck`, `test`, `lint`, whichever exist) before reporting, each limited with `timeout` (at most 5 minutes), fix the failures and run them again. If `node_modules` is missing, leave all checks to the validation job; a check you cannot run here is not `blocked`. If the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone; the Factory resolves the lockfile after your run. Report `success` when the implementation is complete, and say which checks you ran with their result and which you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
-export const validationGuidance = '\n\nFactory execution context: your environment has no network access. After coding, a separate hosted validation job installs the dependencies, runs the project\'s build, tests, browser and configured Docker checks on your change, and its result decides whether the change is accepted. Never install or update dependencies and never use the network; skip browser, Docker and any command that needs the network. If `node_modules` exists in the workspace, check offline only in a targeted way: run the type check from its `package.json` scripts and only the tests that cover your change (call the matching test files directly), each limited with `timeout` (at most 5 minutes), fix the failures and run them again. Do not run the full test suite locally; the validation job runs it. Never start a check in the background and wait for it. If `node_modules` is missing, leave all checks to the validation job; a check you cannot run here is not `blocked`. If the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone; the Factory resolves the lockfile after your run. Report `success` when the implementation is complete, and say which checks you ran with their result and which you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
+export const validationGuidance = '\n\nFactory execution context: no network access. A separate hosted validation job runs the build, tests, browser and Docker checks and decides whether your change is accepted. Never install dependencies; skip anything that needs the network. If `node_modules` exists, run only the type check from `package.json` and only the tests that cover your change, each limited with `timeout` (at most 5 minutes), and fix failures. Do not run the full test suite locally or start checks in the background. A check you cannot run here is not `blocked`. Report `success` when the implementation is complete, naming the checks you ran with their result and those left to that job; report `blocked` only when the implementation is incomplete or impossible as specified. Never claim a check you did not perform.';
 /**
  * The plan's own check commands (`generated` entries without `regenerate`, e.g. `npm run lint`), named to the worker so it
  * runs them before reporting; '' without such entries, so the request stays as it was. Appended to the guidance before it is stored.
@@ -154,7 +157,7 @@ export function planChecksGuidance(plan: { generated?: { command: string; regene
  * request carries `registriesEntry`), so the worker builds and tests like the repository's CI. Sent only then: until the
  * grant exists the guidance above stays true. Resolved once per execution like `validationGuidance`.
  */
-export const registryValidationGuidance = '\n\nFactory execution context: your network reaches only the package registries of this repository (npm, Maven Central, GitHub Packages with the validation\'s read token) and nothing else. Build and test like the repository\'s CI: install the dependencies, compile and run the relevant tests (for example `npm ci`, `npm test`, `mvn -B test`), each limited with `timeout` (at most 5 minutes), fix the failures and run them again. Skip browser and Docker checks and commands that need other hosts. After coding, a separate hosted validation job runs the project\'s build, tests, browser and configured Docker checks on your change, and its result decides whether the change is accepted. A check you cannot run here is left to that job; that alone is not `blocked`. Never install or update dependencies for any other purpose than building and testing. If the task needs a new or different npm dependency, add it to package.json and leave package-lock.json alone; the Factory resolves the lockfile after your run. Report `success` when the implementation is complete, and say which checks you ran with their result and which you left to the validation job. Report `blocked` only when the implementation itself is incomplete or cannot be done as specified. Never claim a check you did not perform. You may not change `.github/` (CI workflows), agent instruction files or CODEOWNERS; if the task needs such a change, report `blocked` with error `PROTECTED_PATH_REQUIRED` and name the change a maintainer must make.';
+export const registryValidationGuidance = '\n\nFactory execution context: your network reaches only this repository\'s package registries (npm, Maven Central, GitHub Packages with a read token). Install dependencies only to build and test like its CI: compile and run the relevant tests (e.g. `npm ci`, `npm test`, `mvn -B test`), each limited with `timeout` (at most 5 minutes), and fix failures. Skip browser and Docker checks and other hosts. A separate hosted validation job runs the full checks and decides whether your change is accepted. A check you cannot run here is not `blocked`. Report `success` when the implementation is complete, naming the checks you ran with their result and those left to that job; report `blocked` only when the implementation is incomplete or impossible as specified. Never claim a check you did not perform.';
 
 type Job = { name: string; conclusion: string | null; runner_id?: number | null; steps?: { name: string; conclusion: string | null }[] };
 /** The step of the code job that runs the coding harness; steps before it only prepare the runner and workspace. */
@@ -203,6 +206,8 @@ export interface CodingHoldPort {
   runExhausted?(account: Account, resetAt: string | null): Promise<void>;
   /** The accounts the global limit state says to leave out of a request now (SF #590); without it none are. */
   skipped?(): Account[];
+  /** Whether another execution holds the ChatGPT subscription's lease now; its entry then leaves a request that has another usable account. */
+  chatgptInUse?(executionId: string): Promise<boolean>;
 }
 /** The step of the code job that installs the locked npm dependencies before the network is closed. */
 export const dependenciesStep = 'Prepare locked npm dependencies before network-isolated coding';
@@ -482,14 +487,14 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
    * agent that ran and the broker alerts once about agents skipped for used-up credit. Absent or unreadable: null.
    */
   /** Hands the run's usage record (coding-usage-<id>, uploaded also for failed runs) to onUsage and returns it; never fails the poll. */
-  private async usage(snapshot: RunSnapshot, target: { owner: string; repo: string }, runId: number, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[], billing: 'api' | 'subscription'): Promise<UsageRecord | null> {
+  private async usage(snapshot: RunSnapshot, target: { owner: string; repo: string }, runId: number, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[], billing: 'api' | 'subscription', registries: boolean): Promise<UsageRecord | null> {
     if (!this.onUsage) return null;
     try {
       const match = artifacts.filter(a => a.name === `coding-usage-${snapshot.admission.input.executionId}`);
       // usage.json carries the run's insight (trace, change size) since harness #19, bounded there to 150 kB.
       if (match.length !== 1 || match[0]!.expired || match[0]!.size_in_bytes > usageArchiveLimit) return null;
       const entry = usageEntry(snapshot, runId, decodeSingleJson(await this.download(target, match[0]!.id, usageArchiveLimit, 'USAGE_ARCHIVE_LIMIT'), 'usage.json', usageArchiveLimit), billing);
-      if (entry) await this.onUsage(entry);
+      if (entry) await this.onUsage({ ...entry, registries });
       return entry?.record ?? null;
     } catch (error) {
       console.warn(JSON.stringify({ event: 'factory-usage', repository: snapshot.repository, executionId: snapshot.admission.input.executionId,
@@ -514,9 +519,9 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
    * `dropped`: entries the broker left out of the request (ChatGPT subscription in a public repository), stored as skipped
    * with reason private-only, so the choice names why they did not run.
    */
-  private async selection(snapshot: RunSnapshot, binding: string, target: { owner: string; repo: string }, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[], dropped: CodingAgent[] = [], single?: CodingAgent) {
+  private async selection(snapshot: RunSnapshot, binding: string, target: { owner: string; repo: string }, artifacts: { id: number; name: string; size_in_bytes: number; expired: boolean }[], dropped: CodingAgent[] = [], single?: CodingAgent, busy = false) {
     const id = snapshot.admission.input.executionId;
-    const selection = await storedSelection(this.effects(snapshot, binding), id, () => this.authorize(snapshot, binding), async () => {
+    const stored = await storedSelection(this.effects(snapshot, binding), id, () => this.authorize(snapshot, binding), async () => {
       const read = async (): Promise<AgentSelection | null> => {
         if (single) return { version: 1, executionId: id, selected: { worker: single.agent, model: single.model, effort: single.reasoningEffort, ...(single.credential ? { credential: single.credential } : {}) }, skipped: [] };
         const match = artifacts.filter(a => a.name === `coding-agent-${id}`);
@@ -529,6 +534,8 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       const value = await read();
       return value && dropped.length ? { ...value, skipped: [...value.skipped, ...dropped.map(d => ({ worker: d.agent, model: d.model, effort: d.reasoningEffort, credential: 'subscription' as const, reason: 'private-only' as const }))] } : value;
     });
+    // The probe reports the broker's busy answer as exhausted: that entry counts for no alert, hold or account limit.
+    const selection = stored && busy ? { ...stored, skipped: stored.skipped.filter(s => !(accountOf(s) === 'chatgpt' && s.reason === 'exhausted')) } : stored;
     if (selection && this.onSelection) await this.onSelection(snapshot, selection);
     // The run's own choice for the caller: the entries left out before the run took no part in it.
     return single ? null : selection && dropped.length ? { ...selection, skipped: selection.skipped.filter(s => s.reason !== 'private-only') } : selection;
@@ -670,7 +677,11 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
           try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { accounts: [] }; }
           catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
           const skipped = this.providerHold?.skipped?.() ?? [];
-          return { accounts: agents.some(a => !skipped.includes(accountOf(a))) ? skipped : skipped.filter(a => accountKind(a) === 'api') };
+          const accounts = agents.some(a => !skipped.includes(accountOf(a))) ? skipped : skipped.filter(a => accountKind(a) === 'api');
+          // A busy ChatGPT subscription leaves the request too, but only where another account can take the run.
+          if (agents.some(isCodexSubscription) && !accounts.includes('chatgpt') && agents.some(a => accountOf(a) !== 'chatgpt' && !skipped.includes(accountOf(a)))
+            && await this.providerHold?.chatgptInUse?.(input.executionId)) return { accounts: [...accounts, 'chatgpt' as const] };
+          return { accounts };
         } })).accounts;
       if (skip.length) agents = agents.filter(a => !skip.includes(accountOf(a)));
       // Only deactivated API accounts were left: nothing to run, no attempt spent.
@@ -760,8 +771,9 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     if (!run || run.status !== 'completed') return null;
     const artifacts = run.conclusion === 'success' || request.fallbacks || request.probe || request.credential || this.onUsage ? await this.api.paginate(this.api.actions.listWorkflowRunArtifacts, { ...target, run_id: run.id, per_page: 100 }) : [];
     const chosen = !!(request.fallbacks || request.probe || request.credential);
-    const selection = chosen || dropped.length ? await this.selection(snapshot, binding, target, artifacts, dropped, chosen ? undefined : first!) : null;
-    await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api');
+    const busy = codexAssignedOf(request) && !!await effects.stored?.(codexBusyKey, { executionId: input.executionId }, codexBusySchema.parse);
+    const selection = chosen || dropped.length ? await this.selection(snapshot, binding, target, artifacts, dropped, chosen ? undefined : first!, busy) : null;
+    await this.usage(snapshot, target, run.id, artifacts, selection?.selected?.credential === 'subscription' ? 'subscription' : 'api', extra.entries.includes(registriesEntry));
     // The accounts this run found used up or working, for the provider hold (SF #393): the credit probe's answers, and the
     // agent that ran. A probed run whose choice is unreadable names no agent.
     const ran = selection ? selection.selected : request.fallbacks || request.probe || request.credential ? null : { worker: first!.agent, credential: first!.credential };
@@ -774,13 +786,17 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
       // No agent could run because every provider reported used-up credit: nothing started, so no attempt is spent.
       const noAgent = !!selection && !selection.selected;
       // Every other agent reported used-up credit, and only the cap left the subscription out (wherever it stood): hold for approval.
-      if (noAgent && capped && selection!.skipped.length > 0 && selection!.skipped.every(s => s.reason === 'exhausted')) {
+      // A busy ChatGPT subscription is no reason to ask for an approval: the task waits for it instead.
+      if (noAgent && !busy && capped && selection!.skipped.length > 0 && selection!.skipped.every(s => s.reason === 'exhausted')) {
         const approvalId = subscriptionApprovalId(snapshot.repository, input.issueNumber, input.taskVersion, input.executionId);
         try { await this.subscription?.approvalRequested?.({ repository: snapshot.repository, issueNumber: input.issueNumber, approvalId, ...capped }); } catch { /* a notice never fails a run */ }
         return { failed: true as const, subscriptionApproval: { ...capped, approvalId } };
       }
       // Every probed agent answered that its account is used up: nothing ran, and no attempt is spent (SF #393).
-      if (noAgent && selection!.skipped.length > 0 && selection!.skipped.every(s => s.reason === 'exhausted')) { await observe(); return { failed: true as const, exhausted: true }; }
+      if (noAgent && (busy || selection!.skipped.length > 0) && selection!.skipped.every(s => s.reason === 'exhausted')) {
+        await observe();
+        return { failed: true as const, exhausted: true, ...(busy && !selection!.skipped.length ? { busy: true } : {}) };
+      }
       const cause = noAgent || await this.beforeAgent(target, run.id);
       // The agent ran and its provider answered that the account is used up (one turn at $0): no attempt either.
       // A run may stop midway at its account's limit, whatever the account and however much the run did (SF #590): the provider's own

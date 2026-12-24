@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import { costEvalPrompt, costEvalSettings, CostEvaluator, costMetrics, weeklyCostReport, type CostEvalInput, type CostEvalRow, type CostEvalStore, type CostJudgement, type CostReport } from '../src/runtime/cost-eval.js';
+import { describe, expect, it, vi } from 'vitest';
+import { costEvalPrompt, costEvalSettings, costEvalSystem, CostEvaluator, costMetrics, weeklyCostReport, type CostEvalInput, type CostEvalRow, type CostEvalStore, type CostJudgement, type CostReport } from '../src/runtime/cost-eval.js';
 import type { UsageEntry, UsageRecord } from '../src/runtime/usage.js';
-import type { ClaudeCall } from '../src/llm/claude.js';
+import { ClaudeError, type ClaudeCall } from '../src/llm/claude.js';
 
 const insight = {
   trace: [
@@ -26,7 +26,7 @@ class Store implements CostEvalStore {
   async saveCostEval(row: Omit<CostEvalRow, 'at'>) { this.rows.push(row); }
   async previousAttempts() { return [{ model: 'claude-sonnet-5-5', effort: 'medium', costUsd: 0.4, outcome: null }]; }
 }
-const settings = (over = {}) => ({ enabled: true, model: 'claude-sonnet-5-5', shadowModel: null, alertUsd: 1, ...over });
+const settings = (over = {}) => ({ enabled: true, model: 'claude-sonnet-5-5', alertUsd: 1, ...over });
 
 describe('cost metrics', () => {
   it('derives fixed metrics from the insight without a model', () => {
@@ -41,18 +41,18 @@ describe('cost metrics', () => {
 });
 
 describe('cost evaluator', () => {
-  it('judges a run once per model, stores it and alerts on an expensive wasteful run', async () => {
+  it('judges a run exactly once, stores it and alerts on an expensive wasteful run', async () => {
     const store = new Store(), posts: string[] = [], asked: { model: string; input: string }[] = [];
     const claude = (async request => { asked.push({ model: request.model, input: request.input }); return judgement(); }) as ClaudeCall;
-    const evaluator = new CostEvaluator(store, claude, settings({ shadowModel: 'claude-haiku-5-5' }), { post: async (_c, text) => { posts.push(text); } }, 'C1');
+    const evaluator = new CostEvaluator(store, claude, settings(), { post: async (_c, text) => { posts.push(text); } }, 'C1');
     await evaluator.evaluate(entry(), entry().task!);
     await evaluator.evaluate(entry(), entry().task!);
-    expect(asked.map(a => a.model)).toEqual(['claude-sonnet-5-5', 'claude-haiku-5-5']);
+    expect(asked.map(a => a.model)).toEqual(['claude-sonnet-5-5']);
     expect(asked[0]!.input).toContain('Rename the button label.');
     expect(asked[0]!.input).toContain('2 Read src/a.ts');
     expect(asked[0]!.input).toContain('5 Bash npm (error)');
     expect(asked[0]!.input).toContain('Earlier attempts at this issue: claude-sonnet-5-5/medium 0.40 $ no result');
-    expect(store.rows.map(r => [r.evalModel, r.shadow, r.judgement?.verdict])).toEqual([['claude-sonnet-5-5', false, 'wasteful'], ['claude-haiku-5-5', true, 'wasteful']]);
+    expect(store.rows.map(r => [r.evalModel, r.shadow, r.judgement?.verdict])).toEqual([['claude-sonnet-5-5', false, 'wasteful']]);
     expect(posts).toHaveLength(1);
     expect(posts[0]).toContain('verschwenderischer Lauf in owner/repo#7');
     expect(posts[0]).toContain('• zu starkes Modell: 0.80 $');
@@ -68,11 +68,28 @@ describe('cost evaluator', () => {
     await new CostEvaluator(store, (async () => { throw new Error('CLAUDE_HTTP_529'); }) as ClaudeCall, settings(), sink, 'C1').evaluate(entry(), null);
     expect(store.rows[0]).toMatchObject({ judgement: null, error: 'CLAUDE_HTTP_529' });
   });
-  it('does nothing when turned off or without the broker key', async () => {
+  it('does nothing when turned off or without a subscription', async () => {
     const store = new Store();
     await new CostEvaluator(store, (async () => judgement()) as ClaudeCall, settings({ enabled: false })).evaluate(entry(), null);
     await new CostEvaluator(store, undefined, settings()).evaluate(entry(), null);
     expect(store.rows).toEqual([]);
+    expect(store.claims.size).toBe(0);
+  });
+  it('stores and logs a failed subscription call without failing the run', async () => {
+    const store = new Store(), posts: string[] = [], log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const subscription = (async () => { throw new ClaudeError('CLAUDE_HTTP_429', 429, { account: 'subscription' }); }) as ClaudeCall;
+    await expect(new CostEvaluator(store, subscription, settings(), { post: async (_c, text) => { posts.push(text); } }, 'C1').evaluate(entry(), null)).resolves.toBeUndefined();
+    expect(store.rows).toHaveLength(1);
+    expect(store.rows[0]).toMatchObject({ judgement: null, error: 'Claude CLAUDE_HTTP_429', shadow: false });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('"error":"Claude CLAUDE_HTTP_429"'));
+    expect(posts).toEqual([]);
+    log.mockRestore();
+  });
+  it('tells the model whether the worker could reach the package registries', () => {
+    const prompt = (registries: boolean) => { const e = { ...entry(), registries }; return costEvalPrompt({ entry: e, task: null, previous: [] }, costMetrics(e.record)); };
+    expect(prompt(true)).toContain('Network: the agent could reach the package registries');
+    expect(prompt(false)).toContain('Network: the agent had no access to the package registries');
+    expect(costEvalSystem).not.toContain('offline');
   });
   it('keeps task text inside its block and tells the model when no trace exists', () => {
     const input: CostEvalInput = { entry: entry({ insight: undefined }), task: null, previous: [] };
@@ -81,9 +98,9 @@ describe('cost evaluator', () => {
     expect(prompt).toContain('No trace was recorded');
   });
   it('reads its settings from the environment', () => {
-    expect(costEvalSettings({})).toEqual({ enabled: true, model: 'claude-sonnet-5-6', shadowModel: null, alertUsd: 3 });
-    expect(costEvalSettings({ FACTORY_COST_EVAL: 'off', FACTORY_COST_EVAL_SHADOW_MODEL: 'claude-haiku-5-5', FACTORY_COST_EVAL_ALERT_USD: '5' }))
-      .toEqual({ enabled: false, model: 'claude-sonnet-5-6', shadowModel: 'claude-haiku-5-5', alertUsd: 5 });
+    expect(costEvalSettings({})).toEqual({ enabled: true, model: 'claude-sonnet-5-6', alertUsd: 3 });
+    expect(costEvalSettings({ FACTORY_COST_EVAL: 'off', FACTORY_COST_EVAL_ALERT_USD: '5' }))
+      .toEqual({ enabled: false, model: 'claude-sonnet-5-6', alertUsd: 5 });
     expect(() => costEvalSettings({ FACTORY_COST_EVAL_MODEL: 'gpt-5' })).toThrow();
   });
 });
@@ -103,6 +120,8 @@ describe('weekly cost report', () => {
     expect(await weeklyCostReport(store, claude, new Date('2026-12-01T07:00:00Z'), undefined, sink, 'C1')).toBe(false);
     expect(await weeklyCostReport(store, claude, new Date('2026-11-30T07:00:00Z'), undefined, sink, 'C1')).toBe(true);
     expect(await weeklyCostReport(store, claude, new Date('2026-11-30T08:00:00Z'), undefined, sink, 'C1')).toBe(false);
+    expect(await weeklyCostReport(store, undefined, new Date('2026-12-07T07:00:00Z'), undefined, sink, 'C1')).toBe(false);
+    expect(claims.size).toBe(1);
     expect(inputs).toHaveLength(1);
     expect(inputs[0]!.split('\n')).toHaveLength(1);
     expect(saved).toEqual([['2026-11-23', 'claude-opus-5-6', report, null]]);
