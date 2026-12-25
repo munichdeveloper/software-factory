@@ -78,7 +78,9 @@ to two passes (about 2 minutes at the default interval) later.
 
 ### Switching
 
-The broker checks every registered **private** repository on its reconcile interval (`src/runtime/runners.ts`):
+The broker checks every registered **private** repository for switching every `FACTORY_RUNNER_INTERVAL_SECONDS`,
+independently of its reconcile interval (`src/runtime/runners.ts`). Handing out runners to local slots runs on a fixed
+60-second interval.
 
 - **To the pool:** a job GitHub never started (completed with failure, no runner, no steps, within 30 seconds, not
   on `sf-self-hosted`) is how a used-up budget shows. The budget is account-wide, so the broker sets
@@ -129,7 +131,7 @@ The pool's own stack, with the agent that holds the token and the setup script f
 | `FACTORY_RUNNER_ALERT_CHANNEL` | Slack channel for switch notices (needs `SLACK_BOT_TOKEN`)     |
 | `FACTORY_RUNNER_REPOSITORIES`  | extra private repositories outside the registry, `id:owner/name` |
 | `FACTORY_RUNNER_POOL_TOKEN`    | enables the remote pool routes; the pool's bearer token        |
-| `FACTORY_RUNNER_INTERVAL_SECONDS` | check interval of switching and hand-out; integer 60–3600, default 180 |
+| `FACTORY_RUNNER_INTERVAL_SECONDS` | check interval of switching only (hand-out to local slots is fixed at 60 s); integer 60–3600, default 180 |
 | `FACTORY_RUNNER_LOG_FILE`      | also append every pool log line there as JSON (see "Pool log" below) |
 
 The GitHub App needs, in addition to its usual permissions, **Administration: write** (just-in-time runners) and

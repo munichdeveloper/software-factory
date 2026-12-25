@@ -4,12 +4,13 @@ The central measure of how autonomous the Factory is: how often does someone fro
 an incident log and computes the rate from it. It only measures; nothing in the Factory reacts to an incident.
 
 **Definition.** An *intervention* (incident) is a write action from outside on a Factory task or its pull request, or the
-Factory's hand-over to a person (escalation):
+Factory's hand-over to a person (escalation). Runs ordered by the Factory's [ops agent](ops-agent.md) count as well:
 
 - (a) commits of an account other than the Factory's on the branch of a Factory pull request;
 - (b) a Factory task is closed through a pull request the Factory did not create (head branch `sf/issue-<n>/…` or `sf/stack-<n>`);
 - (c) a person closes a Factory pull request without a replacement, removes `harness:failed`, `harness:blocked`, `sf:needs-human` or `sf:blocked`, or edits the issue text while the task is blocked or failed;
-- (d) escalation: the Factory sets `sf:needs-human` on its own pull request to hand it over (not when the label only asks for a merge approval), gives a task up (attempts used up, review rework exhausted, blocked without a pull request) or the worker reports `blocked`.
+- (d) escalation: the Factory sets `sf:needs-human` on its own pull request to hand it over (not when the label only asks for a merge approval), gives a task up (attempts used up, review rework exhausted, blocked without a pull request) or the worker reports `blocked`;
+- (e) a run the ops agent ordered (ops run or conflict run): stored with the trigger `ops-action`, `actor: ops-agent` and `escalation: false`, one incident per ordered run (no 24-hour grouping). It counts in `incidents` and `interventionRate`.
 
 *Not* an incident, but counted separately per repository and day as approvals (`approvals`): the start grant
 (`harness:managed`, `harness:ready`), merge approvals (`/harness approve`, the monitor button) and run approvals above the
@@ -28,7 +29,7 @@ The module (`start`, `coding`, `validation`, `merge-review`, `merge-conflict`, `
 Factory state before the intervention (merge step, validation, attempts used); nothing detects `deploy` yet.
 
 **Fields** of an incident (table `factory_incidents`): `occurredAt`, `repository`, `issueNumber`, `prNumber`, `trigger`
-(`foreign-commits`, `replacement-pr`, `person-reset`, `issue-edit`, `escalation`), `symptom`, `cause` (default `unklar`),
+(`foreign-commits`, `replacement-pr`, `person-reset`, `issue-edit`, `escalation`, `ops-action`), `symptom`, `cause` (default `unklar`),
 `measure`, `actor` (`factory`, `person`, `ops-agent`), `result` (`offen`, `gelöst`, `eskaliert`, `fehlgeschlagen`),
 `effort` (`actions`, `durationMs` until resolved, `costUsd` of the task's known model calls since, otherwise null),
 `module`, `escalation`, `lastActionAt`, `resolvedAt`. Open incidents become `gelöst` when the task is merged and

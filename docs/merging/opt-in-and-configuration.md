@@ -89,7 +89,9 @@ Only proven Factory PRs or same-repository PRs explicitly labeled `sf:automerge`
 are eligible. The label is an authorization by a repository maintainer to enter
 the AI review process, not an instruction to merge. PR bodies cannot enroll work.
 Bootstrap creates default `sf:automerge` and `sf:blocked` labels. A custom label
-must already exist. Fork PRs, drafts, non-default targets and explicit blocks are
+must already exist. Pull requests on the side branches in `merge.additionalBaseBranches`
+take the same merge path as those on the default branch, and the parts of a stack are merged into
+their stack branch. Fork PRs, drafts, other non-default targets and explicit blocks are
 excluded. Closed/blocked source tasks stop Factory PR merges. Candidate discovery
 uses the 100 most recently updated PRs; enrolling an older PR updates its position.
 

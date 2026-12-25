@@ -23,13 +23,16 @@ with the pull request:
 4. After the approval it pushes exactly that content as one commit on the head, using a token that also requests
    `workflows: write` (only for this push). A branch on which a held file changed since publication is not
    overwritten (`HELD_BACK_STALE`, handed over). Without the App permission the pull request gets `sf:needs-human`.
-5. Required checks, validation and the AI review run on the new head. The risk of that head has no fixed class:
-   sensitive hits set at least `high`, neutral workflow changes at least `medium`, and the other rules or the model decide
-   above that (`critical` is named only in the approval request while the files are held back). The given
-   approval covers exactly the pushed head, so it merges without a second approval. Any later commit needs a new
-   `/harness approve` for the then shown id.
+5. Required checks, validation and the AI review run on the new head. Its risk has no fixed class `critical`, but a pull
+   request with held-back files is always sensitive (hit `.github/` in the risk record) and a successful assessment is at
+   least `high`, also for neutral workflow changes and other files under `.github/`; the other rules or the model can
+   decide higher (`critical` is named only in the approval request while the files are held back). The given approval
+   covers exactly the pushed head, so it merges without a second approval. A later commit is not covered by it and never
+   merges on its class alone: it needs a new `/harness approve` for the then shown id or, with `objectionCheckFrom` set
+   (step 3), a new objection check without objection.
 
-Stacks: a stack pull request that brings GitHub folder files to the default branch gets no fixed class either; the same
-rules apply.
+Stacks: a stack pull request (`sf/stack-<n>`) that brings GitHub folder files to the default branch has no fixed class
+`critical` either, but it is always sensitive (`.github/`) and at least `high`. It never merges on its class alone: the
+objection check judges it, or a person approves (with `aboveThreshold: block` a person merges).
 
 Required GitHub App permission: repository permission **Workflows: Read and write**, accepted on the installation.
