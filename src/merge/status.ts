@@ -65,14 +65,14 @@ export async function needsHuman(this: MergeManager, f: MergeFacts, on: boolean,
   // The Factory's own removal (on the pull request or only on the task) is no person's reset.
   if (!on && changed) this.intervene({ kind: 'needs-human-cleared', pullRequest: f.number, issueNumber: task?.number ?? null, at: new Date().toISOString() });
 }
-export function note(this: MergeManager, n: number, step: Parameters<MergeObserver>[1], detail?: string | null, risk?: string | null, button?: { id: string; overrule: boolean }) {
+export function note(this: MergeManager, n: number, step: Parameters<MergeObserver>[1], detail?: string | null, risk?: string | null, button?: { id: string; overrule: boolean }, deferred?: boolean) {
   try { this.options.observe?.(n, step, detail, risk); } catch { /* display only: never fails the pass */ }
   const head = this.heads.get(n);
   // The button of the check run stands for exactly this approval id of this head, never for anything older.
   if (button && head) this.options.approvals?.set(n, head, button.id); else this.options.approvals?.clear(n);
   if (!head || this.config.merge.checkRun === false) return;
   if (risk) this.risks.set(head, risk);
-  try { this.options.checkRuns?.show(n, head, checkRunView(step, detail, risk ?? this.risks.get(head), button && this.options.approvals ? button : null)); } catch { /* display only */ }
+  try { this.options.checkRuns?.show(n, head, checkRunView(step, detail, risk ?? this.risks.get(head), button && this.options.approvals ? button : null, deferred)); } catch { /* display only */ }
 }
 /** The review accounts are used up (SF #393): this pull request waits with its order kept, and the pass makes no further review call. */
 export function pauseReview(this: MergeManager, pass: Pass, number: number): void {

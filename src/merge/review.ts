@@ -86,7 +86,8 @@ export async function reviewCache(this: MergeManager, c: Candidate): Promise<Rev
     // The same step as the first pass for this decision: a deferral (or changes without rework) is the ops agent's.
     const wasBlocked = earlier.review.decision === 'request_changes' || earlier.review.findings.some(x => x.severity === 'blocking');
     const wasHandedOver = !!owner && !adopted && ((wasBlocked && !this.config.execution.rework) || earlier.review.decision === 'defer');
-    this.note(number, wasHandedOver ? 'ops' : 'review-rejected', `KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}). Ein neues Review folgt erst nach einem neuen Commit, einer geänderten Aufgabe oder Konfiguration.`);
+    this.note(number, wasHandedOver ? 'ops' : 'review-rejected', `KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}). Ein neues Review folgt erst nach einem neuen Commit, einer geänderten Aufgabe oder Konfiguration.`,
+      null, undefined, earlier.review.decision === 'defer' && !wasBlocked);
     await this.event(f, `merge-status:${hash({ head: f.head, verdictKey })}`, { type: 'merge_status', head: f.head, base: f.base,
       reason: `Das KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}, Basis ${earlier.base.slice(0, 7)}).` },
       `**Noch kein Merge.** Das KI-Review hat diesen Head bereits abgelehnt (**${earlier.review.decision}**). Eine neuere Basis allein ändert daran nichts; ein neues Review folgt erst nach einem neuen Commit, einer geänderten Aufgabe oder Konfiguration.\n\nGeprüfter Head: \`${f.head}\`.`);
