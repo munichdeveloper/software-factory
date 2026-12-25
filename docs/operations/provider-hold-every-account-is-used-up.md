@@ -44,3 +44,19 @@ the used-up accounts) and one when it ends ("… läuft wieder"), in the reposit
 and pull requests show the paused step. The broker logs `factory-provider-hold` with `outcome: started` or `ended`, and
 the report of each reconciliation names `PROVIDER_HOLD` for the held starts. The hold is kept in the broker's memory: after
 a restart the first run or review finds out again.
+
+**Busy is not used up.** The ChatGPT subscription serves one run at a time. While another run holds its lease the token
+route answers 409 with outcome `busy`, which starts no hold, sends no notice about used-up accounts and makes no
+repository skip the subscription. Only a real usage limit (429, `CODEX_SUBSCRIPTION_EXHAUSTED`) does that, with its
+reset time.
+
+- With another usable account in the start's agent list (not capped, not used up), the broker leaves the ChatGPT entry
+  out of the coding request and the run uses the next account.
+- Without one the preflight refuses the start with `CHATGPT_BUSY` before any intent exists: no Actions run, no attempt,
+  no `harness:failed`. The task stays queued with "Das ChatGPT-Abo wird gerade von einem anderen Lauf genutzt".
+- The release of the lease (a run completes, ends or is cancelled) reconciles the repositories that waited, so the task
+  starts by itself. An expired lease, and a broker restart in between, are picked up by the scheduled reconciliation
+  (`FACTORY_RECONCILE_INTERVAL_SECONDS`).
+- Where two starts pass the check at almost the same time, the second one meets `busy` in its run. The broker records
+  that it answered so and ignores the probe's "exhausted" for that entry. If no other agent could run, the run ends with
+  `PROVIDER_EXHAUSTED` (no attempt), its summary naming the busy subscription when nothing else was skipped.

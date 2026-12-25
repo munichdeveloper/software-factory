@@ -611,6 +611,7 @@ export class Manager {
       report.nextSteps.push(r.code.startsWith('READY_')
         ? `#${r.issueNumber}: an authorized human must apply harness:ready, then run the manager again`
         : r.code === 'PROVIDER_HOLD' ? `#${r.issueNumber}: waits until a configured provider account works again; the Factory resumes on its own`
+        : r.code === 'CHATGPT_BUSY' ? `#${r.issueNumber}: waits until the ChatGPT subscription is free; the Factory resumes on its own`
         : `#${r.issueNumber}: resolve ${r.code} in the runtime registry or task, then run the manager again`);
     }
     if (this.config.notifications.slack.enabled && !this.config.execution.dryRun && this.config.autonomy.profile !== 'advisory') {

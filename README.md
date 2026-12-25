@@ -86,7 +86,7 @@ This installs the planner in a repository. It does not write code yet, but shows
 You need Node.js 22.12 or newer, or 24.
 
 ```sh
-git clone --branch v0.43.0 https://github.com/munichdeveloper/software-factory
+git clone --branch v0.44.0 https://github.com/munichdeveloper/software-factory
 cd software-factory
 npm ci --ignore-scripts
 npx tsx scripts/install.ts --directory /path/to/your/repo --ref "$(git rev-parse HEAD)"

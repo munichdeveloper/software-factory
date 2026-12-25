@@ -119,6 +119,9 @@ carries `harness:managed` is a documentation order. `sf:doku` set by a person or
 - **Start right:** such an order counts as released in every `autonomy.startGrant` mode (`ready-label`, `managed-label`, `none`); it needs no
   `harness:ready`. The proof is the order itself (task number, the App, creation time). A text change by an account without write access
   after the creation revokes it (`READY_CONTENT_CHANGED`), like for any grant.
+- **Protected paths:** the text check that does not start a task asking for protected paths does not apply to an order, because its text names
+  such files as observations (#1049). A result that actually changes a protected file is still refused. An order that was blocked by this check
+  loses `harness:blocked` with the next reconciliation.
 - **Pull request:** the pull request of the order gets the label `sf:doku` in the merge pass. The Factory validates and reviews it like any
   pull request (rework after findings runs as usual, so does a branch update until the pull request waits for a person), and merges it only when its risk class for the reviewed head is `low` (it then takes the normal approval and merge step, repository settings such as `merge_pr: deny` unchanged); a pull request above `low` or without a risk class waits for a person, whatever `autoMergeUpTo` or the objection check say, and no `/harness approve` is asked. The status comment then says: "Eine Person mergt diesen PR". The Factory journals `merge_human_wait` with the `ownKey` (also for a risk hand-over with `aboveThreshold: block`, status hint "Nur ein Mensch kann diesen PR mergen ..."); while the own change stays the same, a moved base causes no branch update, no review and no comment (#735).
 - **Queue and ops agent:** the task stands in the stage `awaiting-person` ("wartet auf eine Person", group "Wartet auf dich"), no hang. While the
