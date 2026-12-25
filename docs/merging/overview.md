@@ -22,7 +22,14 @@ The review sees the diff and the changed files only, not the unchanged files of 
 relies on code that is not part of it (a database function, a migration, a type), the review may name up to 10
 repository paths in `needsFiles` instead of deferring for missing evidence. If it names paths and has no blocking
 finding, the merge manager loads them from the base commit and runs the review again with them as
-`untrustedBaseFiles`. The same size limits and generated-file rules as for the review context apply; a path outside the
+`untrustedBaseFiles`.
+
+So that the review does not have to guess, its input lists the file paths of the base commit (paths only) as
+`untrustedBasePaths`. The list counts towards `merge.review.maxContextBytes`. It is left out, and the review runs
+without it, when it does not fit (it never adds a review part or shortens other content), when GitHub returns it cut
+off, or when loading it fails.
+
+The same size limits and generated-file rules as for the review context apply; a path outside the
 repository (absolute, `..`, `.git`), a generated file, a lockfile, a binary or too large file, a file of the change
 itself or one missing from the base is refused, and the review sees the reason. There are up to `maxReloadRounds`
 (3) such extra rounds per head: every round may ask for further unchanged base files, and in all at most

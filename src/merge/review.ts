@@ -6,7 +6,7 @@ import { pullRequestReview } from './review-comments.js';
 import { builtinCriticalPaths, classifyRisk, describeRisk, riskRank, ruleFloorClass, type RiskAssessor, type RiskRecord } from './risk.js';
 import { routeNoteDe, routeOutcome } from '../llm/router.js';
 import { safeRepoPath } from './base-files.js';
-import { combineReviews, defaultMaxParts, reviewParts } from './parts.js';
+import { combineReviews, defaultMaxParts, reviewParts, reviewPartsWithPaths } from './parts.js';
 import { recordLlmVerdict } from '../llm/analytics.js';
 import { isGitHubFolderPath } from '../workers/coding.js';
 import { exhaustionOf, type Exhaustion } from '../llm/exhaustion.js';
@@ -149,7 +149,14 @@ export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promis
   const reviewing: Promise<MergeReview> = cached?.data.type === 'merge_review' ? Promise.resolve(cached.data.review) : (async () => {
     report.reviewed++;
     at.phase = 'Vollständigen Änderungskontext laden';
-    const parts = await plan();
+    const input = await load();
+    // The paths of the base commit, so the review asks for existing files (#1080). Only an aid: without it the review runs as before.
+    const basePaths = await (async () => this.api.basePaths?.(current) ?? null)().catch((error: unknown) => {
+      console.warn(JSON.stringify({ event: 'merge-base-paths-failed', repository: this.api.repository, pullRequest: number,
+        message: error instanceof Error ? error.message.slice(0, 300) : 'unknown' }));
+      return null;
+    });
+    const parts = reviewPartsWithPaths(input, basePaths, maxContextBytes, maxParts);
     at.phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : 'KI-Review';
     this.note(number, 'review', parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
     // Reviews every part at the same time (Johannes 2026-12-07: sequential parts cost ~2 min each); a part that does
@@ -191,7 +198,7 @@ export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promis
             : loaded.find(x => x.path === safe) ?? { path: safe, content: null, refused: 'nicht verfügbar' });
         }
         let next: typeof parts | undefined;
-        try { next = reviewParts({ ...base, baseFiles: [...given.values()] }, maxContextBytes, maxParts); } catch { next = undefined; }
+        try { next = reviewPartsWithPaths({ ...base, baseFiles: [...given.values()] }, basePaths, maxContextBytes, maxParts); } catch { next = undefined; }
         if (!next) { for (const p of asked) noRoom.add(p); break; }
         const again = await runParts(next);
         if (!again.reviews.length) break;

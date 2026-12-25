@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { config, clock, MemoryGitHub } from './helpers.js';
 import { MergeManager } from '../src/merge/manager.js';
 import type { MergeFacts, MergePort, MergeReview, ReviewChange, ReviewInput } from '../src/merge/contract.js';
-import { combineReviews, contextLimitError, excerpt, partsLimitError, reviewBytes, reviewParts } from '../src/merge/parts.js';
+import { combineReviews, contextLimitError, excerpt, partsLimitError, reviewBytes, reviewParts, reviewPartsWithPaths } from '../src/merge/parts.js';
 import { classifyRisk, type RiskAssessor } from '../src/merge/risk.js';
 
 const facts: MergeFacts = { number: 76, title: 'Großes Feature', body: '', head: 'a'.repeat(40), base: 'b'.repeat(40), headBranch: 'feature',
@@ -180,4 +180,32 @@ it('does not load files when the review also has a blocking finding', async () =
   const x = needsFixture([() => ({ decision: 'defer', needsFiles: ['a.sql'], findings: [{ path: 'src/a.ts', severity: 'blocking', explanation: 'kaputt' }] })]);
   await x.run();
   expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(x.api.baseFiles).not.toHaveBeenCalled();
+});
+
+// The path list of the base commit (#1080).
+it('gives the review the paths of the base commit, also in the round with requested files', async () => {
+  const x = needsFixture([asks('a.sql'), () => ({ decision: 'merge' })], [{ path: 'a.sql', content: 'x' }]);
+  x.api.basePaths = vi.fn(async () => ['a.sql', 'src/a.ts']);
+  expect((await x.run()).merged).toBe(1);
+  expect(x.api.basePaths).toHaveBeenCalledTimes(1);
+  for (const [part] of x.reviewer.review.mock.calls) expect(part.basePaths).toEqual(['a.sql', 'src/a.ts']);
+});
+it.each([
+  ['the list is too large', async () => Array.from({ length: 3000 }, (_, i) => `src/generated/file-${i}.ts`)],
+  ['GitHub cuts the list off', async () => null],
+  ['loading the list fails', async (): Promise<string[]> => { throw new Error('unavailable'); }]
+])('reviews without the path list when %s', async (_name, load) => {
+  const x = managerFixture([file('src/a.ts', 1)]); x.api.basePaths = vi.fn(load);
+  expect((await x.run()).merged).toBe(1);
+  expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+  expect(x.reviewer.review.mock.calls[0]![0]).not.toHaveProperty('basePaths');
+});
+it('adds the path list to every part only while it changes nothing else about the parts', () => {
+  const big = input(large);
+  const listed = reviewPartsWithPaths(big, ['src/a.ts'], 50000, 4);
+  expect(listed).toHaveLength(reviewParts(big, 50000, 4).length);
+  for (const part of listed) { expect(part.basePaths).toEqual(['src/a.ts']); expect(reviewBytes(part)).toBeLessThanOrEqual(50000); }
+  expect(reviewPartsWithPaths(big, ['p'.repeat(25000)], 50000, 4)).toEqual(reviewParts(big, 50000, 4));
+  const whole = input([file('src/a.ts', 40)]);
+  expect(reviewPartsWithPaths(whole, ['p'.repeat(15000)], 50000, 4)).toEqual([whole]);
 });

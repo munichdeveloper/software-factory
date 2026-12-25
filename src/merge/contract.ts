@@ -81,6 +81,8 @@ export interface ReviewInput { facts: MergeFacts; trustedScope: string; trustedI
   rework?: { reviewedHead: string; findings: MergeReview['findings']; changesSince: ChangesSince | null };
   /** Unchanged files of the base commit a review asked for (`needsFiles`); `refused` names why one is not shown. Untrusted data. */
   baseFiles?: { path: string; content: string | null; refused?: string }[];
+  /** The file paths (no contents) of the base commit, so `needsFiles` names existing files; only set when it fits. Untrusted data. */
+  basePaths?: string[];
   /** Set when a large change set is reviewed in parts: which part this is and the pull request's other changed files. */
   part?: { index: number; total: number; otherFiles: { path: string; status: string; lines: number; patch?: string }[] } }
 export interface MergeReviewer { review(input: ReviewInput): Promise<MergeReview | LocatedReview> }
@@ -95,6 +97,8 @@ export interface MergePort {
   context(facts: MergeFacts, maxFiles: number, maxBytes: number): Promise<ReviewInput>;
   /** The files changed from commit `from` to commit `to` (patches clipped; `incomplete` names files cut off or without patch); null when `from` is no ancestor of `to` or GitHub cannot compare. */
   changesSince?(from: string, to: string): Promise<ChangesSince | null>;
+  /** The paths of all files of the base commit; null when GitHub cuts the list off. */
+  basePaths?(facts: MergeFacts): Promise<string[] | null>;
   /**
    * Unchanged files of the base commit a review asked for. Paths outside the repository, ignored by the context rules
    * (generated files, binary or too large files, missing files) come back with `refused` instead of content.
