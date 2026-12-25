@@ -15,4 +15,5 @@
   workflows; admin tampering is outside the persistence guarantee.
 - Reusable workflow access, organization policies, registered default-branch
   wrapper and available compatible OpenAI model/secrets are installation
-  dependencies. Mock mode requires no paid API access.
+  dependencies. The `static` provider (the default; its former name `mock` is read
+  as `static`) requires no paid API access.
