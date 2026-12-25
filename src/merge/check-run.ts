@@ -33,11 +33,15 @@ const views: Record<MergeStep, { status: CheckRunView['status']; conclusion?: Ch
   waiting: { status: 'completed', conclusion: 'neutral', title: 'Wartet auf Vorgänger', summary: 'Der PR wartet auf einen Vorgänger (Depends on:); Review und Merge folgen danach.' },
   error: { status: 'completed', conclusion: 'neutral', title: 'Fehler im Merge-Durchlauf', summary: 'Der Merge-Durchlauf konnte einen Schritt nicht bestätigen; der nächste Durchlauf versucht es erneut.' }
 };
-/** The view of a merge step: the Factory's own texts only (detail is the broker's reason, never model or PR text). */
-export function checkRunView(step: MergeStep, detail?: string | null, risk?: string | null, approvalId?: { id: string; overrule: boolean } | null): CheckRunView {
+/**
+ * The view of a merge step: the Factory's own texts only (detail is the broker's reason, never model or PR text).
+ * `deferred`: the review behind 'review-rejected' is a `defer` without blocking finding, so only an approval is missing.
+ */
+export function checkRunView(step: MergeStep, detail?: string | null, risk?: string | null, approvalId?: { id: string; overrule: boolean } | null, deferred?: boolean): CheckRunView {
   const { status, conclusion, title, summary } = views[step];
   const reviewed = step === 'review' && risk;
-  return { status, ...(conclusion ? { conclusion } : {}), title: reviewed ? `KI-Review fertig, Risiko ${risk}` : title,
+  return { status, ...(conclusion ? { conclusion } : {}), title: reviewed ? `KI-Review fertig, Risiko ${risk}`
+    : step === 'review-rejected' && deferred ? 'KI-Review zurückgestellt, Freigabe nötig' : title,
     summary: [(detail ?? '').slice(0, 2000) || summary, risk ? `Risiko: ${risk}` : ''].filter(Boolean).join('\n\n'),
     ...(approvalId ? { actions: [approvalId.overrule
       ? { label: 'Überstimmen', description: 'Zurückstellung überstimmen', identifier: approvalIdentifier(approvalId.id) }
