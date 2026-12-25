@@ -1,15 +1,48 @@
 # Security boundary
 
-SF credentials are scoped to the target repository: contents-read, issues-write,
-PRs-read and Actions-write. They are used only by SF's reviewed bundled code.
-The OpenAI key belongs to SF planning; worker mode receives an empty planner key.
-The Harness subprocess inherits only OS temporary-directory/SystemRoot variables,
-never GitHub/OpenAI credentials, NODE_OPTIONS or arbitrary caller environment.
+SF credentials are scoped to the target repository and used only by SF's reviewed bundled code.
+The broker's GitHub App installation tokens are limited to one repository and request Contents, Issues,
+Pull requests and Actions, each with write. A few separate uses request their own tokens with their own
+permissions (for example Checks for the merge check run, or Contents and Workflows to push held-back
+`.github/` files after a person's approval).
 
-No target application code is checked out or executed. Worker mode checks out
-only the SHA-pinned public Harness, disables credential persistence and installs
-locked dependencies with lifecycle scripts disabled. Runtime handlers are trusted
-code, not dynamically loaded repository files. Incoming CI has contents-read only.
+In the Actions wrapper (`templates/factory-manager.yml`) the workflow grants nothing by default and each job
+names its rights:
+
+| Job | Rights of its `GITHUB_TOKEN` |
+|---|---|
+| `factory` | contents read; issues, pull-requests and actions write |
+| `merge` | contents, pull-requests, issues and actions write; checks and statuses read |
+| `merge-notifications` | contents and actions read; pull-requests and issues write |
+
+## Running target code
+
+Coding runs only in the [Temporal runtime](temporal-runtime.md). Its executor
+(`.github/workflows/temporal-coding-executor.yml`) **checks out the target repository** at the admitted base
+commit, and the coding agent works on that checkout. Target code is therefore treated as untrusted:
+
+- **Separate jobs.** Request validation, coding and [independent validation](temporal-validation.md) run as
+  separate jobs. The validation job runs the target's build and tests on a fresh runner with a clean checkout;
+  it declares no model secret.
+- **No persisted credentials.** Checkouts use `persist-credentials: false`. The coding job's own token has
+  contents and packages read (plus `id-token: write` for the ChatGPT subscription).
+- **Isolation.** The pinned Harness runs the agent under its own unprivileged account with an empty
+  environment, without network access for its commands unless the repository opts in
+  (`workers.coding.loopback`, `workers.coding.registries`). Model credentials stay with the Harness's proxy.
+  Installation steps that run target content (`npm ci`, the Playwright browser install) run as
+  `sf-validator` with an empty environment.
+- **Regeneration has network.** Generated files that the validation plan declares with `regenerate: true` are
+  rebuilt from a new checkout of the target with the agent's changes applied, with network access, as
+  `sf-validator` with an empty environment. Only changes inside the declared paths are adopted
+  ([regeneration](temporal-validation.md#regeneration-after-the-run)).
+
+The deterministic Actions path (`mode: worker` of the SF Action) is narrower: it checks out and executes no
+target application code. It checks out only the SHA-pinned public Harness, disables credential persistence and
+installs locked dependencies with lifecycle scripts disabled. There the OpenAI key belongs to SF planning;
+worker mode receives an empty planner key, and the Harness subprocess inherits only OS
+temporary-directory/SystemRoot variables, never GitHub/OpenAI credentials, NODE_OPTIONS or arbitrary caller
+environment. Runtime handlers are trusted code, not dynamically loaded repository files. Incoming CI has
+contents-read only.
 
 Issue/PR text and comments are untrusted data. Applying `harness:managed` (and, under
 Temporal, `harness:ready`) approves the title and body as they are at that moment. An issue
