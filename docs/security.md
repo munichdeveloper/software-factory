@@ -4,7 +4,10 @@ SF credentials are scoped to the target repository and used only by SF's reviewe
 The broker's GitHub App installation tokens are limited to one repository and request Contents, Issues,
 Pull requests and Actions, each with write. A few separate uses request their own tokens with their own
 permissions (for example Checks for the merge check run, or Contents and Workflows to push held-back
-`.github/` files after a person's approval).
+`.github/` files). The broker pushes those files after a person's approval. Where `merge.risk.objectionCheckFrom`
+is set and the objection check applies, it also pushes them without a person's approval, when the review says `merge`
+and the check finds no objection
+([held-back GitHub folder changes](merging/held-back-github-folder-changes-software-factory32.md), step 3).
 
 In the Actions wrapper (`templates/factory-manager.yml`) the workflow grants nothing by default and each job
 names its rights:
