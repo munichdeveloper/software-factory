@@ -141,7 +141,8 @@ Damit der Großteil einer Aufgabe automatisch gemergt wird, trennt die Factory e
 (nur bei `merge.risk.enabled` mit `mode: enforce`):
 
 - **Vor dem Lauf:** Der Jev-Planner (`llm.provider: jev`) kennt das Urteil `mixed-risk`. Ein Textmodell (Claude zuerst,
-  OpenAI danach, Modell und Effort von `merge.risk.assessor`) schreibt daraus zwei Folgeaufgaben: einen Routineteil ohne
+  OpenAI danach; Claude nutzt das Planer-Modell des Brokers, `FACTORY_CLAUDE_PLANNER_MODEL`, Standard `claude-opus-5-6`,
+  mit Effort und Timeout von `merge.risk.assessor`; `merge.risk.assessor.model` gilt nur für den OpenAI-Rückfall) schreibt daraus zwei Folgeaufgaben: einen Routineteil ohne
   Auth, Rechte, Geld oder Migrationen und einen möglichst kleinen riskanten Teil. Die Ursprungsaufgabe wird blockiert.
 - **Während des Laufs:** Der Coding-Agent bekommt die Arbeitsregel, eine trennbare Mischung nicht zu bauen, sondern
   `blocked` mit einer Zusammenfassung zu melden, die mit `Risk split:` beginnt. Jeder Planner erzeugt daraus dieselben

@@ -1,9 +1,12 @@
 # AI-reviewed PR decisions and merging
 
 SF v0.4 adds a dedicated PR review/merge phase. Green checks alone never authorize
-a merge. The real OpenAI reviewer examines immutable head/base code changes,
+a merge. A real AI reviewer examines immutable head/base code changes,
 complete changed files, trusted default-branch AGENTS.md, checks, review decisions
-and unresolved discussions. It returns one structured decision in German:
+and unresolved discussions. In the Temporal broker with `ANTHROPIC_API_KEY`, Claude reviews first (the broker's Claude
+review model) and OpenAI (`merge.review.model`) is the fallback; a Claude subscription can follow as last step, and
+`router.review` can pick another model (see [configuration](../configuration/overview.md), `merge.review.provider`).
+It returns one structured decision in German:
 
 - `merge`: code is acceptable and evidence is sufficient.
 - `update_branch`: code is acceptable, but the branch must first incorporate the

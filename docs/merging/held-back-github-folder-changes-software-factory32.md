@@ -23,10 +23,13 @@ with the pull request:
 4. After the approval it pushes exactly that content as one commit on the head, using a token that also requests
    `workflows: write` (only for this push). A branch on which a held file changed since publication is not
    overwritten (`HELD_BACK_STALE`, handed over). Without the App permission the pull request gets `sf:needs-human`.
-5. Required checks, validation and the AI review run on the new head. The pull request is always `critical`; the given
+5. Required checks, validation and the AI review run on the new head. The risk of that head has no fixed class:
+   sensitive hits set at least `high`, neutral workflow changes at least `medium`, and the other rules or the model decide
+   above that (`critical` is named only in the approval request while the files are held back). The given
    approval covers exactly the pushed head, so it merges without a second approval. Any later commit needs a new
    `/harness approve` for the then shown id.
 
-Stacks: a stack pull request that brings GitHub folder files to the default branch is `critical` too.
+Stacks: a stack pull request that brings GitHub folder files to the default branch gets no fixed class either; the same
+rules apply.
 
 Required GitHub App permission: repository permission **Workflows: Read and write**, accepted on the installation.
