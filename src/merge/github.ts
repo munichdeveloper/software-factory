@@ -249,6 +249,12 @@ export class GitHubMergePort implements MergePort {
       return { files, incomplete };
     } catch (error) { if (error && typeof error === 'object' && 'status' in error && (error.status === 404 || error.status === 422)) return null; throw error; }
   }
+  /** The paths of all files of the base commit (no contents); null when GitHub cuts the tree off: a partial list would hide files. */
+  async basePaths(facts: MergeFacts): Promise<string[] | null> {
+    const { data: commit } = await this.api.git.getCommit({ ...this.target, commit_sha: facts.base });
+    const { data } = await this.api.git.getTree({ ...this.target, tree_sha: commit.tree.sha, recursive: '1' });
+    return data.truncated ? null : data.tree.flatMap(e => e.type === 'blob' && e.path ? [e.path] : []);
+  }
   /** Unchanged files of the base commit a review asked for: same size, binary and generated-file rules as `context`. */
   async baseFiles(facts: MergeFacts, paths: string[], maxBytes: number): Promise<NonNullable<ReviewInput['baseFiles']>> {
     const noRead = (path: string, ref: string) => this.api.repos.getContent({ ...this.target, path, ref });

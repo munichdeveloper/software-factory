@@ -421,3 +421,17 @@ it('treats a pull request on a configured side branch like one on the default br
   const ignored = await side('premium/backend', []);
   expect(ignored.sameRepository).toBe(false);
 });
+it('lists only the file paths of the base commit and nothing for a truncated tree', async () => {
+  for (const truncated of [false, true]) {
+    const asked: string[] = [];
+    const fetcher = (async input => {
+      const path = new URL(String(input)).pathname; asked.push(path);
+      const value = path.includes('/git/commits/') ? { tree: { sha: 'e'.repeat(40) } }
+        : { truncated, tree: [{ path: 'src', type: 'tree' }, { path: 'src/a.ts', type: 'blob' }, { path: 'vendor', type: 'commit' }] };
+      return new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    const api = new GitHubMergePort('owner/target', 'fixture-token', 'Community', 'sf:automerge', fetcher);
+    expect(await api.basePaths({ base } as Parameters<GitHubMergePort['basePaths']>[0])).toEqual(truncated ? null : ['src/a.ts']);
+    expect(asked[0]).toContain(`/git/commits/${base}`);
+  }
+});

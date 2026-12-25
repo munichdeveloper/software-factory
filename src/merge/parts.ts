@@ -115,6 +115,23 @@ export function reviewParts(input: ReviewInput, maxBytes: number, maxParts: numb
   return parts;
 }
 
+/**
+ * `reviewParts` with the path list of the base commit (issue #1080) in every part. The list counts towards `maxBytes`
+ * and is left out, leaving the plan as without it, when it does not fit: it never adds a part, turns a file into an
+ * excerpt or removes a patch from the overview.
+ */
+export function reviewPartsWithPaths(input: ReviewInput, paths: string[] | null, maxBytes: number, maxParts: number): ReviewInput[] {
+  const plain = reviewParts(input, maxBytes, maxParts);
+  if (!paths?.length) return plain;
+  const detail = (parts: ReviewInput[]) => [parts.length,
+    parts.flatMap(p => p.changes).filter(c => c.contentScope === 'excerpt').length,
+    parts.some(p => p.part?.otherFiles.some(f => f.patch !== undefined))].join();
+  try {
+    const listed = reviewParts({ ...input, basePaths: paths }, maxBytes, maxParts);
+    return detail(listed) === detail(plain) ? listed : plain;
+  } catch { return plain; }
+}
+
 const clip = (text: string, max: number) => text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 const rank = { merge: 0, update_branch: 1, defer: 2, request_changes: 3 } as const;
 /**
