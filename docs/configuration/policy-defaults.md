@@ -36,5 +36,6 @@ autonomy:
 ```
 
 Priority labels are `harness:priority-high`, `harness:priority-normal`,
-`harness:priority-low`. Mock planning orders priority then issue number; OpenAI
+`harness:priority-low`. `static` planning (`llm.provider`, the default; `mock` is
+its former name and read as `static`) orders priority then issue number; OpenAI
 may recommend a new priority or a necessary follow-up under the same policy.
