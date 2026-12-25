@@ -29,7 +29,8 @@ Why a task is blocked decides how to resume it:
   block clears and the next attempt starts (with a ready grant where `autonomy.startGrant` requires one). Say in the
   revision what changed, for example that a dependency is now available.
 
-The coding sandbox has no network. Coding runs install the root `package-lock.json` before it goes offline. A worker
+By default the coding sandbox has no network; `workers.coding.registries` opens it to the package registries only
+(see below). Coding runs install the root `package-lock.json` before the agent starts. A worker
 that needs a new npm dependency adds it to `package.json` only; the harness then resolves `package-lock.json` after the
 agent (on copies, `--package-lock-only --ignore-scripts`, public registry, no npm configuration of the checkout), and a
 rework resolves it the same way before `npm ci` (letterflow#34). If installing the locked dependencies still fails, the
@@ -37,9 +38,15 @@ run ends with `WORKSPACE_DEPENDENCIES_FAILED` and costs an attempt, unlike a run
 lockfiles as their list of added, changed and removed packages, not as a raw diff. With a
 validation plan the project's build and tests run in the separate hosted validation job; a worker that reports
 `blocked` only because it could not run those checks counts as successful when that validation passes (controla#63).
-When `node_modules` exists in the workspace, the worker runs the project's offline checks itself (type check and unit
+Without `workers.coding.registries`, when `node_modules` exists in the workspace, the worker runs the project's offline checks itself (type check and unit
 tests from the `package.json` scripts, each limited by `timeout` to at most 5 minutes, no installs, no network, no
-browser or Docker), fixes what they find and reports which checks it ran; the validation still decides. Executions
+browser or Docker), fixes what they find and reports which checks it ran; the validation still decides.
+
+With `workers.coding.registries: true` the worker's network reaches the package registries (npm, Maven Central, GitHub
+Packages with a read token) and nothing else. The worker is then told to install dependencies, build like the
+repository's CI and run the relevant tests (for example `npm ci`, `npm test`, `mvn -B test`, each limited to at most
+5 minutes), and to skip browser and Docker checks; the validation still decides. See
+[Package registries for the worker](../temporal-validation.md#package-registries-for-the-worker). Executions
 dispatched earlier keep the text they were sent (the stored `coding-guidance` effect).
 
 | Failure | Recovery |

@@ -1,11 +1,11 @@
 {
   "formatVersion": 1,
-  "factoryVersion": "0.43.0",
+  "factoryVersion": "0.44.0",
   "experimental": true,
   "snapshotSchemaVersion": 1,
   "harness": {
     "repository": "munichdeveloper/dev-agent-harness",
-    "ref": "a4ac93afab828b4b86c666a1e4ce0e1645dfa9bd",
+    "ref": "65e45ebd1a856c83689928bd2b157cb01b689d35",
     "codingContractVersion": "3.0"
   },
   "dockerfile": "operations/temporal-runtime/Dockerfile",

@@ -10,7 +10,7 @@ import type { Snapshot, Status } from '../types.js';
 import type { Execution } from '../state/reconstruct.js';
 import { reworkOf, retryOf } from './coding-context.js';
 import type { MergeProgress } from './merge.js';
-import { providerHoldCode, type AccountLimitView, type ProviderHoldView } from './provider-hold.js';
+import { chatgptBusyCode, chatgptBusyReason, providerHoldCode, type AccountLimitView, type ProviderHoldView } from './provider-hold.js';
 
 /**
  * The Factory's job queue as the broker last saw it: every open managed task of every bound repository, with where it
@@ -118,7 +118,7 @@ interface Target { repositoryId: number; repository: string }
 
 /** The order of the queue: what runs first, then what the Factory will most likely start next. */
 const stageOrder: Record<QueueStage, number> = { starting: 0, running: 1, 'awaiting-approval': 2, 'awaiting-subscription-approval': 3, retry: 3, queued: 4, 'awaiting-grant': 5,
-  refused: 6, blocked: 7, 'awaiting-pr': 8, 'awaiting-person': 5, failed: 9, closed: 10 };
+  refused: 6, blocked: 7, 'awaiting-pr': 8, failed: 9, closed: 10 };
 const priorityOrder = { high: 0, normal: 1, low: 2 } as const;
 const fixedCode = (value: string | null | undefined) => value && /^[A-Z][A-Z0-9_]{1,63}$/.test(value) ? value : null;
 /** A closed task stays in the view this long, so a merged run can be seen at its end. */
@@ -184,7 +184,7 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     .sort((a, b) => b.at.localeCompare(a.at))[0] ?? null;
   // A replacement pull request is open and no run is active: the task awaits that pull request, whatever else the lifecycle says
   // (the view only; desiredStatus and labels stay).
-  const stage = replacements.length && !active && !['starting', 'running', 'awaiting-approval', 'awaiting-person', 'closed'].includes(viewStage) ? 'awaiting-pr' as const : viewStage;
+  const stage = replacements.length && !active && !['starting', 'running', 'awaiting-approval', 'closed'].includes(viewStage) ? 'awaiting-pr' as const : viewStage;
   const reason = viewReason && stage === 'failed' ? viewReason : stage === 'blocked' && task.blockReason ? task.blockReason
     : stage === 'refused' || stage === 'awaiting-grant' ? fixedCode(rejection ?? (task.refusal?.waiting ? task.refusal.code : null))
     // A retry the open pull request limit holds names that wait rather than the last run's error.
@@ -194,6 +194,7 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     : stage === 'awaiting-subscription-approval' ? subscriptionApprovalCode
     // Held by the provider hold (SF #393): the Factory's own reason naming the exhausted accounts.
     : stage === 'queued' && rejection === providerHoldCode ? providerHold ?? providerHoldCode
+    : stage === 'queued' && rejection === chatgptBusyCode ? chatgptBusyReason
     : stage === 'queued' && prLimit ? prLimitText(prLimit)
     : stage === 'queued' && overlapHold ? overlapHold
     : stage === 'queued' && !waitsForSlot ? fixedCode(hold)

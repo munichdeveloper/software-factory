@@ -78,7 +78,9 @@ export interface ServerOptions { managerToken: string; workerToken: string; bind
    * `run_id` claim must name (see ActionsCodingExecutor.executorRunId).
    */
   codexSubscription?: { verifier: GithubOidcVerifier; login: CodexLogin; assigned: (run: StoredRun) => boolean | Promise<boolean>;
-    executorRun: (run: StoredRun) => Promise<number | null> } }
+    executorRun: (run: StoredRun) => Promise<number | null>;
+    /** Stores that the execution was answered busy, so its probe report marks no account as used up. */
+    busy?: (run: StoredRun) => Promise<void> } }
 /** `since` of an events request: an ISO time, default the last 24 hours, never more than 30 days back. */
 function eventsSince(url: string | undefined): Date {
   const value = new URL(url ?? '/', 'http://localhost').searchParams.get('since');
@@ -184,7 +186,11 @@ async function codexToken(request: IncomingMessage, response: ServerResponse, be
     done(200, 'granted', { accessToken: grant.accessToken, accountId: grant.accountId, expiresAt: grant.expiresAt });
   } catch (error) {
     const code = error instanceof CodexLoginError ? error.code : 'OPERATION_FAILED';
-    if (code === 'CODEX_LEASE_BUSY') { done(409, 'busy', { code: 'CODEX_SUBSCRIPTION_BUSY' }); return; }
+    if (code === 'CODEX_LEASE_BUSY') {
+      // The probe reads every 409 as exhausted: the broker remembers that this one only meant busy.
+      await codex.busy?.(run).catch(() => console.warn(JSON.stringify({ event: 'factory-codex-subscription-token', repository, executionId, outcome: 'busy-not-recorded' })));
+      done(409, 'busy', { code: 'CODEX_SUBSCRIPTION_BUSY' }); return;
+    }
     if (code === 'CODEX_EXHAUSTED' || code === 'CODEX_USAGE_LIMIT') {
       const exhaustion = await codex.login.exhaustion().catch(() => null);
       done(429, 'exhausted', { code: 'CODEX_SUBSCRIPTION_EXHAUSTED', ...(exhaustion?.resetAt ? { resetAt: exhaustion.resetAt } : {}) }); return;

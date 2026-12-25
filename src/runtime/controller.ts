@@ -21,7 +21,8 @@ import { subscriptionApprovalCode, subscriptionApprovalSummary } from '../state/
 import { dependenciesFailureCode, dependenciesFailureSummary, harnessRejectedCode, harnessRejectedSummary, infrastructureFailureCode, infrastructureFailureSummary, lostRunCode, providerExhaustedCode, providerExhaustedSummary } from '../state/reconstruct.js';
 import { blockedOnProtectedPath } from '../state/protected-paths.js';
 import { stackBranch, stackBranchOrigin, stackOf } from '../state/stack.js';
-import { accountOf, providerHoldCode, type AccountMark, type HoldDecision } from './provider-hold.js';
+import { accountOf, chatgptBusyCode, chatgptBusyReason, providerHoldCode, waitsForChatgpt, type AccountMark, type HoldDecision } from './provider-hold.js';
+import type { ChatgptPort } from './codex-wiring.js';
 
 export interface RuntimeRepository {
   repositoryId: number; repository: string; release: RuntimeRelease; retainedReleases?: RuntimeRelease[]; requireHumanGate: boolean;
@@ -47,6 +48,8 @@ export interface RuntimeRepository {
    * is held for its providers.
    */
   providerHold?(accounts: AccountMark[]): Promise<HoldDecision>;
+  /** The lease of the ChatGPT subscription; without it (no ChatGPT login) no start waits for it. */
+  chatgpt?: ChatgptPort;
   /** Whether the Factory's own daily cap of subscription runs is reached (FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY). */
   subscriptionCapped?(): Promise<boolean>;
   coding?: { executor: CodingExecutionPort; publish(snapshot: RunSnapshot, binding: string, artifact: CodingArtifact, createdAt: string, validation?: ValidationReport): Promise<{ url: string; number?: number; head?: string; audit?: PublicationAudit }> };
@@ -264,9 +267,15 @@ export class RuntimeController implements WorkerRuntimePort {
     const routed = !start.escalate && config.router?.enabled ? config.router.coding?.candidates ?? [] : [];
     // An approved run beyond the daily cap takes the subscription although the cap is reached.
     const capped = !start.released && listed.some(a => a.credential && a.agent === 'claude') && await this.repo.subscriptionCapped?.().catch(() => false) === true;
-    const decision = await this.repo.providerHold([...listed.map(a => ({ account: accountOf(a), ...(a.credential && a.agent === 'claude' && capped ? { capped: true } : {}) })),
-      ...routed.map(c => ({ account: accountOf(c) }))]);
+    const marks = listed.map(a => ({ account: accountOf(a), ...(a.credential && a.agent === 'claude' && capped ? { capped: true } : {}) }));
+    const decision = await this.repo.providerHold([...marks, ...routed.map(c => ({ account: accountOf(c) }))]);
     if (decision.held && !decision.probe) throw new RuntimeAdmissionRejected(providerHoldCode, decision.reason);
+    // Only the listed agents reach the request, so only they can take over from a busy ChatGPT subscription.
+    const chatgpt = this.repo.chatgpt;
+    if (chatgpt && waitsForChatgpt(marks, account => chatgpt.skipped(account)) && await chatgpt.inUse()) {
+      chatgpt.waiting();
+      throw new RuntimeAdmissionRejected(chatgptBusyCode, chatgptBusyReason);
+    }
   }
   async preflight(issueNumber: number, previousExecutionId?: string, start: { escalate?: boolean; released?: boolean } = {}): Promise<void> {
     try {
@@ -507,7 +516,7 @@ export class RuntimeController implements WorkerRuntimePort {
       status: 'blocked', summary: `${harnessRejectedSummary}: ${outcome.rejected}`.slice(0, 2000), error: harnessRejectedCode, artifacts: [], proposedActions: [] });
     // Every agent met a used-up provider account (SF #393): nothing was done and no attempt is spent.
     if ('failed' in outcome && outcome.exhausted) return workerResultSchema.parse({ contractVersion: '1.0', executionId: id, issueNumber: snapshot.admission.input.issueNumber,
-      status: 'failed', summary: providerExhaustedSummary, error: providerExhaustedCode, artifacts: [], proposedActions: [] });
+      status: 'failed', summary: outcome.busy ? chatgptBusyReason : providerExhaustedSummary, error: providerExhaustedCode, artifacts: [], proposedActions: [] });
     if ('failed' in outcome) return workerResultSchema.parse({ contractVersion: '1.0', executionId: id, issueNumber: snapshot.admission.input.issueNumber,
       status: 'failed', summary: outcome.dependencies ? dependenciesFailureSummary : outcome.beforeAgent ? infrastructureFailureSummary : 'Isolated coding executor failed',
       error: outcome.dependencies ? dependenciesFailureCode : outcome.beforeAgent ? infrastructureFailureCode : 'Inspect the scoped executor run', artifacts: [], proposedActions: [] });

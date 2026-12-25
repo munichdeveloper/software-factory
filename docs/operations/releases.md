@@ -1,10 +1,13 @@
 ## Releases
 
-After review, merge and tag the intended commit `v0.1.0` through normal repository
-release procedures. Resolve the release tag to its SHA and install both pins at
-that SHA. Upgrades require review of workflow/runtime/config changes and both
-pin updates, validation and dry run. Merging and release publication are not
-performed automatically by this implementation task.
+Merge the reviewed release pull request. After CI passes on a push to the default branch, the `Release` workflow
+(`.github/workflows/release.yml`) publishes the GitHub release `vX.Y.Z` for the version in `package.json` with
+`gh release create ... --latest`, unless that release already exists. `temporal-runtime.json` must name the same
+`factoryVersion`, otherwise the workflow fails. No manual tagging is needed. See also
+[Releases](../development.md#releases).
+
+To install or upgrade, resolve the release tag to its SHA and install both pins at that SHA. Upgrades require review
+of workflow/runtime/config changes and both pin updates, validation and dry run.
 
 ### The committed bundle
 

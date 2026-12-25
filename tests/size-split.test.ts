@@ -163,7 +163,7 @@ describe('size split of too large tasks (SF #315)', () => {
     expect(await new FallbackSizeSplitter(failing, second).split({ title: 't', body: 'b', workerSummary: null }, config('autonomous'))).toEqual(threeParts);
   });
   it('tells the coding agent to start its summary with "Split:"', () => {
-    expect(smallPullRequestGuidance).toContain('start your summary with `Split:`');
+    for (const text of ['change only what this task needs', 'report `blocked`', 'start your summary with `Split:`']) expect(smallPullRequestGuidance).toContain(text);
   });
   it('gives the parts harness:ready under the ready-label grant; they start on the origin\'s grant, also after it is closed', async () => {
     const s = splitter(() => ({ ...threeParts, parts: [threeParts.parts[0]!, threeParts.parts[2]!] }));

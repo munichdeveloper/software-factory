@@ -119,9 +119,14 @@ carries `harness:managed` is a documentation order. `sf:doku` set by a person or
 - **Start right:** such an order counts as released in every `autonomy.startGrant` mode (`ready-label`, `managed-label`, `none`); it needs no
   `harness:ready`. The proof is the order itself (task number, the App, creation time). A text change by an account without write access
   after the creation revokes it (`READY_CONTENT_CHANGED`), like for any grant.
-- **Pull request:** the pull request of the order gets the label `sf:doku` in the merge pass. The Factory validates and reviews it like any
-  pull request (rework after findings runs as usual, so does a branch update until the pull request waits for a person), and merges it only when its risk class for the reviewed head is `low` (it then takes the normal approval and merge step, repository settings such as `merge_pr: deny` unchanged); a pull request above `low` or without a risk class waits for a person, whatever `autoMergeUpTo` or the objection check say, and no `/harness approve` is asked. The status comment then says: "Eine Person mergt diesen PR". The Factory journals `merge_human_wait` with the `ownKey` (also for a risk hand-over with `aboveThreshold: block`, status hint "Nur ein Mensch kann diesen PR mergen ..."); while the own change stays the same, a moved base causes no branch update, no review and no comment (#735).
-- **Queue and ops agent:** the task stands in the stage `awaiting-person` ("wartet auf eine Person", group "Wartet auf dich"), no hang. While the
-  pull request is green the ops agent starts no run for it (#754: this holds for every pull request that only a person can merge, `humanMerge === true`, that is not a draft, is `CLEAN` and has no red required check; the merge steps `ops`, `review-rejected`, `handover`, `checks-failed`, `conflict` and `error` are excluded, so rejected or handed-over pull requests still get ops runs); a red or conflicting pull request is a hang as usual.
-- **End:** a person merges the pull request and the order ends as done; a person closes it without a merge and the order ends too (the issue is closed
+- **Protected paths:** the text check that does not start a task asking for protected paths does not apply to an order, because its text names
+  such files as observations (#1049). A result that actually changes a protected file is still refused. An order that was blocked by this check
+  loses `harness:blocked` with the next reconciliation.
+- **Pull request:** the merge pass labels the pull request of the order `sf:doku` (the documentation check uses the label as loop protection).
+  The label has no effect on the merge: checks, AI review, risk assessment (also a failed one), `autoMergeUpTo`, `objectionCheckFrom`, approvals and
+  the merge itself are those of any pull request.
+- **Queue and ops agent:** the order has the same stages as any task, and a stuck documentation pull request is a hang for the ops agent like any other.
+  Independent of documentation orders, the ops agent starts no run for a green pull request that only a person can merge (#754: `humanMerge === true`,
+  not a draft, `CLEAN`, no red required check; the merge steps `ops`, `review-rejected`, `handover`, `checks-failed`, `conflict` and `error` are excluded).
+- **End:** once the pull request is merged (by the Factory or a person) the order ends as done; a person closes it without a merge and the order ends too (the issue is closed
   as not planned, no restart).

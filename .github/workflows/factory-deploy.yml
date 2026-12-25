@@ -42,7 +42,7 @@ jobs:
       deployments: write
       actions: read
     steps:
-      - uses: munichdeveloper/software-factory@9d10e7226af5fde6143b6523c7d890eb76678f77
+      - uses: munichdeveloper/software-factory@673f5c7452a3963fe480f625b0a35e979e4697d3
         with:
           mode: deploy
           dry-run: ${{ inputs.dry_run || false }}
@@ -67,7 +67,8 @@ jobs:
             FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY=${{ vars.FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY }}
           # Written to the release's .sf-acceptance.env, read only by runtime-acceptance (#602, #621): the model credentials
           # and the test logins, exactly SF_ACCEPTANCE_<repository id>_USERNAME/_PASSWORD (1465464184 = letterflow),
-          # plus the read-only test database of acceptance.database (_DATABASE_URL, #709).
+          # plus the read-only test database of acceptance.database (_DATABASE_URL, #709) and the logins of acceptance.instances
+          # (SF_ACCEPTANCE_<repository id>_<INSTANCE>_*, #988; PREMIUM = controla premium test instance, controla #318).
           acceptance-env: |
             ANTHROPIC_API_KEY=${{ secrets.BROKER_ANTHROPIC_API_KEY }}
             CLAUDE_CODE_OAUTH_TOKEN=${{ secrets.BROKER_CLAUDE_CODE_OAUTH_TOKEN }}
@@ -78,3 +79,5 @@ jobs:
             SF_ACCEPTANCE_1120548532_PASSWORD=${{ secrets.SF_ACCEPTANCE_1120548532_PASSWORD }}
             SF_ACCEPTANCE_1120548532_ADMIN_USERNAME=${{ secrets.SF_ACCEPTANCE_1120548532_ADMIN_USERNAME }}
             SF_ACCEPTANCE_1120548532_ADMIN_PASSWORD=${{ secrets.SF_ACCEPTANCE_1120548532_ADMIN_PASSWORD }}
+            SF_ACCEPTANCE_1120548532_PREMIUM_USERNAME=${{ secrets.SF_ACCEPTANCE_1120548532_PREMIUM_USERNAME }}
+            SF_ACCEPTANCE_1120548532_PREMIUM_PASSWORD=${{ secrets.SF_ACCEPTANCE_1120548532_PREMIUM_PASSWORD }}
