@@ -19,7 +19,7 @@ and merged by the Factory. (Many issues here are in German; code and documentati
 
 ```mermaid
 flowchart LR
-  issue[Issue] -->|released by a person| code[Coding agent]
+  issue[Issue] -->|released| code[Coding agent]
   code --> validate[Independent validation]
   validate --> pr[Pull request]
   pr --> review[AI review and risk class]
@@ -164,8 +164,12 @@ Coding agents work on text that others may have written, so the Factory does not
 
 - The agent never holds GitHub credentials. Only the broker publishes branches and pull requests.
 - Validation runs in a separate job, on a clean checkout and without model or broker secrets.
-- Only people with write access can release a task. If someone without it edits the issue afterwards, the release is
-  withdrawn.
+- Only people with write access can release a task, with two exceptions. A documentation order needs no person: an
+  issue the Factory's own GitHub App created with `sf:doku` and `harness:managed` counts as released in every
+  `autonomy.startGrant` mode, provided the App and the accounts that set `sf:doku` are in `manager.trustedActors`
+  ([documentation orders](docs/merging/risk-based-auto-merge.md)). And `autonomy.startGrant: none` asks for no release:
+  every managed, runnable task starts within the autonomy policy and the execution limits.
+- If someone without write access changes the text of a released issue, the release is withdrawn.
 - Attempts, parallel runs and run time are limited, and `factory.enabled: false` stops all new activity.
 
 This reduces risk but is not a sandbox for hostile code. Read the [security notes](docs/security.md) before you let the
