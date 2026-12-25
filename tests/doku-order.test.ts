@@ -2,9 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { authorizeManagedLabel, readyApprovalOf } from '../src/runtime/ready-approval.js';
 import { dokuOrder, hasReadyGrant } from '../src/state/lifecycle.js';
 import { reconstruct } from '../src/state/reconstruct.js';
-import { dokuMergeText, statusView } from '../src/manager/status.js';
-import { queueStages } from '../src/manager/status.js';
-import { MergeManager } from '../src/merge/manager.js';
+import { statusView } from '../src/manager/status.js';
+import { changeFingerprint } from '../src/merge/review.js';
+import { factsKey } from '../src/merge/shared.js';
+import { evaluate, policyVersion } from '../src/policies/engine.js';
+import { encodeEvent } from '../src/state/events.js';
+import { hash } from '../src/state/identity.js';
+import { MergeManager, type MergeOptions } from '../src/merge/manager.js';
 import { Manager } from '../src/manager/index.js';
 import { StaticPlanner } from '../src/llm/provider.js';
 import { protectedPathBlockPrefix } from '../src/state/protected-paths.js';
@@ -12,7 +16,6 @@ import { validateChanges, type CodingArtifact } from '../src/workers/coding.js';
 import { clock, config, issue, MemoryGitHub } from './helpers.js';
 import { reconciliationPlan } from '../src/manager/plan.js';
 import { addIntent, addResult, temporal } from './merge-helpers.js';
-import { evaluate } from '../src/policies/engine.js';
 import { proposal } from '../src/llm/provider.js';
 import { detectStuck, StateTracker, type OpsObservation } from '../src/runtime/ops-agent.js';
 import type { Issue } from '../src/types.js';
@@ -53,17 +56,12 @@ describe('documentation order start grant (#805)', () => {
 
 describe('documentation order lifecycle (#805)', () => {
   const cfg = () => { const c = config(); c.manager.trustedActors = ['github-actions[bot]', app]; return c; };
-  const withPr = (pr: object) => {
-    const x = new MemoryGitHub(), exec = 'a'.repeat(32);
+  it('has the stage of any task with an open pull request', () => {
+    const x = new MemoryGitHub();
     x.state.issues = [doku()]; x.state.readyIsGrant = true;
-    x.state.prs = [{ number: 9, state: 'open', merged: false, closingIssues: [7], referencedIssues: [], headRefName: `sf/issue-7/${exec}`, ...pr } as never];
-    return x.state;
-  };
-  it('has a stage of its own that waits for a person', () => {
-    expect(queueStages).toContain('awaiting-person');
-    const snapshot = withPr({}), task = reconstruct(snapshot, cfg(), clock)[0]!;
-    expect(statusView({ ...task, hasOpenPR: true }, cfg(), { repository: 'o/r', readyIsGrant: true })).toMatchObject({ stage: 'awaiting-person' });
-    expect(statusView({ ...task, hasOpenPR: true }, cfg(), { repository: 'o/r', readyIsGrant: true }).body).toContain('person to merge');
+    x.state.prs = [{ number: 9, state: 'open', merged: false, closingIssues: [7], referencedIssues: [], headRefName: `sf/issue-7/${'a'.repeat(32)}` } as never];
+    const task = reconstruct(x.state, cfg(), clock)[0]!;
+    expect(statusView({ ...task, hasOpenPR: true }, cfg(), { repository: 'o/r', readyIsGrant: true })).toMatchObject({ stage: 'awaiting-pr' });
   });
 });
 
@@ -89,55 +87,62 @@ describe('documentation order end (#805)', () => {
   });
 });
 
-describe('the merge pass never merges a documentation pull request (#805)', () => {
-  const run = async (labels: string[], owner = doku()) => {
+describe('the merge pass treats a documentation pull request like any other (#1070)', () => {
+  type Setup = { owner?: Issue; labels?: string[]; cls?: 'low' | 'medium' | 'high' | 'error'; configure?: (x: ReturnType<typeof temporal>) => void; objection?: MergeOptions['objection'] };
+  const setup = ({ owner = doku(), labels = [], cls, configure, objection }: Setup = {}) => {
     const x = temporal(); x.f.draft = false; x.f.labels = labels; x.snapshot.issues = [owner];
-    x.cfg.manager.trustedActors = ['github-actions[bot]', app]; x.cfg.merge.risk.enabled = false;
-    x.cfg.execution.rework = true; const addLabel = vi.fn(async () => {}); Object.assign(x.api, { addLabel });
-    const report = await new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true }).run(structuredClone(x.snapshot));
-    return { x, report, addLabel };
+    x.cfg.manager.trustedActors = ['github-actions[bot]', app]; x.cfg.merge.risk.enabled = !!cls; x.cfg.merge.risk.mode = 'enforce';
+    const addLabel = vi.fn(async (_number: number, label: string) => { x.f.labels = [...x.f.labels, label]; });
+    Object.assign(x.api, { addLabel, riskLabel: vi.fn(async () => {}) });
+    const assessor = { assess: async () => { if (cls === 'error') throw new Error('unavailable'); return { class: cls, reason: 'doku', factors: [] }; } };
+    configure?.(x);
+    const run = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor: assessor as never, objection }).run(structuredClone(x.snapshot));
+    return { x, addLabel, run };
   };
-  it('labels the pull request, reviews it and leaves the merge to a person', async () => {
-    const { x, report, addLabel } = await run([]);
+  it.each(['low', 'medium', 'high'] as const)('labels and merges a documentation order pull request of risk class %s', async cls => {
+    const { x, addLabel, run } = setup({ cls, configure: x => { x.cfg.merge.risk.autoMergeUpTo = 'high'; } });
+    const report = await run();
     expect(report.errors).toHaveLength(0);
-    expect(x.api.merge).not.toHaveBeenCalled();
-    expect(addLabel).toHaveBeenCalledWith(52, 'sf:doku');
-    expect(x.reviewer.review).toHaveBeenCalled();
-    expect(x.f.comments.at(-1)!.body).toContain('Eine Person mergt diesen PR');
-  });
-  it('says that only documentation pull requests above low wait for a person', () => {
-    expect(dokuMergeText).toContain('low'); expect(dokuMergeText).toContain('Eine Person mergt');
-  });
-  it('merges a documentation pull request of risk class low, waits for medium', async () => {
-    for (const [cls, merged] of [['low', true], ['medium', false]] as const) {
-      const x = temporal(); x.f.draft = false; x.f.labels = []; x.snapshot.issues = [doku()];
-      x.cfg.manager.trustedActors = ['github-actions[bot]', app]; x.cfg.merge.risk.enabled = true; x.cfg.merge.risk.mode = 'enforce'; x.cfg.merge.risk.autoMergeUpTo = 'medium';
-      Object.assign(x.api, { addLabel: vi.fn(async () => {}), riskLabel: vi.fn(async () => {}) });
-      const assessor = { assess: async () => ({ class: cls, reason: 'doku', factors: [] }) };
-      await new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor: assessor as never }).run(structuredClone(x.snapshot));
-      if (merged) expect(x.api.merge).toHaveBeenCalled(); else { expect(x.api.merge).not.toHaveBeenCalled(); expect(x.f.comments.at(-1)!.body).toContain('Eine Person mergt diesen PR'); }
-    }
-  });
-  it('neither updates nor reviews a held documentation pull request again while the base moves, but does after its own change changes (#735)', async () => {
-    const { x } = await run([]);
-    expect(x.reviewer.review).toHaveBeenCalledTimes(1);
-    const update = vi.fn(async () => 'd'.repeat(40)); Object.assign(x.api, { update, addLabel: vi.fn(async () => {}) });
-    x.f.labels = [...x.f.labels, 'sf:doku']; // what the real addLabel did
-    x.cfg.merge.updateBranch = true; const comments = x.f.comments.length;
-    const again = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true }).run(structuredClone(x.snapshot));
-    for (const base of ['e', 'f', '1']) { x.f.base = base.repeat(40); x.f.mergeState = 'BEHIND'; x.f.behindBy = 3; await again(); }
-    expect(x.reviewer.review).toHaveBeenCalledTimes(1); expect(update).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
-    expect(x.f.comments.length).toBe(comments);
-    x.f.mergeState = 'CLEAN'; x.f.behindBy = 0; x.own.patch = '-old\n+changed'; await again();
-    expect(x.reviewer.review).toHaveBeenCalledTimes(2);
-  });
-  it('merges an ordinary pull request in the same setup (control)', async () => {
-    const { x } = await run([], issue(7));
+    expect(addLabel).toHaveBeenCalledExactlyOnceWith(52, 'sf:doku');
     expect(x.api.merge).toHaveBeenCalled();
+    expect(x.reviewer.review).toHaveBeenCalledTimes(1);
   });
-  it('does not merge a pull request labelled sf:doku either', async () => {
-    const { x, addLabel } = await run(['sf:doku', 'sf:automerge'], issue(7));
-    expect(x.api.merge).not.toHaveBeenCalled(); expect(addLabel).not.toHaveBeenCalled();
+  it.each([
+    ['under autoMergeUpTo', 'medium', 'high'], ['above autoMergeUpTo', 'high', 'low'], ['with a failed assessment', 'error', 'high'],
+  ] as const)('decides like for a pull request without the label %s', async (_name, cls, upTo) => {
+    const outcome = async (owner: Issue) => {
+      const { x, run } = setup({ owner, cls, configure: x => { x.cfg.merge.risk.autoMergeUpTo = upTo; } });
+      await run();
+      return { merged: vi.mocked(x.api.merge).mock.calls.length, held: x.f.comments.some(c => c.body.includes('/harness approve')) };
+    };
+    const documentation = await outcome(doku());
+    expect(documentation).toEqual(await outcome(issue(7)));
+    expect(documentation.merged).toBe(cls === 'medium' ? 1 : 0);
+  });
+  it('runs the objection check above autoMergeUpTo and merges without an approval when objectionCheckFrom allows it', async () => {
+    const check = vi.fn(async () => ({ objection: false, reasons: [] }));
+    const { x, run } = setup({ cls: 'high', objection: { model: 'test-model', check: check as never }, configure: x => { x.cfg.merge.risk.autoMergeUpTo = 'medium'; x.cfg.merge.risk.objectionCheckFrom = 'high'; } });
+    await run();
+    expect(check).toHaveBeenCalledTimes(1); expect(x.api.merge).toHaveBeenCalled();
+  });
+  it('does not label an ordinary pull request', async () => {
+    const { x, addLabel, run } = setup({ owner: issue(7) });
+    await run();
+    expect(addLabel).not.toHaveBeenCalled(); expect(x.api.merge).toHaveBeenCalled();
+  });
+  it.each([['v1', true], ['v2', false]] as const)('a stored merge_human_wait with the own-verdict key %s is reviewed and merged: %s', async (version, merged) => {
+    const { x, run } = setup({ labels: ['sf:doku'], cls: 'medium', configure: x => { x.cfg.merge.risk.autoMergeUpTo = 'high'; } });
+    const owner = x.snapshot.issues[0]!;
+    const { risk: _risk, ...mergePolicy } = x.cfg.merge; void _risk;
+    const facts = factsKey(x.f);
+    const ownKey = hash({ protocol: `sf-merge-own-verdict-${version}`, repository: x.api.repository.toLowerCase(), sourceTask: { number: owner.number, title: owner.title, body: owner.body },
+      fingerprint: changeFingerprint((await x.api.context(x.f, 1, 1)).changes), checks: facts.checks, labels: facts.labels, merge: mergePolicy, policy: policyVersion(x.cfg) });
+    x.f.comments.push({ id: 100, author: 'github-actions[bot]', createdAt: clock.toISOString(), body: encodeEvent({ version: 1, key: `merge-human-wait:${ownKey}`,
+      at: clock.toISOString(), correlationId: 'c', data: { type: 'merge_human_wait', head: x.f.head, base: x.f.base, ownKey } }) });
+    x.f.base = 'e'.repeat(40);
+    await run();
+    expect(x.reviewer.review).toHaveBeenCalledTimes(merged ? 1 : 0);
+    expect(x.api.merge).toHaveBeenCalledTimes(merged ? 1 : 0);
   });
 });
 
@@ -158,29 +163,15 @@ describe('the start policy accepts a documentation order without harness:ready (
   });
 });
 
-describe('the ops agent and a documentation pull request (#805)', () => {
+describe('the ops agent and a documentation pull request (#1070)', () => {
   const at = new Date(clock.getTime() - 3 * 3600_000).toISOString();
-  const obsOf = (pr: object): OpsObservation => ({ repository: 'o/r', repositoryId: 1, findings: [], failure: null, maxCostUsd: 5,
-    tasks: [{ number: 7, title: 'Doku', stage: 'awaiting-person', status: 'in-review', labels: ['harness:managed', 'sf:doku'], since: at, reason: null, pullRequests: [9] }],
+  const obs: OpsObservation = { repository: 'o/r', repositoryId: 1, findings: [], failure: null, maxCostUsd: 5,
+    tasks: [{ number: 7, title: 'Doku', stage: 'awaiting-pr', status: 'in-review', labels: ['harness:managed', 'sf:doku'], since: at, reason: null, pullRequests: [9] }],
     pulls: [{ number: 9, title: 'PR', headBranch: 'sf/issue-7/' + 'a'.repeat(32), head: 'a'.repeat(40), base: 'b'.repeat(40), baseBranch: 'main', draft: false, sameRepository: true,
-      labels: ['sf:doku'], mergeState: 'CLEAN', checks: [{ name: 'ci', state: 'success' }], mergeStep: 'waiting', mergeDetail: dokuMergeText, adopted: false, ...pr } as never] });
-  const found = (pr: object) => { const tracker = new StateTracker(); detectStuck(obsOf(pr), tracker, clock, true);
-    return detectStuck(obsOf(pr), tracker, new Date(clock.getTime() + 31 * 60_000), true).map(s => [s.key, s.kinds]); };
-  it('is no hang while the pull request is green', () => expect(found({})).toEqual([]));
-  it('is a hang when the merge pass did not hold the pull request (low risk goes the normal way)', () => {
-    expect(found({ mergeStep: 'waiting', mergeDetail: dokuMergeText })).toEqual([]);
-    expect(found({ mergeStep: 'approval-required', mergeDetail: 'x' }).length).toBeGreaterThan(0);
-  });
-  it('is a hang as usual for an awaiting-person task without a known pull request', () => {
-    const run = (pullRequests: number[]) => { const o = obsOf({}); o.tasks[0].pullRequests = pullRequests; o.tasks[0].labels.push('harness:failed'); const tracker = new StateTracker(); detectStuck(o, tracker, clock, true);
-      return detectStuck(o, tracker, new Date(clock.getTime() + 31 * 60_000), true).map(s => s.task); };
-    expect(run([9])).toEqual([]);
-    expect(run([])).toEqual([7]);
-    expect(run([99])).toEqual([7]);
-  });
-  it('is a hang as usual when the pull request is red or conflicting', () => {
-    expect(found({ checks: [{ name: 'ci', state: 'failure' }] })).toEqual([['o/r#pr9', ['stalled']]]);
-    expect(found({ mergeState: 'DIRTY' })).toEqual([['o/r#pr9', ['conflict', 'stalled']]]);
+      labels: ['sf:doku'], mergeState: 'CLEAN', checks: [{ name: 'ci', state: 'success' }], mergeStep: 'waiting', mergeDetail: null, adopted: false } as never] };
+  it('is a hang like any other pull request when it is stuck', () => {
+    const tracker = new StateTracker(); detectStuck(obs, tracker, clock, true);
+    expect(detectStuck(obs, tracker, new Date(clock.getTime() + 31 * 60_000), true).map(s => [s.key, s.kinds])).toEqual([['o/r#pr9', ['stalled']]]);
   });
 });
 
@@ -237,7 +228,7 @@ describe('documentation orders that only mention protected files (#1049)', () =>
     const reconcile = () => new Manager(github, x.cfg, new StaticPlanner(), { correlationId: 'doku', now: () => clock }).run();
     const assessor = { assess: async () => ({ class: 'low', reason: 'doku', factors: [] }) };
     x.cfg.merge.risk.enabled = true; x.cfg.merge.risk.mode = 'enforce';
-    Object.assign(x.api, { addLabel: vi.fn(async () => {}), riskLabel: vi.fn(async () => {}) });
+    Object.assign(x.api, { addLabel: vi.fn(async (_number: number, label: string) => { x.f.labels = [...x.f.labels, label]; }), riskLabel: vi.fn(async () => {}) });
     const merge = () => new MergeManager(x.api, x.cfg, x.reviewer, 'test', undefined, { ownedOnly: true, assessor: assessor as never }).run(structuredClone(github.state));
     await reconcile();
     expect(github.state.issues[0]!.labels).toContain('harness:blocked');

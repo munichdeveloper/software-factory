@@ -174,7 +174,7 @@ export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidat
   const out: AcceptanceCandidate[] = [];
   for (const c of eligible) {
     if (out.length >= limit) break;
-    // Documentation tasks (sf:doku) are merged by a person and never checked in the browser, whatever files they change.
+    // Documentation tasks (sf:doku) are never checked in the browser, whatever files they change.
     if (c.issue.labels.includes(docLabel)) { onSkip?.(c, 'doc-task'); continue; }
     // With additional instances the task's instance decides which deployment environment counts.
     const environment = acceptance?.instances?.length ? (await chooseInstance(acceptance, c.issue.labels, async () => port.files ? port.files(c.pullRequest.number) : [])).environment : undefined;
