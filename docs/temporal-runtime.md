@@ -65,6 +65,27 @@ queue view. It returns the period's totals (cost, lost cost, merged features, me
 cost per step and per week, a row per step, agent, model, effort and selection, and the features of the period with
 every recorded call. Calls are read back 120 days before the period so a merged feature's earlier attempts are included.
 
+### Lead-time and flow metrics (`GET /v1/metrics`)
+
+How long issues take from intake (`harness:managed`, plus `harness:ready` where that is a person's grant) to the merge
+of their pull request, and how they flow. `GET /v1/metrics?days=30&repository=owner/name` (days 1..365, default 30;
+repository optional, a malformed name is answered with 400 `INVALID_REPOSITORY`) takes the monitor or the manager token.
+It is built from what the cost analytics already store, so it costs no GitHub request.
+
+The answer holds `generatedAt`, `from`, `to`, `repository`, `repositories` and:
+
+- `leadTime`: distributions (count, mean, median, p90) for Factory merges, for a person's merges after a handover (with
+  the wait for that person), and net of the phases that waited for a person.
+- `flow`: merge counts, automation rate, first-pass yield, coding runs, pickup time, reviews per merge and outcomes.
+- `weekly`: per week `merged`, `mergedByFactory` and `leadMedianMs`.
+- `repositoryRows`: per repository `merged`, `mergedByFactory`, `leadMedianMs`, `firstPassYield` and `costPerMergedUsd`.
+- `items`: the merged issues, newest merge first, at most 500.
+- `conflicts`: merge conflicts and held starts ([conflict metrics](operations/conflict-metrics-m8.md#conflict-metrics-m8)).
+- `router`: the model router's choices against the outcomes.
+
+`items`, `weekly`, `repositoryRows` and the merge counts include a person's merge only if the merge pass had handed the
+pull request over. The `leadMedianMs` values cover Factory merges only.
+
 Registry format: `{ "namespace": "software-factory-poc", "repositories": [{ "repositoryId": 123, "repository": "owner/repo", "githubTokenEnv": "SF_GH_TEST_REPO", "release": { "factorySha": "40hex", "harnessSha": "40hex", "workflowHash": "64hex", "deploymentName": "factory-runtime", "buildId": "BUILD", "taskQueue": "factory-runtime", "schemaVersion": 1 }, "retainedReleases": [], "requireHumanGate": true }] }`. The broker verifies the live numeric repository ID before serving. Tokens belong in private environment configuration, never the registry or workflow input.
 
 Repositories the SF Manager rolls out to Temporal need no entry here. The Manager registers them with `PUT /v1/repositories/{id}/registration` (`{ "repository": "owner/name", "githubInstallationId": 123 }`, manager token). The broker verifies the installation allowlist and the live repository ID, binds the repository at once and stores the registration in its database, so a restart binds it again. A registered repository is served with the PINNED worker release (`FACTORY_RELEASE_FILE`, required), the `harness:ready` label as grant without a manual gate, and independent validation. Repeating a registration is idempotent; another name for a registered ID is refused. A static entry for the same ID takes precedence. A registration that cannot be bound at startup is logged and skipped; the repositories of the static registry still start.
