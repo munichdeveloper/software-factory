@@ -48,8 +48,9 @@ continues in its previous order; nobody needs to re-apply labels. When an accoun
   its own account (one tiny Claude Code call). The 15-minute check applies to these accounts only.
 - **API account (Anthropic API, OpenAI).** On exhaustion it is deactivated, with its own Slack message
   "SF API-Konto deaktiviert". No run or review uses it, and a late successful answer does not bring it back. The broker
-  asks it at most once per hour with a minimal request (first one hour after the deactivation, after a restart too) and
-  reactivates it when that request answers. After a top-up a person can reactivate it at once.
+  asks it once per hour with a minimal request, first one hour after the deactivation, and reactivates it when that
+  request answers. The time of the last request is not stored: after a broker restart, an account deactivated more than
+  an hour ago is asked at once. After a top-up a person can reactivate it at once.
 
 **Reactivation by a person.** `POST /v1/limits/reactivate` on the broker with the body
 `{"account": "anthropic"|"openai"|"subscription"|"chatgpt"}` and the manager or monitor token forgets the account's

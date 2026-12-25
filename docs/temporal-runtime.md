@@ -26,8 +26,7 @@ The broker keeps GitHub's last answer per URL for conditional requests (ETag, a 
 
 After every reconciliation the broker keeps, in memory, the queue of each bound repository: every open managed task
 with its stage (`starting`, `running`, `awaiting-approval`, `awaiting-subscription-approval`, `retry`, `queued`, `awaiting-grant`, `refused`, `blocked`,
-`awaiting-pr`, `awaiting-person` (a documentation pull request that waits for a person to merge it), `failed`, `closed`),
-the active run, attempts, priority, `Depends on:` issues, pull requests, the fixed reason code
+`awaiting-pr`, `failed`, `closed`), the active run, attempts, priority, `Depends on:` issues, pull requests, the fixed reason code
 where one applies, and the repository's worker slots. The stage is the same fact the task's status comment states
 (`statusView` in `src/manager/status.ts`). The view is built from the state the reconciliation already read, so it costs
 no GitHub request. A failed reconciliation keeps the last view and adds its fixed reason code; after a broker restart a
