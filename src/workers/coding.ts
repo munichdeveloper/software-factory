@@ -71,7 +71,7 @@ export function validateChanges(artifact: CodingArtifact): void {
  * Small, single-concern pull requests are reviewed more reliably and are easier to keep within the risk-based merge's
  * threshold. Sent when `workers.coding.smallPullRequests` is on.
  */
-export const smallPullRequestGuidance = '\n\nFactory working rule, small pull requests: keep this change to the one concern of this task. Change only what the task and its acceptance criteria need: no drive-by refactoring, renaming, reformatting, dependency upgrades or unrelated fixes, even where they look worthwhile; mention them in your summary instead. If the task bundles several independent concerns or is too large for one reviewable change, do not build one large change: make no changes, report `blocked` and start your summary with `Split:` followed by the parts in the order they should be built, one concern each; the Factory then creates these tasks and closes this one.';
+export const smallPullRequestGuidance = '\n\nFactory rule, small pull requests: change only what this task needs, no drive-by refactoring or unrelated fixes (mention them in your summary). If the task bundles independent concerns or is too large for one reviewable change, make no changes, report `blocked` and start your summary with `Split:` followed by the parts in build order, one concern each.';
 
 /**
  * Isolate risk (Johannes, 2026-11-20, SF #210): with risk-based merging, a change touching authentication, permissions,
@@ -80,12 +80,12 @@ export const smallPullRequestGuidance = '\n\nFactory working rule, small pull re
  * `merge.risk` is enabled; the Jev planner catches such tasks before the start where it plans, this is the fallback during the run
  * (llm/risk-split.ts writes the two tasks).
  */
-export const riskIsolationGuidance = '\n\nFactory working rule, isolate risk: pull requests that change authentication, permissions or roles, anything involving money (payments, billing, prices, invoices, credits) or data migrations need a person to approve the merge; everything else merges automatically. If this task mixes such a risky part with routine work that is useful, correct and releasable to production on its own (never half a feature that only works with the risky part), do not build one mixed change: make no changes, report `blocked` and start your summary with `Risk split:` followed by the routine part and the risky part; the Factory then creates the two tasks. If the risky part cannot be separated, the routine part is not releasable alone, or the task is only the risky part, implement it and keep the risky change as small as possible.';
+export const riskIsolationGuidance = '\n\nFactory rule, isolate risk: changes to authentication, permissions, money or data migrations need a person to merge. If such a part can be separated from routine work that is releasable on its own, make no changes, report `blocked` and start your summary with `Risk split:` followed by the routine part and the risky part. Otherwise keep the risky change small.';
 /** The scope rules sent with a coding request: small pull requests, plus risk isolation when risk-based merging is on. */
 export const scopeGuidance = (config: Config) => !config.workers.coding || !config.workers.coding.smallPullRequests ? ''
   : smallPullRequestGuidance + (config.merge.risk.enabled && config.merge.risk.mode === 'enforce' ? riskIsolationGuidance : '');
 
-export const testSecretGuidance = '\n\nFactory working rule, test secrets: test and example values for tokens, API keys, passwords, private keys, connection strings and similar must be obvious placeholders (for example `test-token`, `dummy-api-key`, `not-a-real-password`) or be assembled at runtime from harmless parts. Never use realistic vendor formats: known key prefixes, high-entropy strings of real key length, PEM blocks or real-looking connection strings with credentials. This applies to tests, fixtures, examples, docs and seed data. If existing code validates a specific secret format, build the test value at runtime (string concatenation or `repeat`) instead of writing a literal that looks real.';
+export const testSecretGuidance = '\n\nFactory rule, test secrets: test and example values for tokens, keys, passwords and connection strings must be obvious placeholders (e.g. `test-token`, `not-a-real-password`) or assembled at runtime. Never use realistic vendor formats such as known key prefixes or PEM blocks. If code validates a secret format, build the test value at runtime.';
 
 const workingRules = (config: Config) => scopeGuidance(config) + testSecretGuidance;
 

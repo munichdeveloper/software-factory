@@ -27,10 +27,10 @@ jobs:
       actions: read
       id-token: write
       packages: read
-    uses: munichdeveloper/software-factory/.github/workflows/temporal-coding-executor.yml@9d10e7226af5fde6143b6523c7d890eb76678f77
+    uses: munichdeveloper/software-factory/.github/workflows/temporal-coding-executor.yml@673f5c7452a3963fe480f625b0a35e979e4697d3
     with:
-      factory-ref: 9d10e7226af5fde6143b6523c7d890eb76678f77
-      harness-ref: a4ac93afab828b4b86c666a1e4ce0e1645dfa9bd
+      factory-ref: 673f5c7452a3963fe480f625b0a35e979e4697d3
+      harness-ref: 65e45ebd1a856c83689928bd2b157cb01b689d35
       request: ${{ inputs.request }}
       validation: ${{ inputs.validation }}
     secrets:

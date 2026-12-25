@@ -40,6 +40,7 @@ it('appends the test secret rule with and without the small pull request rule', 
   expect(off.endsWith(testSecretGuidance)).toBe(true); expect(off).not.toContain(smallPullRequestGuidance);
   expect(testSecretGuidance).toContain('not-a-real-password'); expect(testSecretGuidance).toContain('PEM blocks');
   expect(testSecretGuidance).toContain('build the test value at runtime');
+  expect(smallPullRequestGuidance).toContain('change only what this task needs');
 });
 it('drops the working rules when the description would exceed the limit', async () => {
   const body = (await fixture()).prepared.request.task.description.length - smallPullRequestGuidance.length - testSecretGuidance.length;

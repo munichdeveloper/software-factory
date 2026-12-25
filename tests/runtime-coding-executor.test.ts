@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { registryAllowlist } from '../src/runtime/coding-context.js';
 import { ActionsCodingExecutor, codexBusyKey, codexBusySchema, executorStage, runExhaustion, type CodingHoldPort, type SubscriptionGate, decodeCodingArchive, executorWrapper, executorWrapperMatches, legacyValidationGuidance, noChecksValidationGuidance, untargetedValidationGuidance, routedAgents, routedAccounts, withAccountChoice, storedSelection, validationGuidance, registryValidationGuidance, planChecksGuidance } from '../src/runtime/coding-executor.js';
 import type { AgentSelection } from '../src/runtime/agent-selection.js';
-import { smallPullRequestGuidance, testSecretGuidance } from '../src/workers/coding.js';
+import { riskIsolationGuidance, smallPullRequestGuidance, testSecretGuidance } from '../src/workers/coding.js';
 import { codingExecutionSchema } from '../src/runtime/coding-contract.js';
 import type { EffectPort, EffectRequest } from '../src/runtime/effects.js';
 import { snapshotSchema, type RunSnapshot } from '../src/runtime/contract.js';
@@ -314,6 +314,12 @@ it('tells the worker to build and test with the package registries only after th
   for (const text of ['mvn -B test', 'npm ci', 'at most 5 minutes', 'GitHub Packages', 'not `blocked`']) expect(registryValidationGuidance).toContain(text);
   expect(registryValidationGuidance.length).toBeLessThanOrEqual(2000);
   expect([...registryAllowlist]).toEqual(['registry.npmjs.org', 'repo.maven.apache.org', 'repo1.maven.org', 'maven.pkg.github.com', 'npm.pkg.github.com']);
+});
+it('keeps the fixed rules short and leaves what the harness already says to the harness', () => {
+  for (const guidance of [validationGuidance, registryValidationGuidance]) {
+    expect((guidance + smallPullRequestGuidance + riskIsolationGuidance + testSecretGuidance).length).toBeLessThan(2000);
+    for (const text of ['You may not change', 'PROTECTED_PATH_REQUIRED', 'package-lock.json', 'npm dependency']) expect(guidance).not.toContain(text);
+  }
 });
 it('keeps the earlier guidance for an execution dispatched before it changed', async () => {
   const selected = snapshotSchema.parse({ ...snapshot, validationPlan: defaultValidationPlan() });

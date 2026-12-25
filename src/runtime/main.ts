@@ -167,7 +167,8 @@ export async function main(args = process.argv.slice(2)) {
   // The broker's own Anthropic key (deploy secret BROKER_ANTHROPIC_API_KEY): planner, merge review and risk ask Claude first.
   const claude = process.env.ANTHROPIC_API_KEY ? claudeStructured(process.env.ANTHROPIC_API_KEY) : undefined, models = claudeModels(process.env);
   // The Claude subscription (deploy secret BROKER_CLAUDE_CODE_OAUTH_TOKEN) through the Claude Code CLI in the image: the
-  // last fallback of every broker model call, after the API key and OpenAI (Johannes, 2026-12-02). Not for cost reports.
+  // last fallback of every broker model call, after the API key and OpenAI (Johannes, 2026-12-02).
+  // The cost evaluation and the weekly cost report run on it alone, never on the API key (Johannes, 2026-12-24).
   const claudeCode = claudeCodeSettings(process.env), subscription = claudeCode ? claudeCodeStructured(claudeCode) : undefined;
   const creditChannel = process.env.FACTORY_CREDIT_ALERT_CHANNEL;
   // The ChatGPT login (deploy secrets BROKER_CODEX_AUTH_JSON and BROKER_CODEX_AUTH_KEY): kept valid by the Codex CLI; without both nothing runs.
@@ -194,8 +195,8 @@ export async function main(args = process.argv.slice(2)) {
   const usageChannel = process.env.FACTORY_USAGE_ALERT_CHANNEL, usageSink = process.env.SLACK_BOT_TOKEN && usageChannel ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined;
   const usageAlerts = new UsageAlerts(store, usageSink, usageChannel, usageThresholds(process.env));
   // Cost evaluation of every coding run (#231): Sonnet per run against absolute yardsticks, Opus once a week across all
-  // verdicts; FACTORY_COST_EVAL=off turns it off, FACTORY_COST_EVAL_SHADOW_MODEL adds a calibration model (e.g. Haiku).
-  const costEvaluator = new CostEvaluator(store, claude, costEvalSettings(process.env), usageSink, usageChannel);
+  // verdicts, both on the Claude subscription and skipped without it; FACTORY_COST_EVAL=off turns it off.
+  const costEvaluator = new CostEvaluator(store, subscription, costEvalSettings(process.env), usageSink, usageChannel);
   // Cost analytics: the broker's own model calls (review, risk, planner) are stored with their step, pull request and
   // issue; prices are list prices, FACTORY_MODEL_PRICES adds or overrides models (e.g. OpenAI fallbacks).
   configurePrices(process.env);
@@ -596,7 +597,7 @@ export async function main(args = process.argv.slice(2)) {
     watch.unref();
     const report = setInterval(() => {
       if (usageSink && usageChannel) void dailyUsageReport(store, usageSink, usageChannel, new Date()).catch(() => undefined);
-      if (costEvalSettings(process.env).enabled) void weeklyCostReport(store, claude, new Date(), process.env.FACTORY_COST_REPORT_MODEL || 'claude-opus-5-6', usageSink, usageChannel).catch(() => undefined);
+      if (costEvalSettings(process.env).enabled) void weeklyCostReport(store, subscription, new Date(), process.env.FACTORY_COST_REPORT_MODEL || 'claude-opus-5-6', usageSink, usageChannel).catch(() => undefined);
     }, 600000);
     report.unref();
     // Deactivated API accounts are asked again once an hour and come back by themselves after a top-up (provider-hold.ts).

@@ -7,6 +7,9 @@
  * Other files of the GitHub folder (CI workflows, templates) are allowed since software-factory#320: the broker holds
  * them back and pushes them only after a person approved their exact content, so such tasks start normally.
  *
+ * Documentation orders of the Factory (`dokuOrder`) skip this text check: they name such files as observations (#1049).
+ * `validateChanges` still refuses an actual change to them.
+ *
  * The check is deliberately plain text matching, without a model: it runs on every reconciliation and costs nothing.
  */
 const pathPatterns: RegExp[] = [

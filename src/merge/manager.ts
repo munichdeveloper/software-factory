@@ -19,7 +19,7 @@ import { checksStep } from './checks.js';
 import { reviewCache, reviewAndAssess } from './review.js';
 import { checkApproval, approvalOnTask, objectionCheck, approverOf, verdictStep, recheckStep, approvalStep } from './approval.js';
 import { failure } from './failure.js';
-import { dokuPull, dokuHold, dokuStep } from './doku.js';
+import { dokuMark } from './doku.js';
 
 export { mergeGate } from './gate.js';
 export type { MergeOptions, ReviewHoldPort } from './shared.js';
@@ -80,9 +80,7 @@ export class MergeManager {
   recheckStep = recheckStep;
   approvalStep = approvalStep;
   failure = failure;
-  dokuPull = dokuPull;
-  dokuHold = dokuHold;
-  dokuStep = dokuStep;
+  dokuMark = dokuMark;
   /** The head each pull request had when this pass last read it, and the risk class seen for a head (check runs). */
   heads = new Map<number, string>();
   risks = new Map<string, string>();
@@ -138,6 +136,7 @@ export class MergeManager {
         // The steps of one pull request; each returns what the next one needs, or nothing when the pull request is done for this pass.
         const intake = await this.intake(work);
         if (!intake) continue;
+        await this.dokuMark(f, number, intake.owner);
         const held = await this.heldBackStep({ ...work, ...intake });
         if (!held) continue;
         const candidate = { ...work, ...intake, ...held };
@@ -156,7 +155,6 @@ export class MergeManager {
         const live = await this.recheckStep(verdicted);
         if (!live) continue;
         const rechecked = { ...verdicted, ...live };
-        if (await this.dokuStep(rechecked)) continue;
         const approved = await this.approvalStep(rechecked);
         if (!approved) continue;
         await this.finishStep({ ...rechecked, ...approved });

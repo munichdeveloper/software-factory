@@ -65971,20 +65971,22 @@ var uiReviewAnswerSchema = external_exports.strictObject({
     evidenceFiles: external_exports.array(fileName).max(20).default([])
   })).max(maxUiSuggestions)
 });
+var invalidReasons = ["unreadable-output", "cli-error", "schema-mismatch", "missing-credentials", "invalid-request", "response-rejected"];
+var maxEvidenceFiles = 500;
 var serviceResponseSchema = external_exports.discriminatedUnion("status", [
-  external_exports.strictObject({ status: external_exports.literal("ok"), answer: agentAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
+  external_exports.strictObject({ status: external_exports.literal("ok"), answer: agentAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(maxEvidenceFiles) }),
   /** Role bug-hunt: a valid list of findings (possibly empty). */
-  external_exports.strictObject({ status: external_exports.literal("findings"), answer: bugHuntAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
+  external_exports.strictObject({ status: external_exports.literal("findings"), answer: bugHuntAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(maxEvidenceFiles) }),
   /** Role doc-check: the verdict on one document. */
-  external_exports.strictObject({ status: external_exports.literal("doc-check"), answer: docCheckAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
+  external_exports.strictObject({ status: external_exports.literal("doc-check"), answer: docCheckAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(maxEvidenceFiles) }),
   /** Role pentest: valid findings (possibly none) and the coverage of every area. */
-  external_exports.strictObject({ status: external_exports.literal("pentest"), answer: pentestAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
+  external_exports.strictObject({ status: external_exports.literal("pentest"), answer: pentestAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(maxEvidenceFiles) }),
   /** Role ui-review: valid lists of defects and suggestions (possibly empty). */
-  external_exports.strictObject({ status: external_exports.literal("ui-review"), answer: uiReviewAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(500) }),
+  external_exports.strictObject({ status: external_exports.literal("ui-review"), answer: uiReviewAnswerSchema, costUsd: external_exports.number().min(0), files: external_exports.array(external_exports.string().max(300)).max(maxEvidenceFiles) }),
   /** A limit ended the run without a result: cost (budget), timeout, or the model account (usage). The task is chosen again the next day. */
   external_exports.strictObject({ status: external_exports.literal("limit"), reason: external_exports.enum(["cost", "timeout", "usage"]), costUsd: external_exports.number().min(0) }),
-  /** The agent's answer did not fit the schema. */
-  external_exports.strictObject({ status: external_exports.literal("invalid"), costUsd: external_exports.number().min(0) })
+  /** The run gave no usable answer; `reason` says why (absent from a service of an earlier version). */
+  external_exports.strictObject({ status: external_exports.literal("invalid"), reason: external_exports.enum(invalidReasons).optional(), costUsd: external_exports.number().min(0) })
 ]);
 var acceptanceLimits = {
   runMs: 15 * 6e4,
@@ -66033,7 +66035,7 @@ var codingModel = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
 var codingEffort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
 function agentRules(entry, context2) {
   if (entry.agent === "claude" && !/^claude-/.test(entry.model)) {
-    context2.addIssue({ code: "custom", path: ["model"], message: "agent claude needs a Claude model, for example claude-opus-5-5" });
+    context2.addIssue({ code: "custom", path: ["model"], message: "agent claude needs a Claude model, for example claude-opus-5-6" });
   }
   if (entry.agent === "codex" && /^claude-/.test(entry.model)) {
     context2.addIssue({ code: "custom", path: ["model"], message: "a Claude model needs agent claude" });
@@ -66244,7 +66246,7 @@ var configSchema = external_exports.strictObject({
        * after the runner failed before the agent started keeps agents. Without it every attempt uses agents (or agent). Optional without a default, so configurations that leave it out keep their hash.
        */
       retryAgents: codingAgentList().optional(),
-      /** The default is a Codex model; with agent claude name a Claude model such as claude-opus-5-5 or claude-sonnet-5-5. */
+      /** The default is a Codex model; with agent claude name a Claude model such as claude-opus-5-6 or claude-sonnet-5-6. */
       model: codingModel.default("gpt-6.1-sol"),
       /** max is available for Claude only. */
       reasoningEffort: codingEffort.default("high"),
@@ -71728,10 +71730,10 @@ function validateChanges(artifact) {
   }
   if (total > 5e6) throw new Error("Artifact exceeds publication limit");
 }
-var smallPullRequestGuidance = "\n\nFactory working rule, small pull requests: keep this change to the one concern of this task. Change only what the task and its acceptance criteria need: no drive-by refactoring, renaming, reformatting, dependency upgrades or unrelated fixes, even where they look worthwhile; mention them in your summary instead. If the task bundles several independent concerns or is too large for one reviewable change, do not build one large change: make no changes, report `blocked` and start your summary with `Split:` followed by the parts in the order they should be built, one concern each; the Factory then creates these tasks and closes this one.";
-var riskIsolationGuidance = "\n\nFactory working rule, isolate risk: pull requests that change authentication, permissions or roles, anything involving money (payments, billing, prices, invoices, credits) or data migrations need a person to approve the merge; everything else merges automatically. If this task mixes such a risky part with routine work that is useful, correct and releasable to production on its own (never half a feature that only works with the risky part), do not build one mixed change: make no changes, report `blocked` and start your summary with `Risk split:` followed by the routine part and the risky part; the Factory then creates the two tasks. If the risky part cannot be separated, the routine part is not releasable alone, or the task is only the risky part, implement it and keep the risky change as small as possible.";
+var smallPullRequestGuidance = "\n\nFactory rule, small pull requests: change only what this task needs, no drive-by refactoring or unrelated fixes (mention them in your summary). If the task bundles independent concerns or is too large for one reviewable change, make no changes, report `blocked` and start your summary with `Split:` followed by the parts in build order, one concern each.";
+var riskIsolationGuidance = "\n\nFactory rule, isolate risk: changes to authentication, permissions, money or data migrations need a person to merge. If such a part can be separated from routine work that is releasable on its own, make no changes, report `blocked` and start your summary with `Risk split:` followed by the routine part and the risky part. Otherwise keep the risky change small.";
 var scopeGuidance = (config2) => !config2.workers.coding || !config2.workers.coding.smallPullRequests ? "" : smallPullRequestGuidance + (config2.merge.risk.enabled && config2.merge.risk.mode === "enforce" ? riskIsolationGuidance : "");
-var testSecretGuidance = "\n\nFactory working rule, test secrets: test and example values for tokens, API keys, passwords, private keys, connection strings and similar must be obvious placeholders (for example `test-token`, `dummy-api-key`, `not-a-real-password`) or be assembled at runtime from harmless parts. Never use realistic vendor formats: known key prefixes, high-entropy strings of real key length, PEM blocks or real-looking connection strings with credentials. This applies to tests, fixtures, examples, docs and seed data. If existing code validates a specific secret format, build the test value at runtime (string concatenation or `repeat`) instead of writing a literal that looks real.";
+var testSecretGuidance = "\n\nFactory rule, test secrets: test and example values for tokens, keys, passwords and connection strings must be obvious placeholders (e.g. `test-token`, `not-a-real-password`) or assembled at runtime. Never use realistic vendor formats such as known key prefixes or PEM blocks. If code validates a secret format, build the test value at runtime.";
 var workingRules = (config2) => scopeGuidance(config2) + testSecretGuidance;
 var taskId = (repository, issue2) => `github:${repository}#${issue2}`;
 async function prepareCoding(github, config2, repository, issue2, id, correlationId) {
@@ -73168,6 +73170,13 @@ Decision: ${intent.actionId}
   return errors;
 }
 
+// src/runtime/provider-hold.ts
+var chatgptBusyCode = "CHATGPT_BUSY";
+var chatgptBusyReason = "Das ChatGPT-Abo wird gerade von einem anderen Lauf genutzt";
+var holdProbeIntervalMs = 15 * 6e4;
+var apiReactivationProbeIntervalMs = 60 * 6e4;
+var reviewPausedText = "KI-Review pausiert: alle Review-Konten ersch\xF6pft";
+
 // src/manager/status.ts
 var statusMarker = "<!-- software-factory:status -->";
 function quoted(text3) {
@@ -73268,6 +73277,9 @@ function statusView(task, config2, context2) {
     stage = "awaiting-subscription-approval";
     state = [`**Wartet auf Freigabe f\xFCr einen Lauf \xFCber das Claude-Abo-Tageslimit**${runs === null ? "" : ` (${runs} von ${max} L\xE4ufen in 24 Stunden)`}. Es wurde kein Versuch verbraucht.`];
     needs = `Eine Person mit Schreibrecht gibt genau diesen einen Lauf frei: Button im SF Monitor oder dieser Kommentar am Issue: \`${subscriptionApprovalLine(subscriptionApprovalId(context2.repository, task.issue.number, task.version, task.subscriptionApproval.executionId))}\``;
+  } else if (rejection === chatgptBusyCode) {
+    state = [`**${chatgptBusyReason}.** Die Factory startet keinen Lauf, bis es frei ist; es wird kein Versuch verbraucht.`];
+    needs = "Nichts; die Factory startet die Aufgabe von selbst, sobald der andere Lauf das Abo freigegeben hat.";
   } else if (rejection === "PROVIDER_HOLD") {
     state = [`**${context2.providerHold ?? "Alle konfigurierten Konten ersch\xF6pft"}.** Die Factory startet keinen Lauf, bis ein Konto wieder antwortet; es wird kein Versuch verbraucht.`];
     needs = "Nichts; die Factory fragt die Konten h\xF6chstens alle 15 Minuten mit einer kleinen Anfrage ab und startet die Aufgabe in ihrer Reihenfolge von selbst, sobald ein Konto wieder antwortet. Guthaben oder Kontingent aufzuladen beschleunigt das.";
@@ -74081,7 +74093,7 @@ ${marker2}`;
     await this.publishStatus(report);
     for (const r of this.rejections) {
       report.blockers.push(`#${r.issueNumber}: runtime admission rejected (${r.code}); ${r.recorded ? "the execution was closed as cancelled" : "no execution was created"}`);
-      report.nextSteps.push(r.code.startsWith("READY_") ? `#${r.issueNumber}: an authorized human must apply harness:ready, then run the manager again` : r.code === "PROVIDER_HOLD" ? `#${r.issueNumber}: waits until a configured provider account works again; the Factory resumes on its own` : `#${r.issueNumber}: resolve ${r.code} in the runtime registry or task, then run the manager again`);
+      report.nextSteps.push(r.code.startsWith("READY_") ? `#${r.issueNumber}: an authorized human must apply harness:ready, then run the manager again` : r.code === "PROVIDER_HOLD" ? `#${r.issueNumber}: waits until a configured provider account works again; the Factory resumes on its own` : r.code === "CHATGPT_BUSY" ? `#${r.issueNumber}: waits until the ChatGPT subscription is free; the Factory resumes on its own` : `#${r.issueNumber}: resolve ${r.code} in the runtime registry or task, then run the manager again`);
     }
     if (this.config.notifications.slack.enabled && !this.config.execution.dryRun && this.config.autonomy.profile !== "advisory") {
       try {
@@ -75941,11 +75953,6 @@ var OpenAIObjectionChecker = class {
     return objectionAnswerSchema.parse(JSON.parse(out));
   }
 };
-
-// src/runtime/provider-hold.ts
-var holdProbeIntervalMs = 15 * 6e4;
-var apiReactivationProbeIntervalMs = 60 * 6e4;
-var reviewPausedText = "KI-Review pausiert: alle Review-Konten ersch\xF6pft";
 
 // src/merge/status.ts
 function events(f) {
