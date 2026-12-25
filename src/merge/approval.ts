@@ -134,7 +134,7 @@ export async function verdictStep(this: MergeManager, c: Judged): Promise<Verdic
     }
     // The button for a deferral without blocking finding; never for critical, which a person merges themselves.
     const button = overridable && riskRecord?.class !== 'critical' ? { id: approvalFor(), overrule: true } : undefined;
-    this.note(number, handOver ? 'ops' : 'review-rejected', detail, null, button); return null;
+    this.note(number, handOver ? 'ops' : 'review-rejected', detail, null, button, deferred); return null;
   }
   if (overruledBy) {
     await this.event(f, `merge-defer-overridden:${approvalFor()}`, { type: 'merge_defer_overridden', prNumber: number, head: f.head, base: f.base,

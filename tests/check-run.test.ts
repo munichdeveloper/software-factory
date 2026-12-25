@@ -196,3 +196,17 @@ it('offers no button for request_changes or a blocking finding', async () => {
   await y.run();
   expect(y.shown.some(s => s.view.actions)).toBe(false);
 });
+it.each([
+  ['defer', [], 'KI-Review zurückgestellt, Freigabe nötig'],
+  ['defer', [{ path: 'file.txt', severity: 'blocking' as const, explanation: 'Fehler' }], 'KI-Review verlangt Änderungen'],
+  ['request_changes', [], 'KI-Review verlangt Änderungen']
+] as const)('titles the check of an adopted pull request by the decision %s with %j, on the first and the repeat pass', async (decision, findings, title) => {
+  const x = fixture(); x.review.decision = decision; x.review.findings = [...findings];
+  await x.run();
+  expect(x.shown.at(-1)!.view).toMatchObject({ conclusion: 'action_required', title });
+  // A moved base alone: the head stays rejected without a new review.
+  x.f.base = 'e'.repeat(40); await x.run();
+  expect(x.reviewer.review).toHaveBeenCalledTimes(1);
+  expect(x.shown.at(-1)!.view).toMatchObject({ conclusion: 'action_required', title });
+  expect(x.shown.at(-1)!.view.summary).toContain('bereits abgelehnt');
+});

@@ -11,6 +11,10 @@ why, in the Factory's own words:
 | required check failed, conflict, gate, stopped, branch updated, error | completed, *neutral* |
 | merged | completed, *success* |
 
+A rejecting AI review that nothing hands to the ops agent is titled by its decision: **KI-Review zurückgestellt, Freigabe
+nötig** for a `defer` without a `blocking` finding, **KI-Review verlangt Änderungen** for `request_changes`, a `blocking`
+finding or an objection of the objection check. This also holds for pull requests adopted by `merge.adoptLabel`.
+
 ### Approval button
 
 Where a person can approve, the check run carries a requested action (button): **Freigeben** while the check waits
