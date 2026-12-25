@@ -64,7 +64,7 @@ Generated JSON schemas share the executable Zod source.
 | `merge.review.provider` | `llm` | `llm` follows `llm.provider` (a static configuration never approves a merge); `openai` always reviews with OpenAI |
 | `merge.review.model` | `gpt-6.1-sol` | Review model, 1–100 characters |
 | `merge.review.reasoningEffort` | `high` | `low`, `medium`, `high`, `xhigh` |
-| `merge.review.timeoutSeconds`/`maxOutputTokens` | `120`/`6000` | Per call timeout 10–120; output cap 1000–12000 |
+| `merge.review.timeoutSeconds`/`maxOutputTokens` | `120`/`6000` | Per call timeout 10–120; output cap 1000–12000. The cap applies as configured only to the OpenAI call; the Claude calls of review and objection check use `max(maxOutputTokens, 16000)`, so always at least 16000 |
 | `merge.review.maxFiles`/`maxContextBytes` | `60`/`250000` | Files in the review 1–100; context bytes per part 10000–500000 |
 | `merge.review.maxParts` | none (`4` applies) | 1–8. A larger change set is reviewed in up to this many parts of `maxContextBytes` each; `1`: no parts. Optional, leaving it out keeps the configuration hash |
 | `merge.postMergeWorkflows` | `[]` | Up to 10 workflows (`name.yml`/`name.yaml`) dispatched after a merge |

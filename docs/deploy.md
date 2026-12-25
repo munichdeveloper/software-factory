@@ -148,7 +148,10 @@ deployments like every other mutation.
 ## Acceptance secrets (`acceptance-env`)
 
 The acceptance service (`runtime-acceptance`) gets its model credentials (`ANTHROPIC_API_KEY`, then
-`CLAUDE_CODE_OAUTH_TOKEN`) and the test logins (`SF_ACCEPTANCE_<repository id>_USERNAME` / `_PASSWORD`) from the
+`CLAUDE_CODE_OAUTH_TOKEN`; taken from the secrets `BROKER_ANTHROPIC_API_KEY` and `BROKER_CLAUDE_CODE_OAUTH_TOKEN`),
+the test logins (`SF_ACCEPTANCE_<repository id>_USERNAME` / `_PASSWORD`), the logins of further accounts and instances
+(`SF_ACCEPTANCE_<repository id>_ADMIN_USERNAME` / `_PASSWORD`, `_PREMIUM_USERNAME` / `_PASSWORD`) and the read-only
+test database (`SF_ACCEPTANCE_<repository id>_DATABASE_URL`) from the
 secrets of the GitHub environment `production` of software-factory. The deploy wrapper passes them in the action's
 `acceptance-env` input, same format as `deploy-env`; nothing is maintained on the host. Example with the letterflow
 names:
@@ -158,9 +161,11 @@ names:
         with:
           mode: deploy
           acceptance-env: |
-            ANTHROPIC_API_KEY=${{ secrets.ACCEPTANCE_ANTHROPIC_API_KEY }}
+            ANTHROPIC_API_KEY=${{ secrets.BROKER_ANTHROPIC_API_KEY }}
+            CLAUDE_CODE_OAUTH_TOKEN=${{ secrets.BROKER_CLAUDE_CODE_OAUTH_TOKEN }}
             SF_ACCEPTANCE_1465464184_USERNAME=${{ secrets.SF_ACCEPTANCE_1465464184_USERNAME }}
             SF_ACCEPTANCE_1465464184_PASSWORD=${{ secrets.SF_ACCEPTANCE_1465464184_PASSWORD }}
+            SF_ACCEPTANCE_1465464184_DATABASE_URL=${{ secrets.SF_ACCEPTANCE_1465464184_DATABASE_URL }}
 ```
 
 Every deployment writes them to `.sf-acceptance.env` (mode 600, atomically through a tmp file, over stdin, never
@@ -294,9 +299,11 @@ This repository deploys its own runtime stack (broker, worker and their database
   on the host and never pass through GitHub. The keys the broker takes from GitHub are secrets of this repository's
   `production` environment (the deploy job's environment), passed through the wrapper's `deploy-env`:
   `BROKER_OPENAI_API_KEY`, `BROKER_ANTHROPIC_API_KEY`, `BROKER_CLAUDE_CODE_OAUTH_TOKEN`, `BROKER_OPENROUTER_API_KEY`,
-  `BROKER_TYPESAFE_API_KEY`, `SLACK_BOT_TOKEN`, `BROKER_WEBHOOK_SECRET` and `BROKER_MONITOR_TOKEN` (arriving as
+  `BROKER_TYPESAFE_API_KEY`, `SLACK_BOT_TOKEN`, `BROKER_WEBHOOK_SECRET`, `BROKER_MONITOR_TOKEN`,
+  `BROKER_CODEX_AUTH_JSON`, `BROKER_CODEX_AUTH_KEY` and `BROKER_RUNNER_POOL_TOKEN` (arriving as
   `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENROUTER_API_KEY`, `TYPESAFE_API_KEY`,
-  `SLACK_BOT_TOKEN`, `FACTORY_WEBHOOK_SECRET`, `FACTORY_MONITOR_TOKEN`), plus the variable `FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY`. The broker lists
+  `SLACK_BOT_TOKEN`, `FACTORY_WEBHOOK_SECRET`, `FACTORY_MONITOR_TOKEN`, `CODEX_AUTH_JSON`, `CODEX_AUTH_KEY`,
+  `FACTORY_RUNNER_POOL_TOKEN`), plus the variable `FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY`. The broker lists
   `.sf-deploy.env` after `broker.env`, so these override the host file. Rotating one is a redeploy
   (`workflow_dispatch` of `factory-deploy.yml`), which recreates every `sfm-*` container (see `docs/temporal-runtime.md`).
 - The public host name of the Manager, `SFM_HOST` in the host's `.env`, is read by the Manager's own deployment
