@@ -9,6 +9,8 @@ why, in the Factory's own words:
 | required checks pending, AI review running, merging | in progress |
 | approval needed (with risk class, threshold and `/harness approve <id>`), review asks for changes, handed over | completed, *action required* |
 | required check failed, conflict, gate, stopped, branch updated, error | completed, *neutral* |
+| hang for the ops agent (step `ops`) | completed, *action required*, titled **Beim Ops-Agenten** |
+| waiting (step `waiting`): for a predecessor, in the merge queue, for the review or merge budget of a pass, paused because the review accounts are used up | completed, *neutral*, titled **Wartet auf Vorgänger** in all these cases; the summary names the reason |
 | merged | completed, *success* |
 
 A rejecting AI review that nothing hands to the ops agent is titled by its decision: **KI-Review zurückgestellt, Freigabe
