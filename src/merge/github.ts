@@ -175,11 +175,11 @@ export class GitHubMergePort implements MergePort {
     return branch ? [...new Map(checks.map(c => [c.name, c])).values()] : checks;
   }
   /** `maxBytes` bounds the whole loaded context; a context larger than one review part is split by merge/parts.ts. */
-  async context(facts: MergeFacts, maxFiles: number, maxBytes: number): Promise<ReviewInput> {
+  async context(facts: MergeFacts, maxFiles: number, maxBytes: number, allowEmpty = false): Promise<ReviewInput> {
     // Compare immutable commit IDs, not a mutable pull-request diff endpoint.
     const { data: comparison } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${facts.base}...${facts.head}`, per_page: 1 });
     const files = comparison.files ?? [];
-    if (!files.length) throw new Error(emptyChangeError);
+    if (!files.length && !allowEmpty) throw new Error(emptyChangeError);
     if (files.length > maxFiles) throw new Error('Change set exceeds review file limit');
     const read = async (path: string, ref: string, optional = false): Promise<string> => {
       try {

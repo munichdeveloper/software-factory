@@ -94,7 +94,8 @@ export interface MergePort {
   predecessor?(number: number): Promise<Predecessor | null>;
   candidates(): Promise<number[]>;
   facts(number: number): Promise<MergeFacts>;
-  context(facts: MergeFacts, maxFiles: number, maxBytes: number): Promise<ReviewInput>;
+  /** Throws `emptyChangeError` for an empty comparison, unless `allowEmpty`: held-back files are then the whole change (#1083). */
+  context(facts: MergeFacts, maxFiles: number, maxBytes: number, allowEmpty?: boolean): Promise<ReviewInput>;
   /** The files changed from commit `from` to commit `to` (patches clipped; `incomplete` names files cut off or without patch); null when `from` is no ancestor of `to` or GitHub cannot compare. */
   changesSince?(from: string, to: string): Promise<ChangesSince | null>;
   /** The paths of all files of the base commit; null when GitHub cuts the list off. */

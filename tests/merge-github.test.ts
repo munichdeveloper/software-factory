@@ -86,6 +86,7 @@ it.each(['threads', 'patch', 'size', 'count', 'context'])('refuses incomplete ev
 it('tells an empty comparison (change already on the base) apart from the file limit and closes such a pull request (software-factory#384)', async () => {
   const empty = fixture({ files: [] });
   await expect(empty.api.context(await empty.api.facts(52), 60, 250000)).rejects.toThrow('Change set is empty');
+  await expect(empty.api.context(await empty.api.facts(52), 60, 250000, true)).resolves.toMatchObject({ changes: [] });
   const one = fixture();
   await expect(one.api.context(await one.api.facts(52), 1, 250000)).resolves.toBeDefined();
   await expect(one.api.context(await one.api.facts(52), 0, 250000)).rejects.toThrow('Change set exceeds review file limit');
