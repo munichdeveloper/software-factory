@@ -31,19 +31,42 @@ starts a hold.
   without one, probed again every 15 minutes, and used again on its own. The Factory's own daily cap
   (`FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY`) and its per-run approval (`SUBSCRIPTION_APPROVAL_REQUIRED`) stay as they are.
 
-**Recovery.** While a hold lasts, the broker asks at most once per purpose and repository every 15 minutes with the
-existing probe request: for coding, one start goes through and its executor probes every agent before the agent runs;
-for reviews, the broker probes its own accounts (the minimal Messages and Responses requests, one tiny Claude Code call
-for the subscription). The first successful probe or call lifts the hold and the queue continues in its previous order;
-nobody needs to re-apply labels. Topping up a balance only shortens the wait until the next probe.
+**Account limits are global and stored (SF #590).** The broker keeps one limit state per account (`anthropic`, `openai`,
+`subscription`, `chatgpt`) across all repositories and purposes: account, kind (`api` or `subscription`), when the limit
+was seen and, where the provider names one, the reset time of a subscription. It is stored in the broker's database and
+restored when the broker starts, so a restart does not lose it. The holds are derived from this state and are not stored
+themselves: after a restart the next start or review check builds them again, with a new start message. While an account
+is remembered as used up, reviews, risk assessments and coding starts leave it out (a subscription without a reset time
+only for 15 minutes).
 
-**How to recognise it.** One Slack message when a hold starts ("SF Coding pausiert" or "SF KI-Review pausiert", with
-the used-up accounts) and one when it ends ("… läuft wieder"), in the repository's `attention_required` channel
-(`#factory-todo`), never one per task or pull request. `GET /v1/queue` lists the active holds per repository in
-`providerHolds` (purpose, since, reason, accounts, next probe); held tasks are at stage `queued` with the hold reason,
-and pull requests show the paused step. The broker logs `factory-provider-hold` with `outcome: started` or `ended`, and
-the report of each reconciliation names `PROVIDER_HOLD` for the held starts. The hold is kept in the broker's memory: after
-a restart the first run or review finds out again.
+**Recovery.** The first successful probe or call of an account that is not deactivated lifts the hold, and the queue
+continues in its previous order; nobody needs to re-apply labels. When an account comes back depends on its kind:
+
+- **Subscription with a reported reset time.** It is used again from that time on, without a probe.
+- **Subscription without a reset time.** The broker asks again at most once per purpose and repository every 15 minutes:
+  for coding, one start goes through and its executor probes the agents before the run; for reviews, the broker probes
+  its own account (one tiny Claude Code call). The 15-minute check applies to these accounts only.
+- **API account (Anthropic API, OpenAI).** On exhaustion it is deactivated, with its own Slack message
+  "SF API-Konto deaktiviert". No run or review uses it, and a late successful answer does not bring it back. The broker
+  asks it once per hour with a minimal request, first one hour after the deactivation, and reactivates it when that
+  request answers. The time of the last request is not stored: after a broker restart, an account deactivated more than
+  an hour ago is asked at once. After a top-up a person can reactivate it at once.
+
+**Reactivation by a person.** `POST /v1/limits/reactivate` on the broker with the body
+`{"account": "anthropic"|"openai"|"subscription"|"chatgpt"}` and the manager or monitor token forgets the account's
+limit. It answers `{"account": …, "reactivated": true|false}`; `false` means the account was not remembered as used up.
+
+**How to recognise it.** One Slack message when a purpose pauses ("SF Coding pausiert" or "SF KI-Review pausiert", with
+the used-up accounts) and one when it runs again ("… läuft wieder"), never one per task or pull request. Because the
+limits are global, there is one start message per purpose (coding, review), triggered by the first affected repository;
+further repositories add none. The end message follows only when the last hold of that purpose ends and goes to the
+repository of the start message. The messages use the repository's `attention_required` channel (`#factory-todo`).
+
+`GET /v1/queue` lists the active holds per repository in `providerHolds` (purpose, since, reason, accounts, next probe)
+and the global limits in `accountLimits` (see [Job queue view](../temporal-runtime.md#job-queue-view-get-v1queue)); held
+tasks are at stage `queued` with the hold reason, and pull requests show the paused step. The broker logs
+`factory-provider-hold` with `outcome: started` or `ended`, `factory-account-limits` for restored, deactivated, probed
+and reactivated accounts, and the report of each reconciliation names `PROVIDER_HOLD` for the held starts.
 
 **Busy is not used up.** The ChatGPT subscription serves one run at a time. While another run holds its lease the token
 route answers 409 with outcome `busy`, which starts no hold, sends no notice about used-up accounts and makes no
