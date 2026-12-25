@@ -74,7 +74,7 @@ it('reviews a pull request above the limit in parts and merges when all parts ap
   const x = managerFixture(large);
   expect((await x.run()).merged).toBe(1);
   expect(x.reviewer.review).toHaveBeenCalledTimes(3);
-  expect(x.api.context).toHaveBeenCalledWith(expect.anything(), 60, 50000 * 4);
+  expect(x.api.context).toHaveBeenCalledWith(expect.anything(), 60, 50000 * 4, false);
   expect(x.f.comments.some(c => c.body.includes('KI-Review in 3 Teilen, alle freigegeben.'))).toBe(true);
 });
 it('reviews all parts at the same time and rejects the pull request when one part rejects', async () => {

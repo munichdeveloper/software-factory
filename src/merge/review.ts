@@ -119,10 +119,12 @@ export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promis
   const current = f;
   const { maxFiles, maxContextBytes } = this.config.merge.review, maxParts = this.config.merge.review.maxParts ?? defaultMaxParts;
   // The whole context may span maxParts review parts; each part stays under maxContextBytes (issue #189).
-  const load = () => context ??= this.api.context(current, maxFiles, maxContextBytes * maxParts).then(async input => {
+  // Held-back files not on the branch yet: they are part of the change, and may be all of it (#1083).
+  const pendingHeld = heldCheck && !heldPushed ? held?.data ?? null : null;
+  const load = () => context ??= this.api.context(current, maxFiles, maxContextBytes * maxParts, !!pendingHeld).then(async input => {
     if (sourceTask) input.sourceTask = sourceTask;
     // The review, the risk assessment and the objection check see the held-back files with the rest of the diff (#538).
-    if (heldCheck && !heldPushed && held?.data) { input.changes = [...input.changes, ...heldChanges(held.data)]; input.heldBackNote = heldBackNote(held.data); }
+    if (pendingHeld) { input.changes = [...input.changes, ...heldChanges(pendingHeld)]; input.heldBackNote = heldBackNote(pendingHeld); }
     if (earlierRequest) input.rework = { reviewedHead: earlierRequest.head, findings: earlierRequest.review.findings,
       changesSince: this.api.changesSince ? await this.api.changesSince(earlierRequest.head, current.head) : null };
     if (revalidated) input.validationNote = `The Factory run that published this pull request was blocked by its independent validation at commit ${revalidated}. The pull request text still describes that commit. People with write access pushed fixes since; the current head was validated again and is judged by its current checks.`;
@@ -226,7 +228,7 @@ export async function reviewAndAssess(this: MergeManager, c: Reviewable): Promis
     }
     located = combine(round.reviews, total);
     // Held-back files missing on the branch are no reason for a rework (#807): a rework would only write them again under a new id.
-    if (heldCheck && !heldPushed && held?.data) located = withoutHeldAbsence(located, held.data);
+    if (pendingHeld) located = withoutHeldAbsence(located, pendingHeld);
     // The journal keeps the review without locations, readable by every release.
     const result = mergeReviewSchema.parse(plainReview(located));
     // Router evaluation: the verdict on what the (routed) coding model wrote, once per fresh review.

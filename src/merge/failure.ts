@@ -20,8 +20,18 @@ export async function failure(this: MergeManager, c: { f: MergeFacts | undefined
   if (exhausted) { await hold?.exhausted(exhausted).catch(() => {}); this.pauseReview(pass, number); return false; }
   const status = error instanceof Error && 'status' in error && error.status !== undefined ? String(error.status)
     : error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'unavailable';
+  const empty = error instanceof Error && error.message === emptyChangeError;
+  // An empty branch whose held-back files are not pushed yet is not on the base: never closed (software-factory#1083).
+  const held = f && empty ? this.heldBack(f) : null;
+  if (f && held && !this.events(f).some(e => e.data.type === 'held_back_pushed' && e.data.heldBackId === held.id)) {
+    const why = 'Der PR hat zurückgehaltene Änderungen im GitHub-Ordner, die noch nicht auf dem Branch sind. Die Factory schließt ihn nicht und kann ihn so nicht prüfen; bitte selbst übernehmen.';
+    this.note(number, 'handover', why);
+    await this.needsHuman(f, true).catch(() => {});
+    await this.explain(f, why).catch(() => {});
+    return false;
+  }
   // The head adds nothing to the base: not a limit and no failure; the pull request is closed (software-factory#384).
-  if (f && error instanceof Error && error.message === emptyChangeError && this.api.closePullRequest) {
+  if (f && empty && this.api.closePullRequest) {
     at.phase = 'PR schließen (Änderung bereits auf der Basis)';
     try { await this.alreadyOnBase(f, snapshot); return false; } catch (failure) {
       const code = failure instanceof Error && 'status' in failure && failure.status !== undefined ? String(failure.status) : 'unavailable';

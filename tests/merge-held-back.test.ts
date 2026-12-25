@@ -88,6 +88,40 @@ describe('held-back GitHub folder files (software-factory#320)', () => {
       x.cfg.merge.risk.objectionCheckFrom = 'high';
       await x.run(); expect(x.api.merge).toHaveBeenCalledWith(52, '9'.repeat(40), 'squash'); expect(x.pushHeldBack).toHaveBeenCalledTimes(1);
     });
+    /** Like the GitHub port while the held-back file is the only change: nothing to compare until it is pushed (#1083). */
+    function onlyHeld() {
+      const x = checked(); const context = vi.mocked(x.api.context).getMockImplementation()!;
+      vi.mocked(x.api.context).mockImplementation(async (facts, maxFiles, maxBytes, allowEmpty) => {
+        const input = await context(facts, maxFiles, maxBytes);
+        if (facts.head !== x.data.head) return input;
+        if (!allowEmpty) throw new Error('Change set is empty');
+        return { ...input, changes: [] };
+      });
+      const closePullRequest = vi.fn(async () => { x.f.state = 'closed'; }), closeIssue = vi.fn(async () => {});
+      Object.assign(x.api, { closePullRequest, closeIssue });
+      return { ...x, closePullRequest, closeIssue };
+    }
+    it('reviews, assesses, checks and pushes a held-back file that is the only change, then merges (#1083)', async () => {
+      const x = onlyHeld(); const report = await x.run();
+      expect(report.errors).toHaveLength(0);
+      expect(x.reviewer.review.mock.calls[0]![0].changes.map(c => c.path)).toEqual([file.path]);
+      expect(x.assessor.assess).toHaveBeenCalled(); expect(x.answer).toHaveBeenCalledTimes(1);
+      expect(x.pushHeldBack).toHaveBeenCalledWith(expect.objectContaining({ number: 52 }), x.data, expect.stringMatching(/^objection-check:/));
+      expect((await x.run()).merged).toBe(1);
+      expect(x.closePullRequest).not.toHaveBeenCalled();
+    });
+    it('does not close a pull request whose only change is a held-back file, also without a way to review it (#1083)', async () => {
+      const objected = onlyHeld(); objected.answer.mockResolvedValue({ objection: true, reasons: [reason] });
+      await objected.run(); await objected.run();
+      // No longer owned by the Factory: the held-back files are not reviewed, the empty comparison reaches the failure path.
+      const foreign = onlyHeld(); foreign.snapshot.comments.clear(); foreign.f.labels = ['sf:automerge']; foreign.f.headBranch = 'feature'; foreign.f.draft = false;
+      await new MergeManager(foreign.api, foreign.cfg, foreign.reviewer, 'test').run(structuredClone(foreign.snapshot));
+      expect(foreign.api.context).toHaveBeenCalled(); expect(foreign.f.labels).toContain('sf:needs-human');
+      for (const x of [objected, foreign]) {
+        expect(x.closePullRequest).not.toHaveBeenCalled(); expect(x.closeIssue).not.toHaveBeenCalled();
+        expect(x.events().some(d => d.type === 'merge_already_on_base')).toBe(false); expect(x.pushHeldBack).not.toHaveBeenCalled();
+      }
+    });
     it('pushes nothing on an objection and shows the reasons', async () => {
       const x = checked(); x.answer.mockResolvedValue({ objection: true, reasons: [reason] }); await x.run();
       expect(x.pushHeldBack).not.toHaveBeenCalled(); expect(x.api.merge).not.toHaveBeenCalled();
