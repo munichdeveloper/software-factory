@@ -128,8 +128,12 @@ authorization. Existing installations continue with notifications disabled.
   to a person, because it asked for changes while `execution.rework` is off, or because
   it deferred the decision (`defer`, with or without rework), or because its branch has
   merge conflicts the Factory does not resolve itself (rework off or attempts used up;
-  see "Stale branches and merge conflicts" in merging/stale-branches-and-merge-conflicts.md). The broker records a
-  trusted `merge_handover` event on the PR and labels it `sf:needs-human`; the message
+  see "Stale branches and merge conflicts" in merging/stale-branches-and-merge-conflicts.md), or because red checks or
+  open review threads cannot be reworked, a required check is missing, or a `Depends on:` predecessor cannot be fulfilled
+  (closed without merge, or a cycle). The broker records a
+  trusted `merge_handover` event on the PR. Only a missing required check and such a predecessor label the PR
+  `sf:needs-human`. In the other cases no label is set (an existing one is removed) and the PR goes to the ops agent
+  (merge step `ops`). The message
   names the repository, PR number and title and what is needed, and links the PR. Each
   review is announced once; a hand-over for a head the PR no longer has, or for a closed
   PR, is not announced. A deferral only because base files of the AI review could not be delivered (`review-incomplete:`) carries `cause: review-incomplete` in the event. Commits that people with write access push to fix the findings

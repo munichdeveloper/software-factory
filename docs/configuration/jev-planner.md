@@ -14,7 +14,7 @@ startable tasks and lets TypeSafe Jev, the model router's decision model, make t
   asked for at most two tasks beyond the free slots per reconciliation.
 - **Risk isolation (SF #210).** With risk-based merging enforced (`merge.risk.enabled`, `mode: enforce`) readiness has a
   fourth verdict, `mixed-risk`: the task mixes a risky part (authentication, permissions or roles, money, data
-  migrations) with routine work. A text model (Claude first, OpenAI second, model and effort of `merge.risk.assessor`)
+  migrations) with routine work. A text model (Claude first, OpenAI second; Claude uses the broker's planner model, `FACTORY_CLAUDE_PLANNER_MODEL`, default `claude-opus-5-6`, with effort and timeout of `merge.risk.assessor`; `merge.risk.assessor.model` applies only to the OpenAI fallback)
   then writes two follow-up tasks, a routine part that merges automatically and a small risky part that a person
   approves (only where the routine part is releasable to production on its own; otherwise the task is built whole), and the original task is blocked as their origin. If the model finds the parts inseparable, the task starts
   as it is; if it fails, the task is blocked with the reason. The parts themselves are never split again.
@@ -28,7 +28,7 @@ A task that is too large for one run is cut by the Factory itself (Johannes, 202
 1. **Signal.** The Jev planner's readiness verdict `too-large` before the run (`llm.provider: jev`), or, with any planner,
    a run that ended `blocked` with a summary starting `Split:` (the small pull request rule asks the coding agent for
    that).
-2. **Parts.** A text model (Claude first, OpenAI second, model and effort of `merge.risk.assessor`) writes two to four
+2. **Parts.** A text model (Claude first, OpenAI second; Claude uses the broker's planner model, `FACTORY_CLAUDE_PLANNER_MODEL`, default `claude-opus-5-6`, with effort and timeout of `merge.risk.assessor`; `merge.risk.assessor.model` applies only to the OpenAI fallback) writes two to four
    tasks in build order, each with a goal and acceptance criteria taken from the original, and marks a part that needs
    the previous one merged first. If it finds no sensible split, a planner-time task starts as it is; if it fails, the
    task is blocked as before. One answer per task text.

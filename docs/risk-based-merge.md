@@ -75,7 +75,7 @@ flowchart TD
 **Schritt 1: Sensible Pfade (Hinweis, keine Klasse).** Unabhängig von der Konfiguration gelten als sensibel (Feld `sensitive: [{ path, reason }]` im Risiko-Datensatz, höchstens 20 Einträge; ältere Datensätze ohne das Feld bleiben lesbar):
 `.github/workflows/**`, `.github/actions/**`, `.github/software-factory.yml`, `.github/software-factory.validation.json`,
 `AGENTS.md`, `CODEOWNERS`, `.github/CODEOWNERS`, `docs/CODEOWNERS`; die vom Installationsvertrag verwalteten Dateien liegen
-alle darunter (Workflow-Dateien nach Inhalt: Factory-Wrapper, neue oder gelöschte Dateien, geänderte Trigger, Berechtigungen, neue Secrets-Verweise, `uses`, Pflicht-Check-Jobs). Ein Treffer setzt höchstens die Mindestklasse `high`, nie `critical`; die Klasse kommt aus den übrigen Regeln. Dafür gilt eine eigene Sicherung: Ein PR mit sensiblen Treffern mergt nie allein auf Grund der Klasse. Es läuft immer die Einwandprüfung (auch unter `autoMergeUpTo`), sofern `objectionCheckFrom` gesetzt ist; ohne sie oder bei ihrem Fehler braucht es die Freigabe einer Person. So gibt sich ein PR, der die Factory selbst steuert, nicht selbst frei. Diese Liste ist im Code fest und nicht absenkbar. Den früheren Mischfall-Split (#244, Feld `split`) gibt es nicht mehr; ältere Datensätze mit `split` bleiben lesbar.
+alle darunter (Workflow-Dateien nach Inhalt: Factory-Wrapper, neue oder gelöschte Dateien, geänderte Trigger, Berechtigungen, neue Secrets-Verweise, `uses`, Pflicht-Check-Jobs). Ein Treffer setzt höchstens die Mindestklasse `high`, nie `critical`; die Klasse kommt aus den übrigen Regeln. Dafür gilt eine eigene Sicherung: Ein PR mit sensiblen Treffern mergt nie allein auf Grund der Klasse. Es läuft immer die Einwandprüfung (auch unter `autoMergeUpTo`), sofern `objectionCheckFrom` gesetzt ist; ohne sie braucht es die Freigabe einer Person. Schlägt sie fehl, mergt nichts allein auf Grund der Klasse: Sie läuft im nächsten Durchlauf erneut, ohne dass dafür eine Freigabe angefordert wird (außer bei zurückgehaltenen Dateien); die Freigabe einer Person gilt auch dann. So gibt sich ein PR, der die Factory selbst steuert, nicht selbst frei. Diese Liste ist im Code fest und nicht absenkbar. Den früheren Mischfall-Split (#244, Feld `split`) gibt es nicht mehr; ältere Datensätze mit `split` bleiben lesbar.
 
 **Schritt 2: Konfigurierte Bereiche.** Jeder Bereich ist eine Liste von Glob-Mustern mit einer Klasse. Zwei Fälle:
 
@@ -141,7 +141,8 @@ Damit der Großteil einer Aufgabe automatisch gemergt wird, trennt die Factory e
 (nur bei `merge.risk.enabled` mit `mode: enforce`):
 
 - **Vor dem Lauf:** Der Jev-Planner (`llm.provider: jev`) kennt das Urteil `mixed-risk`. Ein Textmodell (Claude zuerst,
-  OpenAI danach, Modell und Effort von `merge.risk.assessor`) schreibt daraus zwei Folgeaufgaben: einen Routineteil ohne
+  OpenAI danach; Claude nutzt das Planer-Modell des Brokers, `FACTORY_CLAUDE_PLANNER_MODEL`, Standard `claude-opus-5-6`,
+  mit Effort und Timeout von `merge.risk.assessor`; `merge.risk.assessor.model` gilt nur für den OpenAI-Rückfall) schreibt daraus zwei Folgeaufgaben: einen Routineteil ohne
   Auth, Rechte, Geld oder Migrationen und einen möglichst kleinen riskanten Teil. Die Ursprungsaufgabe wird blockiert.
 - **Während des Laufs:** Der Coding-Agent bekommt die Arbeitsregel, eine trennbare Mischung nicht zu bauen, sondern
   `blocked` mit einer Zusammenfassung zu melden, die mit `Risk split:` beginnt. Jeder Planner erzeugt daraus dieselben
@@ -185,7 +186,8 @@ merge_pr == allow, risk.enabled == true:
    sonst, aboveThreshold == approval       -> /harness approve <id>, id bindet zusätzlich riskKey und class
    sonst, aboveThreshold == block          -> kein Merge, Grund im PR, Mensch merged selbst
    objectionCheckFrom gesetzt, Review merge, aboveThreshold == approval, class >= objectionCheckFrom oder sensible Treffer:
-      Einwandprüfung -> kein Einwand: Merge ohne Mensch (nie bei critical); Einwand oder Fehler: /harness approve <id> mit den Einwänden
+      Einwandprüfung -> kein Einwand: Merge ohne Mensch (nie bei critical); Einwand: Nacharbeit wie bei einem Review-Befund;
+                        Fehler: die Prüfung läuft im nächsten Durchlauf erneut
    critical: Einwandprüfung läuft mit der Begründung als Befund; ein Einwand geht in die Nacharbeit, kein Einwand ändert nichts: Person gibt frei
 ```
 
@@ -196,9 +198,10 @@ begrenzter Kontext und gleiche Teile wie im Review), der Aufgabentext, das Revie
 Ein Einwand nennt die betroffene Änderung, den konkreten Mechanismus, die mögliche Auswirkung und den Beleg; Größe,
 Wichtigkeit oder ein sensibler Pfad allein genügen nicht, eine gewollte Rechteausweitung mit großem Wirkungsradius
 schon. Antwort: `{ objection, reasons: [{ change, mechanism, impact, evidence }] }`. Fehler, Timeout, leere oder
-unlesbare Antwort sowie ein Einwand ohne vollständigen Grund zählen als Einwand (fail closed). Ohne Einwand merged die
-Factory wie nach einer Freigabe und schreibt das Ereignis `merge_objection_check` samt Kommentar; mit Einwand gilt der
-Freigabe-Ablauf, die Gründe stehen im Kommentar und in der Benachrichtigung. Das Ergebnis gilt je Head, Basis, Review und
+unlesbare Antwort sind kein Einwand und keine Freigabe: Die Prüfung läuft im nächsten Durchlauf erneut. Ein Einwand ohne
+vollständigen Grund zählt als Einwand. Ohne Einwand merged die
+Factory wie nach einer Freigabe und schreibt das Ereignis `merge_objection_check` samt Kommentar; ein Einwand geht wie ein
+Befund des Reviews in die Nacharbeit, die Gründe stehen im Kommentar. Das Ergebnis gilt je Head, Basis, Review und
 Risiko-Schlüssel einmal. Sie läuft für `high` und höher gemäß `objectionCheckFrom` sowie immer für PRs mit sensiblen Treffern; der Prompt nennt Pfad und Grund der Treffer, betont, dass das Berühren allein kein Einwand ist, und verlangt die Prüfung, ob die konkrete Änderung Schutzmechanismen abschwächt (Trigger, Berechtigungen, Pflicht-Checks, Merge-Grenzen, Secrets an neue Empfänger). Bei einem `critical` aus der KI-Bewertung bekommt sie die Begründung (Mechanismus) als zu prüfenden Befund; ist der Mechanismus im Diff plausibel, muss sie selbst einen Einwand erheben. Findet sie ihn nicht bestätigt, mergt trotzdem niemand automatisch: Eine Person entscheidet, der Kommentar nennt den Widerspruch. Der Risiko-Kommentar trennt Risikoklasse mit Grund, die Zeile „Hinweis: berührt sensible Bereiche: …“ und was für den Merge gilt (automatisch, Einwandprüfung, Person). `aboveThreshold: block`, `request_changes`, `defer` und Stack-Teil-PRs erreichen die Prüfung
 nie; eine Freigabe einer Person gilt weiter und ersetzt die Prüfung.
 

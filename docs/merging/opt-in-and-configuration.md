@@ -15,7 +15,7 @@ merge:
   requiredChecks: [test-backend, test-frontend, test-docker]
   validationWorkflow: test.yml # Started after a branch update only when it declares workflow_dispatch.
   maxReviewsPerRun: 2 # Fresh AI reviews per pass.
-  maxActionsPerRun: 1 # Merges per pass; branch updates are not limited.
+  maxActionsPerRun: 1 # Merges per pass; branch updates follow the merge queue.
   review:
     model: gpt-6.1-sol
     reasoningEffort: high
@@ -48,12 +48,13 @@ and the upper bound of 30 entries stay as they are.
   external app that is not readable does not: GitHub then reports `UNSTABLE`, and the Factory merges as long as every
   visible check is green and its own check run is set.
 
-Every pass reads every candidate pull request (#381). Branch updates, re-runs of failed
-checks, hand-overs and status notes are not limited, so one pull request can never hold the
-others back. Only fresh AI reviews (`maxReviewsPerRun`) and merges (`maxActionsPerRun`) are
-limited: a merge moves the base, so further merges wait for the next pass, which checks them
-against the new base. A pull request left for lack of review or merge budget is handled first
-in the next pass.
+Every pass reads every candidate pull request (#381). Per pass and repository, only the **front** pull request, the first
+one that can advance without a person, is brought up to date with its base, checked and reviewed (merge queue, #921).
+Pull requests behind it that lag behind the base get no branch update and no new AI review; their status shows their
+place in the queue. A pull request waiting for a person or handed to the ops agent does not hold the queue. See
+[Merge queue](../merging.md#merge-queue-921). In addition, fresh AI reviews (`maxReviewsPerRun`) and merges
+(`maxActionsPerRun`) are limited: a merge moves the base, so further merges wait for the next pass, which checks them
+against the new base. A pull request left for lack of review or merge budget is handled first in the next pass.
 
 When a step of one pull request fails (review provider timeout, invalid model answer, GitHub
 error), the pass notes it on that pull request and goes on with the next candidate (#391); the
