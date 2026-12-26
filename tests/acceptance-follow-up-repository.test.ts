@@ -25,7 +25,7 @@ async function setup(options: { key?: boolean; service?: ServiceResponse } = {})
     isPrivate: async () => { if (!state.reachable) throw Object.assign(new Error('x'), { reason: 'app-not-installed' }); return state.private; },
     findIssue: async (title, body) => { const i = companion.findIndex(x => x.title === title && x.body === body); return i < 0 ? null : i + 1; },
     createIssue: async (title, body, l) => companion.push({ title, body, labels: l }),
-    openIssueTitles: async () => [], closedFindings: async () => [], comment: async () => {}, reopen: async () => {} };
+    openIssueTitles: async () => [], closedFindings: async () => [], comment: async () => {}, reopen: async () => {}, addLabel: async () => {}, removeLabel: async () => {} };
   const port: AcceptancePort = { repository: 'o/app', repositoryId: 1,
     config: async () => ({ acceptance: { ...acceptance, ...(options.key === false ? {} : { followUpRepository: slug }) } }),
     candidates: async () => [task], deployed: async () => true, files: async () => [],

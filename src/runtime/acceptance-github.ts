@@ -183,7 +183,12 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
           },
           async createIssue(title, body, labels) { return (await (await api()).issues.create({ ...target, title, body, labels })).data.number; },
           async comment(issue, body) { await (await api()).issues.createComment({ ...target, issue_number: issue, body }); },
-          async reopen(issue) { await (await api()).issues.update({ ...target, issue_number: issue, state: 'open' }); }
+          async reopen(issue) { await (await api()).issues.update({ ...target, issue_number: issue, state: 'open' }); },
+          async addLabel(issue, label) { await (await api()).issues.addLabels({ ...target, issue_number: issue, labels: [label] }); },
+          async removeLabel(issue, label) {
+            try { await (await api()).issues.removeLabel({ ...target, issue_number: issue, name: label }); }
+            catch (error) { if ((error as { status?: number }).status !== 404) throw error; }
+          }
         };
       },
       async isPublic() { return (await a.api.repos.get({ owner, repo })).data.private === false; },
@@ -220,9 +225,10 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
         return data.ghsa_id;
       }
     },
-    async candidates(now) {
+    async candidates(now, companion) {
+      const since = new Date(now.getTime() - 30 * 86400000).toISOString();
       const closed = (labels: string) => a.api.paginate(a.api.issues.listForRepo, { owner, repo, state: 'closed', labels, sort: 'updated', direction: 'desc',
-        since: new Date(now.getTime() - 30 * 86400000).toISOString(), per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; });
+        since, per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; });
       const issues = [...await closed('harness:done'), ...await closed(followUpLabel)].filter(i => !i.pull_request);
       const byNumber = new Map(issues.map(i => [i.number, i] as const));
       const out: AcceptanceCandidate[] = [];
@@ -242,42 +248,97 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
       const label = (i: { labels: (string | { name?: string | undefined })[] }) => i.labels.map(l => typeof l === 'string' ? l : l.name ?? '');
       const toIssue = (i: { number: number; title: string; body?: string | null | undefined; labels: (string | { name?: string | undefined })[] }): AcceptanceIssue => ({ number: i.number, title: i.title, body: i.body ?? '', labels: label(i) });
       const botLogin = await a.factoryLogin?.().catch(() => undefined);
-      const fetched = new Map<number, Awaited<ReturnType<typeof a.api.issues.get>>['data'] | null>();
-      const issueOf = async (n: number) => {
-        if (!fetched.has(n)) fetched.set(n, byNumber.get(n) as never ?? (await a.api.issues.get({ owner, repo, issue_number: n }).then(r => r.data, () => null)));
-        return fetched.get(n) ?? null;
-      };
+      type Issue = Awaited<ReturnType<typeof a.api.issues.get>>['data'];
+      /** An issue and whether it lies in the private repository (software-factory#1089). */
+      type Node = { issue: Issue; hidden: boolean };
       const byFactory = (i: { user?: { login: string } | null }) => !!botLogin && i.user?.login === botLogin;
-      /** The chain of an issue the Factory bot created; references in any other issue are ignored. */
-      const chainOf = async (issue: NonNullable<Awaited<ReturnType<typeof issueOf>>>) => {
-        if (!byFactory(issue)) return undefined;
-        const issuesBefore: number[] = [];
-        let cursor = issue;
-        for (let step = 0; step < maxFollowUpChain + 2 && byFactory(cursor); step++) {
-          const n = Number(/^Abnahme-Vorgänger: #(\d+)\s*$/m.exec(cursor.body ?? '')?.[1]);
-          const before = n && n !== issue.number && !issuesBefore.includes(n) ? await issueOf(n) : null;
-          if (!before || before.pull_request) break;
-          issuesBefore.push(n); cursor = before;
+
+      // The private repository of follow-up issues; its failure never affects the checked repository.
+      let other: { client: Octokit; target: { owner: string; repo: string }; slug: string } | undefined;
+      let hiddenIssues: Issue[] = [];
+      if (companion) {
+        try {
+          const [o, r] = companion.repository.split('/') as [string, string];
+          const client = a.privateApi ? await a.privateApi(companion.repository) : a.api, target = { owner: o, repo: r };
+          // Also open and older ones: they are predecessors in chains. Only closed, recently updated ones are candidates.
+          const list = await client.paginate(client.issues.listForRepo, { ...target, state: 'all', labels: followUpLabel, sort: 'updated', direction: 'desc', per_page: 100 }, (res, done) => { if (res.data.length < 100) done(); return res.data; });
+          hiddenIssues = list.filter(i => !i.pull_request) as Issue[];
+          other = { client, target, slug: companion.repository };
+        } catch (error) { companion.failed(error); }
+      }
+
+      const fetched = new Map<string, Issue | null>();
+      const issueOf = async (n: number, hidden: boolean): Promise<Node | null> => {
+        const key = `${hidden}#${n}`;
+        if (!fetched.has(key)) {
+          const known = hidden ? hiddenIssues.find(i => i.number === n) : byNumber.get(n) as Issue | undefined;
+          const from = hidden ? other && { client: other.client, target: other.target } : { client: a.api, target: { owner, repo } };
+          fetched.set(key, known ?? (from ? await from.client.issues.get({ ...from.target, issue_number: n }).then(r => r.data, () => null) : null));
         }
-        const originNumber = Number(/^Abnahme-Ursprung: #(\d+)\s*$/m.exec(issue.body ?? '')?.[1]);
-        const origin = originNumber && originNumber !== issue.number ? await issueOf(originNumber) : null;
-        if (!origin || origin.pull_request) return undefined;
-        if (!issuesBefore.includes(originNumber)) issuesBefore.push(originNumber);
-        return { origin: toIssue(origin), issues: issuesBefore };
+        const issue = fetched.get(key);
+        return issue ? { issue, hidden } : null;
+      };
+      const commentsOf = new Map<number, string[]>();
+      /** The private predecessor of a public follow-up: the issue whose result comment (by the Factory) names it. The public issue itself names nothing. */
+      const hiddenPredecessor = async (successor: number): Promise<Node | null> => {
+        if (!other) return null;
+        const wanted = `Folge-Issue: ${a.repository}#${successor}`.toLowerCase();
+        for (const i of hiddenIssues) {
+          if (!byFactory(i)) continue;
+          let bodies = commentsOf.get(i.number);
+          if (!bodies) {
+            try {
+              const comments = await other.client.paginate(other.client.issues.listComments, { ...other.target, issue_number: i.number, per_page: 100 });
+              bodies = comments.filter(byFactory).map(c => c.body ?? '');
+            } catch (error) { companion!.failed(error); return null; }
+            commentsOf.set(i.number, bodies);
+          }
+          if (bodies.some(b => b.split('\n').some(l => l.trim().toLowerCase() === wanted))) return { issue: i, hidden: true };
+        }
+        return null;
+      };
+      /** `Abnahme-Ursprung:` / `Abnahme-Vorgänger:` of a Factory issue. In the private repository, references to the checked one carry its name. */
+      const reference = async (node: Node, name: 'Ursprung' | 'Vorgänger'): Promise<Node | null> => {
+        const match = new RegExp(`^Abnahme-${name}: (?:([\\w.-]+/[\\w.-]+)?#(\\d+)|(privat))\\s*$`, 'm').exec(node.issue.body ?? '');
+        if (!match) return null;
+        const [, prefix, number, secret] = match;
+        if (secret) return !node.hidden && name === 'Vorgänger' ? hiddenPredecessor(node.issue.number) : null;
+        if (!node.hidden) return prefix ? null : issueOf(Number(number), false);
+        if (prefix?.toLowerCase() === a.repository.toLowerCase()) return issueOf(Number(number), false);
+        return !prefix || prefix.toLowerCase() === other?.slug.toLowerCase() ? issueOf(Number(number), true) : null;
+      };
+      const same = (x: Node, y: Node) => x.hidden === y.hidden && x.issue.number === y.issue.number;
+      /** The chain of an issue the Factory bot created; references in any other issue are ignored. */
+      const chainOf = async (start: Node) => {
+        if (!byFactory(start.issue)) return undefined;
+        const before: Node[] = [];
+        let cursor = start;
+        for (let step = 0; step < maxFollowUpChain + 2 && byFactory(cursor.issue); step++) {
+          const previous = await reference(cursor, 'Vorgänger');
+          if (!previous || previous.issue.pull_request || same(previous, start) || before.some(x => same(x, previous))) break;
+          before.push(previous); cursor = previous;
+        }
+        const origin = await reference(start, 'Ursprung');
+        // The origin is a task of the checked repository.
+        if (!origin || origin.hidden || origin.issue.pull_request || same(origin, start)) return undefined;
+        if (!before.some(x => same(x, origin))) before.push(origin);
+        return { origin: toIssue(origin.issue), issues: before.map(x => x.hidden ? { repository: other!.slug, number: x.issue.number } : x.issue.number) };
       };
       for (const [n, pullRequest] of prs) {
         const issue = byNumber.get(n);
         if (!issue) continue;
-        const chain = label(issue).includes(followUpLabel) ? await chainOf(issue) : undefined;
+        const chain = label(issue).includes(followUpLabel) ? await chainOf({ issue: issue as Issue, hidden: false }) : undefined;
         out.push({ issue: toIssue(issue), pullRequest, ...(chain ? { chain } : {}) });
       }
       // A follow-up issue closed without a pull request (e.g. a precondition a person fulfilled): the pull request of its predecessor or origin is the reference, the closing counts as the merge.
-      for (const issue of issues) {
-        if (prs.has(issue.number) || !label(issue).includes(followUpLabel) || !issue.closed_at) continue;
-        const chain = await chainOf(issue);
-        const reference = chain?.issues.map(n => prs.get(n)).find(p => p);
-        if (chain && reference) out.push({ issue: toIssue(issue), pullRequest: { ...reference, mergedAt: issue.closed_at }, chain });
-      }
+      const followUp = async (issue: Issue, hidden: boolean) => {
+        if (!label(issue).includes(followUpLabel) || !issue.closed_at) return;
+        const chain = await chainOf({ issue, hidden });
+        const pullRequest = chain?.issues.map(x => typeof x === 'number' ? prs.get(x) : undefined).find(p => p);
+        if (chain && pullRequest) out.push({ issue: { ...toIssue(issue), ...(hidden ? { repository: other!.slug } : {}) }, pullRequest: { ...pullRequest, mergedAt: issue.closed_at }, chain });
+      };
+      for (const issue of issues) if (!prs.has(issue.number)) await followUp(issue as Issue, false);
+      for (const issue of hiddenIssues) if (issue.state === 'closed' && Date.parse(issue.updated_at) >= Date.parse(since)) await followUp(issue, true);
       return out;
     },
     async deployed(mergeSha, override) {
