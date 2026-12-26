@@ -24,6 +24,11 @@ workers, merging and notifications: none of them changes behaviour.
 2. SF deploys only the **current head** of the default branch. An older commit is
    skipped (`superseded`) because the newer commit's own run deploys it. With
    `checks`, every listed workflow must have succeeded for exactly that commit.
+   Documentation-only changes are not deployed on `push` or `workflow_run`: when everything that changed since the
+   last successfully deployed commit lies under the document paths of this repository (`docs.assets[].path`), the run
+   ends with `docs-only` and a notice in the job log. A manual `workflow_dispatch` still deploys. The last deployed
+   commit is read from the action's own deployment records (`deploy.githubDeployment: true`); without such a record,
+   without a `docs` block or without a complete list of changed files nothing is skipped.
 3. The wrapper checks out that commit; `git archive` (tracked files only, no
    `.env` or build output) is streamed over SSH to `<path>/releases/<sha>`.
 4. On the host: the env file `<path>/.env` is linked into the release, then
