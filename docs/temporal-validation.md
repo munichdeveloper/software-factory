@@ -22,7 +22,13 @@ The broker reads `.github/software-factory.validation.json` at the target base a
 }
 ```
 
-Supported profiles require a committed npm lockfile and `test`/`build` scripts. Checks run `npm ci --ignore-scripts`, `npm test`, `npm run build`, and `npm run test:e2e` when available. Playwright Chromium is prepared when the project includes its CLI. The `npm-docker` profile additionally requires `compose.yaml` and `tests/docker-smoke.mjs`; it checks Compose, starts a uniquely named disposable project, runs the smoke test and always attempts volume/container cleanup with a separate cleanup budget. The `maven` profile requires a `pom.xml` at the repository root and runs `mvn validate`, `mvn -DskipTests package` and `mvn verify` in batch mode, using an executable `mvnw` when the repository has one and the runner's Maven otherwise. Modules such as a frontend built through a Maven plugin are part of these checks. `javaVersion` (`17`, `21` or `25`, maven only) makes the validator install that Temurin JDK; without it the runner's default JDK is used. The validation account gets Docker access on its disposable hosted VM for Testcontainers. On a slot of the Factory's runner pool there is no Docker socket; the account is handed the runner's `DOCKER_HOST` when it names the slot's daemon on loopback (`tcp://127.0.0.1:<port>`), and nothing else from the runner's environment. Browser tests find Google Chrome on both kinds of runner. Missing project support is `unsupported`, never a passing check. The prefix must end in `-ci`, `-test` or `-validation`.
+There are three profiles: `npm`, `npm-docker` and `maven`. The npm profiles (`npm`, `npm-docker`) require a committed npm lockfile and `test`/`build` scripts. Their checks run `npm ci --ignore-scripts`, `npm test`, `npm run build`, and `npm run test:e2e` when available. Playwright Chromium is prepared when the project includes its CLI. The `npm-docker` profile additionally requires `compose.yaml` and `tests/docker-smoke.mjs`; it checks Compose, starts a uniquely named disposable project, runs the smoke test and always attempts volume/container cleanup with a separate cleanup budget.
+
+The `maven` profile requires a `pom.xml` at the repository root instead of an npm lockfile and `package.json` scripts. It runs `validate` (check `install`), `-DskipTests package` (check `build`) and `verify` (check `test`) in batch mode, using `./mvnw` when the repository has an executable one and the runner's `mvn` otherwise. Modules such as a frontend built through a Maven plugin are part of these checks. The optional `javaVersion` (`17`, `21` or `25`, maven only) makes the validator install that Temurin JDK; without it the runner's default JDK is used. `services.postgres` and `regenerate` are not allowed with this profile; a plan that names them is invalid. The validation account gets Docker access on its disposable hosted VM for Testcontainers. On a slot of the Factory's runner pool there is no Docker socket; the account is handed the runner's `DOCKER_HOST` when it names the slot's daemon on loopback (`tcp://127.0.0.1:<port>`), and nothing else from the runner's environment. Browser tests find Google Chrome on both kinds of runner. Missing project support is `unsupported`, never a passing check. The prefix must end in `-ci`, `-test` or `-validation`.
+
+### Documentation-only changes
+
+When every changed file lies under a document path of the repository (`docs.assets[].path` of the configuration at the base commit, for documents in the same repository), the report is immediately `passed` with reason `DOCS_ONLY` and the single check `source-integrity`, whatever the profile. Install, test, build, browser, Docker and the `generated` check are skipped. Without a readable configuration the full validation runs.
 
 ### Generated files
 
@@ -58,7 +64,7 @@ Project commands run as a separate `sf-validator` account with an empty inherite
 
 Each check entry of the report may carry two optional fields. `cause` (`timeout` or `tool-missing`) is set where the check failed for the environment and not for the change: exit 124 (time limit) without a failed test in the output, or exit 127 with "command not found" / "No such file or directory". `command` is the command that ran. When every failed check has a `cause`, the report reason is `TEST_INFRASTRUCTURE_FAILED` instead of `CHECK_FAILED`: no rework starts and no attempt is counted. The ops agent then receives, for the failed checks, `cause`, `command` and the output excerpt, together with `environment: true` (see [operations/ops-agent.md](operations/ops-agent.md)).
 
-Reports bind execution ID, task ID/version, frozen base SHA, canonical original artifact hash, plan hash, source Actions run, validation run and first run attempt. The broker verifies these against its correlated run and stores an immutable report plus digest separately from the original coding artifact. A passing report requires required checks and source integrity; mutations of tracked/applied source during validation prevent a pass. Source integrity is not proof that repository tests are complete or adversary-proof. No artifact source enters Temporal history.
+Reports bind execution ID, task ID/version, frozen base SHA, canonical original artifact hash, plan hash, source Actions run, validation run and first run attempt. The broker verifies these against its correlated run and stores an immutable report plus digest separately from the original coding artifact. A passing report requires required checks and source integrity (a `DOCS_ONLY` report requires source integrity only, see "Documentation-only changes"); mutations of tracked/applied source during validation prevent a pass. Source integrity is not proof that repository tests are complete or adversary-proof. No artifact source enters Temporal history.
 
 Artifacts are named `coding-result-EXECUTION_ID`, `coding-validation-EXECUTION_ID` and `coding-validation-logs-EXECUTION_ID` with seven-day retention. The bounded report is `validation.json`; logs are separate and capped per check. The artifacts are not forwarded as GitHub command-channel output; the job log only gets the masked last 50 lines of each failed check, each line prefixed with `| ` so that output of the code under test cannot act as a workflow command (`::…::`, `##[…]`). Publication continues through durable claims, receipts and reconciliation. Restart between artifact and report persistence reuses the same compute run. Review Draft publication preserves normal scope/path/approval checks and does not authorize merge or deployment.
 
@@ -84,8 +90,18 @@ allowed attempt, the task ends `blocked` with the original statuses, as before.
   each at most, control sequences removed, labelled as untrusted output).
 - The executor applies the previous attempt to the workspace on the current base before the network is closed. If it
   does not apply cleanly the workspace stays at the base and the commit remains available for inspection.
-- The new attempt is published as its own draft pull request; the broker then closes the draft of the attempt it
-  continues, so a task has one open Factory draft. A pull request by anyone else for the task stops the rework.
+- The new attempt continues the open pull request of the attempt it follows: same branch, the earlier head as parent,
+  never force-pushed, with title and body updated. The earlier head is the one the worker continued; if the branch does
+  not contain the run's base yet, the base becomes the second parent. If the branch moved meanwhile only because the
+  base was merged into it, the commit is merged on top; any other move stops the publication
+  (`EXECUTION_BRANCH_MOVED`).
+- A new pull request is opened only when there is none to continue (none published, closed or merged, another base
+  branch or repository, or not a Factory pull request of this issue), or when an ops run's summary starts with
+  `Replace:`. In the latter case the complete change is one commit on a new branch from the base and the replaced pull
+  request is closed once the new one exists (not if the tree equals the replaced head: that is ordinary rework).
+- Only legacy executions, admitted without the issue title, still publish a separate draft and close the previous
+  one as "Superseded".
+- A pull request by anyone else for the task stops the rework.
 
 ## Rework after the merge review asked for changes
 
