@@ -15,13 +15,17 @@ import { opsLabel } from './ops-agent.js';
  * with an `acceptance` section (deterministic), lets the acceptance service check them in a browser against the running app, and writes
  * the result to GitHub. The service has no GitHub token; every write here.
  */
-export interface AcceptanceIssue { number: number; title: string; body: string; labels: string[] }
+export interface AcceptanceIssue { number: number; title: string; body: string; labels: string[]; /** Set only for an issue in `acceptance.followUpRepository`; absent means the checked repository. */ repository?: string }
+/** An issue of a chain: a plain number is one of the checked repository. */
+export type IssueRef = number | { repository: string; number: number };
+/** The private repository whose follow-up issues are candidates too; the caller has verified that it is private. */
+export interface CompanionSource { repository: string; failed(error: unknown): void }
 /**
  * `pullRequest`: the task's own merged factory pull request; for a follow-up issue closed without one, the pull request of its predecessor or origin, with
  * `mergedAt` set to the closing of the issue (the 7-day window). `chain` only exists for an `sf:abnahme` issue the Factory bot created: its origin and
  * all issues before it (nearest first, origin last). A chain reference written by anybody else is never read.
  */
-export interface AcceptanceCandidate { issue: AcceptanceIssue; pullRequest: { number: number; title: string; body: string; mergedAt: string; mergeSha: string }; chain?: { origin: AcceptanceIssue; issues: number[] } }
+export interface AcceptanceCandidate { issue: AcceptanceIssue; pullRequest: { number: number; title: string; body: string; mergedAt: string; mergeSha: string }; chain?: { origin: AcceptanceIssue; issues: IssueRef[] } }
 /** The repository as the acceptance run sees it. */
 /** What the bug-hunt role (software-factory#716) needs from GitHub, beyond the acceptance port. */
 export interface BugHuntPort {
@@ -51,6 +55,9 @@ export interface PrivateRepositoryPort {
   findIssue(title: string, body: string, labels: string[], since: Date): Promise<number | null>;
   comment(issue: number, body: string): Promise<void>;
   reopen(issue: number): Promise<void>;
+  addLabel(issue: number, label: string): Promise<void>;
+  /** A label that the issue does not carry is no error. */
+  removeLabel(issue: number, label: string): Promise<void>;
 }
 /** What the pentest role (software-factory#822) needs from GitHub beyond the bug-hunt port (source text, advisory, private repository). */
 export interface PentestPort {
@@ -100,7 +107,7 @@ export interface AcceptancePort {
   notify?(text: string): Promise<void>;
   config(): Promise<{ acceptance?: AcceptanceConfig | undefined; docs?: DocsConfig | undefined }>;
   /** Closed `harness:done` tasks whose factory pull request was merged, and closed `sf:abnahme` follow-up issues (with or without pull request); selection filters age, labels and deploy. */
-  candidates(now: Date): Promise<AcceptanceCandidate[]>;
+  candidates(now: Date, companion?: CompanionSource): Promise<AcceptanceCandidate[]>;
   /** A successful deployment of this commit or of a later one on the default branch. */
   deployed(mergeSha: string, environment?: string): Promise<boolean>;
   /** The deployments of the environment according to GitHub (newest first, at most 10, with failed and hanging ones) and the commit of the latest successful one; the broker adds the problem. Without it runs get no deploy context. */
@@ -172,7 +179,7 @@ export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidat
   const eligible = (await port.candidates(now))
     .filter(c => (c.issue.labels.includes('harness:done') || c.issue.labels.includes(followUpLabel)) && !c.issue.labels.some(l => abnahmeLabels.includes(l)))
     .filter(c => { const merged = Date.parse(c.pullRequest.mergedAt); return Number.isFinite(merged) && (merged >= since || c.issue.labels.includes(repeatLabel)) && merged <= now.getTime(); })
-    .sort((a, b) => Date.parse(a.pullRequest.mergedAt) - Date.parse(b.pullRequest.mergedAt) || a.issue.number - b.issue.number);
+    .sort((a, b) => Date.parse(a.pullRequest.mergedAt) - Date.parse(b.pullRequest.mergedAt) || a.issue.number - b.issue.number || (a.issue.repository ?? '').localeCompare(b.issue.repository ?? ''));
   const out: AcceptanceCandidate[] = [];
   for (const c of eligible) {
     if (out.length >= limit) break;
@@ -191,16 +198,30 @@ export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidat
 /** Why the run record is `invalid`: the service's reason, else (no readable or an unexpected response) `invalid-answer`. */
 function invalidReason(response: ServiceResponse | null): string { return response?.status === 'invalid' && response.reason || 'invalid-answer'; }
 
+/** Repository and number together identify an issue; without a repository it is one of the checked repository. */
+const issueKey = (own: string, repository: string | undefined, number: number) => `${(repository ?? own).toLowerCase()}#${number}`;
+/** The prefix before `#n` of the run's pull request in a text on the run's issue: needed only outside the checked repository. */
+const ownPrefix = (r: RunRecord) => r.issueRepository ? r.repository : '';
+
 /** The short result comment of an escalation (no valid answer on several days); the ops issue is named when there is one. */
 function escalationComment(r: RunRecord): string {
-  return `### Abnahme nicht prüfbar\n\nDie automatische Abnahme von #${r.issue} (Pull Request #${r.pullRequest}) lieferte an mehreren Tagen keine gültige Antwort des Agenten. Grund: keine gültige Antwort. Die Aufgabe wird nicht mehr automatisch abgenommen.${followUpNote(r, 'Ops-Issue')}\n`;
+  return `### Abnahme nicht prüfbar\n\nDie automatische Abnahme von #${r.issue} (Pull Request ${ownPrefix(r)}#${r.pullRequest}) lieferte an mehreren Tagen keine gültige Antwort des Agenten. Grund: keine gültige Antwort. Die Aufgabe wird nicht mehr automatisch abgenommen.${followUpNote(r, 'Ops-Issue')}\n`;
 }
 
-/** What a comment in the checked repository says about the follow-up issue: of one in the private repository neither name, number nor link. */
+/** What the result comment says about the follow-up issue. In the checked repository, one in the private repository gets neither name, number nor link. */
 function followUpNote(r: RunRecord, label: string): string {
   if (r.pendingIssue) return `\n\n${label}: für das private Repo vorgemerkt, noch nicht angelegt.`;
   if (!r.followUpIssue) return '';
-  return r.followUpRepository && r.followUpRepository.toLowerCase() !== r.repository.toLowerCase() ? `\n\n${label}: liegt im privaten Repo.` : `\n\n${label}: #${r.followUpIssue}`;
+  const target = (r.issueRepository ?? r.repository).toLowerCase(), followUp = r.followUpRepository ?? r.repository;
+  if (followUp.toLowerCase() === target) return `\n\n${label}: #${r.followUpIssue}`;
+  // For a predecessor in the private repository this line is also how the chain is found again (acceptance-github.ts).
+  return target === r.repository.toLowerCase() ? `\n\n${label}: liegt im privaten Repo.` : `\n\n${label}: ${followUp}#${r.followUpIssue}`;
+}
+
+/** Removes references to the private repository and to the issue there from a text that goes into the checked repository. */
+function withoutPrivate(text: string, repository: string, issue: number): string {
+  const slug = repository.replace(/\./g, '\\.');
+  return text.replace(new RegExp(`(?:https?://github\\.com/)?${slug}(?:/(?:issues|pull)/\\d+|#\\d+)?`, 'gi'), 'privates Repo').replace(new RegExp(`(?<![\\w/])#${issue}\\b`, 'g'), 'das Folge-Issue');
 }
 
 /** The calendar day in Europe/Berlin (YYYY-MM-DD) and the time of day (HH:MM). */
@@ -325,6 +346,22 @@ export class AcceptanceRunner {
     } finally { this.busy = false; }
   }
 
+  /** The candidates of the repository, with the follow-up issues of `acceptance.followUpRepository` when that is usable (software-factory#1089). */
+  private async candidatesOf(port: AcceptancePort, now: Date): Promise<AcceptanceCandidate[]> {
+    const slug = (await port.config()).acceptance?.followUpRepository;
+    if (!slug || slug.toLowerCase() === port.repository.toLowerCase() || !await this.privateRepository(port, slug, 'acceptance')) return port.candidates(now);
+    return port.candidates(now, { repository: slug, failed: error => this.log({ repository: port.repository, role: 'acceptance', outcome: 'private-repository-unavailable',
+      reason: 'unreachable', error: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }) });
+  }
+
+  /** Where comments and labels of an issue go; the private repository is checked before anything is written there. */
+  private async issueTarget(port: AcceptancePort, repository: string | undefined): Promise<Pick<AcceptancePort, 'comment' | 'addLabel' | 'removeLabel'>> {
+    if (!repository) return port;
+    const repo = await this.privateRepository(port, repository, 'acceptance');
+    if (!repo) throw new Error('PRIVATE_REPOSITORY_UNAVAILABLE');
+    return repo;
+  }
+
   private async catchUpFollowUps(port: AcceptancePort): Promise<void> {
     if (!(await port.config()).acceptance?.followUpRepository) return;
     const records = await this.deps.store.list(acceptanceLimits.retentionDays, this.now(), port.repository);
@@ -411,15 +448,18 @@ export class AcceptanceRunner {
       // An escalation whose label failed after the ops issue was opened: only the label is retried, never a second issue.
       if (r.status === 'escalated' && !r.published.label) {
         // Never a label without a result comment.
-        if (!r.published.comment) await port.comment(r.issue, escalationComment(r)).then(() => { r = { ...r, published: { ...r.published, comment: true } }; }).catch(() => undefined);
+        const target = await this.issueTarget(port, r.issueRepository).catch(() => null);
+        if (!target) continue;
+        if (!r.published.comment) await target.comment(r.issue, escalationComment(r)).then(() => { r = { ...r, published: { ...r.published, comment: true } }; }).catch(() => undefined);
         if (!r.published.comment) continue;
-        await port.addLabel(r.issue, acceptanceLabels.not_testable).then(() => this.deps.store.write({ ...r, published: { ...r.published, label: true } })).catch(() => undefined);
+        await target.addLabel(r.issue, acceptanceLabels.not_testable).then(() => this.deps.store.write({ ...r, published: { ...r.published, label: true } })).catch(() => undefined);
       }
     }
     // maxTasksPerDay counts every attempt of the Berlin day, so a restart of the broker after the daily time never gives a second batch.
     const attemptsToday = records.filter(r => r.day === day).length, quota = acceptance.maxTasksPerDay - attemptsToday;
     if (quota <= 0) { this.log({ repository: port.repository, outcome: 'daily-task-limit', attemptsToday }); return 'done'; }
-    const selected = await selectAcceptanceTasks(port, acceptance.maxTasksPerDay + attemptsToday, now,
+    const source: Parameters<typeof selectAcceptanceTasks>[0] = { candidates: at => this.candidatesOf(port, at), deployed: (...args) => port.deployed(...args), files: n => port.files(n) };
+    const selected = await selectAcceptanceTasks(source, acceptance.maxTasksPerDay + attemptsToday, now,
       (c, reason) => this.log({ repository: port.repository, issue: c.issue.number, outcome: 'skipped', reason }), acceptance);
     let taken = 0;
     for (const task of selected) {
@@ -427,7 +467,8 @@ export class AcceptanceRunner {
       // One attempt per task and day; a task with a completed run that was not published yet is not run again.
       // A person's sf:abnahme-wiederholen lifts the earlier result (its label was removed); the attempt of today still counts.
       const repeat = task.issue.labels.includes(repeatLabel);
-      if (records.some(r => r.issue === task.issue.number && (r.day === day || !repeat && (r.status === 'completed' || r.status === 'escalated')))) continue;
+      const key = issueKey(port.repository, task.issue.repository, task.issue.number);
+      if (records.some(r => issueKey(port.repository, r.issueRepository, r.issue) === key && (r.day === day || !repeat && (r.status === 'completed' || r.status === 'escalated')))) continue;
       const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;
       if (remaining <= 0.01) { this.log({ repository: port.repository, outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
       taken++;
@@ -453,8 +494,11 @@ export class AcceptanceRunner {
     const now = this.now();
     const chosen = await chooseInstance(base, task.issue.labels, () => port.files(task.pullRequest.number)), acceptance = chosen.acceptance;
     this.log({ repository: port.repository, issue: task.issue.number, outcome: 'instance-chosen', instance: chosen.id ?? 'default' });
-    const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-${task.issue.number}-${randomBytes(4).toString('hex')}`;
-    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, issue: task.issue.number, issueTitle: task.issue.title.slice(0, 300),
+    const issueRepository = task.issue.repository, key = issueKey(port.repository, issueRepository, task.issue.number);
+    const sameTask = (r: RunRecord) => issueKey(port.repository, r.issueRepository, r.issue) === key;
+    // The run id appears in links in the checked repository: it never carries a number of the private repository.
+    const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${port.repositoryId}-${issueRepository ? 'privat' : task.issue.number}-${randomBytes(4).toString('hex')}`;
+    const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, issue: task.issue.number, issueTitle: task.issue.title.slice(0, 300), ...(issueRepository ? { issueRepository } : {}),
       pullRequest: task.pullRequest.number, status: 'running', outcome: null, trigger: this.dailyTrigger, day: berlinTime(now).day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0,
       criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, instance: chosen.id ?? 'default', ...(task.chain ? { chain: task.chain.issues } : {}), published: { followUp: false, comment: false, label: false } };
     await this.deps.store.create(id);
@@ -478,22 +522,28 @@ export class AcceptanceRunner {
     // A cost that is not credible still counts against the day at the run's budget.
     const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
     if (!response || response.status === 'invalid' || response.status === 'findings' || response.status === 'pentest' || response.status === 'ui-review' || response.status === 'doc-check') {
-      const invalidDays = new Set(earlier.filter(r => r.issue === task.issue.number && (r.status === 'invalid' || r.status === 'escalated')).map(r => r.day)).size + 1;
+      const invalidDays = new Set(earlier.filter(r => sameTask(r) && (r.status === 'invalid' || r.status === 'escalated')).map(r => r.day)).size + 1;
       if (invalidDays >= acceptanceLimits.maxInvalidDays) {
         const privately = !!base.followUpRepository, from = privately ? port.repository : '';
         const title = `Abnahme nicht auswertbar: ${task.issue.title}`.slice(0, 250);
-        const text = `Die automatische Abnahme von ${from}#${task.issue.number} (PR ${from}#${task.pullRequest.number}) lieferte an ${invalidDays} Tagen keine gültige Antwort des Agenten. Die Aufgabe wird nicht mehr automatisch abgenommen und trägt \`${acceptanceLabels.not_testable}\`; bitte von Hand prüfen oder die Abnahme prüfen.`;
+        const text = `Die automatische Abnahme von ${issueRepository ?? from}#${task.issue.number} (PR ${from}#${task.pullRequest.number}) lieferte an ${invalidDays} Tagen keine gültige Antwort des Agenten. Die Aufgabe wird nicht mehr automatisch abgenommen und trägt \`${acceptanceLabels.not_testable}\`; bitte von Hand prüfen oder die Abnahme prüfen.`;
         const number = privately ? null : await port.createIssue(title, text, [opsLabel]);
         // The issue number (or the draft) is stored before the label is set, so a failing label never leads to a second ops issue.
         let escalated: RunRecord = { ...finished, status: 'escalated', reason: invalidReason(response), costUsd: cost, followUpIssue: number, ...(privately ? { pendingIssue: { title, body: text, labels: [opsLabel] } } : {}) };
         if (privately) escalated = await this.deliverFollowUp(port, escalated);
         else await this.deps.store.write(escalated);
-        // The result comment comes first: the label is never set without it.
-        await port.comment(task.issue.number, escalationComment(escalated));
-        await this.deps.store.write({ ...escalated, published: { ...escalated.published, comment: true } });
-        await port.addLabel(task.issue.number, acceptanceLabels.not_testable);
-        if (task.issue.labels.includes(repeatLabel)) await port.removeLabel(task.issue.number, repeatLabel);
-        await this.deps.store.write({ ...escalated, published: { ...escalated.published, comment: true, label: true } });
+        const announce = async () => {
+          const target = await this.issueTarget(port, issueRepository);
+          // The result comment comes first: the label is never set without it.
+          await target.comment(task.issue.number, escalationComment(escalated));
+          await this.deps.store.write({ ...escalated, published: { ...escalated.published, comment: true } });
+          await target.addLabel(task.issue.number, acceptanceLabels.not_testable);
+          if (task.issue.labels.includes(repeatLabel)) await target.removeLabel(task.issue.number, repeatLabel);
+          await this.deps.store.write({ ...escalated, published: { ...escalated.published, comment: true, label: true } });
+        };
+        // A failing private repository never stops the tasks of the checked one; the next pass finishes the escalation.
+        if (issueRepository) await announce().catch(error => this.log({ repository: port.repository, issue: task.issue.number, outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
+        else await announce();
       } else await this.deps.store.write({ ...finished, status: 'invalid', reason: invalidReason(response), costUsd: cost });
       this.log({ repository: port.repository, issue: task.issue.number, outcome: 'invalid', reason: invalidReason(response), invalidDays });
       return 'ok';
@@ -519,7 +569,7 @@ export class AcceptanceRunner {
       const slug = base.followUpRepository;
       // With the private repository the number may be on an older record than `earlier` holds (created by the catch-up).
       const history = slug ? await this.deps.store.list(acceptanceLimits.retentionDays, now, port.repository) : earlier;
-      const same = history.filter(r => r.issue === task.issue.number && r.reason === reason);
+      const same = history.filter(r => sameTask(r) && r.reason === reason);
       const known = same.find(r => r.followUpIssue);
       const opsRepository = known?.followUpRepository;
       let ops = known?.followUpIssue ?? null;
@@ -528,7 +578,7 @@ export class AcceptanceRunner {
         const list = (deployCtx?.deployments ?? []).map(d => `- ${d.sha} ${d.createdAt} ${d.state}`).join('\n') || '- (keine)';
         const from = slug ? port.repository : '';
         const title = `Deploy-Stand passt nicht: ${task.issue.title}`.slice(0, 250);
-        const text = `Die Abnahme von ${from}#${task.issue.number} (PR ${from}#${task.pullRequest.number}) wurde nicht durchgeführt: ${detail}.\n\nMerge-Commit: ${task.pullRequest.mergeSha}\nLetztes erfolgreiches Deployment: ${deployCtx?.deployedSha ?? 'keines'}\nApp laut Versionsangabe: ${line(deployedState?.app ?? notDetermined, 200)}\n\nLetzte Deployments (neueste zuerst):\n${list}\n\nDie Aufgabe wird morgen erneut abgenommen. Bitte den Deploy prüfen.`;
+        const text = `Die Abnahme von ${issueRepository ?? from}#${task.issue.number} (PR ${from}#${task.pullRequest.number}) wurde nicht durchgeführt: ${detail}.\n\nMerge-Commit: ${task.pullRequest.mergeSha}\nLetztes erfolgreiches Deployment: ${deployCtx?.deployedSha ?? 'keines'}\nApp laut Versionsangabe: ${line(deployedState?.app ?? notDetermined, 200)}\n\nLetzte Deployments (neueste zuerst):\n${list}\n\nDie Aufgabe wird morgen erneut abgenommen. Bitte den Deploy prüfen.`;
         if (slug) pendingIssue = { title, body: text, labels: [opsLabel] };
         else ops = await port.createIssue(title, text, [opsLabel]).catch(() => null);
       }
@@ -1149,37 +1199,48 @@ export class AcceptanceRunner {
       // At most one follow-up per run. The chain (original task, then follow-ups) is limited; after that a person gets an sf:ops issue.
       const followUp = record.followUp;
       let number = current.followUpIssue, pendingIssue = current.pendingIssue;
+      const own = record.repository, hidden = record.issueRepository;
+      const key = issueKey(own, hidden, record.issue);
+      const sameIssue = (c: AcceptanceCandidate) => issueKey(own, c.issue.repository, c.issue.number) === key;
       if (!number && !pendingIssue) {
-        const issue = task?.issue ?? (await port.candidates(this.now())).find(c => c.issue.number === record.issue)?.issue;
-        const chain = task?.chain ?? (await port.candidates(this.now()).catch(() => [])).find(c => c.issue.number === record.issue)?.chain;
-        const isFollowUp = issue?.labels.includes(followUpLabel) ?? false;
+        const issue = task?.issue ?? (await this.candidatesOf(port, this.now())).find(sameIssue)?.issue;
+        const chain = task?.chain ?? (await this.candidatesOf(port, this.now()).catch(() => [])).find(sameIssue)?.chain;
+        const isFollowUp = !!hidden || (issue?.labels.includes(followUpLabel) ?? false);
         const all = await this.deps.store.list(365, this.now(), record.repository);
         // Depth of this task in the chain: 0 for the original task, n for the n-th follow-up (found through the follow-up issue numbers of earlier runs).
-        let depth = 0, cursor = record.issue;
-        const seen = new Set<number>();
+        let depth = 0, cursor = { key, number: record.issue };
+        const seen = new Set<string>();
         for (;;) {
-          // Numbers of the private repository are not numbers of this one.
-          const parent = all.find(r => r.followUpIssue === cursor && (r.followUpRepository ?? r.repository).toLowerCase() === record.repository.toLowerCase() && r.issue !== cursor && !seen.has(r.issue));
+          const parent = all.find(r => r.followUpIssue && issueKey(own, r.followUpRepository, r.followUpIssue) === cursor.key
+            && issueKey(own, r.issueRepository, r.issue) !== cursor.key && !seen.has(issueKey(own, r.issueRepository, r.issue)));
           if (!parent) break;
-          seen.add(parent.issue); depth++; cursor = parent.issue;
+          cursor = { key: issueKey(own, parent.issueRepository, parent.issue), number: parent.issue };
+          seen.add(cursor.key); depth++;
         }
         if (isFollowUp && depth === 0) depth = 1;
-        const origin = chain ? String(chain.origin.number) : String(cursor);
+        // The origin is a task of the checked repository; without a readable chain the stored one still names it.
+        const origin = String(chain?.origin.number ?? (hidden ? [...(record.chain ?? [])].reverse().find(x => typeof x === 'number') : cursor.number));
         const evidence = this.link(record.id);
-        const notOk = record.criteria.filter(c => c.result !== 'passed' && c.result !== 'covered_by_ci').map(c => `- ${line(c.criterion, 400)} (${verdict[c.result]}): ${line(c.observed, 500)}`).join('\n');
         const failedRun = outcome === 'failed';
         // An issue for a person goes to the private repository where one is configured (software-factory#1088); a `fix` stays, the Factory implements it here.
         const full = depth >= maxFollowUpChain;
         const privately = !!(await port.config()).acceptance?.followUpRepository && (full || followUp.kind === 'precondition');
         const from = privately ? record.repository : '';
-        const body = `Die Abnahme von ${from}#${record.issue} (Pull Request ${from}#${record.pullRequest}) gegen die laufende App ${failedRun ? 'ist fehlgeschlagen' : 'war nicht möglich'}.\n\n` +
-          `Abnahme-Ursprung: ${from}#${origin}\nAbnahme-Vorgänger: ${from}#${record.issue}\n\n` +
-          `## Beobachtung und Erwartung\n\nBeobachtet: ${line(followUp.observed, 2000)}\n\nErwartet: ${line(followUp.expected, 2000)}\n\n${notOk ? `Monierte Kriterien:\n${notOk}\n\n` : ''}` +
-          `Nachweise (Screenshots, Video, Trace): ${evidence}\n\n## Acceptance criteria\n\n${followUp.acceptanceCriteria.map(c => `- ${line(c, 500)}`).join('\n')}\n`;
+        // A public follow-up of an issue in the private repository says nothing about where that one is.
+        const masked = !privately && !!hidden;
+        const text = (s: string, max: number) => line(masked ? withoutPrivate(s, hidden!, record.issue) : s, max);
+        const predecessor = privately ? `${hidden ?? from}#${record.issue}` : hidden ? 'privat' : `#${record.issue}`;
+        const subject = masked ? `eines Folge-Issues im privaten Repo (Pull Request #${record.pullRequest})` : `von ${hidden ?? from}#${record.issue} (Pull Request ${from}#${record.pullRequest})`;
+        const notOk = record.criteria.filter(c => c.result !== 'passed' && c.result !== 'covered_by_ci').map(c => `- ${text(c.criterion, 400)} (${verdict[c.result]}): ${text(c.observed, 500)}`).join('\n');
+        const body = `Die Abnahme ${subject} gegen die laufende App ${failedRun ? 'ist fehlgeschlagen' : 'war nicht möglich'}.\n\n` +
+          `Abnahme-Ursprung: ${from}#${origin}\nAbnahme-Vorgänger: ${predecessor}\n\n` +
+          `## Beobachtung und Erwartung\n\nBeobachtet: ${text(followUp.observed, 2000)}\n\nErwartet: ${text(followUp.expected, 2000)}\n\n${notOk ? `Monierte Kriterien:\n${notOk}\n\n` : ''}` +
+          `Nachweise (Screenshots, Video, Trace): ${evidence}\n\n## Acceptance criteria\n\n${followUp.acceptanceCriteria.map(c => `- ${text(c, 500)}`).join('\n')}\n`;
         const prefix = failedRun ? 'Abnahme fehlgeschlagen' : 'Abnahme nicht möglich';
+        const subjectTitle = masked ? chain?.origin.title ?? `Pull Request #${record.pullRequest}` : record.issueTitle;
         const draft = full
-          ? { title: `${prefix}: Kette erreicht Höchstlänge: ${record.issueTitle}`.slice(0, 250), body: `${body}\n\nDie Kette der Folge-Issues dieser Abnahme (Ursprung ${from}#${origin}) hat die Höchstlänge von ${maxFollowUpChain} erreicht; es wird kein weiteres Folge-Issue eröffnet, ein Mensch soll den Befund prüfen.`, labels: [opsLabel] }
-          : { title: `${prefix}: ${record.issueTitle}`.slice(0, 250), body, labels: [followUp.kind === 'fix' ? 'harness:managed' : 'sf:needs-human', followUpLabel] };
+          ? { title: `${prefix}: Kette erreicht Höchstlänge: ${subjectTitle}`.slice(0, 250), body: `${body}\n\nDie Kette der Folge-Issues dieser Abnahme (Ursprung ${from}#${origin}) hat die Höchstlänge von ${maxFollowUpChain} erreicht; es wird kein weiteres Folge-Issue eröffnet, ein Mensch soll den Befund prüfen.`, labels: [opsLabel] }
+          : { title: `${prefix}: ${subjectTitle}`.slice(0, 250), body, labels: [followUp.kind === 'fix' ? 'harness:managed' : 'sf:needs-human', followUpLabel] };
         if (privately) pendingIssue = draft;
         else number = await port.createIssue(draft.title, draft.body, draft.labels);
       }
@@ -1188,25 +1249,37 @@ export class AcceptanceRunner {
     }
     if (!current.published.comment) {
       const rows = record.criteria.map(c => `| ${cell(c.criterion).slice(0, 400)} | ${verdict[c.result]} | ${cell(c.observed).slice(0, 500)} |`).join('\n');
-      const body = `### ${headline[outcome]}\n\nAbnahme von #${record.issue} (Pull Request #${record.pullRequest}) gegen die laufende App.\n\n${deployLine(record) ? `${deployLine(record)}\n\n` : ''}| Kriterium | Ergebnis | Beobachtung |\n| --- | --- | --- |\n${rows}\n\n${line(record.summary, 3000)}\n\n` +
+      const body = `### ${headline[outcome]}\n\nAbnahme von #${record.issue} (Pull Request ${ownPrefix(record)}#${record.pullRequest}) gegen die laufende App.\n\n${deployLine(record) ? `${deployLine(record)}\n\n` : ''}| Kriterium | Ergebnis | Beobachtung |\n| --- | --- | --- |\n${rows}\n\n${line(record.summary, 3000)}\n\n` +
         `${followUpNote(current, 'Folge-Issue').trimStart()}${current.followUpIssue || current.pendingIssue ? '\n\n' : ''}Nachweise: ${this.link(record.id)}\n`;
-      await port.comment(record.issue, body);
+      await (await this.issueTarget(port, record.issueRepository)).comment(record.issue, body);
       await save({ published: { ...current.published, comment: true } });
     }
     if (!current.published.label) {
-      await port.addLabel(record.issue, acceptanceLabels[outcome]);
+      const target = await this.issueTarget(port, record.issueRepository);
+      await target.addLabel(record.issue, acceptanceLabels[outcome]);
       // The person's request is spent once the new result label is set, so no further run starts until the label is set again.
-      const requested = task ? task.issue.labels.includes(repeatLabel) : (await port.candidates(this.now()).catch(() => [])).find(c => c.issue.number === record.issue)?.issue.labels.includes(repeatLabel);
-      if (requested) await port.removeLabel(record.issue, repeatLabel);
+      const key = issueKey(record.repository, record.issueRepository, record.issue);
+      const requested = task ? task.issue.labels.includes(repeatLabel) : (await this.candidatesOf(port, this.now()).catch(() => [])).find(c => issueKey(record.repository, c.issue.repository, c.issue.number) === key)?.issue.labels.includes(repeatLabel);
+      if (requested) await target.removeLabel(record.issue, repeatLabel);
       await save({ published: { ...current.published, label: true } });
     }
     // A passed acceptance of a follow-up issue closes the whole chain: result label on every issue before it, the old results removed.
     if (outcome === 'passed' && record.chain?.length && !current.published.chain) {
-      const body = `### Abnahme bestanden\n\nDie Kette der Folge-Issues ist abgenommen: Die Abnahme von #${record.issue} bestand, zusammen mit den Kriterien des Ursprungs. Abschließender Lauf: ${this.link(record.id)}\n`;
-      for (const issue of record.chain) {
-        await port.addLabel(issue, acceptanceLabels.passed);
-        for (const old of [acceptanceLabels.failed, acceptanceLabels.partial, acceptanceLabels.not_testable]) await port.removeLabel(issue, old);
-        await port.comment(issue, body);
+      const chain = record.chain.map(x => typeof x === 'number' ? { repository: undefined, number: x } : x);
+      const mixed = !!record.issueRepository || chain.some(x => x.repository);
+      const own = record.repository;
+      // The checked repository first: a failing private repository does not hold it back.
+      for (const { repository, number } of [...chain].sort((x, y) => Number(!!x.repository) - Number(!!y.repository))) {
+        const done = issueKey(own, repository, number);
+        if (current.published.chainDone?.includes(done)) continue;
+        const at = (repository ?? own).toLowerCase(), from = (record.issueRepository ?? own).toLowerCase();
+        const subject = at === from ? `von #${record.issue}` : at === own.toLowerCase() ? 'eines Folge-Issues im privaten Repo' : `von ${record.issueRepository ?? own}#${record.issue}`;
+        const body = `### Abnahme bestanden\n\nDie Kette der Folge-Issues ist abgenommen: Die Abnahme ${subject} bestand, zusammen mit den Kriterien des Ursprungs. Abschließender Lauf: ${this.link(record.id)}\n`;
+        const target = await this.issueTarget(port, repository);
+        await target.addLabel(number, acceptanceLabels.passed);
+        for (const old of [acceptanceLabels.failed, acceptanceLabels.partial, acceptanceLabels.not_testable]) await target.removeLabel(number, old);
+        await target.comment(number, body);
+        if (mixed) await save({ published: { ...current.published, chainDone: [...current.published.chainDone ?? [], done] } });
       }
       await save({ published: { ...current.published, chain: true } });
     }

@@ -58,7 +58,9 @@ export const runRecordSchema = z.strictObject({
   /** Role of the run; absent in records of the acceptance role written before the roles existed. */
   role: acceptanceRoleName.optional(),
   /** The task of an acceptance run; 0 for a bug-hunt run (it has no task). */
-  issue: z.number().int().min(0), issueTitle: z.string(), pullRequest: z.number().int().min(0),
+  issue: z.number().int().min(0), issueTitle: z.string(),
+  /** Repository of `issue` when it is a follow-up issue in `acceptance.followUpRepository` (software-factory#1089); absent means the checked repository. */
+  issueRepository: z.string().optional(), pullRequest: z.number().int().min(0),
   /** completed: a valid answer; deferred: a limit or an unreachable service, chosen again tomorrow; invalid: the answer did not fit; escalated: three invalid days, an sf:ops issue was opened. */
   status: z.enum(['running', 'completed', 'deferred', 'invalid', 'escalated']),
   reason: z.string().optional(),
@@ -78,7 +80,8 @@ export const runRecordSchema = z.strictObject({
   /** An issue for a person that does not exist yet in `acceptance.followUpRepository`; a later pass creates it. */
   pendingIssue: z.strictObject({ title: z.string(), body: z.string(), labels: z.array(z.string()) }).optional(),
   /** Issues of the follow-up chain (predecessors and origin) that get the result label when the run passes. */
-  chain: z.array(z.number().int().positive()).max(20).optional(),
+  /** A plain number is an issue of the checked repository. */
+  chain: z.array(z.union([z.number().int().positive(), z.strictObject({ repository: z.string(), number: z.number().int().positive() })])).max(20).optional(),
   /** Bug-hunt run: the findings and what became of each. */
   findings: z.array(findingRecordSchema).max(20).optional(),
   /** Bug-hunt run: the re-check of closed findings of the private repository (software-factory#796); `done` once the comment (and the reopening) is written. */
@@ -94,7 +97,9 @@ export const runRecordSchema = z.strictObject({
   /** Ui-review run: the design suggestions and what became of each (the defects are `findings`). */
   suggestions: z.array(suggestionRecordSchema).max(20).optional(),
   /** The GitHub steps already done, so a crash between them never repeats one. */
-  published: z.strictObject({ followUp: z.boolean(), comment: z.boolean(), label: z.boolean(), chain: z.boolean().optional() })
+  published: z.strictObject({ followUp: z.boolean(), comment: z.boolean(), label: z.boolean(), chain: z.boolean().optional(),
+    /** Chain issues (`repository#number`) already labeled and commented, when the chain reaches into the private repository. */
+    chainDone: z.array(z.string()).optional() })
 });
 export type RunRecord = z.infer<typeof runRecordSchema>;
 
