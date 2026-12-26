@@ -73,6 +73,10 @@ export const runRecordSchema = z.strictObject({
   followUp: z.strictObject({ kind: z.enum(['fix', 'precondition']).default('fix'), title: z.string(), observed: z.string(), expected: z.string(), acceptanceCriteria: z.array(z.string()) }).nullable(),
   files: z.array(fileEntry),
   followUpIssue: z.number().int().positive().nullable(),
+  /** Repository of `followUpIssue` (software-factory#1088); absent means the checked repository. */
+  followUpRepository: z.string().optional(),
+  /** An issue for a person that does not exist yet in `acceptance.followUpRepository`; a later pass creates it. */
+  pendingIssue: z.strictObject({ title: z.string(), body: z.string(), labels: z.array(z.string()) }).optional(),
   /** Issues of the follow-up chain (predecessors and origin) that get the result label when the run passes. */
   chain: z.array(z.number().int().positive()).max(20).optional(),
   /** Bug-hunt run: the findings and what became of each. */
