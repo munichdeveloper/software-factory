@@ -176,6 +176,11 @@ export function githubAcceptancePort(a: { repositoryId: number; repository: stri
             // `since` filters by update time: a closing after the last run is an update, so the issue is listed; the closing time decides.
             return (await findings('closed', since.toISOString(), label)).filter(i => !i.pull_request && i.closed_at && Date.parse(i.closed_at) >= since.getTime()).map(i => ({ number: i.number, title: i.title, body: i.body ?? '' }));
           },
+          async findIssue(title, body, labels, since) {
+            const c = await api(), plain = (text: string) => text.replace(/\r\n/g, '\n').trim();
+            const issues = await c.paginate(c.issues.listForRepo, { ...target, state: 'all', labels: labels.join(','), since: since.toISOString(), per_page: 100 }, (r, done) => { if (r.data.length < 100) done(); return r.data; });
+            return issues.find(i => !i.pull_request && plain(i.title) === plain(title) && plain(i.body ?? '') === plain(body))?.number ?? null;
+          },
           async createIssue(title, body, labels) { return (await (await api()).issues.create({ ...target, title, body, labels })).data.number; },
           async comment(issue, body) { await (await api()).issues.createComment({ ...target, issue_number: issue, body }); },
           async reopen(issue) { await (await api()).issues.update({ ...target, issue_number: issue, state: 'open' }); }
