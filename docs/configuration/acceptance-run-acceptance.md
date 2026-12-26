@@ -29,7 +29,7 @@ acceptance:
   - **Access:** the same own client as for `privateRepository` (installation looked up at run time and listed in `GITHUB_ALLOWED_INSTALLATION_IDS`, token for this repository only with `issues: write`). A person creates the repository and installs the GitHub App on it. Before every write the Factory checks that the repository is private.
   - **Result comment:** in the checked repository it only says that the follow-up issue is in the private repository, without name, number or link.
   - **Unusable repository:** no issue is created in the checked repository. Result comment and label are set, the run keeps the issue's draft (`pendingIssue`), and a later regular pass creates it, at most once. The log names the reason (`private-repository-unavailable`, same reasons as above). Drafts are lost when the run is removed after the retention of 30 days.
-  - **Not yet:** closing an issue in that repository does not start a new acceptance (a separate task).
+  - **Acceptance after closing (software-factory#1089):** a closed issue labelled `sf:abnahme` in that repository, created by the Factory's GitHub App, is a candidate for a new acceptance; issues of other authors are ignored. This requires the repository to be usable and private. Otherwise the acceptances of the checked repository run as usual and the log names the reason (`private-repository-unavailable`). Details: „Abnahme nach dem Schließen im privaten Repo“ in [operations](../operations/acceptance-run-abnahmelauf.md#acceptance-run-abnahmelauf).
 
 **`acceptance.api` (optional): API-Aufrufe für Backend-Tickets**
 
