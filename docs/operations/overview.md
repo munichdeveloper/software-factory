@@ -33,7 +33,9 @@ By default the coding sandbox has no network; `workers.coding.registries` opens 
 (see below). Coding runs install the root `package-lock.json` before the agent starts. A worker
 that needs a new npm dependency adds it to `package.json` only; the harness then resolves `package-lock.json` after the
 agent (on copies, `--package-lock-only --ignore-scripts`, public registry, no npm configuration of the checkout), and a
-rework resolves it the same way before `npm ci` (letterflow#34). If installing the locked dependencies still fails, the
+rework resolves it the same way before `npm ci` (letterflow#34). A merge-conflict rework that leaves conflict markers
+in `package.json` or `package-lock.json` installs with the base's two files instead; the worker still gets the
+conflicted versions and resolves them (#1097). If installing the locked dependencies still fails, the
 run ends with `WORKSPACE_DEPENDENCIES_FAILED` and costs an attempt, unlike a runner failure. The merge review sees npm
 lockfiles as their list of added, changed and removed packages, not as a raw diff. With a
 validation plan the project's build and tests run in the separate hosted validation job; a worker that reports

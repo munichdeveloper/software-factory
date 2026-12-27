@@ -165,6 +165,14 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '22'
+      # The Factory's own files for the steps below: the npm conflict helper and the Maven toolchain detection.
+      - if: ${{ hashFiles('target/package-lock.json', 'target/pom.xml') != '' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: munichdeveloper/software-factory
+          ref: ${{ inputs.factory-ref }}
+          path: .runtime/factory
+          persist-credentials: false
       # A rework continues the previous attempt, whose offline worker may have changed package.json without being able
       # to resolve package-lock.json; npm ci would then refuse the workspace (letterflow#34). Resolve the lockfile on
       # copies of the two files: scripts off, the public registry, no npm configuration of the checkout. The worker sees
@@ -179,6 +187,8 @@ jobs:
           set -uo pipefail
           [[ -f package.json && ! -L package.json && -f package-lock.json && ! -L package-lock.json ]] || exit 0
           if git diff --quiet --no-ext-diff --no-textconv "$SF_BASE_SHA" -- package.json; then exit 0; fi
+          # npm would resolve a conflicted lockfile itself; the markers are for the worker to resolve (#1097).
+          if bash "$GITHUB_WORKSPACE/.runtime/factory/scripts/npm-conflict-base.sh" conflicted; then exit 0; fi
           if ! jq -e 'type == "object" and (has("workspaces") | not)' package.json >/dev/null 2>&1; then
             echo "package.json changed but is no plain npm manifest; package-lock.json left as is"; exit 0
           fi
@@ -198,7 +208,13 @@ jobs:
         timeout-minutes: 5
         # The checkout's .npmrc is target content (npm expands environment variables in it, and some settings run
         # programs), so npm runs as sf-validator with an empty environment: it never sees the job's runtime token.
+        # After a merge conflict npm installs with the base's package files; the worker gets the conflicted ones (#1097).
+        env:
+          SF_BASE_SHA: ${{ needs.validate.outputs.base-sha }}
         run: |
+          conflict="$GITHUB_WORKSPACE/.runtime/factory/scripts/npm-conflict-base.sh"
+          stash="$(mktemp -d)"
+          bash "$conflict" swap "$SF_BASE_SHA" "$stash"
           getent passwd sf-validator >/dev/null || sudo adduser --system --home /home/sf-validator --shell /bin/bash --group sf-validator
           sudo install -d -o sf-validator -g sf-validator /home/sf-validator
           sudo chmod o+x /home/runner /home/runner/work "$GITHUB_WORKSPACE"
@@ -206,16 +222,10 @@ jobs:
           sudo -n -u sf-validator -- env -i HOME=/home/sf-validator PATH="$PATH" npm ci --ignore-scripts --no-audit --no-fund || status=$?
           sudo pkill -KILL -u sf-validator || true
           sudo chown -R "$(id -u):$(id -g)" .
+          bash "$conflict" restore "$stash"
           [[ -z "${status:-}" ]] || exit "$status"
       # Maven repositories (target/pom.xml): JDK and Maven before the agent starts, whatever the runner image has (SF #842).
       # The Factory's runner pool has neither, ubuntu-latest has both; without them the agent codes blind and ends blocked.
-      - if: ${{ hashFiles('target/pom.xml') != '' }}
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: munichdeveloper/software-factory
-          ref: ${{ inputs.factory-ref }}
-          path: .runtime/factory
-          persist-credentials: false
       - id: maven-toolchain
         if: ${{ hashFiles('target/pom.xml') != '' }}
         run: node .runtime/factory/bundle/factory.cjs maven-toolchain --source "$GITHUB_WORKSPACE/target"
