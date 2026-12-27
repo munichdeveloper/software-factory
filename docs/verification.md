@@ -63,5 +63,6 @@ changes. Then these rules must hold:
 
 Named scenarios cover the known sequences; a seeded random search runs 150 sequences per mode in CI
 (no gate, ready label, human gate, two workers, and two modes in which successful results open pull requests
-that people merge or close). `SF_SCENARIO_SEEDS=2500 npx vitest run tests/scenarios.test.ts`
+that people merge or close). The random search lives in `tests/scenarios-sequences-*.test.ts` (shared code in
+`tests/scenario-explore.ts`), so its modes run in parallel. `SF_SCENARIO_SEEDS=2500 npx vitest run tests/scenarios-sequences`
 searches deeper; a failing seed replays exactly and prints its event log.
