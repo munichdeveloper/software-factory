@@ -8,6 +8,7 @@ import { reconstruct, type Task } from '../state/reconstruct.js';
 import { priorityLabels } from '../state/lifecycle.js';
 import type { Snapshot, Status } from '../types.js';
 import type { Execution } from '../state/reconstruct.js';
+import type { LoopHold } from '../state/loop.js';
 import { reworkOf, retryOf } from './coding-context.js';
 import type { MergeProgress } from './merge.js';
 import { chatgptBusyCode, chatgptBusyReason, providerHoldCode, type AccountLimitView, type ProviderHoldView } from './provider-hold.js';
@@ -40,6 +41,8 @@ export interface QueueEntry {
   waitsForSlot: boolean;
   dependsOn: number[];
   pullRequests: string[];
+  /** The Manager's loop check for the task, also where an ops order or a spent retry budget leaves the hold out (#1011). */
+  loopDetected?: LoopHold;
   /**
    * The coding attempts of the current task version, oldest first (at most 10): what each one was for, how far it got
    * and how its independent validation ended. Refused starts are no attempt and are left out.
@@ -203,6 +206,7 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     issueNumber: task.issue.number, title: task.issue.title, url: `https://github.com/${repository}/issues/${task.issue.number}`, stage,
     status: task.desiredStatus, labels: task.issue.labels, priority: label ? label.replace('harness:priority-', '') as QueueEntry['priority'] : null,
     attempts: { used: task.attemptsUsed, max: task.attemptLimit },
+    ...(task.loopDetected ? { loopDetected: task.loopDetected } : {}),
     since: startedAt ?? (stage === 'closed' ? merged?.mergedAt ?? task.issue.updatedAt : stage === 'queued' || stage === 'awaiting-grant' ? task.issue.readyAt ?? task.issue.updatedAt : task.latest?.at ?? task.issue.updatedAt),
     run: active && startedAt ? { executionId: active.input.executionId, phase: active.runtime?.phase ?? null, startedAt } : null,
     reason, retryAt: stage === 'refused' && task.refusal?.waiting ? task.refusal.until : null, waitsForSlot: stage === 'queued' && waitsForSlot,
