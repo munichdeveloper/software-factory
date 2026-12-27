@@ -1,7 +1,8 @@
 **Actions instead of a change** (software-factory#817). One place decides what a hanging pull request needs: the ops run. The merge
 pass starts no rework for a red required check; `execution.maxRetries` does not limit it. Besides changing code, a run may propose
-one of two actions, by leaving the workspace unchanged and starting its summary with `Action: rerun_failed_checks` or `Action: wait`
-(the context of every run names both). The broker carries it out, once per run:
+one of seven actions, by leaving the workspace unchanged and starting its summary with `Action: <kind>`: `rerun_failed_checks`, `wait`,
+`update_branch`, `ready_for_review`, `rereview`, `ask` or `follow_up_issue` (the instruction of every run names them). The broker carries
+it out, once per run. The first two are described here, the others below:
 - `rerun_failed_checks`: it restarts the failed jobs (`rerun-failed-jobs`) of the workflow runs of the current head that contain a red
   required check, without a new commit. If the checks are red again, the changed state gets the next run.
 - `wait`: it does nothing and orders no further run for this state. The agent looks again at the next change of state (an approval
