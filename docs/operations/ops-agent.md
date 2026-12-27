@@ -148,7 +148,7 @@ reconciliation uses. Settings:
 | `src/runtime/ops-agent.ts` | Core: detection (`detectStuck`, inbox events through `eventKind`), the ops run (`opsRunContext`, limits, masking), issue text, daily limits, `approvedActions`, `resolveConflict`, the `OpsAgent` timers (full pass, inbox check) |
 | `src/runtime/ops-agent-github.ts` | One repository as the agent sees it: queue view, merge pass steps, open pull requests, sanity findings, the ops run's order and job-log tails, the `sf:ops` issue calls |
 | `src/runtime/main.ts` | Builds one such repository view per binding and starts the agent next to the reconcile schedule |
-| `src/runtime/store.ts` | Tables (runtime PostgreSQL) `factory_ops_actions`: every action and issue once per key, the counts behind the limits; `factory_ops_inbox`: the agent's inbox of events; `factory_ops_seen`: the first-seen time of each state (stalled clock) |
+| `src/runtime/store.ts` | Tables (runtime PostgreSQL) `factory_ops_actions`: every action and issue once per key, the counts behind the limits; `factory_ops_inbox`: the agent's inbox of events; `factory_ops_seen`: the first-seen time of each state (stalled clock); for `deploy-failed`: `factory_deploy_state`: the deploy state per repository and environment; `factory_deploy_cursor`: the event bus cursor |
 | `src/runtime/deploy-events.ts` | Deploy events of the event bus: poller, event filter, state per repository and environment |
 | `src/runtime/incidents.ts` | Incident log and intervention rate (software-factory#437) it writes into |
 | `tests/ops-agent.test.ts` | Tests |
