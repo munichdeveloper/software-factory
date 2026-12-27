@@ -1,4 +1,5 @@
 import type { Account } from '../llm/exhaustion.js';
+import { applyDeploy, deployFailureOf, type DeployEvent, type DeployFailure, type DeployState } from './deploy-events.js';
 import { Pool, type PoolClient } from 'pg';
 import { usageRecordSchema, type UsageEntry, type UsageRecord } from './usage.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -138,7 +139,35 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
         id integer PRIMARY KEY CHECK (id = 1), holder text NOT NULL, expires_at timestamptz NOT NULL);
       CREATE TABLE IF NOT EXISTS factory_runtime_account_limits (
         account text PRIMARY KEY, kind text NOT NULL, exhausted_at timestamptz NOT NULL, reset_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now());
-      CREATE TABLE IF NOT EXISTS factory_ops_seen (key text PRIMARY KEY, fingerprint text NOT NULL, since timestamptz NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS factory_ops_seen (key text PRIMARY KEY, fingerprint text NOT NULL, since timestamptz NOT NULL);
+      CREATE TABLE IF NOT EXISTS factory_deploy_state (
+        repository_id bigint NOT NULL, environment text NOT NULL, state jsonb NOT NULL, PRIMARY KEY(repository_id, environment));
+      CREATE TABLE IF NOT EXISTS factory_deploy_cursor (id integer PRIMARY KEY CHECK (id = 1), cursor text NOT NULL);`);
+  }
+  /** The last processed cursor of the event bus (deploy-events.ts); null before the first one. */
+  async deployCursor(): Promise<string | null> {
+    const { rows } = await this.pool.query<{ cursor: string }>('SELECT cursor FROM factory_deploy_cursor WHERE id=1');
+    return rows[0]?.cursor ?? null;
+  }
+  /** Applies deploy events to the state per repository and environment and stores the cursor, in one transaction. */
+  async deployApply(cursor: string, events: DeployEvent[]): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const e of events) {
+        const { rows } = await client.query<{ state: DeployState }>('SELECT state FROM factory_deploy_state WHERE repository_id=$1 AND environment=$2 FOR UPDATE', [e.repositoryId, e.environment]);
+        await client.query(`INSERT INTO factory_deploy_state(repository_id,environment,state) VALUES($1,$2,$3)
+          ON CONFLICT(repository_id,environment) DO UPDATE SET state=$3`, [e.repositoryId, e.environment, JSON.stringify(applyDeploy(rows[0]?.state ?? null, e))]);
+      }
+      await client.query('INSERT INTO factory_deploy_cursor(id,cursor) VALUES(1,$1) ON CONFLICT(id) DO UPDATE SET cursor=$1', [cursor]);
+      await client.query('COMMIT');
+    } catch (error) { await client.query('ROLLBACK'); throw error; }
+    finally { client.release(); }
+  }
+  /** The environments of a repository whose last production deploy failed. */
+  async deployFailures(repositoryId: number): Promise<DeployFailure[]> {
+    const { rows } = await this.db().query<{ environment: string; state: DeployState }>('SELECT environment, state FROM factory_deploy_state WHERE repository_id=$1 ORDER BY environment', [repositoryId]);
+    return rows.flatMap(r => deployFailureOf(r.environment, r.state) ?? []);
   }
   /** The global account limits (provider-hold.ts, SF #590): one row per exhausted or deactivated account, across all repositories. */
   async accountLimits(): Promise<{ account: Account; kind: 'subscription' | 'api'; at: string; resetAt: string | null }[]> {

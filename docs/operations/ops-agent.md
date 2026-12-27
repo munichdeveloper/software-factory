@@ -15,29 +15,25 @@ state did not change for 30 minutes; a pull request the merge pass left to the a
 like any other and gets its run. Not stuck: a closed task, a task no person granted, a run at the approval gate, a run approval
 above the subscription limit (the quota pause).
 
-**Inbox and wake-up** (software-factory#482). The core modules still never call the agent. After every reconciliation the broker
-derives its task events (`src/runtime/events.ts`); the newly recorded `attention_required` events (reasons `retries_exhausted`,
-`rework_exhausted`, `blocked_without_pr` and `review_rejected`: the merge review rejected the task's own open pull request for its
-current head and no rework is left or running, once per task version and head; a task that also used up its attempts keeps
-`retries_exhausted`) also go into the agent's inbox, the table
-`factory_ops_inbox` in the runtime PostgreSQL. Conflicts handed over are no events yet; they stay with the 15-minute pass.
-- **Wake-up.** Every minute the agent looks into the inbox, a database read: with no new event there is no GitHub request and no
-  model call. For each repository with a new event it runs a pass for that repository at once, at most once per repository and
-  minute (events of the pause wait). A pass for one repository leaves the issues of other repositories and the collective issue to
-  the full pass. The full 15-minute pass stays the safety net; it also takes new events and is tried again a minute later when an
-  inbox pass was running at its time.
-- **Consumed once, after the pass.** A new event is marked consumed only after the pass that read it has looked at its repository.
-  A restart or a failed read of the repository before that leaves it new, so the next inbox check takes it; no event is lost.
-- **The event becomes the stuck item.** The detection builds the item from the event (kind from the reason: `review-rejected`,
-  `failed`, `blocked`; task; pull request) under the key the rest of the detection gives that task or pull request, with the same
-  context, ops run, limits and fingerprints; an item whose ops run was ordered at this state gets no second one. A consumed event stays
-  the item in every later pass (full or inbox) as long as the observation still shows it: the pull request is open at the event's
-  head, the task is there and not closed or waiting for a person, and for `failed`/`blocked` the task is still failed or blocked.
-  Then the event is removed and its issue closes like any other. So an issue opened from an event is not closed by the next pass,
-  and the same state found as `stalled` after 30 minutes is the same item and state, with no second run.
-- **Stalled clock.** "Unchanged for 30 minutes" stays only for hangs without an event. The first-seen time of a state is stored in
-  `factory_ops_seen`, so a broker restart does not start the clock again, and the base commit is no part of the pull request's
-  state, so a moved base alone is no progress.
+**Failed production deploys** (software-factory#1106, kind `deploy-failed`). The broker polls the Business OS event bus
+(`GET <address>/api/events`, token as `Authorization: Bearer`) at its start and every 5 minutes, all pages until `hasMore` is false.
+Only `deployment.completed` and `deployment.failed` events with `data.version` 1, `data.production` true and a registered
+repository (by `data.repositoryId`) count; everything else is skipped. The cursor (`factory_deploy_cursor`) and the state per
+repository and environment (`factory_deploy_state`) are stored in one transaction and survive a restart. The event's `time`
+decides, so duplicate and late deliveries do not move the state wrongly. Once 30 minutes have passed since the first failure after
+the last success, the item is stuck: repository-wide, one issue per repository and environment in the factory repository, no ops
+run. Further failures neither reset the clock nor open a second issue. The issue names repository, environment, commit, time and
+link of that first failure; check the current deploy state in the repository first. The next successful deploy of the environment
+ends the hang and the agent closes the issue. Deploys that never start or never finish send no event and are not seen.
+
+- `FACTORY_EVENT_BUS_URL` (base address of the Business OS) and `FACTORY_EVENT_BUS_TOKEN`: if either is missing, nothing is
+  polled, no `deploy-failed` item is reported (an open one is closed) and everything else runs unchanged. In the production Compose
+  stack both are Compose variables, empty by default; values in `broker.env` or `.sf-deploy.env` are overridden by these entries.
+- **Outage.** If the bus is unreachable, answers with an error or invalid JSON or takes longer than 15 seconds, the broker logs
+  `factory-event-bus-failed` with a code (never the token or the address), keeps the cursor and tries again after 5 minutes.
+  Reconciliation, starts, merges and ops passes go on; known failures stay reported.
+
+**Inbox and wake-up** (software-factory#482): task events wake the agent within a minute; see [ops-agent-inbox-and-wake-up.md](ops-agent-inbox-and-wake-up.md).
 
 **Actions instead of a change** (software-factory#817): besides code, an ops run may propose one of seven actions (`rerun_failed_checks`, `wait`, `update_branch`, `ready_for_review`, `rereview`, `ask`, `follow_up_issue`); see [ops-run-actions.md](ops-run-actions.md).
 
@@ -143,6 +139,7 @@ reconciliation uses. Settings:
 - `FACTORY_OPS_AGENT=off` turns it off (default: on).
 - `FACTORY_OPS_HOME_REPOSITORY` is the repository for repository-wide issues and the collective issue (default
   `munichdeveloper/software-factory`).
+- `FACTORY_EVENT_BUS_URL` and `FACTORY_EVENT_BUS_TOKEN` turn on the failed-deploy detection (above).
 
 **Files.**
 
@@ -152,6 +149,7 @@ reconciliation uses. Settings:
 | `src/runtime/ops-agent-github.ts` | One repository as the agent sees it: queue view, merge pass steps, open pull requests, sanity findings, the ops run's order and job-log tails, the `sf:ops` issue calls |
 | `src/runtime/main.ts` | Builds one such repository view per binding and starts the agent next to the reconcile schedule |
 | `src/runtime/store.ts` | Tables (runtime PostgreSQL) `factory_ops_actions`: every action and issue once per key, the counts behind the limits; `factory_ops_inbox`: the agent's inbox of events; `factory_ops_seen`: the first-seen time of each state (stalled clock) |
+| `src/runtime/deploy-events.ts` | Deploy events of the event bus: poller, event filter, state per repository and environment |
 | `src/runtime/incidents.ts` | Incident log and intervention rate (software-factory#437) it writes into |
 | `tests/ops-agent.test.ts` | Tests |
 

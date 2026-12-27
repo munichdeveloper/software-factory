@@ -20,7 +20,7 @@ import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, opsA
  * the sanity findings and the open pull requests from the GitHub API. Nothing here calls a model.
  */
 export function githubOpsRepository(a: { repositoryId: number; repository: string; api: Octokit; config(): Promise<Config>; queue: QueueBoard; merge?: RuntimeMerge;
-  store: RuntimeStore; mergePort(config: Config): MergePort; conflictRun?: ConflictRunner; notice?(text: string): Promise<void> }): OpsRepository {
+  store: RuntimeStore; mergePort(config: Config): MergePort; deploys?: boolean; conflictRun?: ConflictRunner; notice?(text: string): Promise<void> }): OpsRepository {
   const [owner, repo] = a.repository.split('/') as [string, string];
   /** Output of a check is data: no control characters, one line, bounded. */
   const inert = (text: string, max: number) => [...text].map(c => c < ' ' || c === String.fromCharCode(127) ? ' ' : c).join('').replace(/\s+/g, ' ').trim().slice(0, max);
@@ -280,7 +280,9 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       }
       const findings = (await a.store.findings(a.repositoryId)).filter(f => !f.resolvedAt)
         .map(f => ({ key: f.key, kind: f.kind, issueNumber: f.issueNumber, detail: f.detail, firstSeen: f.firstSeen }));
-      return { ...empty, tasks, pulls, findings, redBases, failure: view?.failure ?? null, maxCostUsd: (config.workers.coding && config.workers.coding.maxCostUsd) || null };
+      // Only with a configured event bus: without it a stored state would never be updated.
+      const deploys = a.deploys ? await a.store.deployFailures(a.repositoryId) : [];
+      return { ...empty, tasks, pulls, findings, redBases, deploys, failure: view?.failure ?? null, maxCostUsd: (config.workers.coding && config.workers.coding.maxCostUsd) || null };
     },
     issues: {
       async open() { return (await a.api.paginate(a.api.issues.listForRepo, { owner, repo, labels: opsLabel, state: 'open', per_page: 100 })).filter(i => !i.pull_request).map(issue); },
