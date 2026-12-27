@@ -127,6 +127,8 @@ export interface Task {
   refusal?: AdmissionRefusal;
   /** The task is held back from a new run: the last two runs ended the same way on unchanged input, or runs without a result pause it (#675). */
   loop?: LoopHold;
+  /** What loopHold found, also where `loop` is left out for an ops order or a spent retry budget; the ops agent reads it. */
+  loopDetected?: LoopHold;
   /** Fingerprint of the input a run started now would have; the Manager records it with the run's intent. */
   inputNow: string;
   /** Set while the last execution of the current task version waits for, or has just received, the approval of a run beyond the subscription cap. */
@@ -506,7 +508,7 @@ export function reconstruct(snapshot: Snapshot, config: Config, now = new Date()
     return { issue, version, status: issueStatus(issue) ?? 'backlog', desiredStatus, events, executions, latest, attemptsUsed, conflictReworks, conflictReworkAllowed, ...(conflictReworkFor ? { conflictReworkFor } : {}), opsReworks, ...(opsOrderRefused ? { opsOrderRefused } : {}), ...(opsRunOrder ? { opsRun: { ...(opsRunData?.type === 'ops_run_requested' && opsRunData.opsContext ? { context: opsRunData.opsContext } : {}) } } : {}), ...(rejectedNoRework ? { rejectedNoRework, ...(requestedBy ? { rejectedHead: requestedBy.head } : {}) } : {}), nextAttempt, attemptLimit,
       ...(rescueAvailable ? { rescueDue: true } : {}),
       ...(reviews.length > 1 ? { progress: reviews.map(r => r.blocking.length) } : {}), ...(progressExtra ? { progressExtra } : {}),
-      ...(refusal ? { refusal } : {}), ...(held ? { loop: held } : {}), inputNow: currentInput, ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
+      ...(refusal ? { refusal } : {}), ...(held ? { loop: held } : {}), ...(loop ? { loopDetected: loop } : {}), inputNow: currentInput, ...(subscriptionApproval ? { subscriptionApproval } : {}), openFollowups, ...(split ? { splitParts: split.parts.map(i => i.number) } : ownParts.length ? { splitPending: ownParts } : {}),
       ...(previousPart ? { waitsForPart: previousPart.number } : {}),
       blocked: !!blockReason, blockReason, opsUnblocked, automaticBlockCause: reworkable && automaticBlockCause === 'worker' ? undefined : automaticBlockCause, hasOpenPR, hasClosingMerge, ...(dokuAbandoned ? { dokuAbandoned } : {}), criteria, dependsOn: deps, metaProblems: [...metaProblems, ...prProblems], reworkable,
       ...(reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? 'review', ...(requestedBy?.cause === 'ops' && requestedBy.opsContext ? { reworkContext: requestedBy.opsContext } : {}) } : {}), ...(reworkFrom ? { reworkFrom } : {}), ...(reworkBridge ? { reworkBridge } : {}),

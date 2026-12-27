@@ -8,6 +8,9 @@ import { setLlmCallSink, type LlmCallRecord } from '../src/llm/analytics.js';
 import type { Incident } from '../src/runtime/incidents.js';
 import { opsAuditContextMax, type NewOpsAuditEntry } from '../src/runtime/ops-audit.js';
 import type { OpsInboxEvent } from '../src/runtime/events.js';
+import { queueEntries } from '../src/runtime/queue.js';
+import { encodeEvent } from '../src/state/events.js';
+import { World } from './scenario-world.js';
 
 const start = new Date('2026-12-03T10:00:00Z');
 let clock = start.getTime();
@@ -994,6 +997,53 @@ describe('ops agent ops run', () => {
       expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain('zurückgehalten');
     });
   });
+  describe('the held loop ends with the input (#1011)', () => {
+    /** Two equal failures, the second one an ops run, as the Manager journals them; then `change`, and one pass of the ops agent. */
+    async function afterLoop(change: (w: World, first: string) => void) {
+      const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
+      const w = new World({ rework: true, maxRetries: 5 }); w.open(1); await w.tick();
+      const fail = async () => {
+        const id = w.running()[0]!.snapshot.admission.input.executionId;
+        // The runtime stamps the result with the wall clock; it must agree with the world's clock for the run minutes.
+        vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(w.now);
+        try { await w.finish(id, 'failed', 'WORKER_FAILED'); } finally { vi.useRealTimers(); }
+        await w.tick(); await w.tick(); await w.tick();
+        return id;
+      };
+      const first = await fail();
+      // The Manager's retry is the second equal failure; the loop then holds, and the ops agent orders its one run.
+      await fail();
+      const rows = w.github.state.comments.get(1)!;
+      rows.push({ id: 900, author: 'github-actions[bot]', createdAt: w.now.toISOString(), body: encodeEvent({ version: 1, key: 'ops-run-requested:0', at: w.now.toISOString(),
+        correlationId: 'ops-agent', data: { type: 'ops_run_requested', reviewKey: 'f'.repeat(64) } }) });
+      await w.tick(); await w.tick();
+      await fail();
+      change(w, first);
+      const snapshot = await w.github.snapshot();
+      const queue = { view: () => ({ repositories: [{ entries: queueEntries(snapshot, w.cfg, { decisions: [] } as never, w.github.repository, new Map(), w.now) }] }) };
+      const api = { paginate: async () => w.github.state.comments.get(1)!.map(c => ({ id: c.id, body: c.body, user: { login: c.author }, created_at: c.createdAt })),
+        issues: { get: async () => ({ data: { body: w.issue(1).body } }) } } as never;
+      const port = githubOpsRepository({ repositoryId: 42, repository: w.github.repository, api, store: {} as never, queue: queue as never, mergePort: () => ({}) as never, config: async () => w.cfg });
+      const context = await port.context!({ task: 1, pullRequest: null });
+      const ops = runWorld({ obs: { tasks: [task({ stage: 'failed', status: 'failed', labels: ['harness:failed'] })], pulls: [] }, context });
+      await ops.pass();
+      return { context, reasons: ops.logs.filter(l => l.event === 'factory-ops-item').map(l => l.reason) };
+    }
+    it('holds the task on an unchanged input', async () => {
+      const { context, reasons } = await afterLoop(() => undefined);
+      expect(context.loop).toMatchObject({ opsRunSpent: true, results: [{ status: 'failed' }, { status: 'failed' }] });
+      expect(reasons).toEqual(['ops-loop-held']);
+    }, 30000);
+    it('releases it with a new pull request head', async () => {
+      const { context, reasons } = await afterLoop((w, first) => w.github.state.prs.push({ number: 1000, state: 'open', merged: false, closingIssues: [1], referencedIssues: [1],
+        headRefName: `sf/issue-1/${first}`, headSha: 'e'.repeat(40) }));
+      expect(context.loop).toBeNull(); expect(reasons).not.toContain('ops-loop-held');
+    }, 30000);
+    it('releases it with a new base', async () => {
+      const { context, reasons } = await afterLoop(w => { w.github.state.baseCommit = 'f'.repeat(40); });
+      expect(context.loop).toBeNull(); expect(reasons).not.toContain('ops-loop-held');
+    }, 30000);
+  });
   it('declares a dead end for a task without a pull request whose run changed nothing, and for one whose run reported blocked', async () => {
     const w = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'] })], pulls: [] }, context: { review: null, executionId: null } });
     await w.pass();
@@ -1209,7 +1259,7 @@ describe('ops agent adapter', () => {
     const run = { id: 9, name: 'Scanner', app: { slug: 'scanner-app' }, output: { title: 'Secrets found', summary: null, text: null, annotations_count: 1 } };
     const api = { paginate: async (fn: unknown) => fn === 'annotations' ? [{ path: 'src/config.ts', start_line: 12, title: 'generic-password', message: 'Detected' }] : [run],
       checks: { listForRef: 'runs', listAnnotations: 'annotations' } } as never;
-    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: {} as never, queue: {} as never, mergePort: () => ({}) as never, config: async () => ({}) as never });
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: {} as never, queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({}) as never, config: async () => ({}) as never });
     const out = await port.checkOutputs!({ head: 'a'.repeat(40), checks: ['Scanner'] });
     expect(out.map(o => o.text)).toContain('Finding: src/config.ts:12 generic-password');
   });
@@ -1230,7 +1280,7 @@ describe('ops agent adapter', () => {
       { name: 'test', status: 'failed', output: `FAIL a.test.ts\u001b[31m expected 1\n${'y'.repeat(5000)}` }] }));
     const api = { paginate: async () => comments, issues: { get: async () => ({ data: { body: 'Aufgabentext' } }) },
       pulls: { get: async () => ({ data: { head: { ref: `sf/issue-1/${id}`, sha: 'c'.repeat(40) } } }) } } as never;
-    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { validation } as never, queue: {} as never, mergePort: () => ({}) as never,
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { validation } as never, queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({}) as never,
       config: async () => ({ manager: { trustedActors: ['factory[bot]'] }, merge: { review: { model: 'review-model' } } }) as never });
     const context = await port.context!({ task: 1, pullRequest: 5 });
     expect(validation).toHaveBeenCalledWith(1, id);
@@ -1267,7 +1317,7 @@ describe('ops agent adapter', () => {
     // GitHub answers with its own spelling of owner/repo; the configured repository is spelled differently again.
     const api = { paginate: async () => comments, issues: { get: async () => ({ data: { body: 'Aufgabentext' } }) },
       pulls: { get: async () => ({ data: { html_url: 'https://github.com/OWNER/target/pull/5', head: { ref: `sf/issue-1/${first}`, sha: 'c'.repeat(40) } } }) } } as never;
-    const port = githubOpsRepository({ repositoryId: 1, repository: 'Owner/Target', api, store: {} as never, queue: {} as never, mergePort: () => ({}) as never,
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'Owner/Target', api, store: {} as never, queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({}) as never,
       config: async () => ({ manager: { trustedActors: ['factory[bot]'] }, merge: { review: { model: 'review-model' } } }) as never });
     expect(await port.context!({ task: 1, pullRequest: 5 })).toMatchObject({ executionId: rework, branchStatus: 'success', latestAttempt: { executionId: rework } });
   });
@@ -1280,7 +1330,7 @@ describe('ops agent adapter', () => {
     const api = { paginate: async () => comments, issues: { get: async () => ({ data: { body: 'Aufgabentext' } }),
       createComment: async (c: { issue_number: number; body: string }) => { created.push(c); comments.push({ id: 100 + comments.length, body: c.body, user: { login: 'factory[bot]' }, created_at: '2026-12-03T10:00:00Z' }); } },
       pulls: { get: async () => ({ data: { head: { ref: `sf/issue-1/${id}`, sha: head } } }), update: async () => undefined } } as never;
-    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: {} as never, queue: {} as never, mergePort: () => ({}) as never,
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: {} as never, queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({}) as never,
       config: async () => ({ manager: { trustedActors: ['factory[bot]'] }, merge: { review: { model: 'review-model' } } }) as never });
     const review = { decision: 'request_changes' as const, reason: 'Ungeprüfte Rechtsaussage.', findings: [{ path: 'a.ts', severity: 'blocking' as const, explanation: 'Quelle fehlt.' }] };
     // Before the order: only the merge pass's own request is known.
@@ -1311,7 +1361,7 @@ describe('ops agent adapter', () => {
     const api = { paginate: async () => comments, issues: { get: async () => ({ data: { body: 'Aufgabentext' } }),
       createComment: async (c: { issue_number: number; body: string }) => { comments.push({ id: 100 + comments.length, body: c.body, user: { login: 'factory[bot]' }, created_at: new Date().toISOString() }); } } } as never;
     const usageCost = vi.fn(async () => 4.25);
-    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { usageCost } as never, queue: {} as never, mergePort: () => ({}) as never,
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { usageCost } as never, queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({}) as never,
       config: async () => ({ manager: { trustedActors: ['factory[bot]'] } }) as never });
     const at = '2026-12-03T09:00:00Z';
     const input = { contractVersion: '1.0', repository: 'o/r', issueNumber: 1, taskVersion: version, description: 'Aufgabe', acceptanceCriteria: ['Done'], contextReferences: [], executionId: id,
@@ -1342,7 +1392,7 @@ describe('ops agent adapter', () => {
       return [{ id: 21, name: 'test-backend' }];
     });
     const api = { paginate, checks: { listForRef: () => undefined }, actions: { listWorkflowRunsForRepo: () => undefined, listJobsForWorkflowRun: () => undefined, downloadJobLogsForWorkflowRun: download } };
-    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api: api as never, store: {} as never, queue: {} as never, mergePort: () => ({}) as never, config: async () => ({}) as never });
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api: api as never, store: {} as never, queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({}) as never, config: async () => ({}) as never });
     const outputs = await port.checkOutputs!({ head: 'c'.repeat(40), checks: ['test-backend', 'GitGuardian'] });
     expect(outputs.map(o => [o.name, o.source])).toEqual([['test-backend', 'actions-log'], ['GitGuardian', 'check-output']]);
     expect(download).toHaveBeenCalledWith({ owner: 'o', repo: 'r', job_id: 11 });
@@ -1367,7 +1417,7 @@ describe('ops agent adapter', () => {
     const validation = vi.fn(async () => null);
     const api = { paginate: async () => comments, issues: { get: async () => ({ data: { body: 'Aufgabentext' } }) },
       pulls: { get: async () => ({ data: { head: { ref: `sf/issue-1/${first}`, sha: 'c'.repeat(40) } } }) } } as never;
-    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { validation } as never, queue: {} as never, mergePort: () => ({}) as never,
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { validation } as never, queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({}) as never,
       config: async () => ({ manager: { trustedActors: ['factory[bot]'] } }) as never });
     expect((await port.context!({ task: 1, pullRequest: 5 })).opsBlocked).toEqual({ executionId: ops, explanation: 'Das Secret E2E_LOGIN fehlt; eine Person muss es anlegen.' });
     validation.mockResolvedValueOnce({ status: 'failed', reason: 'CHECK_FAILED', checks: [] } as never);
@@ -1390,7 +1440,7 @@ describe('ops agent adapter: answers to a question (#839)', () => {
     });
     const paginate = vi.fn(async () => comments);
     const api = { paginate, issues: { listComments: () => undefined }, repos: { getCollaboratorPermissionLevel: level } } as never;
-    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: {} as never, queue: {} as never, mergePort: () => ({}) as never, config: async () => ({}) as never });
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: {} as never, queue: { view: () => ({ repositories: [] }) } as never, mergePort: () => ({}) as never, config: async () => ({}) as never });
     const answers = await port.askAnswers!({ issue: 100, since });
     expect(answers).toEqual([{ id: '3', author: 'johannes', at: '2026-12-05T06:00:00Z', text: 'Option 1' }]);
     expect(paginate).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ issue_number: 100, since }));

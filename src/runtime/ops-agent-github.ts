@@ -12,7 +12,6 @@ import { factoryPullRequest } from './incidents.js';
 import { admissionRejectedSummary, infrastructureFailure } from '../state/reconstruct.js';
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
 import { opsOrdered } from './coding-context.js';
-import { describeResult, resultFingerprint } from '../state/loop.js';
 import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, opsAskOf, opsAskMarker, opsFollowUpOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type AskAnswer, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
   type OpsRepository } from './ops-agent.js';
 
@@ -152,13 +151,14 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const unstarted = events.filter((e, i) => e.data.type === 'ops_order_refused' && i > lastIntentAt).map(e => e.data as { code: string });
       const opsRefusals = opsRefused.length + unstarted.length ? { count: opsRefused.length + unstarted.length,
         code: unstarted.at(-1)?.code ?? results.get(opsRefused.at(-1)!.input.executionId)?.error ?? 'UNKNOWN' } : undefined;
-      // A loop (#644): the last two runs ended the same way. The Manager's hold is authoritative (state/loop.ts, it also knows the
-      // input); here the ops agent sees the repeat to hand it to its run, and whether its one run on this loop was already spent.
+      // A loop (#644): only while the Manager's loop check holds the task (state/loop.ts, it knows the input, #1011). The last two runs
+      // are handed to the ops agent's run, and whether its one run on this loop was already spent.
       const done = intents.filter(i => i.input.taskVersion === version && !refused(i) && results.has(i.input.executionId)).sort((x, y) => x.attempt - y.attempt);
-      const [older, newer] = done.slice(-2).map(i => ({ i, r: results.get(i.input.executionId)!, f: resultFingerprint({ result: results.get(i.input.executionId)! }) }));
-      const loop: OpsContext['loop'] = older && newer && newer.r.status !== 'success' && older.f.fingerprint === newer.f.fingerprint
-        ? { repeated: describeResult(newer.f), results: [older, newer].map(x => ({ executionId: x.i.input.executionId, status: x.r.status, summary: untrustedText(x.r.summary, 600, false) })),
-          opsRunSpent: opsOrdered(newer.i.input) } : null;
+      const last = done.slice(-2).map(i => ({ i, r: results.get(i.input.executionId)! }));
+      const hold = last.length === 2 ? a.queue.view([{ repositoryId: a.repositoryId, repository: a.repository }]).repositories[0]?.entries.find(e => e.issueNumber === task)?.loopDetected : undefined;
+      const loop: OpsContext['loop'] = hold?.kind === 'result'
+        ? { repeated: hold.repeated, results: last.map(x => ({ executionId: x.i.input.executionId, status: x.r.status, summary: untrustedText(x.r.summary, 600, false) })),
+          opsRunSpent: opsOrdered(last[1]!.i.input) } : null;
       // The ops runs of this task version: ordered at (intent) and run minutes until their result, newest first.
       const resultAt = new Map(events.flatMap(e => e.data.type === 'result' ? [[e.data.result.executionId, e.at] as const] : []));
       const opsIntents = intents.filter(i => i.input.taskVersion === version && opsOrdered(i.input) && !refused(i));
