@@ -85,6 +85,8 @@ export class MapStore extends RuntimeStore {
   override async artifact(_repo: number, id: string) { return this.artifacts.get(id) ?? null; }
   override async validation(_repo: number, id: string) { return this.validations.get(id) ?? null; }
   override async effectReceipt() { return null; }
+  /** No recorded usage; the inherited query would wait for a database that does not exist. */
+  override async usage() { return null; }
   /** Executions whose coding dispatch the runtime claimed. */
   dispatched = new Set<string>();
   override async effectClaimed(_repo: number, id: string, effect: string) { return effect === 'coding-dispatch' && this.dispatched.has(id); }
