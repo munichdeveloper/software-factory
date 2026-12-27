@@ -362,6 +362,15 @@ describe('ops agent', () => {
     expect(factory.created).toEqual([{ title: expect.stringContaining('Starts des Repositories'), labels: ['sf:ops'] }]);
     expect(other.created).toEqual([{ title: expect.stringContaining('o/r#1'), labels: ['sf:ops'] }]);
   });
+  it('keeps one issue for a failed production deploy over further failures and closes it after a success', async () => {
+    const w = world({ deploys: [{ environment: 'production', since: at(31), commit: 'a'.repeat(40), url: 'https://github.com/o/r/actions/runs/1' }] }, undefined, false);
+    await w.pass(); await w.pass();
+    expect(w.created).toEqual([{ title: 'Hänger: Produktions-Deploy fehlgeschlagen (o/r)', labels: ['sf:ops'] }]);
+    expect(w.comments).toEqual([]);
+    w.obs.deploys = [];
+    await w.pass();
+    expect(w.closed).toEqual([100]);
+  });
   it('opens no issue in the affected repository for a repository-wide item when the factory repository is not registered', async () => {
     const other = world({ tasks: [task({ stage: 'refused', since: at(200), reason: 'RUNNER_UNAVAILABLE' })] }, undefined, false, 'o/r');
     const logs: Record<string, unknown>[] = [];

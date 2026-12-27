@@ -10,6 +10,7 @@ import { opsContextMax, replaceMarker } from './coding-context.js';
 import { harnessRequestLimits } from './coding-contract.js';
 import { defaultCodingBudgetUsd } from './usage.js';
 import type { OpsInboxEvent, RuntimeEvent } from './events.js';
+import type { DeployFailure } from './deploy-events.js';
 import { cut, opsAuditContextMax, opsAuditRetentionDays, recordOpsAudit, untrustedSummary, type NewOpsAuditEntry } from './ops-audit.js';
 import { factoryPullRequest, type Incident, type IncidentModule, type IncidentResult, type IncidentStore } from './incidents.js';
 
@@ -181,13 +182,14 @@ export const opsInstruction = 'This task did not reach done: it is stuck. 1. Fin
   + 'infrastructure, there is nothing to do, the same check is red again), do not try the same again: report `blocked` with the reason and what a person must decide. '
   + actionInstruction + replaceInstruction;
 
-export type StuckKind = 'conflict' | 'needs-human' | 'review-rejected' | 'failed' | 'blocked' | 'stalled' | 'sanity' | 'starts-refused' | 'reconcile-failing' | 'dependency' | 'base-red';
-const kindOrder: StuckKind[] = ['conflict', 'needs-human', 'review-rejected', 'failed', 'blocked', 'sanity', 'starts-refused', 'reconcile-failing', 'dependency', 'base-red', 'stalled'];
+export type StuckKind = 'conflict' | 'needs-human' | 'review-rejected' | 'failed' | 'blocked' | 'stalled' | 'sanity' | 'starts-refused' | 'reconcile-failing' | 'dependency' | 'base-red' | 'deploy-failed';
+const kindOrder: StuckKind[] = ['conflict', 'needs-human', 'review-rejected', 'failed', 'blocked', 'sanity', 'starts-refused', 'reconcile-failing', 'dependency', 'base-red', 'deploy-failed', 'stalled'];
 const kindText: Record<StuckKind, string> = {
   conflict: 'Merge-Konflikt mit der Basis', 'needs-human': 'Übergabe an einen Menschen (sf:needs-human)', 'review-rejected': 'Merge-Review hat den PR abgelehnt, keine Nacharbeit übrig', failed: 'Aufgabe fehlgeschlagen (harness:failed)',
   blocked: 'Aufgabe blockiert (harness:blocked)', stalled: 'Zustand seit mindestens 30 Minuten unverändert', sanity: 'Auffälligkeit der Sanity-Prüfung',
   'starts-refused': 'Starts des Repositories werden verweigert', 'reconcile-failing': 'Abgleich des Repositories schlägt fehl',
   dependency: 'Offene Abhängigkeit ohne Verantwortlichen', 'base-red': 'Basisbranch ist rot',
+  'deploy-failed': 'Produktions-Deploy fehlgeschlagen',
 };
 const nextStep: Record<StuckKind, string> = {
   conflict: 'Den Konflikt von Hand auflösen (Basis in den Branch mergen, Konflikte lösen, pushen); danach durchläuft der PR wieder Pflichtprüfungen, Validierung und Review.',
@@ -201,6 +203,7 @@ const nextStep: Record<StuckKind, string> = {
   'reconcile-failing': 'Den Fehlercode im Broker-Log prüfen (Token, Installation, Konfiguration) und beheben.',
   dependency: 'Die genannte Abhängigkeit mit `harness:managed` freigeben, ihren PR öffnen oder sie aus den Abhängigkeiten der Aufgabe entfernen.',
   'base-red': 'Die genannte Prüfung auf dem Basisbranch reparieren; offene PRs warten darauf.',
+  'deploy-failed': 'Zuerst den aktuellen Deploy-Stand im Repository prüfen (die Meldung kann überholt sein); erst dann die Ursache im Deploy-Lauf beheben und erneut deployen.',
 };
 
 // ---------------- Observation: what the broker already has ----------------
@@ -230,6 +233,8 @@ export interface OpsObservation {
   failure: { reason: string; at: string } | null;
   /** Required checks that are red on the base commit of an open pull request as well (software-factory#701): one entry per base commit. */
   redBases?: { branch: string; base: string; checks: string[] }[];
+  /** Environments whose last production deploy failed, from the event bus (deploy-events.ts); absent where it is off. */
+  deploys?: DeployFailure[];
   /** workers.coding.maxCostUsd, the cost limit of a conflict run. */
   maxCostUsd: number | null;
 }
@@ -357,6 +362,8 @@ export interface Stuck {
   task: number | null; pullRequest: number | null; kinds: StuckKind[]; since: string;
   /** The Factory's own status or error reasons (fixed codes and its own texts). */
   reasons: string[]; title: string; pull?: OpsPull; maxCostUsd: number | null;
+  /** The failed deploy of a `deploy-failed` item. */
+  deploy?: DeployFailure;
 }
 /** What the agent remembers between passes: in memory, and in the database (OpsStore.opsSeenSave) so that a restart does not restart the clock of a state. */
 export class StateTracker {
@@ -579,6 +586,12 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     add({ key, scope: 'repository', task: null, pullRequest: null, kinds: ['base-red'], since: tracker.since(`${obs.repository}#base-red:${r.base}`, r.base, now), title: obs.repository,
       reasons: [`${lineOf(r.branch, 100)} ist rot (Prüfung ${r.checks.map(c => lineOf(c, 100)).join(', ')})`] });
   }
+  // A production deploy that stays failed: one item per environment, its clock at the first failure after the last success.
+  for (const d of obs.deploys ?? []) {
+    if (age(d.since, now) < stuckAfterMs) continue;
+    add({ key: `${obs.repository}:deploy-failed:${d.environment}`, scope: 'repository', task: null, pullRequest: null, kinds: ['deploy-failed'], since: d.since, title: obs.repository, deploy: d,
+      reasons: [`Produktions-Deploy der Umgebung \`${d.environment}\` fehlgeschlagen (Commit ${d.commit?.slice(0, 12) ?? 'unbekannt'})`] });
+  }
   if (obs.failure && age(obs.failure.at, now) >= stuckAfterMs) add({ scope: 'repository', task: null, pullRequest: null, kinds: ['reconcile-failing'], since: obs.failure.at, title: obs.repository, reasons: [obs.failure.reason] });
 
   return [...stuck.values()].map(s => ({ ...s, kinds: [...s.kinds].sort((a, b) => kindOrder.indexOf(a) - kindOrder.indexOf(b)) }));
@@ -654,6 +667,9 @@ export function issueBody(s: Stuck, attempts: string[], now: Date): string {
   if (s.scope === 'repository') lines.push(`- Repository: ${s.repository}`);
   lines.push(`- Art des Hängers: ${s.kinds.map(k => kindText[k]).join('; ')}`, `- Seit: ${s.since} (erkannt ${now.toISOString()})`);
   if (s.title) lines.push('', 'Titel (Zitat):', quote(s.title));
+  // Environment, commit and link come from the event: quoted, as code where they are no checked link.
+  if (s.deploy) lines.push('', '### Fehlgeschlagener Deploy (erster Fehlschlag seit dem letzten Erfolg)', `> - Umgebung: \`${s.deploy.environment}\``,
+    `> - Commit: ${s.deploy.commit ? `\`${s.deploy.commit}\`` : 'unbekannt'}`, `> - Zeitpunkt: ${s.deploy.since}`, `> - Deploy-Lauf: ${s.deploy.url ?? 'kein Link im Ereignis'}`);
   lines.push('', '### Letzter Status- oder Fehlergrund der Factory', ...(s.reasons.length ? s.reasons.map(quote) : ['_Die Factory nennt keinen Grund._']));
   lines.push('', '### Was der Ops-Agent versucht hat', ...(attempts.length ? attempts.map(a => `- ${a}`) : ['- Nichts: für diese Art von Hänger gibt es keine freigegebene Aktion.']));
   lines.push('', '### Vorschlag für den nächsten Schritt', ...[...new Set(s.kinds.map(k => nextStep[k]))].map(t => `- ${t}`));
