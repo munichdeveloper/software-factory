@@ -86,9 +86,10 @@ Die Entprellung fängt das ab. Wenn das in den Logs zu viel wird, filtert der Ma
   `UNKNOWN_REPOSITORY` bei unbekanntem Repo. Der Broker loggt `factory-nudge` mit `trigger` (= `event`). Auch
   `/v1/worker/publish` löst einen Nudge aus, wenn unter den Artefakten eine PR-URL steht: Log `factory-nudge` mit
   `trigger: "result.published"` und `accepted` (#919).
-- **Zeitbasierte Prüfungen unabhängig vom Takt.** Der Sanity-Check zählt heute Durchläufe (feste 10 Durchläufe).
-  Bei unregelmäßigen, webhookgetriebenen Durchläufen ändert sich damit die Bedeutung. Das sollte auf Zeit umgestellt
-  werden (z. B. „seit 30 min fehlerhaft“) oder nur Takt-Durchläufe zählen. Retry-Wartezeiten
+- **Zeitbasierte Prüfungen unabhängig vom Takt (umgesetzt).** Der Sanity-Check misst Serien in Zeit, nicht in
+  Durchläufen (`src/runtime/sanity.ts`): Eine Serie zählt, wenn sie mindestens zweimal gesehen wurde und mindestens
+  9 × 180 s (27 Minuten) gedauert hat. So ändern unregelmäßige, webhookgetriebene Durchläufe ihre Bedeutung nicht.
+  Retry-Wartezeiten
   hängen schon heute an Zeitstempeln. Ihre Auflösung wird höchstens so grob wie der Takt (15 min), was reicht.
 - Der Runner-Fallback (`startRunnerFallback`) läuft mit eigenem Takt `FACTORY_RUNNER_INTERVAL_SECONDS` (Standard 180,
   erlaubt 60–3600), unabhängig von `FACTORY_RECONCILE_INTERVAL_SECONDS` (`src/runtime/main.ts`). Abgelehnte Jobs ziehen
@@ -122,8 +123,7 @@ verwechseln mit dem Manager-Queue-Job `factory-reconcile` aus §4.
 2. **GitHub-App-Einstellungen** (Johannes, einmalig): Ereignisse `issues`, `issue_comment`, `pull_request_review`,
    `check_suite`, `status` abonnieren. Manager und Factory-Runtime nutzen dieselbe App (Johannes, 2026-11-18). Die
    Webhook-URL und das Secret des Managers gelten also schon, es kommen nur Ereignisse hinzu.
-3. **software-factory** (Serialisierung pro Repo und eigener Runner-Takt umgesetzt): Sanity-Streaks auf Zeit umstellen
-   ist ungeprüft und hier nicht bestätigt.
+3. **software-factory** (umgesetzt): Serialisierung pro Repo, eigener Runner-Takt und Sanity-Streaks nach Zeit.
 4. **Umschalten** (Takt 900 s im Produktiv-Compose umgesetzt): eine Woche beobachten (Reaktionszeit, `github-requests`, verpasste
    Ereignisse). Die bisherigen Notbehelfe (#140, #141) bleiben als Grundlage bestehen.
 

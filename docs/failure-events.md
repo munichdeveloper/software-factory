@@ -69,7 +69,8 @@ abgelehnter Start erholt sich nicht von selbst, sobald die Ursache weg ist.
 ## 2. Was es heute schon gibt
 
 - **Validierungsbericht:** `validation.json` (`src/runtime/validation-contract.ts`) enthält je Schritt den Namen
-  (`install`, `test`, `build`, `browser-install`, `browser`, `compose-config`, `docker-*`, `source-integrity`), den
+  (`install`, `test`, `build`, `browser-install`, `browser`, `compose-config`, `docker-*`, `database-start` und `database-stop` bei
+  `services.postgres`, `generated` bei `generated`-Einträgen im Validierungsplan, `source-integrity`), den
   Status und den Exit-Code, dazu `reason` (z. B. `CHECK_FAILED`).
 - **Nachbesserung mit Kontext:** Eine Nachbesserung bekommt die gescheiterten Schritte (`sf-context validation-failed …`)
   und bis zu drei Log-Dateien aus dem Artefakt `coding-validation-logs-<id>` (`src/runtime/coding-executor.ts`).
