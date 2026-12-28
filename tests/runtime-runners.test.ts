@@ -17,17 +17,17 @@ class FakeRepo implements RunnerRepositoryPort {
   async variable() { this.variableCalls++; return this.variableValue; }
   async setVariable(value: string | null) { this.sets.push(value); this.variableValue = value === null ? null : { value, updatedAt: this.now().toISOString() }; }
   variableCalls = 0; runsCalls = 0;
-  inProgress: RunnerRun[] = []; failRuns = false; statuses: (string | undefined)[] = []; pages: number[] = [];
+  inProgress: RunnerRun[] = []; pending: RunnerRun[] = []; failRuns = false; statuses: (string | undefined)[] = []; pages: number[] = [];
   async runs(_since: Date | null, status?: string, page = 1) {
     this.runsCalls++; this.statuses.push(status); this.pages.push(page);
     if (this.failRuns) throw Object.assign(new Error('x'), { status: 502 });
-    const all = status === 'completed' ? this.runList : status === undefined ? [...this.queued, ...this.runList] : status === 'queued' ? this.queued : status === 'in_progress' ? this.inProgress : [];
+    const all = status === 'completed' ? this.runList : status === undefined ? [...this.queued, ...this.runList] : status === 'queued' ? this.queued : status === 'in_progress' ? this.inProgress : status === 'pending' ? this.pending : [];
     return all.slice((page - 1) * runPageSize, page * runPageSize);
   }
   async jobs(runId: number) { return this.jobList.get(runId) ?? []; }
-  /** A run's own status: as listed queued or in progress, otherwise ended. */
+  /** A run's own status: as listed queued, in progress or pending, otherwise ended. */
   async run(runId: number) {
-    return this.queued.find(r => r.id === runId) ?? this.inProgress.find(r => r.id === runId)
+    return this.queued.find(r => r.id === runId) ?? this.inProgress.find(r => r.id === runId) ?? this.pending.find(r => r.id === runId)
       ?? { id: runId, status: 'completed', conclusion: 'success', createdAt: new Date().toISOString() };
   }
   async rerunFailedJobs(runId: number) { this.reruns.push(runId); }
@@ -191,6 +191,31 @@ describe('RunnerDispenser', () => {
     expect(await dispenser.pass()).toBe(1);
     expect(a.statuses).toEqual(['queued', 'in_progress']);
     expect(await readFile(join(dir, '1', 'jitconfig'), 'utf8')).toMatch(/^jit:o\/a:sf-1-/);
+  });
+  it('serves a queued pool job in a pending run, with queued still listed every other pass', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1'));
+    const a = switchedRepo();
+    a.pending = [run(7, 'pending')];
+    a.jobList.set(7, [queuedJob(7)]);
+    const dispenser = new RunnerDispenser(new RunnerFallback([a], quiet), dir, () => {});
+    for (let i = 0; i < 5; i++) expect(await dispenser.pass()).toBe(0);
+    expect(await dispenser.pass()).toBe(1);
+    expect(a.statuses).toEqual(['queued', 'in_progress', 'queued', 'waiting', 'queued', 'pending']);
+    expect(a.runsCalls).toBe(6);
+    expect(await readFile(join(dir, '1', 'jitconfig'), 'utf8')).toMatch(/^jit:o\/a:sf-1-/);
+  });
+  it('gives no runner to a pending run without a waiting pool job', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
+    await mkdir(join(dir, '1'));
+    const a = switchedRepo();
+    a.pending = [run(7, 'pending'), run(8, 'pending')];
+    a.jobList.set(7, [{ ...queuedJob(7), labels: ['ubuntu-latest'] }]);
+    a.jobList.set(8, [{ ...queuedJob(8), status: 'completed', conclusion: 'success' }]);
+    const dispenser = new RunnerDispenser(new RunnerFallback([a], quiet), dir, () => {});
+    for (let i = 0; i < 6; i++) expect(await dispenser.pass()).toBe(0);
+    expect(a.statuses).toContain('pending');
+    expect(a.configs).toBe(0);
   });
   it('keeps reading a run with pool jobs until it ends, whatever status the pass lists', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sf-runners-'));
