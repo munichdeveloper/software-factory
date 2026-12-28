@@ -21,7 +21,7 @@ export interface RunnerJob {
 }
 /** coding: the run is a coding run of the executor (its branch is `sf-temporal-executor/<id>`); such runs get pool slots first. */
 export interface RunnerRun { id: number; status: string; conclusion: string | null; createdAt: string; coding?: boolean }
-export type RunnerRunStatus = 'completed' | 'queued' | 'in_progress' | 'waiting';
+export type RunnerRunStatus = 'completed' | 'queued' | 'in_progress' | 'waiting' | 'pending';
 /** What one dispense pass found for one repository; ok is false when it could not be read, so nothing is known. */
 export interface RunnerDemand {
   repo: RunnerRepositoryPort; ok: boolean; jobs: number; queued: { runId: number; jobId: number; coding?: boolean }[];
@@ -30,10 +30,10 @@ export interface RunnerDemand {
 }
 /**
  * The run status each dispense pass lists, in turn: one run list per repository and pass. Queued runs every other
- * pass; in_progress runs (a matrix or follow-up job waiting while others run) and waiting runs (environment approval)
- * in between. Runs found with pool jobs are watched until they end, independent of this order.
+ * pass; in_progress runs (a matrix or follow-up job waiting while others run), waiting runs (environment approval) and
+ * pending runs (held back by their concurrency group, with a job that may be queued by now) in between. Runs found with pool jobs are watched until they end, independent of this order.
  */
-const demandOrder: RunnerRunStatus[] = ['queued', 'in_progress', 'queued', 'waiting'];
+const demandOrder: RunnerRunStatus[] = ['queued', 'in_progress', 'queued', 'waiting', 'queued', 'pending'];
 /** Runs per page of a run list. A full page means more runs wait behind it: the next list of that status reads the next page. */
 export const runPageSize = 50;
 /** What the fallback needs of one repository. Every call uses a token limited to that repository. */

@@ -113,7 +113,7 @@ const conditional = new ConditionalCache(cacheBudget());
  */
 /**
  * The run list is read fresh (software-factory#780, 2026-12-15): the runner pool finds waiting jobs only through
- * `GET /repos/{owner}/{repo}/actions/runs?status=queued|in_progress|waiting`. Answered from the cache on a 304, the list
+ * `GET /repos/{owner}/{repo}/actions/runs?status=queued|in_progress|waiting|pending`. Answered from the cache on a 304, the list
  * did not name a run that had been created since, and a job waited 95 minutes without a runner until the run was
  * restarted. One uncached request per pass and repository is the price of a list that cannot hide a run.
  */

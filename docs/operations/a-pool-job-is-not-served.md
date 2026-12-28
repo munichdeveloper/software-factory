@@ -2,7 +2,7 @@
 
 Jobs of switched repositories (`SF_RUNNER=sf-self-hosted`) wait for the runner pool. Every dispense pass (60 s) lists
 one run status per switched repository, whatever the creation time, so a re-run of a days-old run counts: `queued`
-every other pass, `in_progress` and `waiting` in between. A run found with pool jobs is read on every pass until it
+every other pass, `in_progress`, `waiting` and `pending` in between. A run found with pool jobs is read on every pass until it
 ends, so a matrix or follow-up job queued in a run that is already in progress is seen too. A list returns at most
 50 runs; when the page is full, the next list of the same status reads the next page, and after the last page it starts
 over at the first. While at most 50 runs are queued, a newly queued run is seen within two passes. With a longer

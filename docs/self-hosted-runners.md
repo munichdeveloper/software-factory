@@ -73,7 +73,7 @@ handed out count against waiting jobs, so a job never gets two runners.
 
 How the broker finds waiting jobs: it lists the runs of each switched repository (`actions/runs?status=…`). This run
 list is volatile: it is never cached and never sent with `If-None-Match`. Each pass reads only one status per
-repository, rotating `queued`, `in_progress`, `queued`, `waiting`. A run created just now can therefore be noticed up
+repository, rotating `queued`, `in_progress`, `queued`, `waiting`, `queued`, `pending`. A run created just now can therefore be noticed up
 to two passes (about 2 minutes at the default interval) later.
 
 ### Switching
