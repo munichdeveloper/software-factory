@@ -26,6 +26,22 @@ run. Further failures neither reset the clock nor open a second issue. The issue
 link of that first failure; check the current deploy state in the repository first. The next successful deploy of the environment
 ends the hang and the agent closes the issue. Deploys that never start or never finish send no event and are not seen.
 
+**Restart of a deploy that did not reach the server** (software-factory#1040). Runners of some clouds cannot connect to the
+target; a new job gets a new runner. For each new failed deploy event the broker reads the log of the linked job
+(`…/actions/runs/<run>/job/<job>`) and re-runs the failed jobs of that run if the upload ended because the SSH connection timed
+out (`ssh: connect to host … port …: Connection timed out`, then `Deployment upload failed (exit 255)`). Nothing on the server
+has changed at that point. Any other failure (build, canary, broken transfer, wrong key, unreadable log) is only reported.
+
+- Only a completed run of the event's repository, and only for a job of the run's current attempt. So one event, also a repeated
+  one after a broker restart, restarts an attempt at most once.
+- Not if a newer deploy exists: a later success of the environment or a later failure of another run on the event bus, or a
+  newer run of the same workflow that is running, waiting or has run (also one that then deployed nothing; `skipped` ones do
+  not count). A deploy of another workflow that is still running has sent no event and is not seen.
+- From attempt 4 (`run_attempt` of GitHub) on there is no restart; there is no own counter.
+- Each restart logs `factory-deploy-rerun` with repository id, run and attempt; an error while reading or restarting logs
+  `factory-deploy-rerun-failed` and is not retried. Neither stops the polling.
+- The 30 minutes above are unchanged: if the restart succeeds there is no issue, otherwise it opens as before.
+
 - `FACTORY_EVENT_BUS_URL` (base address of the Business OS) and `FACTORY_EVENT_BUS_TOKEN`: if either is missing, nothing is
   polled, no `deploy-failed` item is reported (an open one is closed) and everything else runs unchanged. In the production
   stack the address stands in the Compose file and the token comes from the GitHub secret `BROKER_EVENT_BUS_TOKEN` through
@@ -151,6 +167,7 @@ reconciliation uses. Settings:
 | `src/runtime/main.ts` | Builds one such repository view per binding and starts the agent next to the reconcile schedule |
 | `src/runtime/store.ts` | Tables (runtime PostgreSQL) `factory_ops_actions`: every action and issue once per key, the counts behind the limits; `factory_ops_inbox`: the agent's inbox of events; `factory_ops_seen`: the first-seen time of each state (stalled clock); for `deploy-failed`: `factory_deploy_state`: the deploy state per repository and environment; `factory_deploy_cursor`: the event bus cursor |
 | `src/runtime/deploy-events.ts` | Deploy events of the event bus: poller, event filter, state per repository and environment |
+| `src/runtime/deploy-rerun.ts` | Restart of a deploy whose SSH connection timed out before the upload |
 | `src/runtime/incidents.ts` | Incident log and intervention rate (software-factory#437) it writes into |
 | `tests/ops-agent.test.ts` | Tests |
 
