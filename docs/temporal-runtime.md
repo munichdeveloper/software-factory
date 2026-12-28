@@ -105,7 +105,9 @@ These endpoints take the manager token; `{id}` is the numeric ID of a bound repo
 | `POST /runs/{executionId}/approve`, `…/revoke` | `{ "actor", "binding" }` | Grants or withdraws the run's approval; `actor` must be allowed to approve and `binding` must match the run. |
 | `POST /runs/{executionId}/cancel` | `{ "actor" }`, optional | Cancels the run; a given `actor` must be allowed to approve. |
 | `GET /deployment` | | The bound release, scope and approval settings, after a check that the worker is ready. |
+| `POST /reconcile` | `{ "actor" }` | Reconciles the repository now and answers with the report; `actor` must be allowed to approve, otherwise `ACTOR_NOT_AUTHORIZED`. |
 | `GET /findings` | | The sanity check's findings (described below). |
+| `GET /events?since=<ISO>` | | The repository's [failure events](failure-events.md), oldest first, at most 500; without `since` the last 24 hours, at most 30 days back. |
 
 ### Registry format
 

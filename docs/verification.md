@@ -39,8 +39,11 @@ Legacy comments/labels and human blocks remain intact. Historical pre-split
 acceptance details are available in the import commit and original Harness PR #1.
 No paid OpenAI call was performed: the planning provider was moved without API
 changes, and no key is configured. The original v0.1 verification had no coding/review worker or automatic
-PR merge is claimed. This private SF distribution supports permitted private
-repositories owned by the same account; public targets need a public distribution.
+PR merge is claimed.
+
+The evidence above is historical: it was recorded while SF was still private. SF is now public, so public and private
+targets can use its SHA-pinned Action, subject to their Actions policies, without a cross-repository PAT (see
+[security](security.md)).
 
 ## Lifecycle scenarios
 
