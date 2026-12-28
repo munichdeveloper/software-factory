@@ -57,3 +57,11 @@ it('runs the acceptance service apart from the broker, with its own memory limit
 it('does not tie the workers to the broker, which every deploy rebuilds', () => {
   for (const name of ['runtime-worker', 'runtime-worker-previous']) expect(services[name].depends_on?.['runtime-broker']).toBeUndefined();
 });
+
+// .sf-deploy.env is no source for ${...} in the Compose file, and `environment` beats env_file: listed there, the token would arrive empty.
+it('takes the event bus token only from .sf-deploy.env', () => {
+  const broker = services['runtime-broker'] as unknown as { environment: Record<string, string>; env_file: string[] };
+  expect(broker.env_file).toContain('.sf-deploy.env');
+  expect(broker.environment).not.toHaveProperty('FACTORY_EVENT_BUS_TOKEN');
+  expect(broker.environment.FACTORY_EVENT_BUS_URL).toMatch(/^https:\/\/[^$]+$/);
+});
