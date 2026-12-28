@@ -27,8 +27,9 @@ link of that first failure; check the current deploy state in the repository fir
 ends the hang and the agent closes the issue. Deploys that never start or never finish send no event and are not seen.
 
 - `FACTORY_EVENT_BUS_URL` (base address of the Business OS) and `FACTORY_EVENT_BUS_TOKEN`: if either is missing, nothing is
-  polled, no `deploy-failed` item is reported (an open one is closed) and everything else runs unchanged. In the production Compose
-  stack both are Compose variables, empty by default; values in `broker.env` or `.sf-deploy.env` are overridden by these entries.
+  polled, no `deploy-failed` item is reported (an open one is closed) and everything else runs unchanged. In the production
+  stack the address stands in the Compose file and the token comes from the GitHub secret `BROKER_EVENT_BUS_TOKEN` through
+  `.sf-deploy.env`.
 - **Outage.** If the bus is unreachable, answers with an error or invalid JSON or takes longer than 15 seconds, the broker logs
   `factory-event-bus-failed` with a code (never the token or the address), keeps the cursor and tries again after 5 minutes.
   Reconciliation, starts, merges and ops passes go on; known failures stay reported.

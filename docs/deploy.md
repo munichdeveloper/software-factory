@@ -305,9 +305,9 @@ This repository deploys its own runtime stack (broker, worker and their database
   `production` environment (the deploy job's environment), passed through the wrapper's `deploy-env`:
   `BROKER_OPENAI_API_KEY`, `BROKER_ANTHROPIC_API_KEY`, `BROKER_CLAUDE_CODE_OAUTH_TOKEN`, `BROKER_OPENROUTER_API_KEY`,
   `BROKER_TYPESAFE_API_KEY`, `SLACK_BOT_TOKEN`, `BROKER_WEBHOOK_SECRET`, `BROKER_MONITOR_TOKEN`,
-  `BROKER_CODEX_AUTH_JSON`, `BROKER_CODEX_AUTH_KEY` and `BROKER_RUNNER_POOL_TOKEN` (arriving as
+  `BROKER_EVENT_BUS_TOKEN`, `BROKER_CODEX_AUTH_JSON`, `BROKER_CODEX_AUTH_KEY` and `BROKER_RUNNER_POOL_TOKEN` (arriving as
   `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENROUTER_API_KEY`, `TYPESAFE_API_KEY`,
-  `SLACK_BOT_TOKEN`, `FACTORY_WEBHOOK_SECRET`, `FACTORY_MONITOR_TOKEN`, `CODEX_AUTH_JSON`, `CODEX_AUTH_KEY`,
+  `SLACK_BOT_TOKEN`, `FACTORY_WEBHOOK_SECRET`, `FACTORY_MONITOR_TOKEN`, `FACTORY_EVENT_BUS_TOKEN`, `CODEX_AUTH_JSON`, `CODEX_AUTH_KEY`,
   `FACTORY_RUNNER_POOL_TOKEN`), plus the variable `FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY`. The broker lists
   `.sf-deploy.env` after `broker.env`, so these override the host file. Rotating one is a redeploy
   (`workflow_dispatch` of `factory-deploy.yml`), which recreates every `sfm-*` container (see `docs/temporal-runtime.md`).
