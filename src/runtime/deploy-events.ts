@@ -3,7 +3,8 @@ import { z } from 'zod';
 /**
  * Production deploys from the Business OS event bus (software-factory#1106): the broker polls
  * `GET /api/events`, keeps the state per repository and environment and the cursor in its database, and the ops agent
- * reports a deploy that stays failed (`deploy-failed`). Without both settings nothing is polled.
+ * reports a deploy that stays failed (`deploy-failed`). A deploy that did not reach its server is restarted
+ * (deploy-rerun.ts). Without both settings nothing is polled.
  */
 
 export const eventBusIntervalMs = 5 * 60000;
@@ -86,6 +87,8 @@ export interface DeployPollerOptions {
   /** The ids of the registered repositories; events of others are skipped. */
   repositories(): Promise<ReadonlySet<number>>;
   fetch?: typeof fetch; timeoutMs?: number; log?: (line: string) => void;
+  /** Restarts a deploy that did not reach its server (deploy-rerun.ts); must not throw. */
+  rerun?: (e: DeployEvent) => Promise<void>;
 }
 
 class BusError extends Error {}
@@ -100,6 +103,7 @@ export class DeployPoller {
   async poll(): Promise<void> {
     if (this.running) return;
     this.running = true;
+    const failed: DeployEvent[] = [];
     try {
       let after = await this.options.store.deployCursor();
       for (let more = true; more && !this.abort.signal.aborted;) {
@@ -107,7 +111,10 @@ export class DeployPoller {
         const known = await this.options.repositories();
         const events = page.events.flatMap(x => { const e = deployEventOf(x.event); return e && known.has(e.repositoryId) ? [e] : []; });
         if (page.hasMore && (page.nextCursor === null || page.nextCursor === after)) throw new BusError('NO_PROGRESS');
-        if (page.nextCursor !== null && page.nextCursor !== after) await this.options.store.deployApply(page.nextCursor, events);
+        if (page.nextCursor !== null && page.nextCursor !== after) {
+          await this.options.store.deployApply(page.nextCursor, events);
+          failed.push(...events.filter(e => e.failed));
+        }
         after = page.nextCursor ?? after;
         more = page.hasMore;
       }
@@ -115,6 +122,10 @@ export class DeployPoller {
       // Fixed codes only: an error's own text may name the address or carry the token.
       const code = error instanceof BusError ? error.message : error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT' : 'FAILED';
       if (!this.abort.signal.aborted) (this.options.log ?? console.warn)(JSON.stringify({ event: 'factory-event-bus-failed', code }));
+    }
+    try {
+      // After all pages, so that a newer deploy of the same poll is already in the state.
+      for (const e of failed) if (!this.abort.signal.aborted) await this.options.rerun?.(e);
     } finally { this.running = false; }
   }
 

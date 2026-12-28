@@ -33,6 +33,7 @@ import { AnalyticsIssueSync } from './analytics.js';
 import { IncidentLog } from './incidents.js';
 import { OpsAgent } from './ops-agent.js';
 import { DeployPoller, eventBusSettings } from './deploy-events.js';
+import { deployRerunner, githubDeployRunPort, type DeployRunPort } from './deploy-rerun.js';
 import { ClaudeOpsReviewer, FallbackOpsReviewer, OpenAIOpsReviewer, OpsReviewService, opsReviewHome, startOpsReviewSchedule } from './ops-review.js';
 import { githubOpsRepository } from './ops-agent-github.js';
 import { AcceptanceRunner, startAcceptanceSchedule, startDocsMergeSchedule } from './acceptance.js';
@@ -271,6 +272,8 @@ export async function main(args = process.argv.slice(2)) {
         privateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? '', installationId: item.githubInstallationId, repositoryId: item.repositoryId,
         permissions: { administration: 'write', actions_variables: 'write' } })));
     };
+    // Restarts of deploys that did not reach their server (software-factory#1040), filled when a repository is bound.
+    const deployPorts = new Map<number, DeployRunPort>();
     // Every repository bound so far (static registry and SF Manager registrations): the doc repository is looked up here at run time.
     const boundItems = new BoundRepositories<Item>();
     const bind = async (item: Item): Promise<RuntimeBinding> => {
@@ -284,6 +287,7 @@ export async function main(args = process.argv.slice(2)) {
       if ((await api.repos.get({ owner, repo })).data.id !== item.repositoryId) throw new Error('REPOSITORY_ID_MISMATCH');
       boundItems.add(item);
       addRunnerPort(item, api);
+      deployPorts.set(item.repositoryId, githubDeployRunPort(item.repository, api));
       const isCanary = canaryItem?.repositoryId === item.repositoryId;
       const repository: RuntimeRepository = { ...item, github, retainedRunMs, config: async () => {
         const config = loadConfig(await source.readConfig(item.configPath, item.baseRef));
@@ -569,6 +573,7 @@ export async function main(args = process.argv.slice(2)) {
       repositories: () => bindings.flatMap(b => b.ops ? [b.ops(queue)] : []) });
     opsAgent?.start();
     const deployPoller = eventBus ? new DeployPoller({ settings: eventBus, store,
+      rerun: deployRerunner({ port: id => deployPorts.get(id), state: (id, environment) => store.deployState(id, environment) }),
       repositories: async () => new Set([...registry.repositories, ...await store.registrations()].map(r => r.repositoryId)) }) : undefined;
     deployPoller?.start();
     // The weekly review (software-factory#841): Monday 06:00 Europe/Berlin, one `triage` issue per week in the home repository. The model is the merge review's provider chain.

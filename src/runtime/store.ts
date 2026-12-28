@@ -164,6 +164,11 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
     } catch (error) { await client.query('ROLLBACK'); throw error; }
     finally { client.release(); }
   }
+  /** The deploy state of one environment (deploy-events.ts); null before its first event. */
+  async deployState(repositoryId: number, environment: string): Promise<DeployState | null> {
+    const { rows } = await this.pool.query<{ state: DeployState }>('SELECT state FROM factory_deploy_state WHERE repository_id=$1 AND environment=$2', [repositoryId, environment]);
+    return rows[0]?.state ?? null;
+  }
   /** The environments of a repository whose last production deploy failed. */
   async deployFailures(repositoryId: number): Promise<DeployFailure[]> {
     const { rows } = await this.db().query<{ environment: string; state: DeployState }>('SELECT environment, state FROM factory_deploy_state WHERE repository_id=$1 ORDER BY environment', [repositoryId]);

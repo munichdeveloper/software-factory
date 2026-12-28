@@ -15,24 +15,7 @@ state did not change for 30 minutes; a pull request the merge pass left to the a
 like any other and gets its run. Not stuck: a closed task, a task no person granted, a run at the approval gate, a run approval
 above the subscription limit (the quota pause).
 
-**Failed production deploys** (software-factory#1106, kind `deploy-failed`). The broker polls the Business OS event bus
-(`GET <address>/api/events`, token as `Authorization: Bearer`) at its start and every 5 minutes, all pages until `hasMore` is false.
-Only `deployment.completed` and `deployment.failed` events with `data.version` 1, `data.production` true and a registered
-repository (by `data.repositoryId`) count; everything else is skipped. The cursor (`factory_deploy_cursor`) and the state per
-repository and environment (`factory_deploy_state`) are stored in one transaction and survive a restart. The event's `time`
-decides, so duplicate and late deliveries do not move the state wrongly. Once 30 minutes have passed since the first failure after
-the last success, the item is stuck: repository-wide, one issue per repository and environment in the factory repository, no ops
-run. Further failures neither reset the clock nor open a second issue. The issue names repository, environment, commit, time and
-link of that first failure; check the current deploy state in the repository first. The next successful deploy of the environment
-ends the hang and the agent closes the issue. Deploys that never start or never finish send no event and are not seen.
-
-- `FACTORY_EVENT_BUS_URL` (base address of the Business OS) and `FACTORY_EVENT_BUS_TOKEN`: if either is missing, nothing is
-  polled, no `deploy-failed` item is reported (an open one is closed) and everything else runs unchanged. In the production
-  stack the address stands in the Compose file and the token comes from the GitHub secret `BROKER_EVENT_BUS_TOKEN` through
-  `.sf-deploy.env`.
-- **Outage.** If the bus is unreachable, answers with an error or invalid JSON or takes longer than 15 seconds, the broker logs
-  `factory-event-bus-failed` with a code (never the token or the address), keeps the cursor and tries again after 5 minutes.
-  Reconciliation, starts, merges and ops passes go on; known failures stay reported.
+**Failed production deploys** (software-factory#1106, #1040): reported after 30 minutes; a deploy that did not reach its server is restarted; see [ops-agent-failed-deploys.md](ops-agent-failed-deploys.md).
 
 **Inbox and wake-up** (software-factory#482): task events wake the agent within a minute; see [ops-agent-inbox-and-wake-up.md](ops-agent-inbox-and-wake-up.md).
 
@@ -140,7 +123,7 @@ reconciliation uses. Settings:
 - `FACTORY_OPS_AGENT=off` turns it off (default: on).
 - `FACTORY_OPS_HOME_REPOSITORY` is the repository for repository-wide issues and the collective issue (default
   `munichdeveloper/software-factory`).
-- `FACTORY_EVENT_BUS_URL` and `FACTORY_EVENT_BUS_TOKEN` turn on the failed-deploy detection (above).
+- `FACTORY_EVENT_BUS_URL` and `FACTORY_EVENT_BUS_TOKEN` turn on the failed-deploy detection ([ops-agent-failed-deploys.md](ops-agent-failed-deploys.md)).
 
 **Files.**
 
@@ -151,6 +134,7 @@ reconciliation uses. Settings:
 | `src/runtime/main.ts` | Builds one such repository view per binding and starts the agent next to the reconcile schedule |
 | `src/runtime/store.ts` | Tables (runtime PostgreSQL) `factory_ops_actions`: every action and issue once per key, the counts behind the limits; `factory_ops_inbox`: the agent's inbox of events; `factory_ops_seen`: the first-seen time of each state (stalled clock); for `deploy-failed`: `factory_deploy_state`: the deploy state per repository and environment; `factory_deploy_cursor`: the event bus cursor |
 | `src/runtime/deploy-events.ts` | Deploy events of the event bus: poller, event filter, state per repository and environment |
+| `src/runtime/deploy-rerun.ts` | Restart of a deploy whose SSH connection timed out before the upload |
 | `src/runtime/incidents.ts` | Incident log and intervention rate (software-factory#437) it writes into |
 | `tests/ops-agent.test.ts` | Tests |
 

@@ -3,6 +3,7 @@ import { applyDeploy, deployEventOf, deployFailureOf, DeployPoller, eventBusSett
 import { detectStuck, issueBody, StateTracker, stuckAfterMs, type OpsObservation } from '../src/runtime/ops-agent.js';
 import { RuntimeStore } from '../src/runtime/store.js';
 import type { Pool } from 'pg';
+import { deployRerunner, type DeployRun, type DeployRunPort } from '../src/runtime/deploy-rerun.js';
 
 /** The example answer of the task, verbatim. */
 const example = `{
@@ -158,5 +159,97 @@ describe('deploy events', () => {
     };
     expect(await run(false)).toEqual(['BEGIN', 'SELECT state FROM', 'INSERT INTO factory_deploy_state', 'INSERT INTO factory_deploy_cursor', 'COMMIT']);
     expect((await run(true)).at(-1)).toBe('ROLLBACK');
+  });
+});
+
+const timedOut = ['Phase upload: start 09:14:00Z duration 20s (failed, exit 255)', 'ssh: connect to host *** port 22: Connection timed out',
+  '{"error":"Deployment upload failed (exit 255)"}'].map(line => `2026-12-27T09:14:20.0000000Z ${line}`).join('\n');
+const jobUrl = 'https://github.com/munichdeveloper/letterflow/actions/runs/5/job/6';
+
+describe('restart of a deploy that did not reach the server', () => {
+  const setup = (over: { log?: string | Error; run?: Partial<DeployRun>; newer?: boolean; rerun?: Error } = {}) => {
+    const store = new MemoryStore(), lines: string[] = [], reruns: number[] = [];
+    let attempt = over.run?.attempt ?? 1;
+    const jobAttempt = attempt;
+    const port: DeployRunPort = {
+      repository: 'munichdeveloper/letterflow',
+      run: async () => ({ repositoryId: 1001, workflowId: 3, status: 'completed', createdAt: base.time, ...over.run, attempt }),
+      job: async () => ({ runId: 5, attempt: jobAttempt, conclusion: 'failure' }),
+      jobLog: async () => { const log = over.log ?? timedOut; if (log instanceof Error) throw log; return log; },
+      newerRun: async () => over.newer ?? false,
+      rerunFailedJobs: async id => { if (over.rerun) throw over.rerun; reruns.push(id); attempt++; },
+    };
+    // A new rerunner each time, as after a restart of the broker.
+    const send = (...events: unknown[]) => new DeployPoller({ settings, store, repositories: async () => new Set([1001]),
+      rerun: deployRerunner({ port: () => port, state: async (id, env) => store.states.get(`${id}:${env}`) ?? null, log: line => lines.push(line) }),
+      fetch: (async () => page(events, String(Number(store.cursor ?? 0) + 1))) as typeof fetch }).poll();
+    return { store, lines, reruns, send };
+  };
+  const failed = (id = 'a', data: Record<string, unknown> = {}) => event(id, 0, true, { url: jobUrl, ...data });
+
+  it('restarts the failed jobs, logs the run and attempt and keeps the report', async () => {
+    const t = setup();
+    await t.send(failed());
+    expect(t.reruns).toEqual([5]);
+    expect(t.lines).toEqual([JSON.stringify({ event: 'factory-deploy-rerun', repositoryId: 1001, runId: 5, attempt: 1 })]);
+    expect(stuck(t.store, 30)).toHaveLength(1);
+    await t.send(event('ok', 10, false));
+    expect(stuck(t.store, 30)).toEqual([]);
+  });
+  it('does not restart other failures', async () => {
+    for (const log of ['npm run build failed', 'canary failed', timedOut.replace('Connection timed out', 'Connection refused'),
+      'git@host: Permission denied (publickey).\n{"error":"Deployment upload failed (exit 255)"}',
+      'Timeout, server *** not responding.\n{"error":"Deployment upload failed (exit 255)"}', new Error('gone')]) {
+      const t = setup({ log });
+      await t.send(failed());
+      expect(t.reruns).toEqual([]);
+      expect(t.store.failures()).toHaveLength(1);
+    }
+  });
+  it('does not restart for another repository or without a job link', async () => {
+    for (const [data, run] of [[{ url: jobUrl.replace('letterflow', 'other') }, {}], [{ url: 'https://github.com/munichdeveloper/letterflow/actions/runs/5' }, {}],
+      [{}, { repositoryId: 2002 }], [{}, { status: 'in_progress' }]] as const) {
+      const t = setup({ run });
+      await t.send(failed('a', data));
+      expect(t.reruns).toEqual([]);
+    }
+  });
+  it('never deploys over a newer deploy', async () => {
+    const running = setup({ newer: true });
+    await running.send(failed());
+    expect(running.reruns).toEqual([]);
+    const succeeded = setup();
+    await succeeded.send(failed(), event('ok', 5, false));
+    expect(succeeded.reruns).toEqual([]);
+    const later = setup();
+    await later.send(failed(), event('b', 5, true, { url: jobUrl.replace('/5/', '/8/') }));
+    expect(later.reruns).not.toContain(5);
+    const runUrl = 'https://github.com/munichdeveloper/letterflow/actions/runs/';
+    for (const [url, expected] of [[null, []], [`${runUrl}8`, []], ['https://github.com/munichdeveloper/letterflow/deployments', []], [`${runUrl}5`, [5]]] as const) {
+      const t = setup();
+      await t.send(failed(), event('b', 5, true, { url }));
+      expect(t.reruns).toEqual(expected);
+    }
+  });
+  it('stops at the fourth attempt of GitHub', async () => {
+    for (const [attempt, expected] of [[3, [5]], [4, []], [9, []]] as const) {
+      const t = setup({ run: { attempt } });
+      await t.send(failed());
+      expect(t.reruns).toEqual(expected);
+    }
+  });
+  it('restarts once per attempt for a repeated event', async () => {
+    const t = setup();
+    await t.send(failed(), failed('same-job'));
+    await t.send(failed());
+    expect(t.reruns).toEqual([5]);
+  });
+  it('keeps polling when the restart fails, without error text in the log', async () => {
+    const t = setup({ rerun: new Error('secret address') });
+    await t.send(failed());
+    expect(t.store.cursor).toBe('1');
+    expect(t.lines).toEqual([JSON.stringify({ event: 'factory-deploy-rerun-failed', repositoryId: 1001, runId: 5 })]);
+    await t.send(event('ok', 10, false));
+    expect(t.store.cursor).toBe('2');
   });
 });
