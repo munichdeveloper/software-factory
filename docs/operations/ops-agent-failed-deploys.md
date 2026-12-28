@@ -17,7 +17,8 @@ has changed at that point. Any other failure (build, canary, broken transfer, wr
 
 - Only a completed run of the event's repository, and only for a job of the run's current attempt. So one event, also a repeated
   one after a broker restart, restarts an attempt at most once.
-- Not if a newer deploy exists: a later success of the environment or a later failure of another run on the event bus, or a
+- Not if a newer deploy exists: a later success of the environment or a later failure of another run on the event bus (a
+  failure whose link names no run counts as another one), or a
   newer run of the same workflow that is running, waiting or has run (also one that then deployed nothing; `skipped` ones do
   not count). A deploy of another workflow that is still running has sent no event and is not seen.
 - From attempt 4 (`run_attempt` of GitHub) on there is no restart; there is no own counter.

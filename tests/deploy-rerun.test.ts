@@ -1,6 +1,8 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { Octokit } from '@octokit/rest';
 import { githubDeployRunPort, uploadConnectTimedOut } from '../src/runtime/deploy-rerun.js';
+import { scopedRuntimeGitHub } from '../src/runtime/github-app.js';
 
 const ssh = 'ssh: connect to host deploy.example.test port 22: Connection timed out';
 const ended = '{"error":"Deployment upload failed (exit 255)"}';
@@ -29,5 +31,21 @@ describe('GitHub deploy run port', () => {
     expect(quiet.paginate).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ workflow_id: 3, created: `>=${run.createdAt}` }));
     expect(await port([{ id: 6, conclusion: null }]).port.newerRun(5, run)).toBe(true);
     expect(await port([{ id: 6, conclusion: 'success' }]).port.newerRun(5, run)).toBe(true);
+  });
+  it('reads the workflow runs fresh, so a deploy started since the last read is seen', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
+    let runs = [{ id: 5, conclusion: 'failure' }];
+    // A GitHub whose ETag does not change when a run is added.
+    const api = scopedRuntimeGitHub({ appId: '1', privateKey, installationId: 123, repositoryId: 1040 }, async (input, init) => {
+      if (String(input).endsWith('/access_tokens')) return Response.json({ token: 'test-token', expires_at: new Date(Date.now() + 3600000).toISOString(), permissions: {}, repository_selection: 'selected' }, { status: 201 });
+      const response = new Headers(init?.headers).get('if-none-match') === '"same"' ? new Response(null, { status: 304, headers: { etag: '"same"' } })
+        : Response.json({ total_count: runs.length, workflow_runs: runs }, { headers: { etag: '"same"' } });
+      // Pagination reads the address of the answer.
+      return Object.defineProperty(response, 'url', { value: String(input) });
+    });
+    const port = githubDeployRunPort('o/r', api);
+    expect(await port.newerRun(5, run)).toBe(false);
+    runs = [{ id: 6, conclusion: 'success' }, ...runs];
+    expect(await port.newerRun(5, run)).toBe(true);
   });
 });

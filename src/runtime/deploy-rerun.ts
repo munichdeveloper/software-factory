@@ -33,10 +33,12 @@ export function uploadConnectTimedOut(log: string): boolean {
 }
 
 const jobLink = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/(\d{1,15})\/job\/(\d{1,15})$/;
-/** A success of the environment after this failure, or a later failure of another run: that deploy is newer. */
+const runLink = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/actions\/runs\/(\d{1,15})(?:\/job\/\d{1,15})?$/;
+/** A success of the environment after this failure, or a later failure of another run: that deploy is newer.
+ * A later failure whose link names no run counts as another run. */
 const supersededBy = (state: DeployState | null, e: DeployEvent, runId: number) => !!state && (
   state.succeededAt !== null && Date.parse(state.succeededAt) >= Date.parse(e.at) ||
-  state.failures.some(f => Date.parse(f.at) > Date.parse(e.at) && Number(jobLink.exec(f.url ?? '')?.[2] ?? runId) !== runId));
+  state.failures.some(f => Date.parse(f.at) > Date.parse(e.at) && Number(runLink.exec(f.url ?? '')?.[1]) !== runId));
 
 export interface DeployRerunOptions {
   port(repositoryId: number): DeployRunPort | undefined;

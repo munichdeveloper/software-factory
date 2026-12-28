@@ -116,9 +116,11 @@ const conditional = new ConditionalCache(cacheBudget());
  * `GET /repos/{owner}/{repo}/actions/runs?status=queued|in_progress|waiting|pending`. Answered from the cache on a 304, the list
  * did not name a run that had been created since, and a job waited 95 minutes without a runner until the run was
  * restarted. One uncached request per pass and repository is the price of a list that cannot hide a run.
+ * The same holds for one workflow's runs since a time (`created`, software-factory#1040): a newer deploy must not be hidden.
  */
 export function volatileList(url: string): boolean {
-  return /\/actions\/runs$/.test(new URL(url, 'https://api.github.com').pathname);
+  const { pathname, searchParams } = new URL(url, 'https://api.github.com');
+  return /\/actions\/runs$/.test(pathname) || searchParams.has('created') && /\/actions\/workflows\/[^/]+\/runs$/.test(pathname);
 }
 export function openEndedPage(url: string, response: { data: unknown; headers: Record<string, unknown> }): boolean {
   if (!Array.isArray(response.data)) return false;

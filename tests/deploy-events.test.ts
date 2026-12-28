@@ -224,6 +224,12 @@ describe('restart of a deploy that did not reach the server', () => {
     const later = setup();
     await later.send(failed(), event('b', 5, true, { url: jobUrl.replace('/5/', '/8/') }));
     expect(later.reruns).not.toContain(5);
+    const runUrl = 'https://github.com/munichdeveloper/letterflow/actions/runs/';
+    for (const [url, expected] of [[null, []], [`${runUrl}8`, []], ['https://github.com/munichdeveloper/letterflow/deployments', []], [`${runUrl}5`, [5]]] as const) {
+      const t = setup();
+      await t.send(failed(), event('b', 5, true, { url }));
+      expect(t.reruns).toEqual(expected);
+    }
   });
   it('stops at the fourth attempt of GitHub', async () => {
     for (const [attempt, expected] of [[3, [5]], [4, []], [9, []]] as const) {
