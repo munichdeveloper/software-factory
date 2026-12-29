@@ -3,7 +3,7 @@
 # runner's slot volume (/jit), so the runner holds no GitHub or broker credential of its own.
 # Image versions here and in operations/runner-pool/compose.yaml are raised by Dependabot and merged by
 # .github/workflows/runner-updates.yml: GitHub stops giving jobs to a runner that is 30 days behind a release.
-FROM mirror.gcr.io/library/docker:29.9.3-dind@sha256:7bf70dcb85c822e3fa6f2d332143e474b99147b9d7b39102b0cfe8b04a7dd61b AS docker
+FROM mirror.gcr.io/library/docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c AS docker
 FROM ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
 USER root
 # The tools hosted Ubuntu runners have and the Factory's workflows use (jq, zip, git and docker are in the base image).
