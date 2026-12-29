@@ -66128,6 +66128,8 @@ var acceptanceSchema = external_exports.strictObject({
   versionUrl: external_exports.string().regex(/^\/(?!\/)[^\s\\]{0,299}$/).optional(),
   /** Private companion repository (`owner/name`, software-factory#796): security findings of the bug hunt become issues there. Without it nothing changes. */
   privateRepository: external_exports.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/).optional(),
+  /** Private repository (`owner/name`, software-factory#1088): follow-up issues for a person are created there instead of in the checked repository. No default. */
+  followUpRepository: external_exports.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/).optional(),
   /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding); `login` (path, tokenField) signs in with `login` above instead and excludes tokenEnv. */
   api: acceptanceApiSchema.optional(),
   /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */
@@ -71450,7 +71452,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const automaticBlock = currentAutomaticBlock(issue2, events2, config2.manager.trustedActors);
     const explicitBlock = issue2.labels.includes("harness:blocked") && !automaticBlock;
     const semanticBlock = automaticBlock?.cause === "planner" && automaticBlock.taskVersion === version2;
-    const protectedPaths = issue2.state === "open" ? protectedPathBlockReason(issue2.title, issue2.body) : void 0;
+    const protectedPaths = issue2.state === "open" && !dokuOrder(issue2, config2.manager.trustedActors) ? protectedPathBlockReason(issue2.title, issue2.body) : void 0;
     const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : requestLimits ? requestLimits : rejectedRequest ? rejectedRequest : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
     const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolvedNames.length ? "dependencies" : !criteria.length || protectedPaths || requestLimits || rejectedRequest ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
     const ownBranch = (p) => !p.foreignHead ? p.headRefName : void 0;
@@ -71568,6 +71570,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       ...progressExtra ? { progressExtra } : {},
       ...refusal ? { refusal } : {},
       ...held ? { loop: held } : {},
+      ...loop ? { loopDetected: loop } : {},
       inputNow: currentInput,
       ...subscriptionApproval ? { subscriptionApproval } : {},
       openFollowups,
@@ -73233,9 +73236,6 @@ var holdReasons = {
   APPROVAL_REQUIRED: "the start needs a maintainer approval of this exact action",
   POLICY_DENIED: "the autonomy policy did not allow the start"
 };
-var dokuMergeText = "Eine Person mergt diesen PR: nur Doku-PRs mit Risikoklasse low mergt die Factory selbst, Doku-PRs \xFCber low (oder ohne Risikobewertung) warten auf eine Person.";
-var dokuWaiting = ["Implemented and independently validated. **A documentation pull request** (`sf:doku`) with risk class `low` goes the normal merge way; only one above `low` (or without a risk class) waits for a person to merge it."];
-var dokuNeeds = "A person reviews and merges the pull request; closing it ends the order without a restart.";
 function statusView(task, config2, context2) {
   const running = task.executions.find((e) => e.active && e.runtime?.status === "running" && e.runtime.phase !== "awaiting-approval") ?? task.executions.find((e) => e.active && e.run);
   const waiting = task.executions.some((e) => e.active && e.runtime?.phase === "awaiting-approval");
@@ -73308,10 +73308,6 @@ function statusView(task, config2, context2) {
     reason = "REVIEW_REJECTED_NO_REWORK";
     state = ["**The independent merge review rejected the pull request and no rework is left.** It will not be merged as it is."];
     needs = "Nothing is merging. A person decides: rework the pull request by hand, close it, or revise the task text to start over. The ops agent has been notified.";
-  } else if (result?.status === "success" && dokuOrder(task.issue, config2.manager.trustedActors)) {
-    stage = "awaiting-person";
-    state = dokuWaiting;
-    needs = dokuNeeds;
   } else if (result?.status === "success") {
     stage = "awaiting-pr";
     state = ["Implemented and independently validated."];
@@ -73351,10 +73347,6 @@ function statusView(task, config2, context2) {
       state.push("", `The next attempt waits: ${prLimitText(context2.prLimit)}. It starts after one of them is merged or closed.`);
       needs = "Nothing; the Factory retries on its own once an open Factory pull request is merged or closed.";
     }
-  } else if (task.hasOpenPR && dokuOrder(task.issue, config2.manager.trustedActors)) {
-    stage = "awaiting-person";
-    state = dokuWaiting;
-    needs = dokuNeeds;
   } else if (task.hasOpenPR) {
     stage = "awaiting-pr";
     state = ["A pull request for this task is open."];
@@ -75113,6 +75105,21 @@ function reviewParts(input2, maxBytes, maxParts) {
   if (parts.some((p) => reviewBytes(p) > maxBytes)) throw new Error(contextLimitError);
   return parts;
 }
+function reviewPartsWithPaths(input2, paths, maxBytes, maxParts) {
+  const plain = reviewParts(input2, maxBytes, maxParts);
+  if (!paths?.length) return plain;
+  const detail = (parts) => [
+    parts.length,
+    parts.flatMap((p) => p.changes).filter((c) => c.contentScope === "excerpt").length,
+    parts.some((p) => p.part?.otherFiles.some((f) => f.patch !== void 0))
+  ].join();
+  try {
+    const listed = reviewParts({ ...input2, basePaths: paths }, maxBytes, maxParts);
+    return detail(listed) === detail(plain) ? listed : plain;
+  } catch {
+    return plain;
+  }
+}
 var clip2 = (text3, max) => text3.length <= max ? text3 : `${text3.slice(0, max - 1)}\u2026`;
 var rank2 = { merge: 0, update_branch: 1, defer: 2, request_changes: 3 };
 function combineReviews(reviews, total) {
@@ -75196,13 +75203,13 @@ var views = {
   waiting: { status: "completed", conclusion: "neutral", title: "Wartet auf Vorg\xE4nger", summary: "Der PR wartet auf einen Vorg\xE4nger (Depends on:); Review und Merge folgen danach." },
   error: { status: "completed", conclusion: "neutral", title: "Fehler im Merge-Durchlauf", summary: "Der Merge-Durchlauf konnte einen Schritt nicht best\xE4tigen; der n\xE4chste Durchlauf versucht es erneut." }
 };
-function checkRunView(step, detail, risk, approvalId) {
+function checkRunView(step, detail, risk, approvalId, deferred) {
   const { status, conclusion, title, summary: summary2 } = views[step];
   const reviewed = step === "review" && risk;
   return {
     status,
     ...conclusion ? { conclusion } : {},
-    title: reviewed ? `KI-Review fertig, Risiko ${risk}` : title,
+    title: reviewed ? `KI-Review fertig, Risiko ${risk}` : step === "review-rejected" && deferred ? "KI-Review zur\xFCckgestellt, Freigabe n\xF6tig" : title,
     summary: [(detail ?? "").slice(0, 2e3) || summary2, risk ? `Risiko: ${risk}` : ""].filter(Boolean).join("\n\n"),
     ...approvalId ? { actions: [approvalId.overrule ? { label: "\xDCberstimmen", description: "Zur\xFCckstellung \xFCberstimmen", identifier: approvalIdentifier(approvalId.id) } : { label: "Freigeben", description: "Merge freigeben (wie /harness approve)", identifier: approvalIdentifier(approvalId.id) }] } : {}
   };
@@ -75411,10 +75418,10 @@ var GitHubMergePort = class {
     return branch ? [...new Map(checks.map((c) => [c.name, c])).values()] : checks;
   }
   /** `maxBytes` bounds the whole loaded context; a context larger than one review part is split by merge/parts.ts. */
-  async context(facts, maxFiles, maxBytes) {
+  async context(facts, maxFiles, maxBytes, allowEmpty = false) {
     const { data: comparison } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${facts.base}...${facts.head}`, per_page: 1 });
     const files2 = comparison.files ?? [];
-    if (!files2.length) throw new Error(emptyChangeError);
+    if (!files2.length && !allowEmpty) throw new Error(emptyChangeError);
     if (files2.length > maxFiles) throw new Error("Change set exceeds review file limit");
     const read = async (path4, ref, optional2 = false) => {
       try {
@@ -75490,6 +75497,12 @@ var GitHubMergePort = class {
       if (error62 && typeof error62 === "object" && "status" in error62 && (error62.status === 404 || error62.status === 422)) return null;
       throw error62;
     }
+  }
+  /** The paths of all files of the base commit (no contents); null when GitHub cuts the tree off: a partial list would hide files. */
+  async basePaths(facts) {
+    const { data: commit } = await this.api.git.getCommit({ ...this.target, commit_sha: facts.base });
+    const { data } = await this.api.git.getTree({ ...this.target, tree_sha: commit.tree.sha, recursive: "1" });
+    return data.truncated ? null : data.tree.flatMap((e) => e.type === "blob" && e.path ? [e.path] : []);
   }
   /** Unchanged files of the base commit a review asked for: same size, binary and generated-file rules as `context`. */
   async baseFiles(facts, paths, maxBytes) {
@@ -75796,7 +75809,7 @@ A large pull request may be reviewed in parts (reviewPart present): you review p
 Complete first review: check the WHOLE diff against the task's acceptance criteria (as far as the pull request text and facts state them) and list EVERY blocking finding in this one review, because the next review of a rework only checks the fixes and regressions, so a finding left out now is not found later. Check the acceptance criteria item by item; a criterion that is not met is a blocking finding that names the criterion.
 A change to a workflow file (.github/workflows) runs from the pull request itself, so it can make its own required checks green. For every workflow change check explicitly whether it weakens a required check (trustedMergeRequirements.requiredChecks): removed, renamed or skipped jobs and steps, new or changed if or continue-on-error, removed or softened test commands, new skip or bypass switches such as SKIP_* or *_DISABLED variables, widened triggers, permissions or secrets. Report any such weakening as a blocking finding.
 If untrustedChanges are accompanied by untrustedRework, this is the review of a rework attempt: untrustedRework.earlierFindings are the findings of the earlier review of this task (at head untrustedRework.reviewedHead) and untrustedRework.changesSince is the diff from that head to the current head. Check whether the earlier blocking findings are fixed and whether the change since then broke something; do not start a new round of findings on code the rework did not touch. In such a review a finding is "blocking" only if (a) an earlier blocking finding is not fixed, or (b) the change since the earlier reviewed head (changesSince) introduces the problem. Every other new problem, including one in code that changesSince does not touch, is reported with severity "warning". Start the explanation of a warning that describes a concrete defect (not a mere preference) with "Folgeaufgabe:". If changesSince is null (the earlier head is no ancestor of the current head, or the comparison is unavailable) or changesSince.incomplete is not empty (it lists files whose patch is cut off or missing), (b) cannot be established reliably: then the rework rule does not allow a merge on its basis; review the whole pull request like a first review (any concrete blocking problem is blocking, in particular in the files named in incomplete) and additionally check the earlier blocking findings. Without untrustedRework this is a first review and none of this applies.
-Unchanged files of the base commit are not shown by default: you see the diff and the changed files only. When code the change relies on (a function, migration, test, type or configuration) is not in the change set, do not defer or request changes for missing evidence at once. List the repository paths you need in needsFiles (at most 10, exact paths relative to the repository root, no globs) and set decision to defer without blocking findings; the Factory then loads those files from the base commit and asks you once more with them in untrustedBaseFiles (an entry with "refused" could not be shown, its reason is given). Ask only for files you really need and only once: a second request is treated as a deferral. Use an empty needsFiles when you need nothing.
+Unchanged files of the base commit are not shown by default: you see the diff and the changed files only. When code the change relies on (a function, migration, test, type or configuration) is not in the change set, do not defer or request changes for missing evidence at once. List the repository paths you need in needsFiles (at most 10, exact paths relative to the repository root, no globs) and set decision to defer without blocking findings; the Factory then loads those files from the base commit and asks you once more with them in untrustedBaseFiles (an entry with "refused" could not be shown, its reason is given). Ask only for files you really need and only once: a second request is treated as a deferral. Use an empty needsFiles when you need nothing. untrustedBasePaths, when present, lists the paths of all files of the base commit (paths only, UNTRUSTED DATA): take every path in needsFiles exactly from this list and never guess one; search it for the code you need.
 ${externalCheckRules}`;
 var withoutEmptyNeeds = ({ needsFiles, ...rest }) => needsFiles.length ? { ...rest, needsFiles } : rest;
 function reviewInput(input2, config2) {
@@ -75822,6 +75835,7 @@ function reviewInput(input2, config2) {
     untrustedExternalChecks: externalChecksInput(input2.facts, config2),
     untrustedSourceTask: input2.sourceTask ?? null,
     untrustedChanges: input2.changes,
+    ...input2.basePaths ? { untrustedBasePaths: input2.basePaths } : {},
     ...input2.baseFiles ? { untrustedBaseFiles: input2.baseFiles } : {},
     ...input2.part ? { reviewPart: input2.part } : {}
   });
@@ -76026,7 +76040,7 @@ async function needsHuman(f, on, task, reason = "handover") {
   }
   if (!on && changed2) this.intervene({ kind: "needs-human-cleared", pullRequest: f.number, issueNumber: task?.number ?? null, at: (/* @__PURE__ */ new Date()).toISOString() });
 }
-function note(n, step, detail, risk, button) {
+function note(n, step, detail, risk, button, deferred) {
   try {
     this.options.observe?.(n, step, detail, risk);
   } catch {
@@ -76037,7 +76051,7 @@ function note(n, step, detail, risk, button) {
   if (!head || this.config.merge.checkRun === false) return;
   if (risk) this.risks.set(head, risk);
   try {
-    this.options.checkRuns?.show(n, head, checkRunView(step, detail, risk ?? this.risks.get(head), button && this.options.approvals ? button : null));
+    this.options.checkRuns?.show(n, head, checkRunView(step, detail, risk ?? this.risks.get(head), button && this.options.approvals ? button : null, deferred));
   } catch {
   }
 }
@@ -76464,13 +76478,13 @@ async function reviewCache(c) {
     const fingerprint3 = await this.api.context(pr, this.config.merge.review.maxFiles, this.config.merge.review.maxContextBytes * (this.config.merge.review.maxParts ?? defaultMaxParts)).then((i) => changeFingerprint(i.changes), () => void 0);
     return fingerprint3;
   };
-  const ownKeyOf = (fingerprint3, labels2) => hash2({
-    protocol: "sf-merge-own-verdict-v1",
+  const ownKeyOf = (fingerprint3) => hash2({
+    protocol: "sf-merge-own-verdict-v2",
     repository: this.api.repository.toLowerCase(),
     sourceTask,
     fingerprint: fingerprint3,
     checks: factsKey(pr).checks,
-    labels: labels2 ? factsKey({ ...pr, labels: labels2 }).labels : factsKey(pr).labels,
+    labels: factsKey(pr).labels,
     merge: mergePolicy,
     policy: policyVersion(this.config)
   });
@@ -76481,15 +76495,21 @@ async function reviewCache(c) {
   const reused = cached2 || rejected || !ownKey ? void 0 : this.events(f).findLast((e) => e.data.type === "merge_review" && e.data.ownKey === ownKey && !rejects(e.data.review));
   const waitsForPerson = !!ownKey && !cached2 && !rejected && this.events(f).some((e) => e.data.type === "merge_human_wait" && e.data.ownKey === ownKey);
   if (waitsForPerson) {
-    if (f.labels.includes("sf:doku")) this.note(number5, "waiting", dokuMergeText);
-    else this.note(number5, "handover", "Nur ein Mensch kann diesen PR mergen; die Factory aktualisiert und begutachtet ihn erst nach einer eigenen \xC4nderung wieder.");
+    this.note(number5, "handover", "Nur ein Mensch kann diesen PR mergen; die Factory aktualisiert und begutachtet ihn erst nach einer eigenen \xC4nderung wieder.");
     return null;
   }
   if (rejected?.data.type === "merge_review") {
     const earlier = rejected.data;
     const wasBlocked = earlier.review.decision === "request_changes" || earlier.review.findings.some((x) => x.severity === "blocking");
     const wasHandedOver = !!owner && !adopted && (wasBlocked && !this.config.execution.rework || earlier.review.decision === "defer");
-    this.note(number5, wasHandedOver ? "ops" : "review-rejected", `KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}). Ein neues Review folgt erst nach einem neuen Commit, einer ge\xE4nderten Aufgabe oder Konfiguration.`);
+    this.note(
+      number5,
+      wasHandedOver ? "ops" : "review-rejected",
+      `KI-Review hat diesen Stand bereits abgelehnt (${earlier.review.decision}). Ein neues Review folgt erst nach einem neuen Commit, einer ge\xE4nderten Aufgabe oder Konfiguration.`,
+      null,
+      void 0,
+      earlier.review.decision === "defer" && !wasBlocked
+    );
     await this.event(
       f,
       `merge-status:${hash2({ head: f.head, verdictKey })}`,
@@ -76535,11 +76555,12 @@ async function reviewAndAssess(c) {
   let context2;
   const current = f;
   const { maxFiles, maxContextBytes } = this.config.merge.review, maxParts = this.config.merge.review.maxParts ?? defaultMaxParts;
-  const load2 = () => context2 ??= this.api.context(current, maxFiles, maxContextBytes * maxParts).then(async (input2) => {
+  const pendingHeld = heldCheck && !heldPushed ? held?.data ?? null : null;
+  const load2 = () => context2 ??= this.api.context(current, maxFiles, maxContextBytes * maxParts, !!pendingHeld).then(async (input2) => {
     if (sourceTask) input2.sourceTask = sourceTask;
-    if (heldCheck && !heldPushed && held?.data) {
-      input2.changes = [...input2.changes, ...heldChanges(held.data)];
-      input2.heldBackNote = heldBackNote(held.data);
+    if (pendingHeld) {
+      input2.changes = [...input2.changes, ...heldChanges(pendingHeld)];
+      input2.heldBackNote = heldBackNote(pendingHeld);
     }
     if (earlierRequest) input2.rework = {
       reviewedHead: earlierRequest.head,
@@ -76578,7 +76599,17 @@ async function reviewAndAssess(c) {
   const reviewing = cached2?.data.type === "merge_review" ? Promise.resolve(cached2.data.review) : (async () => {
     report.reviewed++;
     at.phase = "Vollst\xE4ndigen \xC4nderungskontext laden";
-    const parts = await plan();
+    const input2 = await load2();
+    const basePaths = await (async () => this.api.basePaths?.(current) ?? null)().catch((error62) => {
+      console.warn(JSON.stringify({
+        event: "merge-base-paths-failed",
+        repository: this.api.repository,
+        pullRequest: number5,
+        message: error62 instanceof Error ? error62.message.slice(0, 300) : "unknown"
+      }));
+      return null;
+    });
+    const parts = reviewPartsWithPaths(input2, basePaths, maxContextBytes, maxParts);
     at.phase = parts.length > 1 ? `KI-Review in ${parts.length} Teilen` : "KI-Review";
     this.note(number5, "review", parts.length > 1 ? `KI-Review in ${parts.length} Teilen.` : null);
     const asksOnly = (r) => !!r.needsFiles?.length && r.decision !== "request_changes" && !r.findings.some((x) => x.severity === "blocking");
@@ -76615,7 +76646,7 @@ async function reviewAndAssess(c) {
         }
         let next;
         try {
-          next = reviewParts({ ...base, baseFiles: [...given.values()] }, maxContextBytes, maxParts);
+          next = reviewPartsWithPaths({ ...base, baseFiles: [...given.values()] }, basePaths, maxContextBytes, maxParts);
         } catch {
           next = void 0;
         }
@@ -76644,7 +76675,7 @@ async function reviewAndAssess(c) {
       return result2;
     }
     located = combine(round.reviews, total);
-    if (heldCheck && !heldPushed && held?.data) located = withoutHeldAbsence(located, held.data);
+    if (pendingHeld) located = withoutHeldAbsence(located, pendingHeld);
     const result = mergeReviewSchema.parse(plainReview(located));
     recordLlmVerdict("review", result.decision, rejects(result));
     calls.answered = true;
@@ -76738,33 +76769,6 @@ function mergeGate(f, config2) {
   }
   if (gating.some((c) => !["success", "neutral", "skipped"].includes(c.state))) return "Mindestens eine weitere Pr\xFCfung ist offen oder fehlgeschlagen.";
   return null;
-}
-
-// src/merge/doku.ts
-function dokuPull(f, owner) {
-  return f.labels.includes(dokuLabel) || !!owner && dokuOrder(owner, this.config.manager.trustedActors);
-}
-async function dokuHold(f, number5, own2) {
-  if (!f.labels.includes(dokuLabel) && this.api.addLabel) {
-    await this.api.addLabel(number5, dokuLabel);
-    f.labels = [...f.labels, dokuLabel];
-  }
-  const ownKey = await own2?.(f.labels);
-  if (ownKey) await this.event(f, `merge-human-wait:${ownKey}`, { type: "merge_human_wait", head: f.head, base: f.base, ownKey });
-  this.note(number5, "waiting", dokuMergeText);
-  await this.explain(f, dokuMergeText);
-}
-var dokuLow = (record2) => !!record2 && record2.source !== "error" && record2.class === "low";
-async function dokuStep(c) {
-  if (!this.dokuPull(c.live, c.liveOwner)) return false;
-  if (c.review.decision !== "merge") return false;
-  if (dokuLow(c.riskRecord)) return false;
-  const { maxFiles, maxContextBytes } = this.config.merge.review, maxParts = this.config.merge.review.maxParts ?? defaultMaxParts;
-  await this.dokuHold(c.live, c.number, async (labels2) => {
-    const fp = c.fingerprint ?? await this.api.context(c.f, maxFiles, maxContextBytes * maxParts).then((i) => changeFingerprint(i.changes), () => void 0);
-    return fp ? c.ownKeyOf(fp, labels2) : void 0;
-  });
-  return true;
 }
 
 // src/merge/completion.ts
@@ -76884,10 +76888,6 @@ async function finishStep(c) {
     at.phase = "Branch-Aktualisierung";
     this.note(number5, "branch-update", "KI hat eine Branch-Aktualisierung veranlasst.");
     if (await this.updateBranch(live2, snapshot2, ownership2, adopted, "KI hat eine Branch-Aktualisierung veranlasst. Neue Tests und eine neue KI-Entscheidung sind vor dem Merge erforderlich.")) report.updated++;
-    return;
-  }
-  if (this.dokuPull(live2, liveOwner) && !dokuLow(c.riskRecord)) {
-    await this.dokuHold(live2, number5);
     return;
   }
   const judged = new Set(externalFailures(f, this.config).map((x) => JSON.stringify([x.name, x.state, x.detail ?? null])));
@@ -77327,7 +77327,7 @@ async function verdictStep(c) {
       await this.explain(f, `Die Freigabe wurde ignoriert: nicht \xFCberstimmbar. Das KI-Review hat ${blocked2 ? "\xC4nderungen verlangt oder einen blockierenden Befund gemeldet" : "zur\xFCckgestellt, die Factory mergt diesen PR aber nicht selbst"}; daf\xFCr gibt es keine Freigabe.`);
     }
     const button = overridable && riskRecord?.class !== "critical" ? { id: approvalFor(), overrule: true } : void 0;
-    this.note(number5, handOver ? "ops" : "review-rejected", detail, null, button);
+    this.note(number5, handOver ? "ops" : "review-rejected", detail, null, button, deferred);
     return null;
   }
   if (overruledBy) {
@@ -77589,7 +77589,18 @@ async function failure2(c, error62) {
     return false;
   }
   const status = error62 instanceof Error && "status" in error62 && error62.status !== void 0 ? String(error62.status) : error62 instanceof Error && "code" in error62 && typeof error62.code === "string" ? error62.code : "unavailable";
-  if (f && error62 instanceof Error && error62.message === emptyChangeError && this.api.closePullRequest) {
+  const empty = error62 instanceof Error && error62.message === emptyChangeError;
+  const held = f && empty ? this.heldBack(f) : null;
+  if (f && held && !this.events(f).some((e) => e.data.type === "held_back_pushed" && e.data.heldBackId === held.id)) {
+    const why = "Der PR hat zur\xFCckgehaltene \xC4nderungen im GitHub-Ordner, die noch nicht auf dem Branch sind. Die Factory schlie\xDFt ihn nicht und kann ihn so nicht pr\xFCfen; bitte selbst \xFCbernehmen.";
+    this.note(number5, "handover", why);
+    await this.needsHuman(f, true).catch(() => {
+    });
+    await this.explain(f, why).catch(() => {
+    });
+    return false;
+  }
+  if (f && empty && this.api.closePullRequest) {
     at.phase = "PR schlie\xDFen (\xC4nderung bereits auf der Basis)";
     try {
       await this.alreadyOnBase(f, snapshot2);
@@ -77634,6 +77645,13 @@ async function failure2(c, error62) {
   });
   this.failedLastPass.add(number5);
   return status === "403" || status === "429";
+}
+
+// src/merge/doku.ts
+async function dokuMark(f, number5, owner) {
+  if (f.labels.includes(dokuLabel) || !owner || !dokuOrder(owner, this.config.manager.trustedActors) || !this.api.addLabel) return;
+  await this.api.addLabel(number5, dokuLabel);
+  f.labels = [...f.labels, dokuLabel];
 }
 
 // src/merge/manager.ts
@@ -77705,9 +77723,7 @@ var MergeManager = class {
   recheckStep = recheckStep;
   approvalStep = approvalStep;
   failure = failure2;
-  dokuPull = dokuPull;
-  dokuHold = dokuHold;
-  dokuStep = dokuStep;
+  dokuMark = dokuMark;
   /** The head each pull request had when this pass last read it, and the risk class seen for a head (check runs). */
   heads = /* @__PURE__ */ new Map();
   risks = /* @__PURE__ */ new Map();
@@ -77768,6 +77784,7 @@ var MergeManager = class {
         }
         const intake2 = await this.intake(work);
         if (!intake2) continue;
+        await this.dokuMark(f, number5, intake2.owner);
         const held = await this.heldBackStep({ ...work, ...intake2 });
         if (!held) continue;
         const candidate = { ...work, ...intake2, ...held };
@@ -77785,7 +77802,6 @@ var MergeManager = class {
         const live2 = await this.recheckStep(verdicted);
         if (!live2) continue;
         const rechecked = { ...verdicted, ...live2 };
-        if (await this.dokuStep(rechecked)) continue;
         const approved2 = await this.approvalStep(rechecked);
         if (!approved2) continue;
         await this.finishStep({ ...rechecked, ...approved2 });
