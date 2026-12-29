@@ -8155,16 +8155,16 @@ var init_baggage_impl = __esm({
         this._entries = entries ? new Map(entries) : /* @__PURE__ */ new Map();
       }
       getEntry(key) {
-        const entry = this._entries.get(key);
-        if (!entry) return;
-        return Object.assign({}, entry);
+        const entry2 = this._entries.get(key);
+        if (!entry2) return;
+        return Object.assign({}, entry2);
       }
       getAllEntries() {
         return Array.from(this._entries.entries());
       }
-      setEntry(key, entry) {
+      setEntry(key, entry2) {
         const newBaggage = new BaggageImpl2(this._entries);
-        newBaggage._entries.set(key, entry);
+        newBaggage._entries.set(key, entry2);
         return newBaggage;
       }
       removeEntry(key) {
@@ -10374,7 +10374,7 @@ var init_uploads = __esm({
         const name = isFile ? value.name : getName(value, stripFilenames);
         form.append(key, makeFile([value], name, { type: value.type }));
       } else if (Array.isArray(value)) {
-        await Promise.all(value.map((entry) => addFormValue(form, key + "[]", entry, stripFilenames)));
+        await Promise.all(value.map((entry2) => addFormValue(form, key + "[]", entry2, stripFilenames)));
       } else if (typeof value.then === "function") {
         throw new TypeError(`Received a Promise for "${key}"; await it first, e.g. \`await toFile(...)\``);
       } else if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
@@ -15125,11 +15125,11 @@ async function setupSkills(ctx) {
 }
 function assertSafeMemberNames(names) {
   for (const raw of names) {
-    const entry = raw.trim();
-    if (!entry)
+    const entry2 = raw.trim();
+    if (!entry2)
       continue;
-    if (path2.isAbsolute(entry) || entry.split(/[\\/]/).includes("..")) {
-      throw new AnthropicError(`refusing to extract unsafe archive member: ${entry}`);
+    if (path2.isAbsolute(entry2) || entry2.split(/[\\/]/).includes("..")) {
+      throw new AnthropicError(`refusing to extract unsafe archive member: ${entry2}`);
     }
   }
 }
@@ -15162,10 +15162,10 @@ function classifyArchiveListing(cmd, names, typed) {
   return { plain, special };
 }
 async function assertOnlyPlainEntries(dir) {
-  for (const entry of await fs3.readdir(dir, { withFileTypes: true })) {
-    if (entry.isDirectory())
-      await assertOnlyPlainEntries(path2.join(dir, entry.name));
-    else if (!entry.isFile())
+  for (const entry2 of await fs3.readdir(dir, { withFileTypes: true })) {
+    if (entry2.isDirectory())
+      await assertOnlyPlainEntries(path2.join(dir, entry2.name));
+    else if (!entry2.isFile())
       throw new AnthropicError(INCONSISTENT_LISTING);
   }
 }
@@ -15223,8 +15223,8 @@ async function extractSkillArchive(resp, dest) {
     const entries = await fs3.readdir(srcRoot).catch((e) => {
       throw errnoCode(e) === "ENOENT" ? new AnthropicError(INCONSISTENT_LISTING) : e;
     });
-    for (const entry of entries) {
-      await fs3.rename(path2.join(srcRoot, entry), path2.join(dest, entry));
+    for (const entry2 of entries) {
+      await fs3.rename(path2.join(srcRoot, entry2), path2.join(dest, entry2));
     }
   } finally {
     await fs3.rm(tmp, { force: true });
@@ -15376,8 +15376,8 @@ async function filenamesInDir(root, under, base) {
   if (!await requireDir(under, base))
     return [];
   const out = [];
-  await walk(base, (full, entry) => {
-    if (entry.isFile())
+  await walk(base, (full, entry2) => {
+    if (entry2.isFile())
       out.push([path2.relative(root, full).split(path2.sep).join("/"), full]);
   });
   out.sort();
@@ -15399,8 +15399,8 @@ async function symlinksInDir(root, under, base) {
   if (!st.isDirectory())
     throw new FileStoreError(FileStoreError.NOT_A_DIRECTORY, under);
   const out = /* @__PURE__ */ new Set();
-  await walk(base, (full, entry) => {
-    if (entry.isSymbolicLink())
+  await walk(base, (full, entry2) => {
+    if (entry2.isSymbolicLink())
       out.add(relOf(full));
   });
   return out;
@@ -15431,10 +15431,10 @@ async function walk(base, visit2) {
         continue;
       throw e;
     }
-    for (const entry of entries) {
-      const full = path2.join(dir, entry.name);
-      visit2(full, entry);
-      if (entry.isDirectory() && !entry.isSymbolicLink())
+    for (const entry2 of entries) {
+      const full = path2.join(dir, entry2.name);
+      visit2(full, entry2);
+      if (entry2.isDirectory() && !entry2.isSymbolicLink())
         stack.push(full);
     }
   }
@@ -16752,16 +16752,16 @@ function betaGlobTool(ctx) {
       const matches2 = [];
       let remaining = WALK_MAX_ENTRIES;
       try {
-        for await (const entry of fsGlob(pattern, {
+        for await (const entry2 of fsGlob(pattern, {
           cwd: root,
           withFileTypes: true,
           exclude: (d) => d.name === ".git" || d.name === "node_modules"
         })) {
           if (remaining-- <= 0)
             break;
-          if (!entry.isFile())
+          if (!entry2.isFile())
             continue;
-          const full = path3.join(entry.parentPath, entry.name);
+          const full = path3.join(entry2.parentPath, entry2.name);
           let real;
           try {
             real = await fs4.realpath(full);
@@ -29011,7 +29011,7 @@ var init_ThreadState = __esm({
          * already applied.
          */
         get messages() {
-          const messages = __classPrivateFieldGet(this, _ThreadState_turn, "f")?.replacementHistory?.slice() ?? [...__classPrivateFieldGet(this, _ThreadState_stored, "f"), ...__classPrivateFieldGet(this, _ThreadState_staged, "f")].map((entry) => entry.param);
+          const messages = __classPrivateFieldGet(this, _ThreadState_turn, "f")?.replacementHistory?.slice() ?? [...__classPrivateFieldGet(this, _ThreadState_stored, "f"), ...__classPrivateFieldGet(this, _ThreadState_staged, "f")].map((entry2) => entry2.param);
           if (__classPrivateFieldGet(this, _ThreadState_turn, "f"))
             messages.push(...__classPrivateFieldGet(this, _ThreadState_turn, "f").deferredMessages.map(toMessageParam));
           return messages;
@@ -29083,7 +29083,7 @@ var init_ThreadState = __esm({
         setMessages(messages) {
           const entries = [...__classPrivateFieldGet(this, _ThreadState_stored, "f"), ...__classPrivateFieldGet(this, _ThreadState_staged, "f")];
           if (__classPrivateFieldGet(this, _ThreadState_turn, "f")) {
-            const sent = entries.map((entry) => entry.param);
+            const sent = entries.map((entry2) => entry2.param);
             if (startsWith(messages, sent)) {
               __classPrivateFieldGet(this, _ThreadState_turn, "f").replacementHistory = null;
               __classPrivateFieldGet(this, _ThreadState_turn, "f").deferredMessages = messages.slice(sent.length);
@@ -29093,13 +29093,13 @@ var init_ThreadState = __esm({
             }
             return;
           }
-          if (!startsWith(messages, __classPrivateFieldGet(this, _ThreadState_stored, "f").map((entry) => entry.param))) {
+          if (!startsWith(messages, __classPrivateFieldGet(this, _ThreadState_stored, "f").map((entry2) => entry2.param))) {
             __classPrivateFieldSet(this, _ThreadState_stored, [], "f");
             if (this.threading)
               __classPrivateFieldSet(this, _ThreadState_anchor, { type: "create", replacesLostThread: false }, "f");
           }
           __classPrivateFieldSet(this, _ThreadState_staged, [], "f");
-          const replies = new Map(entries.filter((entry) => entry.reply).map((entry) => [entry.param.content, entry]));
+          const replies = new Map(entries.filter((entry2) => entry2.reply).map((entry2) => [entry2.param.content, entry2]));
           for (const message of messages.slice(__classPrivateFieldGet(this, _ThreadState_stored, "f").length)) {
             if (__classPrivateFieldGet(this, _ThreadState_instances, "m", _ThreadState_repeatsLastReply).call(this, message))
               continue;
@@ -29136,7 +29136,7 @@ var init_ThreadState = __esm({
          */
         endTurn(turn) {
           __classPrivateFieldSet(this, _ThreadState_turn, null, "f");
-          __classPrivateFieldSet(this, _ThreadState_staged, __classPrivateFieldGet(this, _ThreadState_staged, "f").filter((entry) => !turn.ownMessages.includes(entry)), "f");
+          __classPrivateFieldSet(this, _ThreadState_staged, __classPrivateFieldGet(this, _ThreadState_staged, "f").filter((entry2) => !turn.ownMessages.includes(entry2)), "f");
           if (turn.replacementHistory)
             this.setMessages(turn.replacementHistory);
           this.push(turn.deferredMessages);
@@ -29219,14 +29219,14 @@ var init_ThreadState = __esm({
         buildCreateArguments(turn, options, { stream: stream2 }) {
           __classPrivateFieldGet(this, _ThreadState_instances, "m", _ThreadState_checkCreateOnly).call(this, turn.createOnly);
           const anchor2 = __classPrivateFieldGet(this, _ThreadState_anchor, "f");
-          let stored = anchor2.type === "continue" ? [] : __classPrivateFieldGet(this, _ThreadState_stored, "f").map((entry) => entry.param);
+          let stored = anchor2.type === "continue" ? [] : __classPrivateFieldGet(this, _ThreadState_stored, "f").map((entry2) => entry2.param);
           if (anchor2.type !== "never_threaded") {
-            const answered = __classPrivateFieldGet(this, _ThreadState_stored, "f").map((entry) => entry.reply !== null).lastIndexOf(true) + 1;
+            const answered = __classPrivateFieldGet(this, _ThreadState_stored, "f").map((entry2) => entry2.reply !== null).lastIndexOf(true) + 1;
             stored = stored.map((message, i) => i < answered ? withoutCacheControl(message) : message);
           }
           const params = {
             ...turn.fields,
-            messages: [...stored, ...__classPrivateFieldGet(this, _ThreadState_staged, "f").map((entry) => entry.param)]
+            messages: [...stored, ...__classPrivateFieldGet(this, _ThreadState_staged, "f").map((entry2) => entry2.param)]
           };
           if (this.threading && !params.betas?.includes(MESSAGE_THREADS_BETA)) {
             params.betas = [...params.betas ?? [], MESSAGE_THREADS_BETA];
@@ -29531,8 +29531,8 @@ function malformedActions(input2) {
   if (actions.length === 0)
     return ": the 'actions' list is empty";
   const names = [];
-  for (const [i, entry] of actions.entries()) {
-    const action = typeof entry === "object" && entry !== null && "action" in entry ? entry.action : void 0;
+  for (const [i, entry2] of actions.entries()) {
+    const action = typeof entry2 === "object" && entry2 !== null && "action" in entry2 ? entry2.action : void 0;
     if (typeof action !== "string")
       return `: action ${i} must be an object with a string 'action' field`;
     names.push(`'${quotedName(action)}'`);
@@ -50389,9 +50389,9 @@ var memo = {
     if (!bucket)
       return empty;
     handoff = void 0;
-    const entry = { value: empty, issues: null };
-    bucket.set(payload.value, entry);
-    open.push(entry);
+    const entry2 = { value: empty, issues: null };
+    bucket.set(payload.value, entry2);
+    open.push(entry2);
     return empty;
   },
   guard(inst) {
@@ -50465,16 +50465,16 @@ var memo = {
         const depth = open.length;
         const result = base(payload, ctx);
         handoff = void 0;
-        const entry = open.length > depth ? open.pop() : void 0;
+        const entry2 = open.length > depth ? open.pop() : void 0;
         if (result instanceof Promise) {
           return result.then((r) => {
-            if (entry)
-              entry.issues = r.issues.length ? cloneIssues(r.issues) : NO_ISSUES;
+            if (entry2)
+              entry2.issues = r.issues.length ? cloneIssues(r.issues) : NO_ISSUES;
             return r;
           });
         }
-        if (entry)
-          entry.issues = result.issues.length ? cloneIssues(result.issues) : NO_ISSUES;
+        if (entry2)
+          entry2.issues = result.issues.length ? cloneIssues(result.issues) : NO_ISSUES;
         return result;
       };
       inst._zod.parse = wrapped;
@@ -60888,42 +60888,42 @@ function extractDefs(ctx, schema) {
   if (ctx.external && ctx.sharedDefsExtractedFor === ctx.external)
     return;
   const idToSchema = /* @__PURE__ */ new Map();
-  for (const entry of ctx.seen.entries()) {
-    const id = ctx.metadataRegistry.get(entry[0])?.id;
+  for (const entry2 of ctx.seen.entries()) {
+    const id = ctx.metadataRegistry.get(entry2[0])?.id;
     if (id) {
       const existing = idToSchema.get(id);
-      if (existing && existing !== entry[0]) {
+      if (existing && existing !== entry2[0]) {
         throw new Error(`Duplicate schema id "${id}" detected during JSON Schema conversion. Two different schemas cannot share the same id when converted together.`);
       }
-      idToSchema.set(id, entry[0]);
+      idToSchema.set(id, entry2[0]);
     }
   }
-  const makeURI = (entry) => {
+  const makeURI = (entry2) => {
     const defsSegment = ctx.target === "draft-2020-12" ? "$defs" : "definitions";
     if (ctx.external) {
-      const externalId = ctx.external.registry.get(entry[0])?.id;
+      const externalId = ctx.external.registry.get(entry2[0])?.id;
       const uriGenerator = ctx.external.uri ?? ((id2) => id2);
       if (externalId) {
         return { ref: uriGenerator(externalId) };
       }
-      const id = entry[1].defId ?? entry[1].schema.id ?? `schema${ctx.counter++}`;
-      entry[1].defId = id;
+      const id = entry2[1].defId ?? entry2[1].schema.id ?? `schema${ctx.counter++}`;
+      entry2[1].defId = id;
       return { defId: id, ref: `${uriGenerator("__shared")}#/${defsSegment}/${encodeJSONPointerSegment(id)}` };
     }
     const uriPrefix = `#`;
     const defUriPrefix = `${uriPrefix}/${defsSegment}/`;
-    if (entry[1] === root && !entry[1].schema.id) {
+    if (entry2[1] === root && !entry2[1].schema.id) {
       return { ref: uriPrefix };
     }
-    const defId = entry[1].schema.id ?? `__schema${ctx.counter++}`;
+    const defId = entry2[1].schema.id ?? `__schema${ctx.counter++}`;
     return { defId, ref: defUriPrefix + encodeJSONPointerSegment(defId) };
   };
-  const extractToDef = (entry) => {
-    if (entry[1].schema.$ref) {
+  const extractToDef = (entry2) => {
+    if (entry2[1].schema.$ref) {
       return;
     }
-    const seen = entry[1];
-    const { ref, defId } = makeURI(entry);
+    const seen = entry2[1];
+    const { ref, defId } = makeURI(entry2);
     seen.def = { ...seen.schema };
     if (defId)
       seen.defId = defId;
@@ -60934,8 +60934,8 @@ function extractDefs(ctx, schema) {
     schema2.$ref = ref;
   };
   if (ctx.cycles === "throw") {
-    for (const entry of ctx.seen.entries()) {
-      const seen = entry[1];
+    for (const entry2 of ctx.seen.entries()) {
+      const seen = entry2[1];
       if (seen.cycle) {
         throw new Error(`Cycle detected: #/${seen.cycle?.join("/")}/<root>
 
@@ -60943,31 +60943,31 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
       }
     }
   }
-  for (const entry of ctx.seen.entries()) {
-    const seen = entry[1];
-    if (schema === entry[0]) {
-      extractToDef(entry);
+  for (const entry2 of ctx.seen.entries()) {
+    const seen = entry2[1];
+    if (schema === entry2[0]) {
+      extractToDef(entry2);
       continue;
     }
     if (ctx.external) {
-      const ext = ctx.external.registry.get(entry[0])?.id;
-      if (schema !== entry[0] && ext) {
-        extractToDef(entry);
+      const ext = ctx.external.registry.get(entry2[0])?.id;
+      if (schema !== entry2[0] && ext) {
+        extractToDef(entry2);
         continue;
       }
     }
-    const id = ctx.metadataRegistry.get(entry[0])?.id;
+    const id = ctx.metadataRegistry.get(entry2[0])?.id;
     if (id) {
-      extractToDef(entry);
+      extractToDef(entry2);
       continue;
     }
     if (seen.cycle) {
-      extractToDef(entry);
+      extractToDef(entry2);
       continue;
     }
     if (seen.count > 1) {
       if (ctx.reused === "ref") {
-        extractToDef(entry);
+        extractToDef(entry2);
       }
     }
   }
@@ -61149,12 +61149,12 @@ function finalize(ctx, schema) {
     });
   };
   if (!ctx.external || ctx.sharedEmitDoneFor !== ctx.external) {
-    for (const entry of [...ctx.seen.entries()].reverse()) {
-      flattenRef(entry[0]);
+    for (const entry2 of [...ctx.seen.entries()].reverse()) {
+      flattenRef(entry2[0]);
     }
     if (ctx.target !== "openapi-3.0") {
-      for (const entry of ctx.seen.entries()) {
-        compactTypeUnion(entry[1].def ?? entry[1].schema);
+      for (const entry2 of ctx.seen.entries()) {
+        compactTypeUnion(entry2[1].def ?? entry2[1].schema);
       }
     }
     for (const rewrite of ctx.deferred)
@@ -61201,8 +61201,8 @@ function finalize(ctx, schema) {
     delete result.id;
   const defs = ctx.external?.defs ?? {};
   if (!ctx.external || ctx.sharedEmitDoneFor !== ctx.external) {
-    for (const entry of ctx.seen.entries()) {
-      const seen = entry[1];
+    for (const entry2 of ctx.seen.entries()) {
+      const seen = entry2[1];
       if (seen.def && seen.defId) {
         if (seen.def.id === seen.defId)
           delete seen.def.id;
@@ -61814,9 +61814,9 @@ function stringifyKeyNames(bySchema, json2, visited) {
 var pendingRecords = /* @__PURE__ */ new WeakMap();
 function rewriteKeyNames(ctx) {
   const bySchema = /* @__PURE__ */ new Map();
-  for (const entry of ctx.seen.values()) {
-    if (entry.def && !bySchema.has(entry.schema))
-      bySchema.set(entry.schema, entry);
+  for (const entry2 of ctx.seen.values()) {
+    if (entry2.def && !bySchema.has(entry2.schema))
+      bySchema.set(entry2.schema, entry2);
   }
   const rewrites = /* @__PURE__ */ new Map();
   for (const record2 of pendingRecords.get(ctx) ?? []) {
@@ -61830,8 +61830,8 @@ function rewriteKeyNames(ctx) {
   }
   if (!rewrites.size)
     return;
-  for (const entry of ctx.seen.values()) {
-    for (const carrier of [entry.schema, entry.def]) {
+  for (const entry2 of ctx.seen.values()) {
+    for (const carrier of [entry2.schema, entry2.def]) {
       const rewritten = carrier && rewrites.get(carrier.propertyNames);
       if (rewritten)
         carrier.propertyNames = rewritten;
@@ -62025,8 +62025,8 @@ function toJSONSchema(input2, params) {
     const registry3 = input2;
     const ctx2 = initializeContext({ ...params, processors: allProcessors });
     const defs = {};
-    for (const entry of registry3._idmap.entries()) {
-      const [_, schema] = entry;
+    for (const entry2 of registry3._idmap.entries()) {
+      const [_, schema] = entry2;
       processSchema(schema, ctx2);
     }
     const schemas = {};
@@ -62036,8 +62036,8 @@ function toJSONSchema(input2, params) {
       defs
     };
     ctx2.external = external;
-    for (const entry of registry3._idmap.entries()) {
-      const [key, schema] = entry;
+    for (const entry2 of registry3._idmap.entries()) {
+      const [key, schema] = entry2;
       extractDefs(ctx2, schema);
       assignProp(schemas, key, finalize(ctx2, schema));
     }
@@ -64888,6 +64888,25 @@ var import_yaml2 = __toESM(require_dist(), 1);
 
 // src/llm/analytics.ts
 var import_node_async_hooks = require("node:async_hooks");
+
+// src/llm/model-catalog.ts
+var modelCatalog = {
+  opus: { provider: "claude", model: "claude-opus-5-6" },
+  sonnet: { provider: "claude", model: "claude-sonnet-5-6" },
+  haiku: { provider: "claude", model: "claude-haiku-5-5" },
+  fable: { provider: "claude", model: "claude-fable-5-2" },
+  sol: { provider: "openai", model: "gpt-6.2-sol" },
+  astra: { provider: "openai", model: "gpt-6.3-astra" },
+  terra: { provider: "openai", model: "gpt-6.1-terra" },
+  luna: { provider: "openai", model: "gpt-6-luna" }
+};
+var entry = (name) => Object.hasOwn(modelCatalog, name) ? modelCatalog[name] : void 0;
+var resolveModel = (name) => entry(name)?.model ?? name;
+var modelProvider = (name) => entry(name)?.provider ?? (/^claude-/.test(name) ? "claude" : "openai");
+var knownModelName = (name) => !!entry(name) || /[0-9]/.test(name);
+var unknownModelMessage = (name) => `unknown model "${String(name)}": use a short name (${Object.keys(modelCatalog).join(", ")}) or an exact model ID`;
+
+// src/llm/analytics.ts
 var storage = new import_node_async_hooks.AsyncLocalStorage();
 var sink;
 var withLlmContext = (values, work) => storage.run({ ...storage.getStore(), ...values }, work);
@@ -64941,7 +64960,7 @@ function currentPrice(model2) {
   return fallback[key] ? { price: fallback[key], source: "table" } : null;
 }
 function priceCall(model2, tokens) {
-  const current = tokens ? currentPrice(model2) : null;
+  const current = tokens ? currentPrice(resolveModel(model2)) : null;
   return current && tokens ? { costUsd: costAt(current.price, tokens), priceSource: current.source } : { costUsd: null, priceSource: null };
 }
 function recordLlmCall(provider, model2, effort2, tokens, outcome = "success") {
@@ -64957,7 +64976,7 @@ function recordLlmCall(provider, model2, effort2, tokens, outcome = "success") {
       routerChoice: context2.routerChoice ?? null,
       routerProbability: context2.routerProbability ?? null,
       provider,
-      model: model2,
+      model: resolveModel(model2),
       effort: effort2 ?? null,
       tokens,
       ...priceCall(model2, tokens),
@@ -64984,6 +65003,7 @@ function openaiTokens(body) {
 }
 
 // src/llm/claude.ts
+var claudeRiskModel = resolveModel("haiku");
 var ClaudeError = class extends Error {
   constructor(code, status, details = {}) {
     super(`Claude ${code}`);
@@ -65112,10 +65132,11 @@ async function selectAgent(input2, probe) {
 var probeText = "Reply with OK.";
 var probeTimeout = 2e4;
 async function probeClaude(key, model2, client) {
+  const id = resolveModel(model2);
   if (!key) return "missing-key";
   const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0, timeout: probeTimeout });
   try {
-    await anthropic.messages.create({ model: model2, max_tokens: 16, messages: [{ role: "user", content: probeText }] });
+    await anthropic.messages.create({ model: id, max_tokens: 16, messages: [{ role: "user", content: probeText }] });
     return "available";
   } catch (error62) {
     if (anthropicExhausted(error62)) return "exhausted";
@@ -65138,6 +65159,7 @@ function subscriptionResetAt(text3) {
   return Number.isFinite(at) ? new Date(at).toISOString() : null;
 }
 async function probeCodex(key, model2, fetcher = fetch) {
+  const id = resolveModel(model2);
   if (!key) return "missing-key";
   let response;
   try {
@@ -65145,7 +65167,7 @@ async function probeCodex(key, model2, fetcher = fetch) {
       method: "POST",
       signal: AbortSignal.timeout(probeTimeout),
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
-      body: JSON.stringify({ model: model2, input: probeText, max_output_tokens: 16, store: false })
+      body: JSON.stringify({ model: id, input: probeText, max_output_tokens: 16, store: false })
     });
   } catch {
     return "available";
@@ -65177,7 +65199,7 @@ async function probeClaudeSubscription(token, model2, version2, run2 = runComman
       `@anthropic-ai/claude-code@${version2}`,
       "--print",
       "--model",
-      model2,
+      resolveModel(model2),
       "--max-turns",
       "1",
       "--output-format",
@@ -65612,7 +65634,7 @@ var OpenAIRiskAssessor = class {
       signal: AbortSignal.timeout(assessor.timeoutSeconds * 1e3),
       headers: { Authorization: `Bearer ${this.key}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: assessor.model,
+        model: resolveModel(assessor.model),
         store: false,
         reasoning: { effort: assessor.reasoningEffort },
         max_output_tokens: 4e3,
@@ -65693,6 +65715,7 @@ var acceptanceExtraLoginsSchema = external_exports.array(acceptanceExtraLoginSch
 var acceptanceRoleName = external_exports.enum(["acceptance", "bug-hunt", "ui-review", "doc-check", "pentest"]);
 var weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 var weekdayName = external_exports.enum(weekdays);
+var roleModel = external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).refine(knownModelName, { error: (issue2) => unknownModelMessage(issue2.input) }).optional();
 var bugHuntRoleSchema = external_exports.strictObject({
   kind: external_exports.literal("bug-hunt"),
   /** Id of an additional test instance (`acceptance.instances`); without it the default instance. */
@@ -65700,7 +65723,7 @@ var bugHuntRoleSchema = external_exports.strictObject({
   weekday: weekdayName,
   maxMinutes: external_exports.number().int().min(5).max(60),
   maxCostUsd: external_exports.number().positive().max(10),
-  model: external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
+  model: roleModel,
   reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
   notes: external_exports.string().max(2e3).optional()
 });
@@ -65715,7 +65738,7 @@ var uiReviewRoleSchema = external_exports.strictObject({
   weekday: weekdayName,
   maxMinutes: external_exports.number().int().min(5).max(60),
   maxCostUsd: external_exports.number().positive().max(10),
-  model: external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
+  model: roleModel,
   reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
   notes: external_exports.string().max(2e3).optional(),
   /** Without it: all three engines. */
@@ -65732,7 +65755,7 @@ var pentestRoleSchema = external_exports.strictObject({
   weekday: weekdayName,
   maxMinutes: external_exports.number().int().min(5).max(90),
   maxCostUsd: external_exports.number().positive().max(15),
-  model: external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
+  model: roleModel,
   reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
   notes: external_exports.string().max(2e3).optional(),
   /** Areas the run concentrates on; without it the broker rotates through all of them. */
@@ -65741,6 +65764,7 @@ var pentestRoleSchema = external_exports.strictObject({
   target: external_exports.literal("test")
 });
 var acceptanceRolesSchema = external_exports.array(external_exports.discriminatedUnion("kind", [bugHuntRoleSchema, uiReviewRoleSchema, pentestRoleSchema])).max(5).refine((list2) => new Set(list2.map((r) => r.kind)).size === list2.length, { message: "each role kind may appear once" });
+var bugHuntModel = resolveModel("opus");
 var acceptanceApiSchema = external_exports.strictObject({
   baseUrl: external_exports.url({ protocol: /^https?$/ }).max(500),
   tokenEnv: acceptanceEnvName.optional(),
@@ -66001,6 +66025,7 @@ var acceptanceLimits = {
   maxInvalidDays: 3,
   mergedWithinDays: 7
 };
+var acceptanceModel = resolveModel("sonnet");
 
 // src/config/index.ts
 var actionKinds = [
@@ -66031,16 +66056,17 @@ var monitoringSchema = external_exports.strictObject({
 });
 var removedMonitoringKeys = { stuckRunMinutes: external_exports.number().int().optional(), stalledPasses: external_exports.number().int().optional() };
 var codingAgentName = external_exports.enum(["codex", "claude"]);
-var codingModel = external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
+var namedModel = (schema) => schema.refine(knownModelName, { error: (issue2) => unknownModelMessage(issue2.input) });
+var codingModel = namedModel(external_exports.string().regex(/^[a-zA-Z0-9._-]{1,100}$/));
 var codingEffort = external_exports.enum(["low", "medium", "high", "xhigh", "max"]);
-function agentRules(entry, context2) {
-  if (entry.agent === "claude" && !/^claude-/.test(entry.model)) {
+function agentRules(entry2, context2) {
+  if (entry2.agent === "claude" && modelProvider(entry2.model) !== "claude") {
     context2.addIssue({ code: "custom", path: ["model"], message: "agent claude needs a Claude model, for example claude-opus-5-6" });
   }
-  if (entry.agent === "codex" && /^claude-/.test(entry.model)) {
+  if (entry2.agent === "codex" && modelProvider(entry2.model) === "claude") {
     context2.addIssue({ code: "custom", path: ["model"], message: "a Claude model needs agent claude" });
   }
-  if (entry.agent === "codex" && entry.reasoningEffort === "max") {
+  if (entry2.agent === "codex" && entry2.reasoningEffort === "max") {
     context2.addIssue({ code: "custom", path: ["reasoningEffort"], message: "max is available for agent claude only" });
   }
 }
@@ -66051,8 +66077,8 @@ var codingAgentSchema = external_exports.strictObject({
   credential: external_exports.literal("subscription").optional(),
   /** enabled: false switches the entry off without deleting it: it is left out as if it were not in the list. Optional without a default, so entries that leave it out keep their hash. */
   enabled: external_exports.literal(false).optional()
-}).superRefine((entry, context2) => {
-  agentRules(entry, context2);
+}).superRefine((entry2, context2) => {
+  agentRules(entry2, context2);
 });
 var maxCodingAgents = 4;
 var codingAgentList = () => external_exports.array(codingAgentSchema).min(1).meta({ maxItems: maxCodingAgents });
@@ -66064,15 +66090,15 @@ var codingCandidateSchema = external_exports.strictObject({
   model: codingModel,
   reasoningEffort: codingEffort,
   description: routerDescription
-}).superRefine((entry, context2) => agentRules(entry, context2));
+}).superRefine((entry2, context2) => agentRules(entry2, context2));
 var llmCandidateSchema = external_exports.strictObject({
   id: routerOptionId,
   provider: external_exports.enum(["claude", "openai"]),
   model: codingModel,
   reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh"]),
   description: routerDescription
-}).superRefine((entry, context2) => {
-  if (entry.provider === "claude" !== /^claude-/.test(entry.model)) context2.addIssue({ code: "custom", path: ["model"], message: "provider claude needs a Claude model, provider openai a non-Claude model" });
+}).superRefine((entry2, context2) => {
+  if (entry2.provider !== modelProvider(entry2.model)) context2.addIssue({ code: "custom", path: ["model"], message: "provider claude needs a Claude model, provider openai a non-Claude model" });
 });
 var maxRouterCandidates = 16;
 var routerCandidates = (candidate) => external_exports.strictObject({ candidates: external_exports.array(candidate).min(2).max(maxRouterCandidates) }).superRefine((value, context2) => {
@@ -66221,7 +66247,7 @@ var configSchema = external_exports.strictObject({
     // 'jev' (SF #203): the static selection, with TypeSafe Jev deciding start order and start readiness in the broker;
     // its settings come from the router block, and every router skip plans like 'static'.
     provider: external_exports.enum(["static", "mock", "openai", "jev"]).default("static").transform((p) => p === "mock" ? "static" : p),
-    model: external_exports.string().min(1).default("gpt-4.1-mini"),
+    model: namedModel(external_exports.string().min(1)).default("gpt-4.1-mini"),
     reasoningEffort: external_exports.enum(["none", "minimal", "low", "medium", "high", "xhigh"]).nullable().default(null),
     maxOutputTokens: bounded(256, 16e3, 4e3),
     timeoutSeconds: bounded(1, 120, 60),
@@ -66272,9 +66298,9 @@ var configSchema = external_exports.strictObject({
       for (const key of ["agents", "retryAgents"]) {
         const seen = /* @__PURE__ */ new Set();
         if ((coding[key]?.length ?? 0) > maxCodingAgents) context2.addIssue({ code: "custom", path: [key], message: `at most ${maxCodingAgents} agents per list (got ${coding[key].length})` });
-        if (coding[key]?.length && coding[key].every((entry) => entry.enabled === false)) context2.addIssue({ code: "custom", path: [key], message: `${key} needs at least one entry that is not switched off (enabled: false)` });
-        coding[key]?.forEach((entry, index) => {
-          const id = `${entry.agent}:${entry.credential ?? "api-key"}`;
+        if (coding[key]?.length && coding[key].every((entry2) => entry2.enabled === false)) context2.addIssue({ code: "custom", path: [key], message: `${key} needs at least one entry that is not switched off (enabled: false)` });
+        coding[key]?.forEach((entry2, index) => {
+          const id = `${entry2.agent}:${entry2.credential ?? "api-key"}`;
           if (seen.has(id)) context2.addIssue({ code: "custom", path: [key, index, "agent"], message: "each agent may appear once (claude or codex may appear once more with credential subscription)" });
           seen.add(id);
         });
@@ -66316,7 +66342,7 @@ var configSchema = external_exports.strictObject({
       // 'llm' follows llm.provider, so a static configuration never approves a merge. 'openai' always reviews with OpenAI,
       // also when planning stays deterministic (llm.provider static).
       provider: external_exports.enum(["llm", "openai"]).default("llm"),
-      model: external_exports.string().min(1).max(100).default("gpt-6.1-sol"),
+      model: namedModel(external_exports.string().min(1).max(100)).default("gpt-6.1-sol"),
       reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh"]).default("high"),
       timeoutSeconds: bounded(10, 120, 120),
       maxOutputTokens: bounded(1e3, 12e3, 6e3),
@@ -66350,7 +66376,7 @@ var configSchema = external_exports.strictObject({
       maxMediumRiskFiles: external_exports.number().int().min(1).max(1e4).optional(),
       assessor: external_exports.strictObject({
         provider: external_exports.enum(["llm", "openai"]).default("llm"),
-        model: external_exports.string().min(1).max(100).default("gpt-6.1-sol"),
+        model: namedModel(external_exports.string().min(1).max(100)).default("gpt-6.1-sol"),
         reasoningEffort: external_exports.enum(["low", "medium", "high", "xhigh"]).default("medium"),
         timeoutSeconds: bounded(10, 120, 90)
       }).prefault({}),
@@ -70642,7 +70668,7 @@ var registriesEntry = `sf-context sandbox registries ${registryAllowlist.join(",
 function reviewEntries(review, limit3 = 8) {
   const inert = (s) => [...s].filter((c) => c === "\n" || c >= " " && c !== String.fromCharCode(127)).join("").replace(/\s+/g, " ").trim();
   const findings = [...review.findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).slice(0, limit3);
-  return [`sf-context review-changes: ${inert(review.reason)}`, ...findings.map((f) => `sf-context review-finding ${f.severity === "blocking" ? "blocking" : "warning"} ${label(f.path) || "-"}: ${inert(f.explanation)}`)].map((entry) => entry.slice(0, 1e3));
+  return [`sf-context review-changes: ${inert(review.reason)}`, ...findings.map((f) => `sf-context review-finding ${f.severity === "blocking" ? "blocking" : "warning"} ${label(f.path) || "-"}: ${inert(f.explanation)}`)].map((entry2) => entry2.slice(0, 1e3));
 }
 
 // src/state/events.ts
@@ -71762,7 +71788,7 @@ async function prepareCoding(github, config2, repository, issue2, id, correlatio
     },
     baseSha: base.sha,
     allowedActions: ["edit_workspace", "run_commands"],
-    model: config2.workers.coding.model,
+    model: resolveModel(config2.workers.coding.model),
     effort: config2.workers.coding.reasoningEffort,
     limits: { timeoutMinutes: auth2.input.limits.timeoutMinutes, maxFiles: 100, maxPatchBytes: 5e6 }
   } };
@@ -72667,7 +72693,7 @@ var OpenAIPlanner = class {
           signal: AbortSignal.timeout(config2.llm.timeoutSeconds * 1e3),
           headers: { Authorization: `Bearer ${this.key}`, "Content-Type": "application/json" },
           body: JSON.stringify({
-            model: config2.llm.model,
+            model: resolveModel(config2.llm.model),
             instructions: systemPrompt,
             store: false,
             input: [{ role: "user", content: compactContext(tasks, config2) }],
@@ -73208,7 +73234,7 @@ function blocked(task, repository, readyIsGrant, config2) {
     const failed = validation?.failed.map((c) => `\`${c.name}\`${c.exitCode === null ? "" : ` (exit code ${c.exitCode})`}`) ?? [];
     state.push(`**Blocked because the independent validation ${verdict === "failed" ? "failed" : `ended as \`${verdict}\``}**${validation ? `: ${validationReasons[validation.reason] ?? validation.reason}` : ""}.`);
     if (failed.length) state.push(`Failed checks: ${failed.join(", ")}.`);
-    for (const entry of validation?.outputs?.slice(0, 3) ?? []) state.push("", `Last output of \`${entry.name}\` (unverified program output):`, ...entry.output.split("\n").slice(-50).map((line) => `> ${quoted(line)}`.trimEnd()));
+    for (const entry2 of validation?.outputs?.slice(0, 3) ?? []) state.push("", `Last output of \`${entry2.name}\` (unverified program output):`, ...entry2.output.split("\n").slice(-50).map((line) => `> ${quoted(line)}`.trimEnd()));
     if (validation) state.push(
       `Validation run: https://github.com/${repository}/actions/runs/${validation.runId}`,
       // The job log carries the verdict and the last lines of each failed check; the complete output of each check is uploaded as a separate artifact of that run.
@@ -73977,12 +74003,12 @@ ${marker2}`;
     if (this.options.planned) {
       try {
         const preview = { ...budget, ...this.config.execution.maxOpenPullRequests !== void 0 ? { openPullRequests: openFactoryPullRequests(tasks, snapshot2.prs) } : {} }, starts = [];
-        for (const entry of entries) {
-          const parsed = actionSchema.safeParse(entry.action);
+        for (const entry2 of entries) {
+          const parsed = actionSchema.safeParse(entry2.action);
           if (!parsed.success || !["start_worker", "retry_worker"].includes(parsed.data.kind) || this.config.execution.dryRun) continue;
           const action = parsed.data, task = tasks.find((t) => t.issue.number === action.issueNumber);
           if (!task || starts.includes(action.issueNumber)) continue;
-          const decision = evaluate(action, { config: this.config, task, budget: preview, source: entry.source, readyIsGrant: !!snapshot2.readyIsGrant, approved: false });
+          const decision = evaluate(action, { config: this.config, task, budget: preview, source: entry2.source, readyIsGrant: !!snapshot2.readyIsGrant, approved: false });
           if (decision.outcome === "allow") {
             starts.push(action.issueNumber);
             preview.actions++;
@@ -74008,8 +74034,8 @@ ${marker2}`;
         entries[i] = ordered[k];
       });
     }
-    for (const entry of entries) {
-      const parsed = actionSchema.safeParse(entry.action);
+    for (const entry2 of entries) {
+      const parsed = actionSchema.safeParse(entry2.action);
       if (!parsed.success) {
         report.errors.push("Rejected malformed action proposal");
         continue;
@@ -74039,7 +74065,7 @@ ${marker2}`;
           config: this.config,
           task,
           budget,
-          source: entry.source,
+          source: entry2.source,
           readyIsGrant: !!snapshot2.readyIsGrant,
           overlapHold,
           approved: await this.hasApproval(action.issueNumber, id)
@@ -74863,8 +74889,8 @@ function structuredPatch(oldFileName, newFileName, oldStr, newStr, oldHeader, ne
     }
     diff.push({ value: "", lines: [] });
     function contextLines(lines2) {
-      return lines2.map(function(entry) {
-        return " " + entry;
+      return lines2.map(function(entry2) {
+        return " " + entry2;
       });
     }
     const hunks = [];
@@ -75163,17 +75189,17 @@ function packages(text3) {
   }
   return result;
 }
-var describe3 = (entry) => `${entry.version}${entry.host && entry.host !== registryHost ? ` [AUSSERHALB ${registryHost}: ${entry.host}]` : ""}`;
+var describe3 = (entry2) => `${entry2.version}${entry2.host && entry2.host !== registryHost ? ` [AUSSERHALB ${registryHost}: ${entry2.host}]` : ""}`;
 function lockfileSummary(path4, before, after, patchLines) {
   const old = packages(before), next = packages(after);
   if (!old || !next) return null;
   const added = [], changed2 = [], removed = [];
-  for (const [name, entry] of next) {
+  for (const [name, entry2] of next) {
     const previous = old.get(name);
-    if (!previous) added.push(`+ ${name} ${describe3(entry)}`);
-    else if (previous.version !== entry.version || previous.host !== entry.host) changed2.push(`~ ${name} ${describe3(previous)} -> ${describe3(entry)}`);
+    if (!previous) added.push(`+ ${name} ${describe3(entry2)}`);
+    else if (previous.version !== entry2.version || previous.host !== entry2.host) changed2.push(`~ ${name} ${describe3(previous)} -> ${describe3(entry2)}`);
   }
-  for (const [name, entry] of old) if (!next.has(name)) removed.push(`- ${name} ${describe3(entry)}`);
+  for (const [name, entry2] of old) if (!next.has(name)) removed.push(`- ${name} ${describe3(entry2)}`);
   const foreign = [...next.values()].filter((e) => e.host && e.host !== registryHost && e.host !== "link").length;
   const lines2 = [...added, ...changed2, ...removed];
   return [
@@ -75439,10 +75465,10 @@ var GitHubMergePort = class {
     const changes = [];
     const generated = await this.generatedEntries(facts.base, read);
     for (const file2 of files2) {
-      const entry = generated.find((e) => e.paths.some((p) => file2.filename === p || file2.filename.startsWith(`${p}/`)));
-      if (entry) {
-        const how = entry.regenerate ? "CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand." : "CI f\xFChrt den Befehl aus und schl\xE4gt fehl, wenn die eingecheckten Dateien davon abweichen.";
-        const summary2 = generatedHint(file2, `Erzeugt mit \`${entry.command}\`. ${how}`);
+      const entry2 = generated.find((e) => e.paths.some((p) => file2.filename === p || file2.filename.startsWith(`${p}/`)));
+      if (entry2) {
+        const how = entry2.regenerate ? "CI erzeugt die Datei aus den Quellen neu und vergleicht sie mit dem eingecheckten Stand." : "CI f\xFChrt den Befehl aus und schl\xE4gt fehl, wenn die eingecheckten Dateien davon abweichen.";
+        const summary2 = generatedHint(file2, `Erzeugt mit \`${entry2.command}\`. ${how}`);
         changes.push({ path: file2.filename, status: file2.status, patch: summary2, content: null, contentScope: "generated" });
         continue;
       }
@@ -75856,7 +75882,7 @@ var OpenAIMergeReviewer = class {
       signal: AbortSignal.timeout(this.config.merge.review.timeoutSeconds * 1e3),
       headers: { Authorization: `Bearer ${this.key}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: this.config.merge.review.model,
+        model: resolveModel(this.config.merge.review.model),
         store: false,
         reasoning: { effort: this.config.merge.review.reasoningEffort },
         max_output_tokens: this.config.merge.review.maxOutputTokens,
@@ -75939,7 +75965,7 @@ var OpenAIObjectionChecker = class {
   config;
   fetcher;
   get model() {
-    return this.config.merge.review.model;
+    return resolveModel(this.config.merge.review.model);
   }
   async check(input2) {
     const review = this.config.merge.review;
@@ -75949,7 +75975,7 @@ var OpenAIObjectionChecker = class {
       signal: AbortSignal.timeout(review.timeoutSeconds * 1e3),
       headers: { Authorization: `Bearer ${this.key}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: review.model,
+        model: this.model,
         store: false,
         reasoning: { effort: review.reasoningEffort },
         max_output_tokens: review.maxOutputTokens,
@@ -75960,7 +75986,7 @@ var OpenAIObjectionChecker = class {
     });
     if (!response.ok) throw await openaiFailure(response, "Objection check provider unavailable");
     const body = await response.json();
-    recordLlmCall("openai", review.model, review.reasoningEffort, openaiTokens(body), body.status === "completed" ? "success" : "failed");
+    recordLlmCall("openai", this.model, review.reasoningEffort, openaiTokens(body), body.status === "completed" ? "success" : "failed");
     if (body.status !== "completed") throw new Error("Objection check incomplete or refused");
     const out = body.output?.flatMap((o) => o.content ?? []).filter((c) => c.type === "output_text").map((c) => c.text ?? "").join("") ?? "";
     if (out.length > 3e4) throw new Error("Objection check output too large");
@@ -78821,20 +78847,20 @@ async function runCodingValidation(options) {
     if (plan.generated?.length && report.status === "failed" && report.checks.length && report.checks.every((c) => c.status !== "failed")) {
       const messages = [];
       let ok = true;
-      for (const entry of plan.generated) {
-        const was = await snapshot(root, entry.paths), remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-        const exitCode = remaining > 0 ? await command("generated", entry.command.split(" "), Math.min(600, remaining), environment, capture("generated")).catch(() => -1) : -1;
-        const now = await snapshot(root, entry.paths), changed2 = [.../* @__PURE__ */ new Set([...was.keys(), ...now.keys()])].filter((path4) => {
+      for (const entry2 of plan.generated) {
+        const was = await snapshot(root, entry2.paths), remaining = Math.floor(budget - (Date.now() - started) / 1e3);
+        const exitCode = remaining > 0 ? await command("generated", entry2.command.split(" "), Math.min(600, remaining), environment, capture("generated")).catch(() => -1) : -1;
+        const now = await snapshot(root, entry2.paths), changed2 = [.../* @__PURE__ */ new Set([...was.keys(), ...now.keys()])].filter((path4) => {
           const a = was.get(path4), b = now.get(path4);
           return !a || !b || !a.data.equals(b.data) || a.mode !== b.mode;
         }).sort();
         if (changed2.length) {
-          messages.push(`generated files out of date: run \`${entry.command}\` (${changed2.slice(0, 20).join(", ")}${changed2.length > 20 ? ", ..." : ""})`);
+          messages.push(`generated files out of date: run \`${entry2.command}\` (${changed2.slice(0, 20).join(", ")}${changed2.length > 20 ? ", ..." : ""})`);
           await (options.writable ?? ((work) => work()))(() => restore(root, was, now)).catch(() => {
             messages.push("generated files could not be restored");
           });
         }
-        if (exitCode !== 0) messages.push(`generated command \`${entry.command}\` failed with exit code ${exitCode}`);
+        if (exitCode !== 0) messages.push(`generated command \`${entry2.command}\` failed with exit code ${exitCode}`);
         if (exitCode !== 0 || changed2.length) ok = false;
       }
       if (!ok) outputs.set("generated", (outputs.get("generated") ?? "") + messages.join("\n") + "\n");
@@ -79047,17 +79073,17 @@ Software Factory: the declared generated files could not be regenerated after th
     }
     const start = await files(root);
     let current = start;
-    for (const entry of entries) {
-      const exitCode = await options.command("regenerate", entry.command.split(" "), regenerateCommandSeconds, environment).catch(() => -1);
+    for (const entry2 of entries) {
+      const exitCode = await options.command("regenerate", entry2.command.split(" "), regenerateCommandSeconds, environment).catch(() => -1);
       const timedOut = exitCode === 124 || exitCode === 137;
-      if (timedOut) return block(`\`${entry.command}\` timed out after ${regenerateCommandSeconds} s`);
+      if (timedOut) return block(`\`${entry2.command}\` timed out after ${regenerateCommandSeconds} s`);
       if (exitCode !== 0) {
-        const reason = `\`${entry.command}\` failed with exit code ${exitCode}`;
+        const reason = `\`${entry2.command}\` failed with exit code ${exitCode}`;
         log(`::warning::Generated files were not regenerated: ${reason}; validation decides`);
         return { ...unchanged, failure: reason };
       }
-      const next = await files(root), outside = changed(current, next).filter((path4) => !inside(path4, entry.paths));
-      if (outside.length) return block(`\`${entry.command}\` changed files outside its declared paths: ${list(outside)}`);
+      const next = await files(root), outside = changed(current, next).filter((path4) => !inside(path4, entry2.paths));
+      if (outside.length) return block(`\`${entry2.command}\` changed files outside its declared paths: ${list(outside)}`);
       current = next;
     }
     const regenerated = changed(start, current);
