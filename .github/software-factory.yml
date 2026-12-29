@@ -45,22 +45,22 @@ workers:
     agents:
       - agent: codex
         enabled: false
-        model: gpt-6.1-sol
+        model: sol
         reasoningEffort: high
       - agent: claude
-        model: claude-sonnet-5-6
+        model: sonnet
         reasoningEffort: medium
       - agent: claude
         credential: subscription
-        model: claude-sonnet-5-6
+        model: sonnet
         reasoningEffort: medium
     retryAgents:
       - agent: claude
-        model: claude-sonnet-5-6
+        model: sonnet
         reasoningEffort: high
       - agent: claude
         credential: subscription
-        model: claude-sonnet-5-6
+        model: sonnet
         reasoningEffort: high
     validationWorkflow: null
   review: false
@@ -99,7 +99,7 @@ merge:
   maxActionsPerRun: 1
   review:
     provider: openai # reviews with OpenAI independent of the planning llm provider
-    model: gpt-6.1-sol
+    model: sol
     reasoningEffort: high
     timeoutSeconds: 120
     maxOutputTokens: 12000
