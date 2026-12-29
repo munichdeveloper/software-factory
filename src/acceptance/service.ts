@@ -86,13 +86,19 @@ export const instanceRules = `Several test instances (listed in the task; these 
 - Other instances may run an older state. If the change of the pull request is not recognizably delivered on another instance, judge the criterion there as not_testable, never as failed. The deployed-state check and "deployedState" refer to the main instance only.
 - Set "instance" of each criterion you checked on another instance to that instance's name; without it the main instance counts.`;
 
+/** The version page of an instance: only with a `versionUrl`, and only on the app's own origin. */
+function versionPageOf({ url, versionUrl }: { url?: string | undefined; versionUrl?: string | undefined }): string | undefined {
+  if (!versionUrl || !url) return undefined;
+  try { const base = new URL(url); const page = new URL(versionUrl, base); return page.origin === base.origin ? page.href : undefined; } catch { return undefined; }
+}
+
 /** The instances of a run as the agent sees them; names, addresses and test-data rules are the repository configuration's, notes stay untrusted data. */
 function instanceText(request: ServiceRequest): string[] {
   const others = request.otherInstances ?? [];
   if (!others.length) return [];
   const main = request.instance ?? 'default';
   const describe = (name: string, i: Pick<OtherInstance, 'testData' | 'api' | 'versionUrl'> & { url?: string | undefined }, placeholder: string, isMain: boolean) => {
-    const versionPage = (() => { try { const base = new URL(i.url!); const page = new URL(i.versionUrl!, base); return page.origin === base.origin ? page.href : undefined; } catch { return undefined; } })();
+    const versionPage = versionPageOf(i);
     return [`Instance ${name}${isMain ? ' (main instance)' : ''}`, `App URL: ${i.url}`, `Browser placeholders: ${placeholder}USERNAME / ${placeholder}PASSWORD`,
       `Test data: ${i.testData === 'may-change' ? 'may-change (the test-data rules apply on this instance)' : 'read-only (do not create or change data beyond the general rules)'}`,
       ...(i.api ? [`Test API: the tool mcp__${apiServerName(request, name)}__http_get reads ${new URL(i.api.baseUrl).origin} (GET and HEAD only), evidence files ${isMain ? 'api' : apiFilePrefix(name)}-<n>.json`] : []),
@@ -106,10 +112,7 @@ const untrusted = (label: string, value: string, max: number) => `<untrusted-dat
 
 const deployText = (request: Pick<ServiceRequest, 'deployContext' | 'versionUrl' | 'url'>): string[] => {
   const out: string[] = [];
-  const versionPage = (() => {
-    if (!request.versionUrl || !request.url) return undefined;
-    try { const base = new URL(request.url); const page = new URL(request.versionUrl, base); return page.origin === base.origin ? page.href : undefined; } catch { return undefined; }
-  })();
+  const versionPage = versionPageOf(request);
   if (versionPage) out.push(`Version page (read it in the browser at the start of the run): ${versionPage}`);
   else out.push('Version page: none configured; look for a visible version (footer, meta tag, health response) and note when there is none.');
   const d = request.deployContext;
@@ -124,10 +127,12 @@ export function buildPrompt(request: ServiceRequest, options: { source?: boolean
   if (request.role === 'doc-check') return buildDocCheckPrompt(request);
   if (!request.task) throw new Error('TASK_MISSING');
   const { issue, pullRequest } = request.task;
+  // With several instances the main instance's notes name it, so they are not read as true for every instance.
+  const notesAbout = request.otherInstances?.length ? `instance ${request.instance ?? 'default'}` : 'the test environment';
   return [`App URL: ${request.url}`, ...deployText(request), untrusted('issue title', issue.title, 300), untrusted('issue text with acceptance criteria', issue.body, 12000),
     ...(request.origin ? [untrusted('original ticket title', request.origin.title, 300), untrusted('original ticket text with acceptance criteria', request.origin.body, 12000)] : []),
     untrusted('pull request title', pullRequest.title, 300), untrusted('pull request description', pullRequest.body, 6000),
-    untrusted('changed files', pullRequest.files.slice(0, 100).join('\n'), 6000), ...(request.notes ? [untrusted('notes of the repository owner about the test environment', request.notes, 2000)] : []), ...instanceText(request)].join('\n\n');
+    untrusted('changed files', pullRequest.files.slice(0, 100).join('\n'), 6000), ...(request.notes ? [untrusted(`notes of the repository owner about ${notesAbout}`, request.notes, 2000)] : []), ...instanceText(request)].join('\n\n');
 }
 
 /**

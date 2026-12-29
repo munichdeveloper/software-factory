@@ -234,6 +234,19 @@ describe('acceptance.instances: service run', () => {
     expect(seen.mcp['api-PREMIUM']!.args.at(-2)).toBe(api('premium-api').baseUrl);
     expect(seen.schema).toContain('"instance"');
   });
+  it('names a version page only for an instance with versionUrl', async () => {
+    const none = (await serve(request())).seen.prompt;
+    expect(none).toContain('Version page: none configured');
+    expect(none).not.toContain('/undefined');
+    expect(none).not.toContain('Version page: https:');
+    const one = (await serve(request({ otherInstances: [{ ...defaultEntry, versionUrl: '/version' }] }))).seen.prompt;
+    expect(one).toContain(`Version page: ${base.url}/version`);
+    expect(one.match(/Version page: https:/g)).toHaveLength(1);
+  });
+  it('labels the notes of the main instance with its name only when there are several instances', async () => {
+    expect((await serve(request({ notes: 'main notes' }))).seen.prompt).toContain('notes of the repository owner about instance PREMIUM');
+    expect((await serve(request({ notes: 'main notes', otherInstances: undefined }))).seen.prompt).toContain('notes of the repository owner about the test environment');
+  });
   it('uses <ID>_ placeholders for a further named instance', async () => {
     const { seen } = await serve(request({ url: base.url, usernameEnv: base.login.usernameEnv, passwordEnv: base.login.passwordEnv, instance: undefined, testData: undefined, otherInstances: [premiumEntry] }));
     expect(seen.secrets).toContain("PREMIUM_PASSWORD='premium-placeholder-pw'");
