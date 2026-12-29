@@ -117,7 +117,7 @@ export const maxDispatchGraceMinutes = 60;
  */
 export const acceptanceInstanceSchema = z.strictObject({
   /** 1 to 20 characters of A–Z and 0–9; binds the login names (`SF_ACCEPTANCE_<repository id>_<ID>_…`) and the label `sf:abnahme-ziel-<id>`. */
-  id: acceptanceLoginLabel,
+  id: acceptanceLoginLabel.refine(id => id !== 'DEFAULT', { message: 'the instance id DEFAULT is reserved for the default instance' }),
   url: z.url({ protocol: /^https?$/ }).max(500),
   login: z.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
   /** When a task goes to this instance: issue labels and/or globs on the changed files of the merged pull request; at least one of them. */

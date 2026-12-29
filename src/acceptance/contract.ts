@@ -172,7 +172,9 @@ export const deployMismatchReason = 'Deploy-Stand passt nicht';
 export const agentAnswerSchema = z.strictObject({
   outcome: acceptanceResult,
   criteria: z.array(z.strictObject({
-    criterion: text(1000), kind: criterionKind.default('app'), result: criterionResult, observed: text(600), screenshots: z.array(fileName).max(10), evidenceFiles: z.array(fileName).max(20).default([])
+    criterion: text(1000), kind: criterionKind.default('app'), result: criterionResult, observed: text(600), screenshots: z.array(fileName).max(10), evidenceFiles: z.array(fileName).max(20).default([]),
+    /** The test instance the criterion was checked on (`default` or an id); absent: the main instance. Deliberately unchecked here: an unknown name is dropped, never a rejected answer. */
+    instance: z.string().optional()
   })).min(1).max(30),
   summary: text(3000),
   deployedState: deployedStateSchema.optional(),
@@ -192,6 +194,17 @@ export const agentAnswerSchema = z.strictObject({
   if (answer.outcome === 'not_testable' && (count('failed') > 0 || count('passed') > 0)) bad('not_testable needs an app criterion that could not be checked and none passed or failed');
 });
 export type AgentAnswer = z.infer<typeof agentAnswerSchema>;
+/** Drops the `instance` of criteria that names no instance of the run (the answer stays valid); `unknown` are the dropped names, shortened for the log. */
+export function knownInstances(answer: AgentAnswer, run: string[]): { answer: AgentAnswer; unknown: string[] } {
+  const unknown = new Set<string>();
+  const criteria = answer.criteria.map(c => {
+    if (c.instance === undefined || run.includes(c.instance)) return c;
+    unknown.add(c.instance.slice(0, 40));
+    const { instance: _unknown, ...rest } = c; void _unknown;
+    return rest;
+  });
+  return { answer: { ...answer, criteria }, unknown: [...unknown] };
+}
 
 /** The most the docCheck part of a request may be as JSON (the service takes bodies up to 200000 bytes). */
 export const docCheckMaxBytes = 150000;
@@ -234,6 +247,19 @@ export const pentestHintsSchema = z.strictObject({
   pullRequests: z.array(z.strictObject({ number: z.number().int().positive(), title: z.string().max(300), files: z.array(z.string().max(500)).max(50), reasons: z.array(z.string().max(100)).max(10) })).max(pentestHintLimits.pullRequests).default([])
 });
 export type PentestHints = z.infer<typeof pentestHintsSchema>;
+/** How a run names a test instance: `default` (the top-level fields of `acceptance`) or the id of an entry of `acceptance.instances`. */
+export const runInstanceName = z.union([z.literal('default'), acceptanceLoginLabel.refine(id => id !== 'DEFAULT')]);
+/** A further test instance of an acceptance run (software-factory#1146): the run starts on the main instance and may switch to these for single criteria. */
+export const otherInstanceSchema = z.strictObject({
+  instance: runInstanceName,
+  url: z.url({ protocol: /^https?$/ }).max(500),
+  usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName,
+  notes: z.string().max(2000).optional(),
+  testData: z.enum(['read-only', 'may-change']).optional(),
+  api: acceptanceApiSchema.optional(),
+  versionUrl: z.string().regex(/^\/(?!\/)[^\s\\]{0,299}$/).optional()
+});
+export type OtherInstance = z.infer<typeof otherInstanceSchema>;
 const requestBase = z.strictObject({
   runId: z.string().regex(/^[a-z0-9-]{8,80}$/),
   /** GitHub id of the repository the run is for; the login names must be exactly its names (acceptanceLoginNames). */
@@ -243,6 +269,8 @@ const requestBase = z.strictObject({
   usernameEnv: acceptanceEnvName.optional(), passwordEnv: acceptanceEnvName.optional(),
   /** Id of the additional test instance (`acceptance.instances`) the run is for; absent: the default instance. The login and API token names must be bound to it. */
   instance: acceptanceLoginLabel.optional(),
+  /** Role acceptance: all other test instances of the repository; absent without `acceptance.instances`. */
+  otherInstances: z.array(otherInstanceSchema).min(1).max(3).optional(),
   notes: z.string().max(2000).optional(),
   /** Role acceptance: `may-change` extends the rules of the system prompt (trusted, from the repository configuration). */
   testData: z.enum(['read-only', 'may-change']).optional(),
@@ -287,6 +315,11 @@ const requestBase = z.strictObject({
   docCheck: docCheckRequestSchema.optional()
 });
 export const serviceRequestSchema = requestBase.superRefine((request, context) => {
+  if (request.otherInstances) {
+    const names = [request.instance ?? 'default', ...request.otherInstances.map(i => i.instance)];
+    if ((request.role ?? 'acceptance') !== 'acceptance') context.addIssue({ code: 'custom', path: ['otherInstances'], message: 'otherInstances belong to the acceptance role' });
+    if (new Set(names).size !== names.length) context.addIssue({ code: 'custom', path: ['otherInstances'], message: 'instances must be unique' });
+  }
   if (request.role === 'doc-check') {
     if (!request.docCheck) context.addIssue({ code: 'custom', path: ['docCheck'], message: 'doc-check needs docCheck' });
     // The service refuses bodies above 200000 bytes (acceptanceServer): do not accept requests it would never take.

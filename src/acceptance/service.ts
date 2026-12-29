@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { runProcess, type ProcessRunner } from '../llm/claude-code.js';
-import { acceptanceApiBound, acceptanceDatabaseBound, acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, bugHuntAnswerSchema, bugHuntEffort, docCheckAnswerSchema, docCheckMaxUsd, pentestAnswerSchema, pentestAreas, pentestHintLimits, type DocKind, bugHuntModel, browserEngines, defaultViewports, extraLoginBound, maxEvidenceFiles, maxFindings, maxUiDefects, maxUiSuggestions, uiReviewAnswerSchema, type BrowserEngine, serviceRequestSchema, type ServiceRequest, type ServiceResponse, type InvalidReason } from './contract.js';
+import { acceptanceApiBound, acceptanceDatabaseBound, acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, bugHuntAnswerSchema, bugHuntEffort, docCheckAnswerSchema, docCheckMaxUsd, pentestAnswerSchema, pentestAreas, pentestHintLimits, type DocKind, bugHuntModel, browserEngines, defaultViewports, extraLoginBound, knownInstances, maxEvidenceFiles, maxFindings, maxUiDefects, maxUiSuggestions, uiReviewAnswerSchema, type BrowserEngine, serviceRequestSchema, type ServiceRequest, type ServiceResponse, type InvalidReason, type OtherInstance } from './contract.js';
 import { realpath } from 'node:fs/promises';
 import { loadSource, removeTree, type SourceResult } from './source.js';
 import { resolveModel } from '../llm/model-catalog.js';
@@ -13,7 +13,7 @@ import { resolveModel } from '../llm/model-catalog.js';
 /**
  * The acceptance service (`runtime-acceptance`, software-factory#602): one Claude Code run at a time that checks a task's acceptance
  * criteria in a browser against the deployed app. Only the Playwright MCP browser tools are available (no shell, no file tools, no
- * GitHub), the browser may reach only the origin of the configured URL, and the service has no GitHub token. It records video and trace
+ * GitHub), the browser may reach only the origins of the run's test instances (app and test API), and the service has no GitHub token. It records video and trace
  * of the session itself and answers with a schema-checked result.
  */
 export interface ServiceSettings {
@@ -72,6 +72,36 @@ ${deployRule}
 - followUp.kind: fix = the code must change and the Factory implements it; precondition = a person must provide something first.
 Answer only with the structured result.`;
 
+/** The API tool's server and evidence prefix of a test instance. With one instance both are `api`, as before; with several the server name shows the instance and the further instances get their own files. */
+export const apiServerName = (request: Pick<ServiceRequest, 'otherInstances'>, instance: string) => request.otherInstances?.length ? `api-${instance}` : 'api';
+const apiFilePrefix = (instance: string) => `api-${instance}`;
+/** The browser placeholders of a further instance: `<ID>_USERNAME`, for the default instance `DEFAULT_USERNAME`. */
+const instancePlaceholder = (instance: string) => instance === 'default' ? 'DEFAULT' : instance;
+
+/** Trusted rules for a run with several test instances (software-factory#1146). */
+export const instanceRules = `Several test instances (listed in the task; these rules override the rules above about the single test login and the single origin):
+- Start on the main instance. Switch to another instance for a criterion only when it cannot be checked on the main instance and another instance has the needed state, e.g. an account without a feature key as the counter-check.
+- A criterion is not_testable, and a followUp of kind precondition is allowed, only when no instance of this run makes it testable.
+- On each instance type only that instance's placeholders, stay on the listed origins and use that instance's API tool.
+- Other instances may run an older state. If the change of the pull request is not recognizably delivered on another instance, judge the criterion there as not_testable, never as failed. The deployed-state check and "deployedState" refer to the main instance only.
+- Set "instance" of each criterion you checked on another instance to that instance's name; without it the main instance counts.`;
+
+/** The instances of a run as the agent sees them; names, addresses and test-data rules are the repository configuration's, notes stay untrusted data. */
+function instanceText(request: ServiceRequest): string[] {
+  const others = request.otherInstances ?? [];
+  if (!others.length) return [];
+  const main = request.instance ?? 'default';
+  const describe = (name: string, i: Pick<OtherInstance, 'testData' | 'api' | 'versionUrl'> & { url?: string | undefined }, placeholder: string, isMain: boolean) => {
+    const versionPage = (() => { try { const base = new URL(i.url!); const page = new URL(i.versionUrl!, base); return page.origin === base.origin ? page.href : undefined; } catch { return undefined; } })();
+    return [`Instance ${name}${isMain ? ' (main instance)' : ''}`, `App URL: ${i.url}`, `Browser placeholders: ${placeholder}USERNAME / ${placeholder}PASSWORD`,
+      `Test data: ${i.testData === 'may-change' ? 'may-change (the test-data rules apply on this instance)' : 'read-only (do not create or change data beyond the general rules)'}`,
+      ...(i.api ? [`Test API: the tool mcp__${apiServerName(request, name)}__http_get reads ${new URL(i.api.baseUrl).origin} (GET and HEAD only), evidence files ${isMain ? 'api' : apiFilePrefix(name)}-<n>.json`] : []),
+      ...(versionPage ? [`Version page: ${versionPage}`] : [])].join('\n');
+  };
+  return ['Test instances of this run:', describe(main, request, '', true),
+    ...others.flatMap(o => [describe(o.instance, o, `${instancePlaceholder(o.instance)}_`, false), ...(o.notes ? [untrusted(`notes of the repository owner about instance ${o.instance}`, o.notes, 2000)] : [])])];
+}
+
 const untrusted = (label: string, value: string, max: number) => `<untrusted-data label="${label}">\n${value.replace(/<\/?untrusted-data[^>]*>/gi, '').slice(0, max)}\n</untrusted-data>`;
 
 const deployText = (request: Pick<ServiceRequest, 'deployContext' | 'versionUrl' | 'url'>): string[] => {
@@ -97,7 +127,7 @@ export function buildPrompt(request: ServiceRequest, options: { source?: boolean
   return [`App URL: ${request.url}`, ...deployText(request), untrusted('issue title', issue.title, 300), untrusted('issue text with acceptance criteria', issue.body, 12000),
     ...(request.origin ? [untrusted('original ticket title', request.origin.title, 300), untrusted('original ticket text with acceptance criteria', request.origin.body, 12000)] : []),
     untrusted('pull request title', pullRequest.title, 300), untrusted('pull request description', pullRequest.body, 6000),
-    untrusted('changed files', pullRequest.files.slice(0, 100).join('\n'), 6000), ...(request.notes ? [untrusted('notes of the repository owner about the test environment', request.notes, 2000)] : [])].join('\n\n');
+    untrusted('changed files', pullRequest.files.slice(0, 100).join('\n'), 6000), ...(request.notes ? [untrusted('notes of the repository owner about the test environment', request.notes, 2000)] : []), ...instanceText(request)].join('\n\n');
 }
 
 /**
@@ -322,14 +352,19 @@ export const testDataRules = `Test data (allowed by the repository's configurati
 - Name in "summary" which test data you created or changed and whether you reset it.`;
 
 /** The system prompt; with a test database it names the allowed schemas and stresses read-only, test data. */
-export function systemPromptFor(request: Pick<ServiceRequest, 'database' | 'role' | 'testData'> & { api?: unknown }): string {
+export function systemPromptFor(request: Pick<ServiceRequest, 'database' | 'role' | 'testData' | 'instance' | 'otherInstances'> & { api?: unknown }): string {
   if (request.role === 'bug-hunt') return bugHuntSystemPrompt;
   if (request.role === 'pentest') return pentestSystemPrompt;
   if (request.role === 'ui-review') return uiReviewSystemPrompt;
   if (request.role === 'doc-check') return docCheckSystemPrompt;
-  const base = request.testData === 'may-change' ? `${systemPrompt}
-${testDataRules}` : systemPrompt;
-  const noTools = !request.api && !request.database ? `
+  const others = request.otherInstances ?? [];
+  const mayChange = [{ instance: request.instance ?? 'default', testData: request.testData }, ...others].filter(i => i.testData === 'may-change').map(i => i.instance);
+  const rules = others.length ? `${systemPrompt}
+${instanceRules}` : systemPrompt;
+  const base = !mayChange.length ? rules : `${rules}
+${testDataRules}${others.length ? `
+- These test-data rules apply only on these instances: ${mayChange.join(', ')}. On every other instance of this run they do not apply.` : ''}`;
+  const noTools = !request.api && !request.database && !others.some(o => o.api) ? `
 - Hint: this repository has neither acceptance.api nor acceptance.database configured, so you only have the browser. If a task looks backend-only, you decide: check what the browser can show. If you cannot check any criterion, answer not_testable with the reason "kein API-/DB-Werkzeug konfiguriert" in "observed" and in the summary, and leave followUp out (no follow-up issue).` : '';
   if (!request.database) return `${base}${noTools}`;
   return `${base}
@@ -340,12 +375,13 @@ export function mcpArgs(origin: string, outputDir: string, secretsFile: string, 
   return ['--headless', '--browser', browser, '--isolated', '--no-sandbox', '--allowed-origins', origin, '--output-dir', outputDir, '--save-trace', '--save-video=1280x720',
     '--secrets', secretsFile, '--viewport-size', '1280x720'];
 }
-export function claudeArgs(a: { schema: string; systemFile: string; mcpConfig: string; budgetUsd: number; api?: boolean; http?: boolean; database?: boolean; source?: boolean; model?: string; effort?: string;
+export function claudeArgs(a: { schema: string; systemFile: string; mcpConfig: string; budgetUsd: number; api?: boolean; http?: boolean; database?: boolean; source?: boolean; model?: string;
+  /** The API tool's servers when the run has several test instances (instead of the single `api` server). */ apiServers?: string[]; effort?: string;
   /** Role ui-review: one browser server per engine (named by browserServerName) instead of the single `playwright` server. */ browsers?: BrowserEngine[]; /** Role doc-check: only the source tool, no browser server. */ docCheck?: boolean }): string[] {
   const playwright = a.docCheck ? [] : a.browsers ? a.browsers.map(b => `mcp__${browserServerName(b)}`) : ['mcp__playwright'];
   return ['--print', '--model', resolveModel(a.model ?? acceptanceModel), '--effort', a.effort ?? acceptanceEffort, '--output-format', 'json', '--json-schema', a.schema, '--system-prompt-file', a.systemFile,
     // No built-in tool (no shell, no file access); only the browser server's tools, without the one that reads local files.
-    '--tools', '', '--mcp-config', a.mcpConfig, '--strict-mcp-config', '--allowedTools', ...playwright, ...(a.api ? ['mcp__api'] : []), ...(a.http ? ['mcp__http'] : []), ...(a.database ? ['mcp__db'] : []), ...(a.source ? ['mcp__source'] : []), ...(playwright.length ? ['--disallowedTools', ...playwright.map(p => `${p}__browser_file_upload`)] : []),
+    '--tools', '', '--mcp-config', a.mcpConfig, '--strict-mcp-config', '--allowedTools', ...playwright, ...(a.apiServers ? a.apiServers.map(s => `mcp__${s}`) : a.api ? ['mcp__api'] : []), ...(a.http ? ['mcp__http'] : []), ...(a.database ? ['mcp__db'] : []), ...(a.source ? ['mcp__source'] : []), ...(playwright.length ? ['--disallowedTools', ...playwright.map(p => `${p}__browser_file_upload`)] : []),
     '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence', '--max-budget-usd', String(a.budgetUsd)];
 }
 
@@ -515,12 +551,35 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
       secrets.push(`${login.name}_USERNAME=${quotedExtraUser}`, `${login.name}_PASSWORD=${quotedExtraPassword}`);
       used.push(`Konto ${login.name}: Benutzername ${extraUser}, Passwort nicht protokolliert (${extraPassword.length} Zeichen)\n`);
     }
+    // Further test instances (acceptance role): all names are checked against repository and instance first; an instance whose credentials are missing is left out of the run.
+    const further = roleRun ? [] : request.otherInstances ?? [];
+    for (const i of further) {
+      const id = i.instance === 'default' ? undefined : i.instance;
+      if (!acceptanceLoginBound(request.repositoryId, i.usernameEnv, i.passwordEnv, id)) return invalid(settings, request, 'invalid-request', 0, { message: `login of instance ${i.instance} not bound to the repository` });
+      if (!acceptanceApiBound(request.repositoryId, i.api?.tokenEnv, id)) return invalid(settings, request, 'invalid-request', 0, { message: `API token of instance ${i.instance} not bound to the repository` });
+    }
+    const available: (OtherInstance & { username: string; password: string; token?: string | undefined })[] = [];
+    for (const i of further) {
+      const user = settings.env[i.usernameEnv], pass = settings.env[i.passwordEnv], token = i.api?.tokenEnv ? settings.env[i.api.tokenEnv] : undefined;
+      const quotedExtraUser = user ? dotenvValue(user) : null, quotedExtraPassword = pass ? dotenvValue(pass) : null;
+      if (!user || !pass || quotedExtraUser === null || quotedExtraPassword === null || i.api?.tokenEnv && !token) {
+        console.warn(JSON.stringify({ service: 'factory-acceptance', event: 'instance-skipped', runId: request.runId, repositoryId: request.repositoryId, instance: i.instance, reason: 'missing-credentials' }));
+        continue;
+      }
+      const name = instancePlaceholder(i.instance);
+      secrets.push(`${name}_USERNAME=${quotedExtraUser}`, `${name}_PASSWORD=${quotedExtraPassword}`);
+      used.push(`Instanz ${i.instance}: Benutzername ${user}, Passwort nicht protokolliert (${pass.length} Zeichen)\n`);
+      available.push({ ...i, username: user, password: pass, token });
+    }
+    // What the agent is told about: only the instances this run can use.
+    const { otherInstances: _all, ...withoutOthers } = request; void _all;
+    const effective: ServiceRequest = available.length ? { ...withoutOthers, otherInstances: further.filter(f => available.some(a => a.instance === f.instance)) } : withoutOthers;
     await writeFile(secretsFile, `${secrets.join('\n')}\n`, { mode: 0o600 });
     await writeFile(join(outputDir, 'anmeldung.txt'), used.join('\n'));
     const videoTmp = join(work, 'browser-tmp');
     await mkdir(videoTmp, { recursive: true });
-    // The browser reaches the app's origin, and the test API's if one is configured; nothing else.
-    const origin = [new URL(request.url).origin, ...(request.api ? [new URL(request.api.baseUrl).origin] : [])].filter((o, i, all) => all.indexOf(o) === i).join(';');
+    // The browser reaches the app's origin, and the test API's if one is configured, of every instance of the run; nothing else.
+    const origin = [request, ...available].flatMap(i => [new URL(i.url!).origin, ...(i.api ? [new URL(i.api.baseUrl).origin] : [])]).filter((o, i, all) => all.indexOf(o) === i).join(';');
     const [command, ...fixed] = settings.mcpCommand;
     const mcpConfig = join(work, 'mcp.json');
     const browserEnv = (tmp: string) => ({ PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? '', HOME: work, TMPDIR: tmp });
@@ -534,16 +593,23 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
         mcpServers[browserServerName(browser)] = { command, args: [...fixed, ...mcpArgs(origin, dir, secretsFile, browser)], env: browserEnv(tmp) };
       }
     } else mcpServers.playwright = { command, args: [...fixed, ...mcpArgs(origin, outputDir, secretsFile)], env: browserEnv(videoTmp) };
+    const apiServers: string[] = [];
+    /** One API tool per instance with `api`, each with its own token or login; the values reach only that server's environment, never the agent. */
+    const addApiServer = (name: string, api: NonNullable<ServiceRequest['api']>, login: { username: string; password: string }, token: string | undefined, prefix?: string) => {
+      const [apiCommand, ...apiFixed] = settings.apiToolCommand ?? [process.execPath, fileURLToPath(new URL('./api-tool.js', import.meta.url))];
+      // With login the tool signs in itself with the test login of the instance.
+      const apiLogin = api.login ? { path: api.login.path, tokenField: api.login.tokenField, ...login } : undefined;
+      mcpServers[name] = { command: apiCommand, args: [...apiFixed, api.baseUrl, outputDir, ...(prefix ? [prefix] : [])], env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', ...(token ? { SF_API_TOKEN: token } : {}), ...(apiLogin ? { SF_API_LOGIN: JSON.stringify(apiLogin) } : {}) } };
+      apiServers.push(name);
+    };
     if (request.api) {
-      // The token is the repository's own and reaches only the API server's environment, never the agent.
+      // The token is the repository's own.
       if (!acceptanceApiBound(request.repositoryId, request.api.tokenEnv, request.instance)) return invalid(settings, request, 'invalid-request', 0, { message: 'API token not bound to the repository' });
       const token = request.api.tokenEnv ? settings.env[request.api.tokenEnv] : undefined;
       if (request.api.tokenEnv && !token) return invalid(settings, request, 'missing-credentials', 0, { message: `API token not configured: ${request.api.tokenEnv}` });
-      const [apiCommand, ...apiFixed] = settings.apiToolCommand ?? [process.execPath, fileURLToPath(new URL('./api-tool.js', import.meta.url))];
-      // With login the tool signs in itself with the test login of the run; the values reach only its environment.
-      const apiLogin = request.api.login ? { path: request.api.login.path, tokenField: request.api.login.tokenField, username, password } : undefined;
-      mcpServers.api = { command: apiCommand, args: [...apiFixed, request.api.baseUrl, outputDir], env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', ...(token ? { SF_API_TOKEN: token } : {}), ...(apiLogin ? { SF_API_LOGIN: JSON.stringify(apiLogin) } : {}) } };
+      addApiServer(apiServerName(effective, request.instance ?? 'default'), request.api, { username, password }, token);
     }
+    for (const i of available) if (i.api) addApiServer(apiServerName(effective, i.instance), i.api, { username: i.username, password: i.password }, i.token, apiFilePrefix(i.instance));
     if (pentest) {
       // The pentest's http_request tool: the accounts reach only this server's environment, never the agent.
       const [httpCommand, ...httpFixed] = settings.requestToolCommand ?? [process.execPath, fileURLToPath(new URL('./request-tool.js', import.meta.url))];
@@ -572,8 +638,10 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     }
     await writeFile(mcpConfig, JSON.stringify({ mcpServers }));
     const systemFile = join(work, 'system.txt');
-    await writeFile(systemFile, systemPromptFor(request));
+    await writeFile(systemFile, systemPromptFor(effective));
     const { $schema: _draft, ...jsonSchema } = z.toJSONSchema(pentest ? pentestAnswerSchema : bugHunt ? bugHuntAnswerSchema : uiReview ? uiReviewAnswerSchema : agentAnswerSchema) as Record<string, unknown>; void _draft;
+    // With one instance the answer has no instance to name: the agent gets the schema without the field.
+    if (!roleRun && !available.length) delete (jsonSchema as { properties?: { criteria?: { items?: { properties?: Record<string, unknown> } } } }).properties?.criteria?.items?.properties?.instance;
     const budgetUsd = Math.min(request.maxCostUsd, pentest ? acceptanceLimits.pentestMaxUsd : roleRun ? acceptanceLimits.bugHuntMaxUsd : acceptanceLimits.runUsd), timeoutMs = Math.min(request.timeoutMs, pentest ? acceptanceLimits.pentestMaxMs : roleRun ? acceptanceLimits.bugHuntMaxMs : acceptanceLimits.runMs);
     const deadline = (settings.clock ?? Date.now)() + timeoutMs;
     const schema = JSON.stringify(jsonSchema);
@@ -583,10 +651,10 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
       const left = budgetUsd - spent, timeLeft = deadline - (settings.clock ?? Date.now)();
       if (left < 0.01) return { status: 'limit', reason: 'cost', costUsd: spent };
       if (timeLeft < 10000) return { status: 'limit', reason: 'timeout', costUsd: Math.max(spent, budgetUsd) };
-      const args = claudeArgs({ schema, systemFile, mcpConfig, budgetUsd: Math.round(left * 100) / 100, ...(request.api ? { api: true } : {}), ...(pentest ? { http: true } : {}), ...(request.database ? { database: true } : {}), ...(sourceDir ? { source: true } : {}),
+      const args = claudeArgs({ schema, systemFile, mcpConfig, budgetUsd: Math.round(left * 100) / 100, ...(available.length ? { apiServers } : request.api ? { api: true } : {}), ...(pentest ? { http: true } : {}), ...(request.database ? { database: true } : {}), ...(sourceDir ? { source: true } : {}),
         ...(bugHunt ? { model: request.model ?? bugHuntModel, effort: request.reasoningEffort ?? bugHuntEffort } : {}),
         ...(uiReview ? { model: request.model ?? acceptanceModel, effort: request.reasoningEffort ?? acceptanceEffort, ...(browsers ? { browsers } : {}) } : {}) });
-      const result = await run(settings.claudeBin, args, { cwd: work, stdin: buildPrompt(request, { source: !!sourceDir }), timeoutMs: timeLeft, env: {
+      const result = await run(settings.claudeBin, args, { cwd: work, stdin: buildPrompt(effective, { source: !!sourceDir }), timeoutMs: timeLeft, env: {
         PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', HOME: work, TMPDIR: work, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? '', ...credential,
         CLAUDE_CODE_MAX_RETRIES: '0', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
         ...(process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {}), ...(process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}) } })
@@ -608,7 +676,10 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
       const files = await evidence(outputDir, namedFiles(answer.data));
       if (uiReview) return { status: 'ui-review', answer: uiReviewAnswerSchema.parse(answer.data), costUsd: spent, files };
       if (pentest) return { status: 'pentest', answer: pentestAnswerSchema.parse(answer.data), costUsd: spent, files };
-      return bugHunt ? { status: 'findings', answer: bugHuntAnswerSchema.parse(answer.data), costUsd: spent, files } : { status: 'ok', answer: agentAnswerSchema.parse(answer.data), costUsd: spent, files };
+      if (bugHunt) return { status: 'findings', answer: bugHuntAnswerSchema.parse(answer.data), costUsd: spent, files };
+      const { answer: checked, unknown } = knownInstances(agentAnswerSchema.parse(answer.data), [request.instance ?? 'default', ...available.map(i => i.instance)]);
+      if (unknown.length) console.warn(JSON.stringify({ service: 'factory-acceptance', event: 'unknown-instance-dropped', runId: request.runId, instances: unknown }));
+      return { status: 'ok', answer: checked, costUsd: spent, files };
     }
     return last;
   } finally { await removeTree(work); }
