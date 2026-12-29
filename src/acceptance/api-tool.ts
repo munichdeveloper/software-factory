@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 export const apiLimits = { timeoutMs: 15000, bodyBytes: 200 * 1024, evidenceChars: 20000, maxRedirects: 3 } as const;
 
 export interface ApiLoginOptions { path: string; tokenField: string; username: string; password: string }
-export interface ApiToolOptions { baseUrl: string; token?: string | undefined; login?: ApiLoginOptions | undefined; outputDir: string; fetch?: typeof fetch }
+export interface ApiToolOptions { baseUrl: string; token?: string | undefined; login?: ApiLoginOptions | undefined; outputDir: string; /** Prefix of the evidence files (default `api`); one per test instance, so they never overwrite each other. */ filePrefix?: string | undefined; fetch?: typeof fetch }
 export interface ApiCallResult { ok: boolean; text: string; file?: string }
 
 const mask = (value: string, secrets: (string | undefined)[]) => secrets.reduce<string>((text, secret) => secret ? text.split(secret).join('***') : text, value);
@@ -92,7 +92,7 @@ export function createApiTool(options: ApiToolOptions) {
         break;
       }
     } catch (e) { error = (e instanceof Error && e.name === 'TimeoutError') ? 'Timeout after 15 s.' : 'Request failed.'; }
-    const n = ++counter, file = `api-${n}.json`;
+    const n = ++counter, file = `${options.filePrefix ?? 'api'}-${n}.json`;
     const evidence = { method, path: mask(target.pathname + target.search, secrets()), status, ...(error ? { error } : {}),
       body: mask(body, secrets()).slice(0, apiLimits.evidenceChars), truncated: truncated || body.length > apiLimits.evidenceChars };
     await writeFile(join(options.outputDir, file), JSON.stringify(evidence, null, 2));
@@ -101,17 +101,17 @@ export function createApiTool(options: ApiToolOptions) {
   };
 }
 
-const tool = { name: 'http_get', description: 'Read-only HTTP call (GET or HEAD) against the test API. The response is stored as evidence file api-<n>.json; name that file in the criterion.',
-  inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Path and query on the test API, e.g. /health' }, method: { type: 'string', enum: ['GET', 'HEAD'] } }, required: ['path'] } };
+const tool = (prefix: string) => ({ name: 'http_get', description: `Read-only HTTP call (GET or HEAD) against the test API. The response is stored as evidence file ${prefix}-<n>.json; name that file in the criterion.`,
+  inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Path and query on the test API, e.g. /health' }, method: { type: 'string', enum: ['GET', 'HEAD'] } }, required: ['path'] } });
 
 /** Handles one JSON-RPC message; returns the answer or null for notifications. */
-export async function handleMessage(httpGet: ReturnType<typeof createApiTool>, message: { id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } }) {
+export async function handleMessage(httpGet: ReturnType<typeof createApiTool>, message: { id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } }, filePrefix = 'api') {
   const reply = (result: unknown) => ({ jsonrpc: '2.0', id: message.id, result });
   if (message.id === undefined) return null;
   switch (message.method) {
     case 'initialize': return reply({ protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'sf-api', version: '1.0.0' } });
     case 'ping': return reply({});
-    case 'tools/list': return reply({ tools: [tool] });
+    case 'tools/list': return reply({ tools: [tool(filePrefix)] });
     case 'tools/call': {
       if (message.params?.name !== 'http_get') return { jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Unknown tool' } };
       const r = await httpGet(message.params.arguments ?? {});
@@ -130,13 +130,13 @@ function parseLogin(raw: string | undefined): ApiLoginOptions | undefined {
 }
 
 async function main() {
-  const [baseUrl, outputDir] = process.argv.slice(2);
+  const [baseUrl, outputDir, filePrefix = 'api'] = process.argv.slice(2);
   if (!baseUrl || !outputDir) throw new Error('API_TOOL_ARGUMENTS_MISSING');
-  const httpGet = createApiTool({ baseUrl, outputDir, token: process.env.SF_API_TOKEN || undefined, login: parseLogin(process.env.SF_API_LOGIN) });
+  const httpGet = createApiTool({ baseUrl, outputDir, filePrefix, token: process.env.SF_API_TOKEN || undefined, login: parseLogin(process.env.SF_API_LOGIN) });
   for await (const line of createInterface({ input: process.stdin })) {
     if (!line.trim()) continue;
     try {
-      const answer = await handleMessage(httpGet, JSON.parse(line));
+      const answer = await handleMessage(httpGet, JSON.parse(line), filePrefix);
       if (answer) process.stdout.write(JSON.stringify(answer) + '\n');
     } catch { process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n'); }
   }

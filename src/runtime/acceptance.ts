@@ -6,7 +6,7 @@ import { removeTree } from '../acceptance/source.js';
 import type { SourceResult } from '../acceptance/source.js';
 import { docPathsInRepository, isDocLoop, touchesDocument, type MergedPullRequest } from './docs-prefilter.js';
 import type { DocCheckRequest } from '../acceptance/contract.js';
-import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, instanceApiTokenName, instanceLabelPrefix, instanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type CriterionResult, type DeployContext, type DeployedState, deployMismatchReason, notDetermined, type PentestArea, type PentestHints, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, instanceApiTokenName, instanceLabelPrefix, instanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, knownInstances, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type CriterionResult, type DeployContext, type DeployedState, deployMismatchReason, notDetermined, type PentestArea, type PentestHints, type OtherInstance, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, DocRunRecord, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 import { resolveModel } from '../llm/model-catalog.js';
@@ -155,6 +155,15 @@ export function instanceConfig(acceptance: AcceptanceConfig, id: string | undefi
   for (const key of ['database', 'deploymentEnvironment', 'notes', 'testData', 'api', 'versionUrl'] as const) delete rest[key];
   return { id: i.id, acceptance: { ...rest, url: i.url, login: i.login, ...(i.notes ? { notes: i.notes } : {}), ...(i.testData ? { testData: i.testData } : {}), ...(i.api ? { api: i.api } : {}), ...(i.versionUrl ? { versionUrl: i.versionUrl } : {}),
     ...(i.deploymentEnvironment ? { deploymentEnvironment: i.deploymentEnvironment } : {}) }, ...(i.deploymentEnvironment ? { environment: i.deploymentEnvironment } : {}) };
+}
+/** Every instance of the repository except the chosen main one, the default instance included (software-factory#1146); empty without `acceptance.instances`. */
+export function otherInstances(acceptance: AcceptanceConfig, main: string | undefined): OtherInstance[] {
+  if (!acceptance.instances?.length) return [];
+  return [undefined, ...acceptance.instances.map(i => i.id)].filter(id => id !== main).map(id => {
+    const a = instanceConfig(acceptance, id).acceptance;
+    return { instance: id ?? 'default', url: a.url, usernameEnv: a.login.usernameEnv, passwordEnv: a.login.passwordEnv,
+      ...(a.notes ? { notes: a.notes } : {}), ...(a.testData ? { testData: a.testData } : {}), ...(a.api ? { api: a.api } : {}), ...(a.versionUrl ? { versionUrl: a.versionUrl } : {}) };
+  });
 }
 /** Deterministic choice (no model): the label `sf:abnahme-ziel-<id>` wins, then the first instance whose `match` fits labels or changed files, else the default instance. */
 export async function chooseInstance(acceptance: AcceptanceConfig, labels: string[], files: () => Promise<string[]>): Promise<ChosenInstance> {
@@ -505,9 +514,10 @@ export class AcceptanceRunner {
     await this.deps.store.create(id);
     await this.deps.store.write(record);
     let response: ServiceResponse | null = null, unavailable = false, deployCtx: DeployContext | undefined;
+    const others = otherInstances(base, chosen.id);
     try {
       deployCtx = await this.deployContextOf(port, task.pullRequest.mergeSha, chosen.environment);
-      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, ...(chosen.id ? { instance: chosen.id } : {}),
+      const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, ...(chosen.id ? { instance: chosen.id } : {}), ...(others.length ? { otherInstances: others } : {}),
         ...(acceptance.versionUrl ? { versionUrl: acceptance.versionUrl } : {}), ...(deployCtx ? { deployContext: deployCtx } : {}),
         ...(acceptance.notes ? { notes: acceptance.notes } : {}), ...(acceptance.testData ? { testData: acceptance.testData } : {}), ...(acceptance.api ? { api: acceptance.api } : {}), ...(acceptance.database ? { database: acceptance.database } : {}),
         ...(task.chain ? { origin: { number: task.chain.origin.number, title: task.chain.origin.title.slice(0, 300), body: task.chain.origin.body.slice(0, 20000) } } : {}), maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: this.deps.timeoutMs ?? acceptanceLimits.runMs,
@@ -555,7 +565,8 @@ export class AcceptanceRunner {
       // The account is used up: every further run would fail the same way.
       return response.reason === 'usage' ? 'stop' : 'ok';
     }
-    const { answer } = response;
+    const { answer, unknown } = knownInstances(response.answer, [chosen.id ?? 'default', ...others.map(o => o.instance)]);
+    if (unknown.length) this.log({ repository: port.repository, issue: task.issue.number, outcome: 'unknown-instance-dropped', instances: unknown });
     const known = new Map(response.files.map(path => [path.replace(/\//g, '__'), path] as const));
     const files = [...known].filter(([name]) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,299}$/.test(name)).map(([name, path]) => ({ name, path }));
     const byBase = (shot: string) => files.find(f => f.name === shot || f.path.split('/').pop() === shot)?.name;
@@ -1249,8 +1260,10 @@ export class AcceptanceRunner {
       else await save({ followUpIssue: number, published: { ...current.published, followUp: true } });
     }
     if (!current.published.comment) {
-      const rows = record.criteria.map(c => `| ${cell(c.criterion).slice(0, 400)} | ${verdict[c.result]} | ${cell(c.observed).slice(0, 500)} |`).join('\n');
-      const body = `### ${headline[outcome]}\n\nAbnahme von #${record.issue} (Pull Request ${ownPrefix(record)}#${record.pullRequest}) gegen die laufende App.\n\n${deployLine(record) ? `${deployLine(record)}\n\n` : ''}| Kriterium | Ergebnis | Beobachtung |\n| --- | --- | --- |\n${rows}\n\n${line(record.summary, 3000)}\n\n` +
+      // The instance column appears only when at least one criterion was checked on another instance than the main one.
+      const main = record.instance ?? 'default', several = record.criteria.some(c => c.instance !== undefined && c.instance !== main);
+      const rows = record.criteria.map(c => `| ${cell(c.criterion).slice(0, 400)} |${several ? ` ${c.instance ?? main} |` : ''} ${verdict[c.result]} | ${cell(c.observed).slice(0, 500)} |`).join('\n');
+      const body = `### ${headline[outcome]}\n\nAbnahme von #${record.issue} (Pull Request ${ownPrefix(record)}#${record.pullRequest}) gegen die laufende App.\n\n${deployLine(record) ? `${deployLine(record)}\n\n` : ''}| Kriterium |${several ? ' Instanz |' : ''} Ergebnis | Beobachtung |\n| --- |${several ? ' --- |' : ''} --- | --- |\n${rows}\n\n${line(record.summary, 3000)}\n\n` +
         `${followUpNote(current, 'Folge-Issue').trimStart()}${current.followUpIssue || current.pendingIssue ? '\n\n' : ''}Nachweise: ${this.link(record.id)}\n`;
       await (await this.issueTarget(port, record.issueRepository)).comment(record.issue, body);
       await save({ published: { ...current.published, comment: true } });
@@ -1324,7 +1337,7 @@ export class AcceptanceRunner {
   async list(days: number, repository?: string) {
     return (await this.deps.store.list(days, this.now(), repository)).map(r => ({ id: r.id, role: r.role ?? 'acceptance', instance: r.instance ?? 'default', repository: r.repository, issue: { number: r.issue, title: r.issueTitle }, pullRequest: r.pullRequest, status: r.status,
       trigger: r.trigger ?? null, outcome: r.outcome, ...(r.reason ? { reason: r.reason } : {}), ...(r.deployedState ? { deployedState: r.deployedState, deployLine: deployLine(r) } : {}), startedAt: r.startedAt, finishedAt: r.finishedAt, costUsd: r.costUsd, summary: r.summary,
-      criteria: r.criteria.map(c => ({ criterion: c.criterion, kind: c.kind ?? 'app', result: c.result, observed: c.observed, files: c.screenshots })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue,
+      criteria: r.criteria.map(c => ({ criterion: c.criterion, kind: c.kind ?? 'app', result: c.result, observed: c.observed, files: c.screenshots, instance: c.instance ?? r.instance ?? 'default' })), files: r.files.map(f => f.name), followUpIssue: r.followUpIssue,
       ...(r.role === 'ui-review' ? { findings: (r.findings ?? []).map(f => ({ title: f.title, browser: f.browser, width: f.width, steps: f.steps, observed: f.observed, expected: f.expected, files: f.files, acceptanceCriteria: f.acceptanceCriteria, published: f.published, ...(f.reference ? { reference: f.reference } : {}) })),
         suggestions: (r.suggestions ?? []).map(s => ({ title: s.title, rationale: s.rationale, files: s.files, published: s.published, ...(s.reference ? { reference: s.reference } : {}) })) } : {}),
       ...(r.role === 'doc-check' && r.docCheck ? { document: { id: r.docCheck.document, kind: r.docCheck.kind, ...(r.docCheck.path ? { path: r.docCheck.path } : {}), repository: r.docCheck.docRepository }, docStatus: r.docCheck.verdict ?? null,

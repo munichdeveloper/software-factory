@@ -70,7 +70,7 @@ export const runRecordSchema = z.strictObject({
   retryOf: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   startedAt: z.string(), finishedAt: z.string().nullable(),
   costUsd: z.number().min(0),
-  criteria: z.array(z.strictObject({ criterion: z.string(), kind: criterionKind.optional(), result: criterionResult, observed: z.string(), screenshots: z.array(z.string()) })),
+  criteria: z.array(z.strictObject({ criterion: z.string(), kind: criterionKind.optional(), result: criterionResult, observed: z.string(), screenshots: z.array(z.string()), /** The test instance of this criterion; absent: the run's instance. */ instance: z.string().max(20).optional() })),
   summary: z.string(),
   followUp: z.strictObject({ kind: z.enum(['fix', 'precondition']).default('fix'), title: z.string(), observed: z.string(), expected: z.string(), acceptanceCriteria: z.array(z.string()) }).nullable(),
   files: z.array(fileEntry),

@@ -1,11 +1,13 @@
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { acceptanceSchema, loadConfig } from '../src/config/index.js';
 import { AcceptanceRunner, chooseInstance, selectAcceptanceTasks, type AcceptanceCandidate, type AcceptancePort } from '../src/runtime/acceptance.js';
 import { AcceptanceStore } from '../src/runtime/acceptance-store.js';
-import { acceptanceApiBound, acceptanceLoginBound, serviceRequestSchema, type ServiceResponse } from '../src/acceptance/contract.js';
+import { acceptanceApiBound, acceptanceLoginBound, serviceRequestSchema, type ServiceRequest, type ServiceResponse } from '../src/acceptance/contract.js';
+import { createApiTool } from '../src/acceptance/api-tool.js';
+import { acceptanceRun, type ServiceSettings } from '../src/acceptance/service.js';
 
 const base = { url: 'https://ce.example.test', login: { usernameEnv: 'SF_ACCEPTANCE_1_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_PASSWORD' }, maxTasksPerDay: 5, notes: 'CE' };
 const premium = { id: 'PREMIUM', url: 'https://premium.example.test', login: { usernameEnv: 'SF_ACCEPTANCE_1_PREMIUM_USERNAME', passwordEnv: 'SF_ACCEPTANCE_1_PREMIUM_PASSWORD' },
@@ -139,5 +141,137 @@ describe('acceptance.instances: pentest lock', () => {
     const r = await run(base.url); // production is the default instance: the premium target is fine
     expect(r.calls).toBe(1);
     expect(r.requests[0]).toMatchObject({ url: premium.url, instance: 'PREMIUM' });
+  });
+});
+
+const api = (host: string) => ({ baseUrl: `https://${host}.example.test/api`, login: { path: '/login', tokenField: 'token' } });
+const both = { ...base, api: api('ce-api'), instances: [{ ...premium, api: api('premium-api'), testData: 'may-change' as const }] };
+const task = { issue: { number: 1, title: 't', body: 'b' }, pullRequest: { number: 2, title: 'p', body: 'b', files: [] } };
+const defaultEntry = { instance: 'default', url: base.url, usernameEnv: base.login.usernameEnv, passwordEnv: base.login.passwordEnv, notes: 'CE', api: api('ce-api') };
+const premiumEntry = { instance: 'PREMIUM', url: premium.url, usernameEnv: premium.login.usernameEnv, passwordEnv: premium.login.passwordEnv, notes: 'Premium', testData: 'may-change' as const, api: api('premium-api') };
+
+describe('acceptance.instances: request of a run (software-factory#1146)', () => {
+  const requestFor = async (cfg: unknown, labels: string[], answer: ServiceResponse = ok) => {
+    const requests: ServiceRequest[] = [], logs: Record<string, unknown>[] = [], comments: string[] = [];
+    const port: AcceptancePort = { repository: 'o/app', repositoryId: 1, config: async () => ({ acceptance: cfg as never }), candidates: async () => [candidate(1, labels)], deployed: async () => true, files: async () => [],
+      comment: async (_n, body) => { comments.push(body); }, addLabel: async () => {}, removeLabel: async () => {}, createIssue: async () => 900 };
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-multi-')));
+    const runner = new AcceptanceRunner({ ports: () => [port], store, service: async r => { requests.push(r); return answer; }, now: () => now, log: e => logs.push(e) });
+    await runner.runDaily();
+    return { request: requests[0]!, logs, comments, listed: (await runner.list(3))[0]! };
+  };
+  const answered = (instance?: string): ServiceResponse => ({ status: 'ok', costUsd: 0.5, files: [], answer: { outcome: 'passed', summary: 's', criteria: [
+    { criterion: 'x', kind: 'app', result: 'passed', observed: 'o', screenshots: [], evidenceFiles: [] },
+    { criterion: 'y', kind: 'app', result: 'passed', observed: 'o', screenshots: [], evidenceFiles: [], ...(instance ? { instance } : {}) }] } });
+
+  it('names the default instance for a named main instance and the other way round', async () => {
+    const a = (await requestFor(both, ['harness:done', 'premium'])).request;
+    expect(a).toMatchObject({ instance: 'PREMIUM', url: premium.url });
+    expect(a.otherInstances).toEqual([defaultEntry]);
+    const b = (await requestFor(both, ['harness:done'])).request;
+    expect(b.instance).toBeUndefined();
+    expect(b.otherInstances).toEqual([premiumEntry]);
+    expect(serviceRequestSchema.safeParse(a).success && serviceRequestSchema.safeParse(b).success).toBe(true);
+  });
+  it('leaves the request without instances unchanged', async () => {
+    expect((await requestFor(base, ['harness:done'])).request).not.toHaveProperty('otherInstances');
+  });
+  it('names the instance per criterion in the comment only when another instance was used', async () => {
+    const used = await requestFor(both, ['harness:done'], answered('PREMIUM'));
+    expect(used.comments[0]).toContain('| Kriterium | Instanz | Ergebnis | Beobachtung |');
+    expect(used.comments[0]).toContain('| x | default | bestanden |');
+    expect(used.comments[0]).toContain('| y | PREMIUM | bestanden |');
+    expect(used.listed.instance).toBe('default');
+    expect(used.listed.criteria.map(c => c.instance)).toEqual(['default', 'PREMIUM']);
+    const none = await requestFor(both, ['harness:done'], answered());
+    expect(none.comments[0]).toContain('| Kriterium | Ergebnis | Beobachtung |');
+  });
+  it('drops and logs an unknown instance', async () => {
+    const r = await requestFor(both, ['harness:done'], answered('NOPE'));
+    expect(r.comments[0]).toContain('| Kriterium | Ergebnis | Beobachtung |');
+    expect(r.listed.criteria.map(c => c.instance)).toEqual(['default', 'default']);
+    expect(r.logs).toContainEqual(expect.objectContaining({ outcome: 'unknown-instance-dropped', instances: ['NOPE'] }));
+  });
+  it('refuses the instance id DEFAULT', () => {
+    expect(acceptanceSchema.safeParse({ ...base, instances: [{ ...premium, id: 'DEFAULT' }] }).success).toBe(false);
+  });
+});
+
+describe('acceptance.instances: service run', () => {
+  const env = { [base.login.usernameEnv]: 'ce-user', [base.login.passwordEnv]: 'ce-placeholder-pw', [premium.login.usernameEnv]: 'premium-user', [premium.login.passwordEnv]: 'premium-placeholder-pw' };
+  const request = (over: Record<string, unknown> = {}): ServiceRequest => serviceRequestSchema.parse({ runId: 'run-00000001', repositoryId: 1, url: premium.url, usernameEnv: premium.login.usernameEnv, passwordEnv: premium.login.passwordEnv,
+    instance: 'PREMIUM', api: api('premium-api'), testData: 'may-change', otherInstances: [defaultEntry], maxCostUsd: 1, timeoutMs: 60000, task, ...over });
+  const serve = async (r: ServiceRequest, environment: Record<string, string> = env, instance?: string) => {
+    const seen: { args: string[]; prompt: string; system: string; secrets: string; mcp: Record<string, { args: string[] }>; schema: string }[] = [];
+    const settings: ServiceSettings = { dataDir: await mkdtemp(join(tmpdir(), 'acc-svc-')), claudeBin: '/claude', mcpCommand: ['node', '/mcp.js'], credentials: [{ ANTHROPIC_API_KEY: 'test-key' }], env: environment,
+      run: async (_bin, args, options) => {
+        const after = (flag: string) => args[args.indexOf(flag) + 1]!;
+        const mcp = (JSON.parse(await readFile(after('--mcp-config'), 'utf8')) as { mcpServers: Record<string, { args: string[] }> }).mcpServers;
+        const browser = mcp.playwright!.args;
+        seen.push({ args, mcp, schema: after('--json-schema'), prompt: options!.stdin!, system: await readFile(after('--system-prompt-file'), 'utf8'), secrets: await readFile(browser[browser.indexOf('--secrets') + 1]!, 'utf8') });
+        return { code: 0, stdout: JSON.stringify({ is_error: false, total_cost_usd: 0.1, structured_output: { outcome: 'passed', summary: 's', criteria: [{ criterion: 'x', result: 'passed', observed: 'o', screenshots: [], ...(instance ? { instance } : {}) }] } }) };
+      } };
+    const response = await acceptanceRun(settings, r);
+    return { response, seen: seen[0]!, settings };
+  };
+  const origins = (args: string[]) => args[args.indexOf('--allowed-origins') + 1]!.split(';');
+
+  it('gives the browser, the prompt and the tools every instance of the run', async () => {
+    const { seen } = await serve(request());
+    expect(origins(seen.mcp.playwright!.args)).toEqual([premium.url, 'https://premium-api.example.test', base.url, 'https://ce-api.example.test']);
+    expect(seen.secrets).toContain("\nPASSWORD='premium-placeholder-pw'");
+    expect(seen.secrets).toContain("DEFAULT_USERNAME='ce-user'");
+    expect(seen.prompt).toContain('DEFAULT_USERNAME / DEFAULT_PASSWORD');
+    expect(seen.prompt).toContain('Instance PREMIUM (main instance)');
+    expect(seen.prompt).not.toContain('placeholder-pw');
+    expect(seen.system).not.toContain('placeholder-pw');
+    expect(seen.system).toContain('Start on the main instance');
+    expect(seen.system).toContain('apply only on these instances: PREMIUM.');
+    expect(seen.args).toContain('mcp__api-PREMIUM');
+    expect(seen.args).toContain('mcp__api-default');
+    expect(seen.mcp['api-default']!.args.at(-1)).toBe('api-default');
+    // The main instance keeps the plain api-<n>.json files: no prefix argument.
+    expect(seen.mcp['api-PREMIUM']!.args.at(-2)).toBe(api('premium-api').baseUrl);
+    expect(seen.schema).toContain('"instance"');
+  });
+  it('names a version page only for an instance with versionUrl', async () => {
+    const none = (await serve(request())).seen.prompt;
+    expect(none).toContain('Version page: none configured');
+    expect(none).not.toContain('/undefined');
+    expect(none).not.toContain('Version page: https:');
+    const one = (await serve(request({ otherInstances: [{ ...defaultEntry, versionUrl: '/version' }] }))).seen.prompt;
+    expect(one).toContain(`Version page: ${base.url}/version`);
+    expect(one.match(/Version page: https:/g)).toHaveLength(1);
+  });
+  it('labels the notes of the main instance with its name only when there are several instances', async () => {
+    expect((await serve(request({ notes: 'main notes' }))).seen.prompt).toContain('notes of the repository owner about instance PREMIUM');
+    expect((await serve(request({ notes: 'main notes', otherInstances: undefined }))).seen.prompt).toContain('notes of the repository owner about the test environment');
+  });
+  it('uses <ID>_ placeholders for a further named instance', async () => {
+    const { seen } = await serve(request({ url: base.url, usernameEnv: base.login.usernameEnv, passwordEnv: base.login.passwordEnv, instance: undefined, testData: undefined, otherInstances: [premiumEntry] }));
+    expect(seen.secrets).toContain("PREMIUM_PASSWORD='premium-placeholder-pw'");
+    expect(seen.prompt).toContain('PREMIUM_USERNAME / PREMIUM_PASSWORD');
+    expect(seen.system).toContain('apply only on these instances: PREMIUM.');
+  });
+  it('runs without an instance whose login is missing and does not name it', async () => {
+    const { response, seen } = await serve(request(), { [premium.login.usernameEnv]: 'premium-user', [premium.login.passwordEnv]: 'premium-placeholder-pw' }, 'default');
+    expect(origins(seen.mcp.playwright!.args)).toEqual([premium.url, 'https://premium-api.example.test']);
+    expect(seen.prompt).not.toContain(base.url);
+    expect(seen.args).toContain('mcp__api');
+    expect(seen.schema).not.toContain('"instance"');
+    expect(response.status === 'ok' && response.answer.criteria[0]).not.toHaveProperty('instance');
+  });
+  it('rejects a wrongly bound login or token of a further instance', async () => {
+    for (const other of [{ ...defaultEntry, usernameEnv: premium.login.usernameEnv }, { ...defaultEntry, api: { baseUrl: 'https://ce-api.example.test', tokenEnv: 'SF_ACCEPTANCE_1_PREMIUM_API_TOKEN' } }]) {
+      const { response, seen } = await serve(request({ otherInstances: [other] }));
+      expect(response).toMatchObject({ status: 'invalid', reason: 'invalid-request' });
+      expect(seen).toBeUndefined();
+    }
+  });
+  it('keeps the evidence files of the instances apart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'acc-api-'));
+    const fake = (async () => new Response('{}')) as typeof fetch;
+    for (const filePrefix of [undefined, 'api-default']) await createApiTool({ baseUrl: 'https://api.example.test', outputDir: dir, filePrefix, fetch: fake })({ path: '/a' });
+    expect((await readdir(dir)).sort()).toEqual(['api-1.json', 'api-default-1.json']);
   });
 });
