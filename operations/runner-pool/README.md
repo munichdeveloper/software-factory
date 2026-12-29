@@ -33,6 +33,24 @@ the checkout to the given ref (default `main`) and restart the stack; they do no
 `pool-token` exist. The checkout is detached on purpose, so update with `sudo bash
 /opt/sf-runner-pool/operations/runner-pool/setup.sh`, not with `git pull`.
 
+setup.sh builds the new image first, then stops the agent (no new jobs), waits up to three hours for running jobs and
+only then restarts the slots. If the build fails or jobs do not end, the pool keeps running as it was. `--now` skips the
+wait and ends running jobs.
+
+### Automatic updates
+
+GitHub stops giving jobs to a runner that is more than 30 days behind a release, so the pool updates itself. Every
+setup.sh run on `main` installs the systemd timer `sf-runner-pool-update` (nightly, 01:30 UTC):
+
+- **Nightly:** if `operations/runner` or `operations/runner-pool` changed on `main`, it updates to that. Otherwise it
+  does nothing. New versions reach `main` through Dependabot (docs/self-hosted-runners.md, "Keeping the pool current").
+- **Weekly:** it rebuilds the runner image without cache (Ubuntu packages, Chrome), upgrades the machine's packages
+  including Docker, and reboots if a new kernel needs it. Do not run `apt upgrade` by hand: upgrading Docker ends
+  running jobs.
+
+`setup.sh --ref <commit>` holds the pool at that commit and switches the timer off; setup.sh without `--ref` switches it
+on again. State: `systemctl list-timers sf-runner-pool-update.timer`, log: `journalctl -u sf-runner-pool-update`.
+
 ### Slots and machines
 
 `.env` sets the size of the pool on this machine; setup.sh (through `slots.sh`) writes `compose.slots.yaml` from it:

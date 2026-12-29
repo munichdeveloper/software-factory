@@ -12,3 +12,26 @@ updates:
     groups:
       actions:
         patterns: ['*']
+  # The self-hosted runner pool (docs/self-hosted-runners.md). GitHub gives no jobs to a runner that is 30 days behind a
+  # release, so these are checked daily; three days of cooldown keep a withdrawn release out.
+  # .github/workflows/runner-updates.yml merges them once CI is green, except major versions.
+  - package-ecosystem: docker
+    directory: /operations/runner
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 3
+    groups:
+      runner-images:
+        patterns: ['*']
+        update-types: [minor, patch]
+  - package-ecosystem: docker-compose
+    directory: /operations/runner-pool
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 3
+    groups:
+      runner-pool-images:
+        patterns: ['*']
+        update-types: [minor, patch]

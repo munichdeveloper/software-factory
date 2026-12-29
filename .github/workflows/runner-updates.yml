@@ -1,0 +1,26 @@
+name: Runner updates
+# Merges Dependabot's version updates of the self-hosted runner pool once CI is green (scripts/merge-runner-updates.mjs).
+# The pool machine takes them from main in its nightly update (operations/runner-pool/README.md).
+on:
+  schedule:
+    - cron: '20 0,12 * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: runner-updates
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: main
+          persist-credentials: false
+      - run: node scripts/merge-runner-updates.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -43,7 +43,19 @@ jobs:
           docker build -f operations/runner/Dockerfile -t sf-runner:ci .
           docker run --rm --network none --entrypoint bash sf-runner:ci -ec '
             google-chrome --version; iptables --version; ip6tables --version; docker compose version; docker buildx version
-            jq --version; ssh -V; fc-match sans; test -r /etc/sf-runner-pool; bash -n /usr/local/bin/sf-runner'
+            jq --version; ssh -V; fc-match sans; test -r /etc/sf-runner-pool; bash -n /usr/local/bin/sf-runner
+            /home/runner/bin/Runner.Listener --version'
+      # The pool's own images, started as on the pool machine: the slot's Docker daemon, a runner that reaches it, the agent.
+      - name: Start one slot of the runner pool
+        working-directory: operations/runner-pool
+        run: |
+          printf 'SF_POOL_BROKER_URL=https://broker.invalid\nSF_POOL_SLOTS=1\nCOMPOSE_FILE=compose.yaml:compose.slots.yaml\n' > .env
+          printf '%064d\n' 0 > pool-token
+          sudo bash slots.sh "$PWD"
+          docker tag sf-runner:ci sf-runner:pool
+          docker compose up -d --no-build --wait runner-1
+          docker compose exec -T runner-1 docker run --rm hello-world
+          docker compose run --rm --no-deps -T agent node --check /agent/agent.mjs
   temporal-package:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}

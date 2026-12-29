@@ -19,6 +19,7 @@ describe('classify', () => {
   });
   it('builds the runner image only when its files change', () => {
     expect(classify(['operations/runner/Dockerfile'])).toEqual({ code: true, runner: true });
+    expect(classify(['operations/runner-pool/compose.yaml'])).toEqual({ code: true, runner: true });
   });
   it('runs everything when workflows, the action, dependencies or this filter change', () => {
     for (const path of ['.github/workflows/ci.yml', '.github/software-factory.yml', 'action.yml', 'package.json', 'package-lock.json', 'scripts/changed-areas.mjs']) {
