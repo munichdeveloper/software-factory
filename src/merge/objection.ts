@@ -6,6 +6,7 @@ import { externalCheckRules, externalChecksInput, withoutDetails } from './exter
 import { claudeEffort, logFallback, type ClaudeCall, type FallbackTarget } from '../llm/claude.js';
 import { openaiTokens, recordLlmCall } from '../llm/analytics.js';
 import { chainFailure, openaiFailure } from '../llm/exhaustion.js';
+import { resolveModel } from '../llm/model-catalog.js';
 
 /**
  * Objection check (Einwandprüfung, issue #466): when the risk gate would stop a pull request whose review decided `merge`,
@@ -73,20 +74,20 @@ export function objectionPrompt({ review, mergeReview, risk }: ObjectionInput): 
 
 export class OpenAIObjectionChecker implements ObjectionChecker {
   constructor(private key: string, private config: Config, private fetcher: typeof fetch = fetch) {}
-  get model() { return this.config.merge.review.model; }
+  get model() { return resolveModel(this.config.merge.review.model); }
   async check(input: ObjectionInput): Promise<ObjectionAnswer> {
     const review = this.config.merge.review;
     if (!this.key || (review.provider === 'llm' && this.config.llm.provider !== 'openai')) throw new Error('A real OpenAI objection checker is required');
     const response = await this.fetcher('https://api.openai.com/v1/responses', {
       method: 'POST', signal: AbortSignal.timeout(review.timeoutSeconds * 1000),
       headers: { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: review.model, store: false, reasoning: { effort: review.reasoningEffort }, max_output_tokens: review.maxOutputTokens,
+      body: JSON.stringify({ model: this.model, store: false, reasoning: { effort: review.reasoningEffort }, max_output_tokens: review.maxOutputTokens,
         instructions: instructionsFor(input), input: objectionPrompt(input),
         text: { format: { type: 'json_schema', name: 'merge_objection', strict: true, schema: z.toJSONSchema(objectionAnswerSchema) } } })
     });
     if (!response.ok) throw await openaiFailure(response, 'Objection check provider unavailable');
     const body = await response.json() as { status?: string; output?: { content?: { type?: string; text?: string }[] }[] };
-    recordLlmCall('openai', review.model, review.reasoningEffort, openaiTokens(body), body.status === 'completed' ? 'success' : 'failed');
+    recordLlmCall('openai', this.model, review.reasoningEffort, openaiTokens(body), body.status === 'completed' ? 'success' : 'failed');
     if (body.status !== 'completed') throw new Error('Objection check incomplete or refused');
     const out = body.output?.flatMap(o => o.content ?? []).filter(c => c.type === 'output_text').map(c => c.text ?? '').join('') ?? '';
     if (out.length > 30000) throw new Error('Objection check output too large');
@@ -95,7 +96,8 @@ export class OpenAIObjectionChecker implements ObjectionChecker {
 }
 /** Claude with the same instructions, input and schema. */
 export class ClaudeObjectionChecker implements ObjectionChecker {
-  constructor(private call: ClaudeCall, readonly model: string, private config: Config) {}
+  readonly model: string;
+  constructor(private call: ClaudeCall, model: string, private config: Config) { this.model = resolveModel(model); }
   async check(input: ObjectionInput): Promise<ObjectionAnswer> {
     const review = this.config.merge.review;
     if (review.provider === 'llm' && this.config.llm.provider !== 'openai') throw new Error('A real OpenAI objection checker is required');

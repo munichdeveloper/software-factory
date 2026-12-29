@@ -4,6 +4,7 @@ import { planSchema, type Action, type Plan } from '../types.js';
 import type { Task } from '../state/reconstruct.js';
 import { claudeCode, claudeEffort, type ClaudeCall } from './claude.js';
 import { openaiTokens, recordLlmCall } from './analytics.js';
+import { resolveModel } from './model-catalog.js';
 
 /** What already occupies the repository when the plan is made: active workers and open Factory pull requests. */
 export interface PlanLoad { activeWorkers: number; openPullRequests: number }
@@ -82,7 +83,7 @@ export class OpenAIPlanner implements Planner {
         const response = await this.fetcher('https://api.openai.com/v1/responses', {
           method: 'POST', signal: AbortSignal.timeout(config.llm.timeoutSeconds * 1000),
           headers: { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: config.llm.model, instructions: systemPrompt, store: false,
+          body: JSON.stringify({ model: resolveModel(config.llm.model), instructions: systemPrompt, store: false,
             input: [{ role: 'user', content: compactContext(tasks, config) }],
             ...(config.llm.reasoningEffort ? { reasoning: { effort: config.llm.reasoningEffort } } : {}),
             max_output_tokens: config.llm.maxOutputTokens,

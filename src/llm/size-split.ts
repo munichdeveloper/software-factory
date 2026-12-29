@@ -8,6 +8,7 @@ import { stackBranch } from '../state/stack.js';
 import { proposal, type PlanLoad, type Planner } from './provider.js';
 import { claudeEffort, logFallback, type ClaudeCall, type FallbackTarget } from './claude.js';
 import { openaiTokens, recordLlmCall } from './analytics.js';
+import { resolveModel } from './model-catalog.js';
 
 /**
  * Size split (Johannes, 2026-11-28, SF #315): a task that is too large for one run is cut by the Factory itself into
@@ -59,7 +60,7 @@ export class OpenAISizeSplitter implements SizeSplitter {
     const response = await this.fetcher('https://api.openai.com/v1/responses', {
       method: 'POST', signal: AbortSignal.timeout(assessor.timeoutSeconds * 1000),
       headers: { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: assessor.model, store: false, reasoning: { effort: assessor.reasoningEffort }, max_output_tokens: 6000,
+      body: JSON.stringify({ model: resolveModel(assessor.model), store: false, reasoning: { effort: assessor.reasoningEffort }, max_output_tokens: 6000,
         instructions: sizeSplitInstructions, input: splitInput(input),
         text: { format: { type: 'json_schema', name: 'size_split', strict: true, schema: z.toJSONSchema(sizeSplitSchema) } } })
     });

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { parseDocument } from 'yaml';
 import { globPattern, riskClassSchema } from '../merge/risk.js';
 import { acceptanceApiSchema, acceptanceDatabaseSchema, acceptanceEnvName, acceptanceExtraLoginsSchema, acceptanceLoginLabel, acceptanceRolesSchema, docKind } from '../acceptance/contract.js';
+import { knownModelName, modelProvider, unknownModelMessage } from '../llm/model-catalog.js';
 
 export const actionKinds = ['transition', 'close_issue', 'create_followup', 'prioritize', 'approve_task',
   'start_worker', 'retry_worker', 'cancel_worker', 'expand_scope', 'merge_pr'] as const;
@@ -28,13 +29,15 @@ export type MonitoringSettings = z.infer<typeof monitoringSchema>;
 /** Removed settings that repositories may still carry: accepted and ignored for one release so their configuration keeps loading. */
 const removedMonitoringKeys = { stuckRunMinutes: z.number().int().optional(), stalledPasses: z.number().int().optional() };
 const codingAgentName = z.enum(['codex', 'claude']);
-const codingModel = z.string().regex(/^[a-zA-Z0-9._-]{1,100}$/);
+/** A short name of the model list or an exact model ID. Kept as written: llm/model-catalog.ts resolves where the model is used. */
+const namedModel = (schema: z.ZodString) => schema.refine(knownModelName, { error: issue => unknownModelMessage(issue.input) });
+const codingModel = namedModel(z.string().regex(/^[a-zA-Z0-9._-]{1,100}$/));
 const codingEffort = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 function agentRules(entry: { agent: 'codex' | 'claude'; model: string; reasoningEffort: string }, context: z.RefinementCtx) {
-  if (entry.agent === 'claude' && !/^claude-/.test(entry.model)) {
+  if (entry.agent === 'claude' && modelProvider(entry.model) !== 'claude') {
     context.addIssue({ code: 'custom', path: ['model'], message: 'agent claude needs a Claude model, for example claude-opus-5-6' });
   }
-  if (entry.agent === 'codex' && /^claude-/.test(entry.model)) {
+  if (entry.agent === 'codex' && modelProvider(entry.model) === 'claude') {
     context.addIssue({ code: 'custom', path: ['model'], message: 'a Claude model needs agent claude' });
   }
   if (entry.agent === 'codex' && entry.reasoningEffort === 'max') {
@@ -68,7 +71,7 @@ const codingCandidateSchema = z.strictObject({ id: routerOptionId, agent: coding
 /** A broker-side model (merge review, risk assessment, planner): Claude with the broker's Anthropic key or OpenAI. */
 const llmCandidateSchema = z.strictObject({ id: routerOptionId, provider: z.enum(['claude', 'openai']), model: codingModel,
   reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh']), description: routerDescription }).superRefine((entry, context) => {
-  if ((entry.provider === 'claude') !== /^claude-/.test(entry.model)) context.addIssue({ code: 'custom', path: ['model'], message: 'provider claude needs a Claude model, provider openai a non-Claude model' });
+  if (entry.provider !== modelProvider(entry.model)) context.addIssue({ code: 'custom', path: ['model'], message: 'provider claude needs a Claude model, provider openai a non-Claude model' });
 });
 /** Room for a full matrix of models and efforts (Johannes, 2026-11-19: Jev chooses freely between models and efforts). */
 export const maxRouterCandidates = 16;
@@ -235,7 +238,7 @@ export const configSchema = z.strictObject({
     // its former name and still read as 'static', so existing repository configurations keep working (SF #200).
     // 'jev' (SF #203): the static selection, with TypeSafe Jev deciding start order and start readiness in the broker;
     // its settings come from the router block, and every router skip plans like 'static'.
-    provider: z.enum(['static', 'mock', 'openai', 'jev']).default('static').transform(p => p === 'mock' ? 'static' as const : p), model: z.string().min(1).default('gpt-4.1-mini'),
+    provider: z.enum(['static', 'mock', 'openai', 'jev']).default('static').transform(p => p === 'mock' ? 'static' as const : p), model: namedModel(z.string().min(1)).default('gpt-4.1-mini'),
     reasoningEffort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']).nullable().default(null),
     maxOutputTokens: bounded(256, 16000, 4000), timeoutSeconds: bounded(1, 120, 60),
     maxCalls: bounded(0, 3, 1)
@@ -322,7 +325,7 @@ export const configSchema = z.strictObject({
       // 'llm' follows llm.provider, so a static configuration never approves a merge. 'openai' always reviews with OpenAI,
       // also when planning stays deterministic (llm.provider static).
       provider: z.enum(['llm', 'openai']).default('llm'),
-      model: z.string().min(1).max(100).default('gpt-6.1-sol'),
+      model: namedModel(z.string().min(1).max(100)).default('gpt-6.1-sol'),
       reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh']).default('high'),
       timeoutSeconds: bounded(10, 120, 120), maxOutputTokens: bounded(1000, 12000, 6000),
       maxFiles: bounded(1, 100, 60), maxContextBytes: bounded(10000, 500000, 250000),
@@ -353,7 +356,7 @@ export const configSchema = z.strictObject({
       maxMediumRiskFiles: z.number().int().min(1).max(10000).optional(),
       assessor: z.strictObject({
         provider: z.enum(['llm', 'openai']).default('llm'),
-        model: z.string().min(1).max(100).default('gpt-6.1-sol'),
+        model: namedModel(z.string().min(1).max(100)).default('gpt-6.1-sol'),
         reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh']).default('medium'),
         timeoutSeconds: bounded(10, 120, 90)
       }).prefault({}),

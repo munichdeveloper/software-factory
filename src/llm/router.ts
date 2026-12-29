@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { countLlmCall } from './meter.js';
 import { noteLlmSelection, withLlmContext } from './analytics.js';
+import { resolveModel } from './model-catalog.js';
 
 /**
  * Model router (Johannes, 2026-11-19): before a model does the work, a decision model (TypeSafe Jev through the
@@ -31,7 +32,7 @@ export interface RouterOption { id: string; description?: string; agent?: string
  */
 export function describeOption(option: RouterOption): string {
   const runner = option.agent ? `${option.agent} coding agent` : option.provider ? `${option.provider} API` : undefined;
-  const facts = [option.model && `Model ${option.model}`, runner && `run by the ${runner}`, option.reasoningEffort && `reasoning effort ${option.reasoningEffort}`].filter(Boolean).join(', ');
+  const facts = [option.model && `Model ${resolveModel(option.model)}`, runner && `run by the ${runner}`, option.reasoningEffort && `reasoning effort ${option.reasoningEffort}`].filter(Boolean).join(', ');
   return [facts && `${facts}.`, option.description].filter(Boolean).join(' ') || option.id;
 }
 
@@ -184,7 +185,7 @@ export class RouterAlerts {
     if (record.used) {
       // Every decision Jev made gets its own message, unthrottled (Johannes, 2026-11-19: "welche Entscheidung Jev
       // erfolgreich getroffen hat"): one per coding execution, merge review or risk assessment.
-      const details = chosen ? [chosen.agent, chosen.model, chosen.reasoningEffort].filter((v): v is string => typeof v === 'string' && v.length > 0) : [];
+      const details = chosen ? [chosen.agent, typeof chosen.model === 'string' ? resolveModel(chosen.model) : undefined, chosen.reasoningEffort].filter((v): v is string => typeof v === 'string' && v.length > 0) : [];
       await this.sink.post(this.channel, `SF Model Router: Jev hat für ${purposeNames[record.purpose]} in ${name} \`${record.choice}\`${details.length ? ` (${details.join(', ')})` : ''} gewählt, mit ${Math.round(record.confidence * 100)} % Wahrscheinlichkeit.${link ? `\n${link}` : ''}${scores ? `\n${scores}` : ''}`);
       return;
     }
@@ -293,7 +294,7 @@ async function routedCallIn<C extends RouterOption & { model: string; reasoningE
   if (!routing || !router?.enabled || !candidates?.length) return options.configured();
   const record = await routing.route(options.repository, options.purpose, options.state(), candidates, router, options.subject);
   const candidate = record.used ? candidates.find(c => c.id === record.choice) : undefined;
-  const named = candidate ? { id: candidate.id, model: candidate.model, reasoningEffort: candidate.reasoningEffort ?? null } : null;
+  const named = candidate ? { id: candidate.id, model: resolveModel(candidate.model), reasoningEffort: candidate.reasoningEffort ?? null } : null;
   const noted = (value: T, ran: RouteOutcome['ran']): T => { if (value && typeof value === 'object') outcomes.set(value, { record, candidate: named, ran }); return value; };
   const call = candidate ? options.run(candidate) : null;
   noteLlmSelection(call ? 'router' : 'configured', record.choice ?? null, record.confidence ?? null);

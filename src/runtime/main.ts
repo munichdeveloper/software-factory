@@ -81,6 +81,7 @@ import { assertCanaryConfig, bindCanaryRepository, canaryLabel, canaryRepository
 import { ClaudeMergeReviewer, FallbackMergeReviewer, OpenAIMergeReviewer } from '../merge/reviewer.js';
 import { ClaudeObjectionChecker, FallbackObjectionChecker, OpenAIObjectionChecker } from '../merge/objection.js';
 import { ClaudeRiskAssessor, FallbackRiskAssessor, OpenAIRiskAssessor } from '../merge/risk.js';
+import { resolveModel } from '../llm/model-catalog.js';
 
 const registrySchema = z.strictObject({
   namespace: z.string().regex(/^[a-z][a-z0-9-]{2,100}$/),
@@ -608,7 +609,7 @@ export async function main(args = process.argv.slice(2)) {
     watch.unref();
     const report = setInterval(() => {
       if (usageSink && usageChannel) void dailyUsageReport(store, usageSink, usageChannel, new Date()).catch(() => undefined);
-      if (costEvalSettings(process.env).enabled) void weeklyCostReport(store, subscription, new Date(), process.env.FACTORY_COST_REPORT_MODEL || 'claude-opus-5-6', usageSink, usageChannel).catch(() => undefined);
+      if (costEvalSettings(process.env).enabled) void weeklyCostReport(store, subscription, new Date(), resolveModel(process.env.FACTORY_COST_REPORT_MODEL || 'opus'), usageSink, usageChannel).catch(() => undefined);
     }, 600000);
     report.unref();
     // Deactivated API accounts are asked again once an hour and come back by themselves after a top-up (provider-hold.ts).

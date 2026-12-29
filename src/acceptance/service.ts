@@ -8,6 +8,7 @@ import { runProcess, type ProcessRunner } from '../llm/claude-code.js';
 import { acceptanceApiBound, acceptanceDatabaseBound, acceptanceEffort, acceptanceEnvName, acceptanceLimits, acceptanceLoginBound, acceptanceModel, agentAnswerSchema, bugHuntAnswerSchema, bugHuntEffort, docCheckAnswerSchema, docCheckMaxUsd, pentestAnswerSchema, pentestAreas, pentestHintLimits, type DocKind, bugHuntModel, browserEngines, defaultViewports, extraLoginBound, maxEvidenceFiles, maxFindings, maxUiDefects, maxUiSuggestions, uiReviewAnswerSchema, type BrowserEngine, serviceRequestSchema, type ServiceRequest, type ServiceResponse, type InvalidReason } from './contract.js';
 import { realpath } from 'node:fs/promises';
 import { loadSource, removeTree, type SourceResult } from './source.js';
+import { resolveModel } from '../llm/model-catalog.js';
 
 /**
  * The acceptance service (`runtime-acceptance`, software-factory#602): one Claude Code run at a time that checks a task's acceptance
@@ -342,7 +343,7 @@ export function mcpArgs(origin: string, outputDir: string, secretsFile: string, 
 export function claudeArgs(a: { schema: string; systemFile: string; mcpConfig: string; budgetUsd: number; api?: boolean; http?: boolean; database?: boolean; source?: boolean; model?: string; effort?: string;
   /** Role ui-review: one browser server per engine (named by browserServerName) instead of the single `playwright` server. */ browsers?: BrowserEngine[]; /** Role doc-check: only the source tool, no browser server. */ docCheck?: boolean }): string[] {
   const playwright = a.docCheck ? [] : a.browsers ? a.browsers.map(b => `mcp__${browserServerName(b)}`) : ['mcp__playwright'];
-  return ['--print', '--model', a.model ?? acceptanceModel, '--effort', a.effort ?? acceptanceEffort, '--output-format', 'json', '--json-schema', a.schema, '--system-prompt-file', a.systemFile,
+  return ['--print', '--model', resolveModel(a.model ?? acceptanceModel), '--effort', a.effort ?? acceptanceEffort, '--output-format', 'json', '--json-schema', a.schema, '--system-prompt-file', a.systemFile,
     // No built-in tool (no shell, no file access); only the browser server's tools, without the one that reads local files.
     '--tools', '', '--mcp-config', a.mcpConfig, '--strict-mcp-config', '--allowedTools', ...playwright, ...(a.api ? ['mcp__api'] : []), ...(a.http ? ['mcp__http'] : []), ...(a.database ? ['mcp__db'] : []), ...(a.source ? ['mcp__source'] : []), ...(playwright.length ? ['--disallowedTools', ...playwright.map(p => `${p}__browser_file_upload`)] : []),
     '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence', '--max-budget-usd', String(a.budgetUsd)];

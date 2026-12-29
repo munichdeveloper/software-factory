@@ -42,7 +42,7 @@ Generated JSON schemas share the executable Zod source.
 | `monitoring.slack` | `true` | Posts new and resolved findings to Slack with the broker's bot (`SLACK_BOT_TOKEN`), one message per reconciliation that changed something, at most once |
 | `monitoring.channel` | `null` | Slack channel for findings; `null` uses `notifications.slack.channel` where `notifications.slack.enabled`, otherwise nothing is posted |
 | `llm.provider` | `static` | `static`: deterministic planner without a model (every startable issue by priority label, then issue number); `openai`: real Responses API. The former name `mock` is still accepted and read as `static`; `jev`: see [Jev planner](jev-planner.md#jev-planner) |
-| `llm.model` | `gpt-4.1-mini` | Explicit provider model string; account must have access |
+| `llm.model` | `gpt-4.1-mini` | Provider model ID or [short name](#short-model-names); account must have access |
 | `llm.reasoningEffort` | `null` | Omit capability, or `none`, `minimal`, `low`, `medium`, `high`, `xhigh`; must match model |
 | `llm.maxOutputTokens` | `4000` | Output cap, 256–16000 |
 | `llm.timeoutSeconds` | `60` | Per call timeout, 1–120 |
@@ -108,3 +108,30 @@ Generated JSON schemas share the executable Zod source.
 | `reporting.persistDecisions` | `true` | Deduplicated decision comments; execution intents/results and automatic block provenance always durable |
 
 Every coding request also carries a fixed working rule on test secrets (no config key, independent of `workers.coding.smallPullRequests` and `merge.risk`): values for tokens, API keys, passwords, private keys and connection strings in tests, fixtures, examples, docs and seed data must be obvious placeholders such as `test-token` or be built at runtime from harmless parts, never a realistic vendor format, so secret scanners do not flag them. Like the other rules it is only appended when the description stays within 20000 characters.
+
+#### Short model names
+
+Wherever the configuration names a model (`workers.coding.model`, `agents`, `retryAgents`, router candidates, `merge.review.model`,
+`merge.risk.assessor.model`, `llm.model` and the models of the acceptance roles) a short name or an exact model ID may be used.
+The list in `src/llm/model-catalog.ts` fixes the version of each short name:
+
+| Short name | Model | Provider |
+| --- | --- | --- |
+| `opus` | `claude-opus-5-6` | Claude |
+| `sonnet` | `claude-sonnet-5-6` | Claude |
+| `haiku` | `claude-haiku-5-5` | Claude |
+| `fable` | `claude-fable-5-2` | Claude |
+| `sol` | `gpt-6.2-sol` | OpenAI (Codex) |
+| `astra` | `gpt-6.3-astra` | OpenAI (Codex) |
+| `terra` | `gpt-6.1-terra` | OpenAI (Codex) |
+| `luna` | `gpt-6-luna` | OpenAI (Codex) |
+
+The provider rules apply to short names too (`agent: claude` with `sol` and `agent: codex` with `opus` are rejected). A name
+without a version number that is not in the list (for example `sonet`) is rejected when the configuration loads.
+
+**Entering a new version:** change the one line of the name in `src/llm/model-catalog.ts` (and this table) and deploy the broker.
+Repository configurations do not change. The loaded configuration keeps the short name, so its hash and running tasks are not
+affected; a coding execution fixes its models once, so its request stays the same while it runs. Requests, probes, status
+comments, costs and metrics show the exact model ID. The broker's model variables (`FACTORY_CLAUDE_PLANNER_MODEL`,
+`FACTORY_CLAUDE_REVIEW_MODEL`, `FACTORY_COST_EVAL_MODEL`, `FACTORY_COST_REPORT_MODEL`) accept short names and exact IDs.
+Defaults of the configuration schema are exact IDs and do not follow the list.

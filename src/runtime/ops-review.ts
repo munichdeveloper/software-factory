@@ -6,6 +6,7 @@ import { chainFailure, openaiFailure } from '../llm/exhaustion.js';
 import { berlinTime } from './acceptance.js';
 import { conflictRework, opsRunOfTask, opsRework, retryOf, reworkOf } from './coding-context.js';
 import type { OpsIssuePort } from './ops-agent.js';
+import { resolveModel } from '../llm/model-catalog.js';
 
 /**
  * The weekly review (software-factory#841, part of the concept #380): every Monday 06:00 Europe/Berlin the broker computes
@@ -155,7 +156,7 @@ export class OpenAIOpsReviewer implements OpsReviewer {
     const response = await this.fetcher('https://api.openai.com/v1/responses', {
       method: 'POST', signal: AbortSignal.timeout(settings.timeoutSeconds * 1000),
       headers: { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: settings.model, store: false, reasoning: { effort: settings.reasoningEffort }, max_output_tokens: settings.maxOutputTokens,
+      body: JSON.stringify({ model: resolveModel(settings.model), store: false, reasoning: { effort: settings.reasoningEffort }, max_output_tokens: settings.maxOutputTokens,
         instructions: opsReviewInstructions, input: promptOf(review), text: { format: { type: 'json_schema', name: 'ops_review', strict: true, schema: z.toJSONSchema(opsReviewAnswerSchema) } } })
     });
     if (!response.ok) throw await openaiFailure(response, 'Ops review provider unavailable');

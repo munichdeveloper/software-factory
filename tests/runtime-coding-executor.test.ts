@@ -15,6 +15,7 @@ import type { CodingArtifact } from '../src/workers/coding.js';
 import { defaultValidationPlan, logCutMarker, type ValidationReport } from '../src/runtime/validation-contract.js';
 import { reportFor } from './validation-fixtures.js';
 import { ModelRouter, Routing } from '../src/llm/router.js';
+import { modelCatalog } from '../src/llm/model-catalog.js';
 import type { UsageEntry } from '../src/runtime/usage.js';
 import type { Reconciler } from '../src/runtime/reconcile.js';
 
@@ -746,6 +747,42 @@ describe('the model router for coding', () => {
     await f.poll();
     expect(asked).toHaveLength(0);
     expect(f.requests[0]).toMatchObject({ worker: 'claude', model: 'claude-opus-5-5', effort: 'high' });
+  });
+});
+
+describe('short model names', () => {
+  const lists = { agent: undefined, agents: [{ agent: 'claude', model: 'opus', reasoningEffort: 'high' }, { agent: 'codex', model: 'sol', reasoningEffort: 'high' }] };
+  const changed = async (poll: () => Promise<unknown>) => {
+    const before = { ...modelCatalog };
+    modelCatalog.opus = { provider: 'claude', model: 'claude-opus-9' }; modelCatalog.sol = { provider: 'openai', model: 'gpt-9-sol' };
+    try { return await poll(); } finally { Object.assign(modelCatalog, before); }
+  };
+  const configure = (f: ReturnType<typeof fixture>, over: object) => { f.cfg.workers.coding = { ...(f.cfg.workers.coding as object), ...over } as typeof f.cfg.workers.coding; };
+  it('sends exact IDs and keeps the request of a running execution when the list changes', async () => {
+    const f = fixture(); configure(f, lists);
+    await f.poll();
+    expect(f.requests[0]).toMatchObject({ model: 'claude-opus-5-6', fallbacks: [{ worker: 'codex', model: 'gpt-6.2-sol' }] });
+    // The dispatch effect refuses another payload (EFFECT_PAYLOAD_CONFLICT), so a passing poll rebuilt the same request.
+    await changed(f.poll);
+    expect(f.requests).toHaveLength(1);
+  });
+  it('stores exact IDs in the routing decision', async () => {
+    const routing = new Routing(new ModelRouter('router-key', async () => Response.json({ answers: { route: { type: 'choice', choice: 'b', confidence: 0.9 } } })));
+    const f = fixture(snapshot, undefined, undefined, undefined, routing); configure(f, lists);
+    f.cfg.router = { enabled: true, model: 'typesafe/jev-1.14', minConfidence: 0.5, timeoutSeconds: 10, coding: { candidates: [
+      { id: 'a', agent: 'claude', model: 'sonnet', reasoningEffort: 'low' }, { id: 'b', agent: 'claude', model: 'fable', reasoningEffort: 'low' }] } };
+    await f.poll(); await changed(f.poll);
+    expect(f.requests[0]).toMatchObject({ model: 'claude-fable-5-2', fallbacks: [{ model: 'gpt-6.2-sol' }] });
+    expect(f.effects.claims.get('coding-route')!.receipt).toMatchObject({ agent: { model: 'claude-fable-5-2' }, accounts: [{ model: 'claude-fable-5-2' }] });
+  });
+  it('keeps the request of an execution dispatched before the list existed', async () => {
+    const before = fixture(); configure(before, { agent: 'claude', model: 'claude-opus-5-5' });
+    await before.poll();
+    // Such an execution has its effects without the stored names.
+    before.effects.claims.delete('coding-models');
+    await changed(before.poll);
+    expect(before.requests).toHaveLength(1);
+    expect(before.requests[0]).toMatchObject({ model: 'claude-opus-5-5' });
   });
 });
 

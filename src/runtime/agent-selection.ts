@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { codingExecutionSchema, type CodingExecutionRequest, type CodingFallback } from './coding-contract.js';
+import { resolveModel } from '../llm/model-catalog.js';
 
 /**
  * Agent selection for workers.coding.agents (software-factory#133). Neither Anthropic nor OpenAI publishes the
@@ -56,10 +57,11 @@ const probeTimeout = 20000;
 
 /** Anthropic: a one-line Messages request with the agent's own model, so a model the key cannot use also shows. */
 export async function probeClaude(key: string | undefined, model: string, client?: Anthropic): Promise<ProbeOutcome> {
+  const id = resolveModel(model);
   if (!key) return 'missing-key';
   const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0, timeout: probeTimeout });
   try {
-    await anthropic.messages.create({ model, max_tokens: 16, messages: [{ role: 'user', content: probeText }] });
+    await anthropic.messages.create({ model: id, max_tokens: 16, messages: [{ role: 'user', content: probeText }] });
     return 'available';
   } catch (error) {
     if (anthropicExhausted(error)) return 'exhausted';
@@ -98,12 +100,13 @@ export function subscriptionResetAt(text: string): string | null {
 type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
 /** OpenAI: a minimal Responses request; insufficient_quota means the credit is used up. */
 export async function probeCodex(key: string | undefined, model: string, fetcher: Fetcher = fetch): Promise<ProbeOutcome> {
+  const id = resolveModel(model);
   if (!key) return 'missing-key';
   let response: Response;
   try {
     response = await fetcher('https://api.openai.com/v1/responses', { method: 'POST', signal: AbortSignal.timeout(probeTimeout),
       headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model, input: probeText, max_output_tokens: 16, store: false }) });
+      body: JSON.stringify({ model: id, input: probeText, max_output_tokens: 16, store: false }) });
   } catch { return 'available'; }
   if (response.ok) return 'available';
   if (response.status === 401 || response.status === 403) return 'rejected';
@@ -118,21 +121,23 @@ export async function probeCodex(key: string | undefined, model: string, fetcher
  * run probes above, which let a run try on anything but a definite exhaustion answer.
  */
 export async function confirmClaude(key: string | undefined, model: string, client?: Anthropic): Promise<'available' | 'exhausted' | 'unknown'> {
+  const id = resolveModel(model);
   if (!key) return 'unknown';
   const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0, timeout: probeTimeout });
   try {
-    await anthropic.messages.create({ model, max_tokens: 16, messages: [{ role: 'user', content: probeText }] });
+    await anthropic.messages.create({ model: id, max_tokens: 16, messages: [{ role: 'user', content: probeText }] });
     return 'available';
   } catch (error) { return anthropicExhausted(error) ? 'exhausted' : 'unknown'; }
 }
 /** OpenAI's strict reactivation probe (see confirmClaude). */
 export async function confirmCodex(key: string | undefined, model: string, fetcher: Fetcher = fetch): Promise<'available' | 'exhausted' | 'unknown'> {
+  const id = resolveModel(model);
   if (!key) return 'unknown';
   let response: Response;
   try {
     response = await fetcher('https://api.openai.com/v1/responses', { method: 'POST', signal: AbortSignal.timeout(probeTimeout),
       headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model, input: probeText, max_output_tokens: 16, store: false }) });
+      body: JSON.stringify({ model: id, input: probeText, max_output_tokens: 16, store: false }) });
   } catch { return 'unknown'; }
   if (response.ok) return 'available';
   let code = '', message = '';
@@ -159,7 +164,7 @@ export async function probeClaudeSubscription(token: string | undefined, model: 
   if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version)) return 'available';
   const home = await mkdtemp(join(tmpdir(), 'sf-claude-probe-'));
   try {
-    const result = await run('npx', ['--yes', `@anthropic-ai/claude-code@${version}`, '--print', '--model', model, '--max-turns', '1',
+    const result = await run('npx', ['--yes', `@anthropic-ai/claude-code@${version}`, '--print', '--model', resolveModel(model), '--max-turns', '1',
       '--output-format', 'json', '--strict-mcp-config', probeText], {
       PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, CLAUDE_CODE_OAUTH_TOKEN: token, CLAUDE_CODE_MAX_RETRIES: '0',
       DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
