@@ -116,8 +116,10 @@ real job (Backofficer CI, 2026-12-01).
 
 On the runtime host the routes are reachable from outside only through `runner-pool-gateway`
 (operations/temporal-runtime/runner-pool-gateway.mjs): Traefik routes `sf-runners.srv2127002.hstgr.cloud` (or
-`SF_RUNNER_POOL_HOST` in the deploy path's `.env`) to it, and it forwards these two routes and nothing else to the
-broker. The token comes from the GitHub environment secret `BROKER_RUNNER_POOL_TOKEN` through the deployment.
+`SF_RUNNER_POOL_HOST` in the deploy path's `.env`) to it. It forwards exactly three POST routes to the broker: these
+two and `/v1/codex-subscription/token`, over which coding jobs fetch the ChatGPT subscription's token; that route is
+authenticated with the job's GitHub OIDC token, not the pool token. Apart from its own `GET /health` it answers
+everything else with 404. The pool token comes from the GitHub environment secret `BROKER_RUNNER_POOL_TOKEN` through the deployment.
 
 The pool's own stack, with the agent that holds the token and the setup script for the machine, is in
 `operations/runner-pool/` (README there).
@@ -154,8 +156,8 @@ The GitHub App needs, in addition to its usual permissions, **Administration: wr
 
 The Docker daemons run privileged and the runners can mount and change packet filter rules: a job can take over the
 machine its slot runs on. That machine is therefore not the runtime host: it holds no runtime credentials, has no
-inbound ports and no route to private networks, and reaches the broker only through the gateway's two routes with
-the pool token. The pool only serves the account's own private repositories, never public ones or forks.
+inbound ports and no route to private networks, and reaches the broker only through the gateway's three routes: claim
+and release with the pool token, the Codex subscription's token route with a job's GitHub OIDC token. The pool only serves the account's own private repositories, never public ones or forks.
 
 ## Pool log, wait per job and priority (#755)
 
