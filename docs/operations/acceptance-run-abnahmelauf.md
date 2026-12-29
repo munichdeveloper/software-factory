@@ -1,4 +1,5 @@
 ## Acceptance run (Abnahmelauf)
+
 Merging and deploying end a task, but nobody checks whether the feature does what the issue demands in the running app (software-factory#602). The acceptance run does: once a day an agent with a browser checks the recently merged tasks of a repository against the deployed app, keeps evidence, and writes the result to GitHub. A failed acceptance opens a new, ordinary task.
 
 **Flow.**

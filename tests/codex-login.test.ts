@@ -271,6 +271,26 @@ describe('forced refresh', () => {
     await expect(make(memory, await recording('exit 1')).grant('exec-1', hour)).rejects.toMatchObject({ code: 'CODEX_RENEWAL_FAILED' });
     expect(memory.lease).toBeNull();
   });
+  it('keeps the login when the temporary token is answered with 401 after a passing refresh failure', async () => {
+    const { memory, text } = await store(NOW + 4 * day), posts: string[] = [];
+    const sink = { post: async (_c: string, message: string) => { posts.push(message); } };
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const stored = memory.login!.ciphertext;
+    const bin = await recording(`echo "Failed to refresh token: 503 Service Unavailable" >&2; echo "401 Unauthorized: token_expired, please sign in again" >&2; exit 1`);
+    await expect(make(memory, bin, { sink, channel: 'C1' }).grant('exec-1', hour)).resolves.toMatchObject({ accessToken: JSON.parse(text).tokens.access_token });
+    expect(memory.login!.ciphertext).toBe(stored);
+    expect(posts).toHaveLength(0);
+  });
+  it.each([
+    ['a refused refresh', 4 * day, 'Your access token could not be refreshed. Please log out and sign in again.'],
+    ['a reused refresh token code', 4 * day, '401 Unauthorized: refresh_token_reused'],
+    ['a plain 401 once the stored token has expired', -hour, '401 Unauthorized'],
+  ])('drops the login on %s', async (_case, left, message) => {
+    const { memory } = await store(NOW + left);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await expect(make(memory, await recording(`echo "${message}" >&2; exit 1`)).maintain()).rejects.toMatchObject({ code: 'CODEX_RENEWAL_FAILED' });
+    expect(memory.login).toBeNull();
+  });
   it('refuses a revoked login even with a long enough token', async () => {
     const { memory } = await store(NOW + 4 * day);
     vi.spyOn(console, 'log').mockImplementation(() => {});

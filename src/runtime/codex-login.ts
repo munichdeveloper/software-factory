@@ -83,6 +83,8 @@ export const renewalNeeded = (auth: AuthFile, renewedAt: Date, now: number, hori
 /** Only an unambiguous usage limit marks the account used up; a plain rate limit (429 without a quota code) never does. */
 const limitText = /usage limit|usage_limit_reached|insufficient_quota|quota exceeded/i;
 const revokedText = /\b401\b|unauthori[sz]ed|refresh token.{0,40}(?:expired|revoked|reused|invalid|already used)|token_expired|token_revoked|invalidated|log ?in again|sign in again|not logged in|logged out/i;
+/** The refresh server's refusal as the CLI words it, without the plain 401 answers an access token alone can cause. */
+const refreshRejectedText = /refresh[ _]token[ _](?:(?:has|was|is)(?: been)? )?(?:expired|revoked|reused|invalid|already used)|access token could not be refreshed/i;
 const units: Record<string, number> = { day: 86400000, hour: 3600000, minute: 60000, min: 60000, second: 1000, sec: 1000 };
 /** The reset time of a usage limit answer ("try again at Dec 9th, 2026 3:15 PM", "try again in 2 days 3 hours 4 minutes", `resets_at`/`resets_in_seconds`). */
 export const codexResetAt = (text: string, now: number): string | null => {
@@ -273,7 +275,10 @@ export class CodexLogin {
         if (!written || !refreshed) {
           this.log('renewal-failed', { stage: 'cli', exitCode: result.code, message: this.scrub(output, [...secrets(), ...(written ? tokensOf(written) : [])]) });
           // Only a renewal that failed for good drops the login: a login renewed in this pass is never dropped.
-          if (result.code !== 0 && revokedText.test(output)) await this.failed();
+          // While the stored token is valid, the CLI held one the broker broke itself: after a passing refresh failure a
+          // 401 only answers that copy, so only a refused refresh token counts.
+          const revoked = expired && (accessTokenExpiry(auth) ?? 0) > this.now() ? refreshRejectedText : revokedText;
+          if (result.code !== 0 && revoked.test(output)) await this.failed();
           throw new CodexLoginError('CODEX_RENEWAL_FAILED');
         }
         if (result.code !== 0) {
