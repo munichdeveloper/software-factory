@@ -65,6 +65,15 @@ export const accessTokenExpiry = (auth: AuthFile): number | null => {
     return typeof payload.exp === 'number' ? payload.exp * 1000 : null;
   } catch { return null; }
 };
+/** A copy of the access token (JWT) whose `exp` claim is `exp` (seconds); header and signature stay. Undefined when unreadable. */
+const withExpiry = (token: unknown, exp: number): string | undefined => {
+  try {
+    const [header, body, ...rest] = String(token).split('.');
+    const payload = JSON.parse(Buffer.from(body ?? '', 'base64url').toString('utf8')) as unknown;
+    if (!payload || typeof payload !== 'object') return undefined;
+    return [header, Buffer.from(JSON.stringify({ ...payload, exp })).toString('base64url'), ...rest].join('.');
+  } catch { return undefined; }
+};
 /** Whether the login must be renewed now: token expiring within 3 hours, last_refresh over 6 days, or no renewal for a week. */
 export const renewalNeeded = (auth: AuthFile, renewedAt: Date, now: number, horizonMs = renewBeforeExpiryMs): boolean => {
   const exp = accessTokenExpiry(auth), last = auth.last_refresh ? Date.parse(auth.last_refresh) : NaN;
@@ -74,6 +83,8 @@ export const renewalNeeded = (auth: AuthFile, renewedAt: Date, now: number, hori
 /** Only an unambiguous usage limit marks the account used up; a plain rate limit (429 without a quota code) never does. */
 const limitText = /usage limit|usage_limit_reached|insufficient_quota|quota exceeded/i;
 const revokedText = /\b401\b|unauthori[sz]ed|refresh token.{0,40}(?:expired|revoked|reused|invalid|already used)|token_expired|token_revoked|invalidated|log ?in again|sign in again|not logged in|logged out/i;
+/** The refresh server's refusal as the CLI words it, without the plain 401 answers an access token alone can cause. */
+const refreshRejectedText = /refresh[ _]token[ _](?:(?:has|was|is)(?: been)? )?(?:expired|revoked|reused|invalid|already used)|access token could not be refreshed/i;
 const units: Record<string, number> = { day: 86400000, hour: 3600000, minute: 60000, min: 60000, second: 1000, sec: 1000 };
 /** The reset time of a usage limit answer ("try again at Dec 9th, 2026 3:15 PM", "try again in 2 days 3 hours 4 minutes", `resets_at`/`resets_in_seconds`). */
 export const codexResetAt = (text: string, now: number): string | null => {
@@ -180,8 +191,8 @@ export class CodexLogin {
     return 'renewed';
   }
   /**
-   * Gives the lease to one execution (waits while another holds it) and, when the token would expire before the run's
-   * time limit ends, renews first. The lease expires `runLimitMs` + 15 minutes after the grant.
+   * Gives the lease to one execution (waits while another holds it) and renews first when due. A failed renewal is
+   * passed over while the stored token outlasts the run. The lease expires `runLimitMs` + 15 minutes after the grant.
    */
   async acquire(executionId: string, runLimitMs: number, wait = true, releaseOnError = true): Promise<void> {
     const deadline = this.now() + (wait ? this.options.waitMs ?? 30 * 60000 : 0);
@@ -196,8 +207,16 @@ export class CodexLogin {
       const login = await this.store.codexLogin();
       if (!login) throw new CodexLoginError('CODEX_LOGIN_MISSING');
       if (await this.exhaustion()) throw new CodexLoginError('CODEX_EXHAUSTED');
-      await this.renewIfDue(runLimitMs);
+      try { await this.renewIfDue(runLimitMs); } catch (error) { if (!await this.stillLasts(error, runLimitMs)) throw error; }
     } catch (error) { if (releaseOnError) await this.store.releaseCodexLease(executionId); throw error; }
+  }
+  /** Whether the stored token serves the run although the renewal failed; a dropped (revoked) login never does. */
+  private async stillLasts(error: unknown, runLimitMs: number): Promise<boolean> {
+    if (!(error instanceof CodexLoginError) || (error.code !== 'CODEX_RENEWAL_FAILED' && error.code !== 'CODEX_UNAVAILABLE')) return false;
+    const login = await this.store.codexLogin();
+    if (!login) return false;
+    const expiry = accessTokenExpiry(parseAuth(decryptLogin(login.ciphertext, this.settings.key)));
+    return expiry !== null && expiry - this.now() > runLimitMs + leaseGraceMs;
   }
   /**
    * The grant of the token route: the lease of this execution (the same one again on a repeated call; another holder
@@ -224,13 +243,16 @@ export class CodexLogin {
   private renew(auth: AuthFile): Promise<void> {
     return this.serial(async () => {
       const home = await mkdtemp(join(this.settings.tmp ?? tmpdir(), 'sf-codex-'));
-      const secrets = () => tokensOf(auth);
+      // The CLI refreshes only an expired access token (JWT `exp`): the temporary copy gets one, which is never stored.
+      const expired = withExpiry(auth.tokens?.access_token, Math.floor(this.now() / 1000) - 3600);
+      const temporary: AuthFile = expired ? { ...auth, tokens: { ...auth.tokens, access_token: expired } } : auth;
+      const secrets = () => [...tokensOf(auth), ...tokensOf(temporary)];
       try {
         await chmod(home, 0o700);
-        // A refresh happens when last_refresh is old: the temporary copy is backdated to force it.
+        // The backdated last_refresh shows afterwards whether the CLI wrote a renewed login.
         const backdated = new Date(this.now() - 30 * 86400000).toISOString();
         await writeFile(join(home, 'config.toml'), 'cli_auth_credentials_store = "file"\n', { mode: 0o600 });
-        await writeFile(join(home, 'auth.json'), JSON.stringify({ ...auth, last_refresh: backdated }), { mode: 0o600 });
+        await writeFile(join(home, 'auth.json'), JSON.stringify({ ...temporary, last_refresh: backdated }), { mode: 0o600 });
         const result = await this.run(this.settings.bin, ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', 'Reply with one word: ok'], {
           cwd: home, stdin: '', timeoutMs: this.options.timeoutMs ?? 120000, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, TMPDIR: home, CODEX_HOME: home,
             ...(process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {}),
@@ -241,6 +263,8 @@ export class CodexLogin {
         let written: AuthFile | null = null;
         try { written = parseAuth(await readFile(join(home, 'auth.json'), 'utf8')); } catch { written = null; }
         const refreshed = !!written && written.last_refresh !== backdated && Number.isFinite(Date.parse(written.last_refresh ?? ''));
+        // A refresh answer without a new access token leaves the expired copy in the file: keep the real one.
+        if (expired && written?.tokens?.access_token === expired) written = { ...written, tokens: { ...written.tokens, access_token: auth.tokens?.access_token } };
         if (written && refreshed) await this.store.saveCodexLogin(encryptLogin(JSON.stringify(written), this.settings.key), new Date(this.now()));
         if (limitText.test(output) && result.code !== 0) {
           const until = codexResetAt(output, this.now());
@@ -251,7 +275,10 @@ export class CodexLogin {
         if (!written || !refreshed) {
           this.log('renewal-failed', { stage: 'cli', exitCode: result.code, message: this.scrub(output, [...secrets(), ...(written ? tokensOf(written) : [])]) });
           // Only a renewal that failed for good drops the login: a login renewed in this pass is never dropped.
-          if (result.code !== 0 && revokedText.test(output)) await this.failed();
+          // While the stored token is valid, the CLI held one the broker broke itself: after a passing refresh failure a
+          // 401 only answers that copy, so only a refused refresh token counts.
+          const revoked = expired && (accessTokenExpiry(auth) ?? 0) > this.now() ? refreshRejectedText : revokedText;
+          if (result.code !== 0 && revoked.test(output)) await this.failed();
           throw new CodexLoginError('CODEX_RENEWAL_FAILED');
         }
         if (result.code !== 0) {

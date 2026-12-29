@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -223,5 +223,79 @@ describe('lease', () => {
     await make(store, bin).acquire('exec-1', 4 * hour);
     expect(JSON.parse(decryptLogin(store.login!.ciphertext, key)).tokens.refresh_token).toBe('test-refresh-token-new');
     expect(store.lease?.holder).toBe('exec-1');
+  });
+});
+
+describe('forced refresh', () => {
+  const store = async (expAt: number) => {
+    const memory = new Memory(), text = JSON.stringify(authOf(expAt, NOW - 7 * day));
+    await memory.insertCodexLogin(encryptLogin(text, key), new Date(NOW - day));
+    return { memory, text };
+  };
+  /** A CLI that records the temporary auth.json and then runs `then`. */
+  const recording = async (then: string) => {
+    const script = join(dir, 'codex-record.sh');
+    await writeFile(script, `#!/bin/sh\ncp "$CODEX_HOME/auth.json" "${dir}/seen.json"\n${then}\n`); await chmod(script, 0o755);
+    return script;
+  };
+  const seen = async () => JSON.parse(await readFile(join(dir, 'seen.json'), 'utf8')) as ReturnType<typeof authOf>;
+  const expOf = (token: string) => (JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString('utf8')) as { exp: number }).exp * 1000;
+
+  it('gives the CLI an expired access token and leaves the stored login as it was', async () => {
+    const { memory, text } = await store(NOW + 4 * day), log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const stored = memory.login!.ciphertext;
+    await expect(make(memory, await recording('exit 0')).maintain()).rejects.toMatchObject({ code: 'CODEX_RENEWAL_FAILED' });
+    const temporary = await seen(), original = JSON.parse(text) as ReturnType<typeof authOf>;
+    expect(expOf(temporary.tokens.access_token)).toBeLessThan(NOW);
+    expect(temporary.tokens).toEqual({ ...original.tokens, access_token: temporary.tokens.access_token });
+    expect(memory.login!.ciphertext).toBe(stored);
+    expect(JSON.stringify(log.mock.calls)).not.toContain('eyJ');
+  });
+  it('never stores the temporary access token, also when the CLI renews only the rest', async () => {
+    const { memory, text } = await store(NOW + 4 * day);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const bin = await recording(`sed -i 's/"last_refresh":"[^"]*"/"last_refresh":"${new Date(NOW).toISOString()}"/' "$CODEX_HOME/auth.json"`);
+    expect(await make(memory, bin).maintain()).toBe('renewed');
+    expect(JSON.parse(decryptLogin(memory.login!.ciphertext, key)).tokens).toEqual(JSON.parse(text).tokens);
+  });
+  it.each([['CODEX_RENEWAL_FAILED', false], ['CODEX_UNAVAILABLE', true]])('grants a long enough token after %s', async (_code, missing) => {
+    const { memory, text } = await store(NOW + 4 * day), log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const login = make(memory, missing ? join(dir, 'no-such-cli') : await recording('exit 1'));
+    await expect(login.grant('exec-1', hour)).resolves.toMatchObject({ accessToken: JSON.parse(text).tokens.access_token });
+    expect(memory.lease?.holder).toBe('exec-1');
+    expect(JSON.stringify(log.mock.calls)).toContain('renewal-failed');
+  });
+  it('refuses when the token does not outlast the run', async () => {
+    const { memory } = await store(NOW + hour + 15 * 60000);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await expect(make(memory, await recording('exit 1')).grant('exec-1', hour)).rejects.toMatchObject({ code: 'CODEX_RENEWAL_FAILED' });
+    expect(memory.lease).toBeNull();
+  });
+  it('keeps the login when the temporary token is answered with 401 after a passing refresh failure', async () => {
+    const { memory, text } = await store(NOW + 4 * day), posts: string[] = [];
+    const sink = { post: async (_c: string, message: string) => { posts.push(message); } };
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const stored = memory.login!.ciphertext;
+    const bin = await recording(`echo "Failed to refresh token: 503 Service Unavailable" >&2; echo "401 Unauthorized: token_expired, please sign in again" >&2; exit 1`);
+    await expect(make(memory, bin, { sink, channel: 'C1' }).grant('exec-1', hour)).resolves.toMatchObject({ accessToken: JSON.parse(text).tokens.access_token });
+    expect(memory.login!.ciphertext).toBe(stored);
+    expect(posts).toHaveLength(0);
+  });
+  it.each([
+    ['a refused refresh', 4 * day, 'Your access token could not be refreshed. Please log out and sign in again.'],
+    ['a reused refresh token code', 4 * day, '401 Unauthorized: refresh_token_reused'],
+    ['a plain 401 once the stored token has expired', -hour, '401 Unauthorized'],
+  ])('drops the login on %s', async (_case, left, message) => {
+    const { memory } = await store(NOW + left);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await expect(make(memory, await recording(`echo "${message}" >&2; exit 1`)).maintain()).rejects.toMatchObject({ code: 'CODEX_RENEWAL_FAILED' });
+    expect(memory.login).toBeNull();
+  });
+  it('refuses a revoked login even with a long enough token', async () => {
+    const { memory } = await store(NOW + 4 * day);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await expect(make(memory, await stub('revoked')).acquire('exec-1', hour)).rejects.toMatchObject({ code: 'CODEX_RENEWAL_FAILED' });
+    expect(memory.login).toBeNull();
+    expect(memory.lease).toBeNull();
   });
 });

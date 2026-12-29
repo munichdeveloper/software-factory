@@ -47,7 +47,6 @@ Merging and deploying end a task, but nobody checks whether the feature does wha
 **API-Werkzeug (`acceptance.api`)**
 
 Ist `acceptance.api` gesetzt, startet der Dienst zusätzlich den MCP-Server `src/acceptance/api-tool.ts` (stdio) und erlaubt ihn per `--allowedTools` (`mcp__api`). Er stellt `http_get` bereit:
-
 - nur GET und HEAD, nur Pfade auf dem Origin von `baseUrl`, keine Weiterleitung auf andere Origins, Zeitlimit 15 s, Antwortkörper höchstens 200 KB;
 - der Token wird vom Server als `Authorization`-Header gesetzt; der Agent sieht ihn nie, er wird in Antworten und Nachweisen maskiert;
 - jeder Aufruf landet als `api-<n>.json` (Methode, Pfad, Status, gekürzter Körper) im Laufverzeichnis. Der Agent nennt diese Dateien je Kriterium in `evidenceFiles`; sie werden wie Screenshots als Nachweis abgelegt.
