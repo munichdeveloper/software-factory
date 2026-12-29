@@ -1,7 +1,7 @@
 # Ephemeral self-hosted GitHub Actions runner of the Factory's fallback pool (software-factory#110).
 # The official runner image; the broker hands each runner a just-in-time configuration for one job through the
 # runner's slot volume (/jit), so the runner holds no GitHub or broker credential of its own.
-FROM ghcr.io/actions/actions-runner:2.338.1@sha256:e275409999c37162649aa050ca573f03eab2eabcb3a1e7fcc47548de6b4f9690
+FROM ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
 USER root
 # The tools hosted Ubuntu runners have and the Factory's workflows use (jq, zip, git and docker are in the base image).
 # Fonts: tests that draw text onto images (canvas, browsers) render nothing without a system font.
