@@ -21,7 +21,7 @@ export function classify(files) {
   if (!files || files.length === 0 || files.some(forcesAll)) return { ...ALL };
   return {
     code: files.some(path => !isDocumentation(path)),
-    runner: files.some(path => path.startsWith('operations/runner/') && !isDocumentation(path))
+    runner: files.some(path => /^operations\/runner(-pool)?\//.test(path) && !isDocumentation(path))
   };
 }
 

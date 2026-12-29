@@ -1,6 +1,9 @@
 # Ephemeral self-hosted GitHub Actions runner of the Factory's fallback pool (software-factory#110).
 # The official runner image; the broker hands each runner a just-in-time configuration for one job through the
 # runner's slot volume (/jit), so the runner holds no GitHub or broker credential of its own.
+# Image versions here and in operations/runner-pool/compose.yaml are raised by Dependabot and merged by
+# .github/workflows/runner-updates.yml: GitHub stops giving jobs to a runner that is 30 days behind a release.
+FROM mirror.gcr.io/library/docker:29.9.3-dind@sha256:7bf70dcb85c822e3fa6f2d332143e474b99147b9d7b39102b0cfe8b04a7dd61b AS docker
 FROM ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
 USER root
 # The tools hosted Ubuntu runners have and the Factory's workflows use (jq, zip, git and docker are in the base image).
@@ -19,7 +22,7 @@ RUN if [ "$(dpkg --print-architecture)" = amd64 ]; then \
     && apt-get update && apt-get install -y --no-install-recommends /tmp/chrome.deb \
     && rm -rf /tmp/chrome.deb /var/lib/apt/lists/*; fi
 # The runner image's docker CLI has no plugins; compose and buildx come from the same Docker release as the slot daemons.
-COPY --from=mirror.gcr.io/library/docker:29.9.3-dind@sha256:7bf70dcb85c822e3fa6f2d332143e474b99147b9d7b39102b0cfe8b04a7dd61b \
+COPY --from=docker \
   /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/lib/docker/cli-plugins/
 # Marks this image as the Factory's ephemeral pool, so independent validation accepts it like a fresh hosted runner (#131).
 RUN printf 'software-factory ephemeral runner pool\n' > /etc/sf-runner-pool && chmod 0444 /etc/sf-runner-pool

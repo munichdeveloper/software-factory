@@ -122,6 +122,19 @@ broker. The token comes from the GitHub environment secret `BROKER_RUNNER_POOL_T
 The pool's own stack, with the agent that holds the token and the setup script for the machine, is in
 `operations/runner-pool/` (README there).
 
+### Keeping the pool current
+
+GitHub gives jobs only to runners that installed each new release within 30 days
+([rule](https://github.blog/changelog/2026-06-12-github-actions-minimum-version-enforcement-timeline-for-self-hosted-runners/)).
+
+1. Dependabot checks the pool's images daily (`.github/dependabot.yml`) and opens a pull request three days after a
+   release at the earliest.
+2. CI builds the runner image and starts one slot with it (`runner-pool` in `ci.yml`).
+3. `.github/workflows/runner-updates.yml` merges the pull request once CI is green, if it changes nothing but pinned
+   images within the same major version (`scripts/merge-runner-updates.mjs`). Major versions wait for a person.
+4. The pool machine takes the change in its nightly update and rebuilds everything once a week
+   ([README](../operations/runner-pool/README.md#automatic-updates)).
+
 ### Configuration
 
 | Broker environment             | Meaning                                                        |
