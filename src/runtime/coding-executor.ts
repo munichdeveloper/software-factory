@@ -18,6 +18,7 @@ import { bindValidation, logCutMarker, validationReportSchema, type ValidationRe
 import { defaultCodingBudgetUsd, usageEntry, type UsageEntry, type UsageRecord } from './usage.js';
 import type { Reconciler } from './reconcile.js';
 import { failedChecksEntry, escalated, loopbackEntry, registriesEntry, maxContextRefs, namedRefs, outputEntries, refEntry, reworkEntry, reworkOf, unavailableEntry } from './coding-context.js';
+import { modelSnapshot } from '../llm/model-catalog.js';
 
 export const codingWorkflow = 'factory-temporal-executor.yml';
 /**
@@ -611,13 +612,19 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         return { entries: fitContextReferences((await this.reconciler!.survey(snapshot.repository, target, input)).entries.slice(0, 8)) };
       } }) : { entries: [] };
     const room = Math.max(0, 30 - input.contextReferences.length - extra.entries.length);
+    // Short model names (llm/model-catalog.ts), resolved once per execution and stored: a change of the list while it runs
+    // does not alter its request. An execution dispatched before the list existed names exact IDs, which stay as they are.
+    const { models } = await effects.perform({ key: 'coding-models', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
+      validate: z.strictObject({ models: z.record(z.string(), z.string().max(100)) }).parse, reconcile: async () => null,
+      apply: async () => ({ models: modelSnapshot() }) });
+    const exact = <T extends { model: string }>(entry: T): T => Object.hasOwn(models, entry.model) ? { ...entry, model: models[entry.model]! } : entry;
     // The model router (router.coding) picks the agent of a non-escalated attempt among its candidates, once per
     // execution; the decision and the chosen agent are stored, so later polls rebuild the identical request even when the
     // configuration changed meanwhile. No decision, a refused one or an execution dispatched before routing: null.
     const routed = await effects.perform({ key: 'coding-route', payload: { baseSha: snapshot.baseSha }, authorize, contentAddressed: true,
       validate: codingRouteSchema.parse, reconcile: async () => null,
       apply: async () => {
-        const router = config.router, candidates = router?.enabled ? router.coding?.candidates : undefined;
+        const router = config.router, candidates = router?.enabled ? router.coding?.candidates?.map(exact) : undefined;
         if (!this.routing || !router || !candidates || escalated(input)) return { route: null, agent: null };
         try { await this.api.git.getRef({ ...target, ref: `heads/sf-temporal-executor/${input.executionId}` }); return { route: null, agent: null }; }
         catch (error) { if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error; }
@@ -628,7 +635,7 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
         // Jev's scores for all candidates; without them its choice alone counts, with its probability.
         const probabilities = decision.probabilities && Object.keys(decision.probabilities).length ? decision.probabilities : { [chosen.id]: route.used ? route.confidence : 0 };
         // Only switched-on entries (enabled: false left out) get a pick; with none picked the choice lapses and the configured agents run.
-        const accounts = routedAccounts(attemptAgents(coding, false), candidates, probabilities);
+        const accounts = routedAccounts(attemptAgents(coding, false).map(exact), candidates, probabilities);
         return { route, agent: accounts.length ? { agent: chosen.agent, model: chosen.model, reasoningEffort: chosen.reasoningEffort } : null, probabilities, accounts };
       } });
     // The admission's worker "codex" names the isolated coding worker; which agent runs comes from workers.coding: the
@@ -638,8 +645,8 @@ export class ActionsCodingExecutor implements CodingExecutionPort {
     // list, its order and every switched-on account in it: each account (agent + credential) runs the model and effort of
     // the best candidate of its provider, an account whose provider has no candidate as configured. A decision stored
     // before the per-account choice (no accounts) puts its routed agent first, the configured list behind it.
-    let agents = routed.accounts ? withAccountChoice(attemptAgents(coding, escalated(input)), routed.accounts)
-      : routedAgents(routed.agent, allAttemptAgents(coding, escalated(input)));
+    let agents = routed.accounts ? withAccountChoice(attemptAgents(coding, escalated(input)).map(exact), routed.accounts)
+      : routedAgents(routed.agent, allAttemptAgents(coding, escalated(input)).map(exact));
     // The Claude subscription's daily cap, decided once per execution and stored like the budget below, so later polls
     // rebuild the identical request; only asked when the list names the subscription at all.
     // An execution an approval released (its context names it) takes the subscription although the cap is reached.

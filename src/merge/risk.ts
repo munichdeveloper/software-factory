@@ -5,6 +5,7 @@ import { claudeEffort, logFallback, type ClaudeCall, type FallbackTarget } from 
 import { openaiTokens, recordLlmCall } from '../llm/analytics.js';
 import { chainFailure, openaiFailure } from '../llm/exhaustion.js';
 import { workflowVerdict, type WorkflowVerdict } from './workflow-risk.js';
+import { resolveModel } from '../llm/model-catalog.js';
 
 /** Risk classes, ordered from least to most risky. */
 export const riskClasses = ['low', 'medium', 'high', 'critical'] as const;
@@ -219,7 +220,7 @@ export class OpenAIRiskAssessor implements RiskAssessor {
     const response = await this.fetcher('https://api.openai.com/v1/responses', {
       method: 'POST', signal: AbortSignal.timeout(assessor.timeoutSeconds * 1000),
       headers: { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: assessor.model, store: false, reasoning: { effort: assessor.reasoningEffort }, max_output_tokens: 4000,
+      body: JSON.stringify({ model: resolveModel(assessor.model), store: false, reasoning: { effort: assessor.reasoningEffort }, max_output_tokens: 4000,
         instructions: riskInstructions,
         input: riskInput(input),
         text: { format: { type: 'json_schema', name: 'merge_risk', strict: true, schema: z.toJSONSchema(riskAssessmentSchema) } }

@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { ClaudeError, claudeCode, type ClaudeCall } from './claude.js';
 import { recordLlmCall } from './analytics.js';
 import { subscriptionResetAt } from '../runtime/agent-selection.js';
+import { resolveModel } from './model-catalog.js';
 
 /**
  * The Claude subscription as the broker's last fallback (Johannes, 2026-12-02: "Das Abo soll überall als Ausweichweg
@@ -62,7 +63,8 @@ const resultSchema = z.object({ is_error: z.boolean().optional(), subtype: z.str
 const usageLimitText = /usage limit reached|hit your (?:usage )?limit|(?:5-hour|weekly) limit reached/i;
 /** One structured request over the Claude subscription. Throws ClaudeError with fixed codes only. */
 export function claudeCodeStructured(settings: ClaudeCodeSettings, run: ProcessRunner = runProcess): ClaudeCall {
-  return async request => {
+  return async input => {
+    const request = { ...input, model: resolveModel(input.model) };
     const home = await mkdtemp(join(settings.tmp ?? tmpdir(), 'sf-claude-code-'));
     try {
       const systemFile = join(home, 'system.txt');

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { withLlmContext } from '../llm/analytics.js';
 import type { ClaudeCall } from '../llm/claude.js';
 import { dependencies } from '../state/lifecycle.js';
+import { resolveModel } from '../llm/model-catalog.js';
 
 /**
  * Survey before a coding run (SF #255, Johannes, 2026-11-22: "Bestandsaufnahme vor jedem Lauf"). The coding worker
@@ -17,7 +18,7 @@ import { dependencies } from '../state/lifecycle.js';
  * Detected conflicts are hints only (Johannes, 2026-11-22: first hint and measure); nothing here delays or fails a run.
  * Every failure leaves the run without a survey.
  */
-export const reconcileModel = 'claude-haiku-5-5';
+export const reconcileModel = resolveModel('haiku');
 /** Upper bounds that keep the block small (about 1.5k tokens) and the GitHub requests per run few (4 + open pulls). */
 export const reconcileLimits = { merged: 10, openPulls: 30, pullFiles: 12, openIssues: 50, issuesForModel: 25, notes: 4, noteChars: 900, overlapEntries: 3 };
 

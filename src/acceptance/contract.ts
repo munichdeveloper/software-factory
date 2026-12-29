@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { knownModelName, resolveModel, unknownModelMessage } from '../llm/model-catalog.js';
 
 /**
  * The contract between the broker and the acceptance service (`runtime-acceptance`, software-factory#602). The service
@@ -49,6 +50,8 @@ export const acceptanceRoleName = z.enum(['acceptance', 'bug-hunt', 'ui-review',
 export type AcceptanceRoleName = z.infer<typeof acceptanceRoleName>;
 export const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'] as const;
 export const weekdayName = z.enum(weekdays);
+/** A role's model: a short name of the model list or an exact model ID. */
+const roleModel = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).refine(knownModelName, { error: issue => unknownModelMessage(issue.input) }).optional();
 export const bugHuntRoleSchema = z.strictObject({
   kind: z.literal('bug-hunt'),
   /** Id of an additional test instance (`acceptance.instances`); without it the default instance. */
@@ -56,7 +59,7 @@ export const bugHuntRoleSchema = z.strictObject({
   weekday: weekdayName,
   maxMinutes: z.number().int().min(5).max(60),
   maxCostUsd: z.number().positive().max(10),
-  model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
+  model: roleModel,
   reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
   notes: z.string().max(2000).optional()
 });
@@ -76,7 +79,7 @@ export const uiReviewRoleSchema = z.strictObject({
   weekday: weekdayName,
   maxMinutes: z.number().int().min(5).max(60),
   maxCostUsd: z.number().positive().max(10),
-  model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
+  model: roleModel,
   reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
   notes: z.string().max(2000).optional(),
   /** Without it: all three engines. */
@@ -99,7 +102,7 @@ export const pentestRoleSchema = z.strictObject({
   weekday: weekdayName,
   maxMinutes: z.number().int().min(5).max(90),
   maxCostUsd: z.number().positive().max(15),
-  model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(),
+  model: roleModel,
   reasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
   notes: z.string().max(2000).optional(),
   /** Areas the run concentrates on; without it the broker rotates through all of them. */
@@ -112,7 +115,7 @@ export type PentestRole = z.infer<typeof pentestRoleSchema>;
 export const acceptanceRolesSchema = z.array(z.discriminatedUnion('kind', [bugHuntRoleSchema, uiReviewRoleSchema, pentestRoleSchema])).max(5)
   .refine(list => new Set(list.map(r => r.kind)).size === list.length, { message: 'each role kind may appear once' });
 /** The default model and effort of the bug hunt (Opus, high). */
-export const bugHuntModel = 'claude-opus-5-6', bugHuntEffort = 'high';
+export const bugHuntModel = resolveModel('opus'), bugHuntEffort = 'high';
 
 /**
  * Test API of the repository (`acceptance.api`, software-factory#708). With `login` the API tool signs in itself with the test login (`acceptance.login`):
@@ -424,7 +427,7 @@ export type ServiceResponse = z.infer<typeof serviceResponseSchema>;
 
 /** The limits, enforced in code on both sides. */
 export const acceptanceLimits = { runMs: 15 * 60000, runUsd: 2, /** For all roles together. */ dayUsd: 15, bugHuntMaxMs: 60 * 60000, bugHuntMaxUsd: 10, pentestMaxMs, pentestMaxUsd, retentionDays: 30, maxInvalidDays: 3, mergedWithinDays: 7 } as const;
-export const acceptanceModel = 'claude-sonnet-5-6', acceptanceEffort = 'medium';
+export const acceptanceModel = resolveModel('sonnet'), acceptanceEffort = 'medium';
 /** Labels of the ui-review role: defects (with harness:managed) and design suggestions (a person decides). */
 export const uiDefectLabel = 'sf:ui-pruefung', uiSuggestionLabel = 'sf:ui-vorschlag';
 export const acceptanceLabels = { passed: 'sf:abgenommen', partial: 'sf:teilweise-abgenommen', failed: 'sf:abnahme-fehlgeschlagen', not_testable: 'sf:abnahme-nicht-pruefbar' } as const;

@@ -2,6 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 import type { z } from 'zod';
 import { recordLlmCall } from './analytics.js';
+import { resolveModel } from './model-catalog.js';
 
 /**
  * Claude as the broker's first model provider (Johannes, 2026-11-18): planner, merge review and risk assessment ask
@@ -13,10 +14,10 @@ export interface ClaudeModels { planner: string; review: string; risk: string }
  * The merge risk assessor, fixed (Johannes, 2026-11-22: "nimm ein Haiku mal fest rein dafür"): neither the router nor
  * the broker's environment chooses it. It classifies behind the hard rules of merge/risk.ts, which it cannot lower.
  */
-export const claudeRiskModel = 'claude-haiku-5-5';
+export const claudeRiskModel = resolveModel('haiku');
 export const claudeModels = (env: Record<string, string | undefined>): ClaudeModels => ({
-  planner: env.FACTORY_CLAUDE_PLANNER_MODEL || 'claude-opus-5-6',
-  review: env.FACTORY_CLAUDE_REVIEW_MODEL || 'claude-opus-5-6',
+  planner: resolveModel(env.FACTORY_CLAUDE_PLANNER_MODEL || 'opus'),
+  review: resolveModel(env.FACTORY_CLAUDE_REVIEW_MODEL || 'opus'),
   risk: claudeRiskModel
 });
 export type ClaudeEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -50,7 +51,8 @@ export type ClaudeCall = <T extends z.ZodType>(request: StructuredRequest<T>) =>
 
 /** One structured-output request. Throws ClaudeError (or the SDK's typed errors) when no valid answer came back. */
 export function claudeStructured(key: string, client?: Anthropic): ClaudeCall {
-  return async request => {
+  return async input => {
+    const request = { ...input, model: resolveModel(input.model) };
     if (!key && !client) throw new ClaudeError('CLAUDE_KEY_MISSING');
     // No SDK retries: the caller falls back to OpenAI instead of waiting, and the next reconciliation asks again.
     const anthropic = client ?? new Anthropic({ apiKey: key, maxRetries: 0 });

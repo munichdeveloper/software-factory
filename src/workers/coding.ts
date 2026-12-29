@@ -3,6 +3,7 @@ import type { Config } from '../config/index.js';
 import type { GitHubPort } from '../github/port.js';
 import { authorizeDelegation, persistResult } from './execute-delegation.js';
 import { workerResultSchema, type WorkerResult } from './contract.js';
+import { resolveModel } from '../llm/model-catalog.js';
 
 const sha = z.string().regex(/^[a-f0-9]{40}$/);
 export const codingArtifactSchema = z.strictObject({
@@ -104,7 +105,7 @@ export async function prepareCoding(github: GitHubPort, config: Config, reposito
       description: auth.input.description.length + workingRules(config).length <= 20000
         ? auth.input.description + workingRules(config) : auth.input.description,
       acceptanceCriteria: auth.input.acceptanceCriteria, contextReferences: auth.input.contextReferences },
-    baseSha: base.sha, allowedActions: ['edit_workspace', 'run_commands'], model: config.workers.coding.model,
+    baseSha: base.sha, allowedActions: ['edit_workspace', 'run_commands'], model: resolveModel(config.workers.coding.model),
     effort: config.workers.coding.reasoningEffort,
     limits: { timeoutMinutes: auth.input.limits.timeoutMinutes, maxFiles: 100, maxPatchBytes: 5000000 } } };
 }

@@ -5,6 +5,7 @@ import type { Task } from '../state/reconstruct.js';
 import { proposal, type PlanLoad, type Planner } from './provider.js';
 import { claudeEffort, logFallback, type ClaudeCall, type FallbackTarget } from './claude.js';
 import { openaiTokens, recordLlmCall } from './analytics.js';
+import { resolveModel } from './model-catalog.js';
 
 /**
  * Isolate risk (Johannes, 2026-11-20, SF #210): with risk-based merging a change to authentication, permissions, money
@@ -64,7 +65,7 @@ export class OpenAIRiskSplitter implements RiskSplitter {
     const response = await this.fetcher('https://api.openai.com/v1/responses', {
       method: 'POST', signal: AbortSignal.timeout(assessor.timeoutSeconds * 1000),
       headers: { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: assessor.model, store: false, reasoning: { effort: assessor.reasoningEffort }, max_output_tokens: 4000,
+      body: JSON.stringify({ model: resolveModel(assessor.model), store: false, reasoning: { effort: assessor.reasoningEffort }, max_output_tokens: 4000,
         instructions: riskSplitInstructions, input: splitInput(input),
         text: { format: { type: 'json_schema', name: 'risk_split', strict: true, schema: z.toJSONSchema(riskSplitSchema) } } })
     });

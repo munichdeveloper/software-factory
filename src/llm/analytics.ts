@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { resolveModel } from './model-catalog.js';
 
 /**
  * Cost analytics (Johannes, 2026-11-19: "Kosten pro gemergtem Feature", per GitHub issue, "welche Modelle verwendet
@@ -162,7 +163,7 @@ export function currentPrice(model: string): { price: ModelPrice; source: PriceS
 }
 /** The cost of a call at the current price; costUsd null when the tokens or the price are unknown. */
 export function priceCall(model: string, tokens: LlmTokens | null): { costUsd: number | null; priceSource: PriceSource | null } {
-  const current = tokens ? currentPrice(model) : null;
+  const current = tokens ? currentPrice(resolveModel(model)) : null;
   return current && tokens ? { costUsd: costAt(current.price, tokens), priceSource: current.source } : { costUsd: null, priceSource: null };
 }
 /** The list price of a call in a given table (keyed by modelKey), or null when the model has no price. */
@@ -178,7 +179,7 @@ export function recordLlmCall(provider: LlmCallRecord['provider'], model: string
     if (!sink || !context?.repository || !context.step) return;
     const record: LlmCallRecord = { repository: context.repository, step: context.step, prNumber: context.prNumber ?? null, issueNumber: context.issueNumber ?? null,
       selection: context.selection ?? 'configured', routerChoice: context.routerChoice ?? null, routerProbability: context.routerProbability ?? null,
-      provider, model, effort: effort ?? null, tokens, ...priceCall(model, tokens), outcome };
+      provider, model: resolveModel(model), effort: effort ?? null, tokens, ...priceCall(model, tokens), outcome };
     void sink.recordLlmCall(record).catch(() => console.warn(JSON.stringify({ event: 'factory-analytics', code: 'RECORD_FAILED', step: record.step })));
   } catch { /* analytics never fails a call */ }
 }

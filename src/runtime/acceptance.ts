@@ -9,6 +9,7 @@ import type { DocCheckRequest } from '../acceptance/contract.js';
 import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, instanceApiTokenName, instanceLabelPrefix, instanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type CriterionResult, type DeployContext, type DeployedState, deployMismatchReason, notDetermined, type PentestArea, type PentestHints, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, DocRunRecord, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
+import { resolveModel } from '../llm/model-catalog.js';
 
 /**
  * The acceptance run (software-factory#602): once a day the broker picks the recently merged and deployed tasks of each repository
@@ -665,7 +666,7 @@ export class AcceptanceRunner {
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, ...(chosen.id ? { instance: chosen.id } : {}), role: kind,
         ...(acceptance.versionUrl ? { versionUrl: acceptance.versionUrl } : {}), ...(deployCtx ? { deployContext: deployCtx } : {}),
         ...(acceptance.logins?.length ? { logins: acceptance.logins } : {}), ...(notes ? { notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
-        ...(role.model ? { model: role.model } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
+        ...(role.model ? { model: resolveModel(role.model) } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
         ...(pentest ? { focus: this.pentestFocus(role as { focus?: PentestArea[] }, records) } : {}),
         ...(hints ? { hints } : {}),
         ...(sha ? { source: { repository: port.repository, sha } } : {}), known, ...(recheck.length ? { recheck } : {}),
@@ -781,7 +782,7 @@ export class AcceptanceRunner {
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, ...(chosen.id ? { instance: chosen.id } : {}), role: 'ui-review',
         ...(acceptance.versionUrl ? { versionUrl: acceptance.versionUrl } : {}), ...(deployCtx ? { deployContext: deployCtx } : {}),
         ...(notes ? { notes } : {}), ...(acceptance.api ? { api: acceptance.api } : {}),
-        ...(role.model ? { model: role.model } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
+        ...(role.model ? { model: resolveModel(role.model) } : {}), ...(role.reasoningEffort ? { reasoningEffort: role.reasoningEffort } : {}),
         ...(role.browsers ? { browsers: role.browsers } : {}), ...(role.viewports ? { viewports: role.viewports } : {}), known,
         maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: role.maxMinutes * 60000 };
       const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));

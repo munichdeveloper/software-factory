@@ -32,6 +32,11 @@ router:
         description: Large pull requests, security-relevant or behaviour-changing code.
 ```
 
+A candidate's `model` may be a short name (`opus`, `sonnet`, `haiku`, `fable`, `sol`, `astra`, `terra`, `luna`) instead of an
+exact model ID, see [Short model names](overview.md#short-model-names). Jev, the decision comments, costs and the router
+evaluation see the exact ID. A new version is entered in `src/llm/model-catalog.ts` and takes effect with a deploy of the broker;
+the candidates of the repositories stay as they are.
+
 Before a model does the work, the broker asks the decision model TypeSafe Jev one choice question. Since 0.17.0 it asks
 TypeSafe directly (`POST https://api.typesafe.ai/v1/systemone`, broker key `TYPESAFE_API_KEY`, deploy secret
 `BROKER_TYPESAFE_API_KEY`) or through OpenRouter (Decisions API `POST /api/alpha/decisions`, `OPENROUTER_API_KEY`, deploy
