@@ -28,7 +28,7 @@ describe('status comment of a blocked task', () => {
     expect(text).toContain('Validation run: https://github.com/owner/target/actions/runs/4711');
     expect(text).toContain(`download the artifact \`coding-validation-logs-${task.latest!.input.executionId}\` in the "Artifacts" section`);
     expect(text).toContain('The worker itself reported success; it could not run these checks in its isolated environment.');
-    expect(text).toContain('**Needed from you:** The Factory does not repair a failed validation on its own in this installation. Either fix the failing checks in the draft pull request and merge it yourself, or revise the task text and remove `harness:blocked`, then apply `harness:ready` to start a new run.');
+    expect(text).toContain('**Needed from you:** The Factory does not repair a failed validation on its own in this installation. Either fix the failing checks in the draft pull request and merge it yourself; if the task has to change, create a new task with the changed text and close this one.');
     expect(text).toContain('> Camera action implemented; 31 tests passed.');
     expect(text).toContain('**Pull request:** https://github.com/owner/target/pull/22');
     expect(text).not.toContain('Review the result');
@@ -50,7 +50,7 @@ describe('status comment of a blocked task', () => {
     const text = statusComment(task, cfg, { ...context, readyIsGrant: false });
     expect(text).toContain('**Blocked because the worker itself stopped**, although the independent validation passed.');
     expect(text).toContain('> Blocked pending human review of the generated text.');
-    expect(text).toContain('remove `harness:blocked` to start a new run');
+    expect(text).toContain('if the task has to change, create a new task with the changed text and close this one');
     expect(text).not.toContain('apply `harness:ready`');
   });
   it('does not take a validation verdict from worker text and renders that text inert', async () => {

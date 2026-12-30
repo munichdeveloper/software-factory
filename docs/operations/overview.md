@@ -16,18 +16,28 @@ does not depend on `reporting.persistDecisions`. A later remove/reapply is a new
 block and never inherits an older automatic origin, even for the same actor.
 Unknown/legacy block provenance is treated as explicit and requires manual clearing.
 
+### A started task keeps its text
+
+From its first run on, a task is worked on, reviewed and merged with the title and description it was started with
+(software-factory#1166). Later edits have no effect on its version, grant, acceptance criteria, dependencies or pull
+request; while the text differs, the status comment says `Textänderung nicht übernommen, bitte neue Aufgabe anlegen.`
+A change is ordered as a new task, and the old one is closed. Closing the issue still stops a running worker. A start
+the runtime refused and a request the harness rejected (`HARNESS_REQUEST_REJECTED`) are no run: until a run has started,
+editing works as described below. The text is taken from the trusted journal: the latest started attempt
+(`src/state/frozen-text.ts`).
+
 ### Unblocking a task
 
 Why a task is blocked decides how to resume it:
 
 - **Blocked by a person** (`harness:blocked` applied by hand): remove the label.
 - **Specification or dependencies** (missing acceptance criteria, an open `Depends on`, a text beyond the coding
-  request limits): fix the issue text or close the dependency; the block clears on the next reconciliation.
+  request limits): before the first run, fix the issue text or close the dependency; the block clears on the next
+  reconciliation.
 - **Blocked by the worker** (its result was `blocked`, for example because the sandbox could not run a check): removing
   the label is not enough. The journal still holds that result for this task version, so the Manager applies the label
-  again. Revise the issue instead: any change to its title or body is a new task version without that result, so the
-  block clears and the next attempt starts (with a ready grant where `autonomy.startGrant` requires one). Say in the
-  revision what changed, for example that a dependency is now available.
+  again, and editing the text has no effect. Create a new task that says what changed, for example that a dependency is
+  now available, and close this one.
 
 By default the coding sandbox has no network; `workers.coding.registries` opens it to the package registries only
 (see below). Coding runs install the root `package-lock.json` before the agent starts. A worker
@@ -61,11 +71,11 @@ dispatched earlier keep the text they were sent (the stored `coding-guidance` ef
 | Completed run without result | Treat failed/cancelled; bounded separately approved retry |
 | Failed result | Failed lifecycle; propose next concrete attempt |
 | Success | Awaiting-pr; digest is not application implementation |
-| Task changed before worker | Publish cancelled result for stale input |
+| Task closed, blocked or unmanaged (or its text edited before its first run) before the worker | Publish cancelled result for stale input |
 | Native Issue closed | Done label; never automatically reopen |
 | LLM failure/invalid output | Deterministic reconciliation continues |
-| Task text beyond the harness request limits (`Blocked: Akzeptanzkriterium 6 ist 1214 Zeichen lang (höchstens 1000). Bitte kürzen oder aufteilen.`; also more than 20 criteria or a description over 20000 characters) | Blocked at intake: no run is dispatched and no attempt counted. Shorten the named item or split the task; the edited text is a new task version and starts again (with a ready grant where `autonomy.startGrant` requires one). The limits are `harnessRequestLimits` in `src/runtime/coding-contract.ts`; context references the broker adds are trimmed to 1000 characters and capped at 30 |
-| Harness rejected the request (`Coding request or artifact rejected:` in the run, `HARNESS_REQUEST_REJECTED`; `Blocked: Der Coding-Harness hat die Anfrage abgelehnt (…)`) | Not retried as an infrastructure failure: the task is blocked with the rejection text. Fix what it names in the issue; the edited text is a new task version and starts again (with a ready grant where required) |
+| Task text beyond the harness request limits (`Blocked: Akzeptanzkriterium 6 ist 1214 Zeichen lang (höchstens 1000). Bitte kürzen oder aufteilen.`; also more than 20 criteria or a description over 20000 characters) | Blocked at intake: no run is dispatched and no attempt counted. Before the first run, shorten the named item or split the task; the edited text is a new task version and starts again (with a ready grant where `autonomy.startGrant` requires one). The limits are `harnessRequestLimits` in `src/runtime/coding-contract.ts`; context references the broker adds are trimmed to 1000 characters and capped at 30 |
+| Harness rejected the request (`Coding request or artifact rejected:` in the run, `HARNESS_REQUEST_REJECTED`; `Blocked: Der Coding-Harness hat die Anfrage abgelehnt (…)`) | Not retried as an infrastructure failure: the task is blocked with the rejection text. Where no run has started yet, fix what it names in the issue; the edited text is a new task version and starts again (with a ready grant where required). After an earlier run, create a new task |
 
 Completed runs without a worker callback are recorded as durable terminal
 results by an allowed manager transition, so later Actions-run retention expiry

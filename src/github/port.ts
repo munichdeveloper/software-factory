@@ -4,7 +4,8 @@ import type { HarnessEvent } from '../state/events.js';
 export interface GitHubPort {
   readonly repository: string;
   readConfig(path: string): Promise<string>;
-  snapshot(workflow: string | null): Promise<Snapshot>;
+  /** With the trusted actors, started tasks carry their frozen text (state/frozen-text.ts), dependencies included. */
+  snapshot(workflow: string | null, trustedActors?: string[]): Promise<Snapshot>;
   getIssue(number: number): Promise<Issue>;
   comments(number: number): Promise<Comment[]>;
   canApprove(login: string): Promise<boolean>;

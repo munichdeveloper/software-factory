@@ -9,6 +9,10 @@ import { subscriptionApprovalId, subscriptionApprovalLine } from '../state/subsc
 import { chatgptBusyCode, chatgptBusyReason } from '../runtime/provider-hold.js';
 
 export const statusMarker = '<!-- software-factory:status -->';
+/** Shown while the issue's text differs from the one the task was started with (state/frozen-text.ts). */
+export const textRevisedLine = 'Textänderung nicht übernommen, bitte neue Aufgabe anlegen.';
+/** A task that has run keeps its text: a change is a new task. */
+const newTask = 'create a new task with the changed text and close this one';
 
 /** The worker's own words, reduced to inert plain text: no markup, links, mentions or references that GitHub would act on. */
 function quoted(text: string): string {
@@ -26,7 +30,7 @@ const validationReasons: Record<string, string> = {
  * Facts come from the broker (its bound validation report and the status line it appends to the summary).
  * The worker's own explanation is repeated as inert, clearly marked text, never as fact.
  */
-function blocked(task: Task, repository: string, readyIsGrant: boolean, config: Config): { state: string[]; needs: string } {
+function blocked(task: Task, repository: string, config: Config): { state: string[]; needs: string } {
   const result = task.latest!.result!, validation = task.latest!.runtime?.validation;
   // The broker appends this line only together with a validation reference it created itself.
   const brokerLine = result.artifacts.some(a => a.startsWith('urn:sf-validation:'))
@@ -34,7 +38,7 @@ function blocked(task: Task, repository: string, readyIsGrant: boolean, config: 
   const model = brokerLine?.[1], verdict = validation?.status ?? brokerLine?.[2];
   const own = quoted(brokerLine ? result.summary.slice(0, brokerLine.index) : result.summary);
   const state: string[] = [];
-  const again = `revise the task text and remove \`harness:blocked\`${readyIsGrant ? ', then apply `harness:ready`' : ''} to start a new run`;
+  const again = `if the task has to change, ${newTask}`;
   let needs: string;
   if (verdict && verdict !== 'passed') {
     const failed = validation?.failed.map(c => `\`${c.name}\`${c.exitCode === null ? '' : ` (exit code ${c.exitCode})`}`) ?? [];
@@ -46,10 +50,10 @@ function blocked(task: Task, repository: string, readyIsGrant: boolean, config: 
       // The job log carries the verdict and the last lines of each failed check; the complete output of each check is uploaded as a separate artifact of that run.
       `Complete output of the checks: download the artifact \`coding-validation-logs-${task.latest!.input.executionId}\` in the "Artifacts" section at the bottom of that run page (one log file per check, kept for 7 days).`);
     state.push(model === 'success' ? 'The worker itself reported success; it could not run these checks in its isolated environment.' : `The worker itself reported \`${model ?? 'blocked'}\`.`);
-    needs = `${task.reworkable ? '' : config.execution.rework && task.attemptsUsed > 1 ? `The automatic rework attempts are used up (${task.attemptsUsed} of ${task.attemptLimit} attempts). ` : 'The Factory does not repair a failed validation on its own in this installation. '}Either fix the failing checks in the draft pull request and merge it yourself, or ${again}.`;
+    needs = `${task.reworkable ? '' : config.execution.rework && task.attemptsUsed > 1 ? `The automatic rework attempts are used up (${task.attemptsUsed} of ${task.attemptLimit} attempts). ` : 'The Factory does not repair a failed validation on its own in this installation. '}Either fix the failing checks in the draft pull request and merge it yourself; ${again}.`;
   } else {
     state.push(`**Blocked because the worker itself stopped**${verdict === 'passed' ? ', although the independent validation passed' : ''}. It did not consider the task complete.`);
-    needs = `Read the worker's explanation below. If its changes are acceptable, continue in the draft pull request yourself; if the task has to change, ${again}.`;
+    needs = `Read the worker's explanation below. If its changes are acceptable, continue in the draft pull request yourself; ${again}.`;
   }
   if (own) state.push('', 'The worker\'s own explanation (unverified, repeated as plain text):', `> ${own}`);
   return { state, needs };
@@ -113,9 +117,12 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   else if (task.blockReason && !(result?.status === 'blocked' && task.automaticBlockCause === 'worker')) {
     state = [`**Blocked: ${task.blockReason}.**`]; stage = 'blocked';
     needs = task.blockReason.startsWith('Unresolved dependencies') ? 'Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.'
+      // A task that has run keeps its text, so no edit of it helps any more.
+      : task.issue.taskVersion && (task.blockReason.startsWith('Missing Acceptance') || task.blockReason.startsWith(protectedPathBlockPrefix) || task.blockReason.endsWith(requestLimitBlockSuffix)) ? `The text of a task that has run is not changed any more: ${newTask}.`
       : task.blockReason.startsWith('Missing Acceptance') ? 'Add a section `## Acceptance criteria` with at least one list item to the task text.'
       : task.blockReason.startsWith(protectedPathBlockPrefix) ? 'The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally.'
       : task.blockReason.endsWith(requestLimitBlockSuffix) ? `Shorten the task text or split it into smaller tasks: the coding request allows at most ${harnessRequestLimits.acceptanceCriteria} acceptance criteria of at most ${harnessRequestLimits.acceptanceCriterionChars} characters each and a description of at most ${harnessRequestLimits.descriptionChars} characters. The edited text is a new task version and starts again${context.readyIsGrant ? ' once `harness:ready` is applied' : ' on its own'}.`
+      : task.automaticBlockCause === 'planner' && task.issue.taskVersion ? `The planner judged this task text unclear or too large for one run. Remove the label \`harness:blocked\` to continue it as it is, or ${newTask}.`
       : task.automaticBlockCause === 'planner' ? 'The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is.'
       : 'Remove the label `harness:blocked` when the task may continue.';
   } else if (task.loop?.waiting && !(result?.status === 'success' && !task.reworkReview)) {
@@ -123,7 +130,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
       // The last two runs ended the same way on an input that has not changed since (#675): no run starts until something changes.
       stage = 'failed'; reason = task.loop.reason;
       state = ['**Schleife erkannt.** Die letzten zwei Läufe endeten gleich, und an der Eingabe hat sich seitdem nichts geändert.', '', `Wiederholtes Ergebnis: ${quoted(task.loop.repeated)}`];
-      needs = 'Nichts, die Aufgabe wartet auf eine Änderung (Basis-Commit, PR-Head, Aufgabentext, Factory-Release, Konfiguration, Abhängigkeiten oder Freigabe). Danach läuft sie im nächsten Durchlauf weiter.';
+      needs = 'Nichts, die Aufgabe wartet auf eine Änderung (Basis-Commit, PR-Head, Factory-Release, Konfiguration, Abhängigkeiten oder Freigabe). Danach läuft sie im nächsten Durchlauf weiter.';
     } else {
       stage = 'retry';
       state = [`Die letzten ${task.loop.runs} Läufe endeten ohne Ergebnis. Die nächste Wiederholung wartet bis ${task.loop.until}.`];
@@ -175,10 +182,10 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     // The merge review rejected this task's own pull request and no rework is left: it does not merely wait for a merge.
     stage = 'failed'; reason = 'REVIEW_REJECTED_NO_REWORK';
     state = ['**The independent merge review rejected the pull request and no rework is left.** It will not be merged as it is.'];
-    needs = 'Nothing is merging. A person decides: rework the pull request by hand, close it, or revise the task text to start over. The ops agent has been notified.';
+    needs = 'Nothing is merging. A person decides: rework the pull request by hand, close it, or create a new task and close this one. The ops agent has been notified.';
   } else if (result?.status === 'success') { stage = 'awaiting-pr'; state = ['Implemented and independently validated.']; needs = 'Review and merge the pull request. The Factory does not merge on its own in this installation.'; }
   else if (result?.status === 'blocked') {
-    ({ state, needs } = blocked(task, context.repository, context.readyIsGrant, config)); stage = 'blocked';
+    ({ state, needs } = blocked(task, context.repository, config)); stage = 'blocked';
     // Same facts, different consequence: the Factory repairs this itself and needs nobody yet.
     if (task.reworkable) {
       stage = 'retry';
@@ -192,7 +199,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     state = [task.latest!.infrastructure
       ? `The last run failed before the agent started${code}, while setting up the runner or workspace. Nothing of the task ran, so this costs no attempt (${task.attemptsUsed} of ${config.execution.maxRetries + 1} used).`
       : `The last run ${result.status === 'cancelled' ? 'was cancelled' : 'failed'}${code} (attempt ${task.attemptsUsed} of ${task.attemptLimit}).`];
-    needs = left ? 'Nothing; the Factory retries on its own.' : 'The retry limit is reached. Revise the task text to start over.';
+    needs = left ? 'Nothing; the Factory retries on its own.' : `The retry limit is reached. To go on, ${newTask}.`;
     stage = left ? 'retry' : 'failed';
     if (task.reworkReview) {
       // The pull request of an earlier attempt waits for a rework: it is proposed again from that attempt.
@@ -202,12 +209,12 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
     } else if (task.rejectedNoRework) {
       stage = 'failed'; reason = 'REVIEW_REJECTED_NO_REWORK';
       state.push('', '**The independent merge review rejected the open pull request of this task and no rework is left.** It will not be merged as it is.');
-      needs = 'A person decides: rework the pull request by hand, close it, or revise the task text to start over. The ops agent has been notified.';
+      needs = 'A person decides: rework the pull request by hand, close it, or create a new task and close this one. The ops agent has been notified.';
     } else if (left && task.hasOpenPR && !task.reworkable) {
       // A plain retry never starts while a pull request of the task is open, and no rework applies.
       stage = 'failed'; reason = 'RETRY_BLOCKED_BY_OPEN_PR';
       state.push('', '**No automatic retry:** a pull request of this task is open, and no rework applies to it (`RETRY_BLOCKED_BY_OPEN_PR`).');
-      needs = 'Merge or close the open pull request of this task, then the Factory retries on its own; or revise the task text to start over.';
+      needs = 'Merge or close the open pull request of this task, then the Factory retries on its own; or create a new task and close this one.';
     } else if (left && context.prLimit) {
       // A plain retry adds a pull request, so it waits for the open pull request limit like a first start.
       state.push('', `The next attempt waits: ${prLimitText(context.prLimit)}. It starts after one of them is merged or closed.`);
@@ -233,7 +240,7 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   const extra: string[] = [];
   if (task.issue.state === 'open' && task.dependsOn.length) extra.push('', `**Dependencies** (\`Depends on:\` line, \`sf:meta\` block and GitHub "blocked by", combined): ${task.dependsOn.map(n => `#${n}`).join(', ')}.`);
   if (task.issue.state === 'open' && task.metaProblems.length) extra.push('', ...task.metaProblems.map(p => `**Ignored metadata:** ${p}.`));
-  return { awaitsGrant, stage, reason, body: [statusMarker, `**Software Factory** · \`${task.desiredStatus}\``, '', ...state, ...model, ...extra, '', `**Needed from you:** ${needs}`,
+  return { awaitsGrant, stage, reason, body: [statusMarker, `**Software Factory** · \`${task.desiredStatus}\``, '', ...state, ...(task.issue.state === 'open' && task.issue.textRevised ? ['', textRevisedLine] : []), ...model, ...extra, '', `**Needed from you:** ${needs}`,
     ...(prLinks.length ? ['', `**Pull request:** ${prLinks.join(', ')}`] : []),
     '', '_Kept up to date by the Factory. Editing or deleting this comment changes nothing._'].join('\n') };
 }

@@ -539,6 +539,25 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "dispatch_refused"
+            },
+            "executionId": {
+              "type": "string",
+              "minLength": 32,
+              "maxLength": 32
+            }
+          },
+          "required": [
+            "type",
+            "executionId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "block_intent"
             },
             "taskVersion": {

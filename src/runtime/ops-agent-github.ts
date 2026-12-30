@@ -12,6 +12,7 @@ import { factoryPullRequest } from './incidents.js';
 import { admissionRejectedSummary, infrastructureFailure } from '../state/reconstruct.js';
 import { subscriptionApprovalCode } from '../state/subscription-approval.js';
 import { opsOrdered } from './coding-context.js';
+import { frozenIssue } from '../state/frozen-text.js';
 import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, opsAskOf, opsAskMarker, opsFollowUpOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type AskAnswer, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
   type OpsRepository } from './ops-agent.js';
 
@@ -78,11 +79,14 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const head = pullRequest === null ? null : (await a.api.pulls.get({ owner, repo, pull_number: pullRequest })).data;
       const branchAttempt = head ? /^sf\/issue-\d+\/([a-f0-9]{32})$/.exec(head.head.ref)?.[1] ?? null : null;
       const events: HarnessEvent[] = [];
-      let taskText = '';
+      let taskText = '', startedVersion: string | undefined;
       if (task !== null) {
-        taskText = (await a.api.issues.get({ owner, repo, issue_number: task })).data.body ?? '';
+        const { data } = await a.api.issues.get({ owner, repo, issue_number: task });
         const comments = await a.api.paginate(a.api.issues.listComments, { owner, repo, issue_number: task, per_page: 100 });
         for (const c of comments) { const e = decodeEvent({ id: c.id, body: c.body ?? '', author: c.user?.login ?? '', createdAt: c.created_at }, config.manager.trustedActors); if (e) events.push(e); }
+        // The text the task was started with, as the Manager runs it (state/frozen-text.ts).
+        const frozen = frozenIssue({ number: task, title: data.title ?? '', body: data.body ?? '', state: 'open', labels: [], updatedAt: '' }, events);
+        taskText = frozen.body; startedVersion = frozen.taskVersion;
       }
       // The latest stored AI review of the pull request's current head (journaled on the pull request), also a deferral without findings (#977).
       let lastReview: OpsContext['lastReview'] = null;
@@ -113,7 +117,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const orderNotStarted = !running && orderedAt > lastIntent && Date.now() - Date.parse(events[orderedAt]!.at) >= stuckAfterMs;
       // The latest real attempt at the latest attempt's text, as the Manager sees it: a start the runtime refused or one held for the
       // subscription approval is none (reconstruct).
-      const version = intents.at(-1)?.input.taskVersion;
+      const version = startedVersion ?? intents.at(-1)?.input.taskVersion;
       const refused = (i: (typeof intents)[number]) => { const r = results.get(i.input.executionId); return r?.status === 'cancelled' && r.summary.startsWith(admissionRejectedSummary) || r?.status === 'failed' && r.error === subscriptionApprovalCode; };
       const real = intents.filter(i => i.input.taskVersion === version && !refused(i)).sort((x, y) => x.attempt - y.attempt).at(-1);
       const latestResult = real ? results.get(real.input.executionId) : undefined;
@@ -169,7 +173,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         return Number.isFinite(from) && Number.isFinite(to) && to > from ? sum + (to - from) / 60000 : sum; }, 0);
       let costUsd: number | undefined;
       if (task !== null && versionIds.length) try { costUsd = await a.store.usageCost(a.repositoryId, task, versionIds); } catch { costUsd = undefined; }
-      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, opsRuns, opsMinutes, ...(opsRefusals ? { opsRefusals } : {}), ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: intents.at(-1)?.input.taskVersion ?? null, taskText, attempts, executionId,
+      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, opsRuns, opsMinutes, ...(opsRefusals ? { opsRefusals } : {}), ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: version ?? null, taskText, attempts, executionId,
         review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null, lastReview };
     },
     /**

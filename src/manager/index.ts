@@ -4,6 +4,7 @@ import { planningCode, type Planner } from '../llm/provider.js';
 import { actionSchema, planSchema, riskSplitKeyPrefix, riskSplitPartMarker, sizeSplitKeyPrefix, type Action, type Snapshot } from '../types.js';
 import { sizeSplitPart } from '../state/size-split.js';
 import { actionId, executionId, hash, taskVersion } from '../state/identity.js';
+import { readFrozenIssue } from '../state/frozen-text.js';
 import { decodeEvent, type HarnessEvent, type TimeoutPhase } from '../state/events.js';
 import { admissionRejectedSummary, clearableRefusals, rescueMarker, infrastructureFailure, providerExhaustedCode, reconstruct, overallLimitMinutes, type Execution, type Task } from '../state/reconstruct.js';
 import { lastBlockLabelEventId } from '../state/blocks.js';
@@ -71,7 +72,7 @@ export class Manager {
   /** Refusals of the runtime's preflight in the last run: before any intent, so the journal does not know them. */
   get lastPreflightRefusals(): ReadonlyMap<number, string> { return new Map(this.rejections.filter(r => !r.recorded).map(r => [r.issueNumber, r.code])); }
   private async snapshot(): Promise<Snapshot> {
-    const snapshot = await this.github.snapshot(this.config.execution.engine === 'temporal' ? null : this.config.manager.workflow);
+    const snapshot = await this.github.snapshot(this.config.execution.engine === 'temporal' ? null : this.config.manager.workflow, this.config.manager.trustedActors);
     if (this.config.execution.engine === 'temporal') {
       if (!this.options.workerRuntime) throw new Error('Temporal runtime is required; legacy dispatch is forbidden');
       const ids = [...new Set([...snapshot.comments.values()].flatMap(comments => comments.flatMap(comment => {
@@ -130,6 +131,21 @@ export class Manager {
       if (await this.github.canApprove(comment.author)) return comment.author;
     }
     return null;
+  }
+  /**
+   * A dispatch the runtime refused is only known from its observation. Journaled, it is no run for every reader of the
+   * journal, so the task's text stays editable (state/frozen-text.ts). True when one was written.
+   */
+  private async recordDispatchRefusals(tasks: Task[]): Promise<boolean> {
+    if (this.config.execution.dryRun || this.config.autonomy.profile === 'advisory') return false;
+    let written = false;
+    for (const task of tasks) for (const e of task.executions) {
+      const id = e.input.executionId;
+      if (!e.rejected || !e.runtime?.dispatchRefused || task.events.some(x => x.data.type === 'dispatch_refused' && x.data.executionId === id)) continue;
+      await this.event(task.issue.number, `dispatch-refused:${id}`, { type: 'dispatch_refused', executionId: id });
+      written = true;
+    }
+    return written;
   }
   /** Journals the outcome of each ops order that cannot start (#867), so it never ends silently; true when one was written. */
   private async recordRefusedOpsOrders(tasks: Task[]): Promise<boolean> {
@@ -277,8 +293,10 @@ export class Manager {
     const at = snapshot.readyIsGrant ? task.issue.readyAt : task.issue.managedAt;
     return at?.replace(/\D/g, '').slice(0, 17) || undefined;
   }
+  /** A live read with the task's frozen text (state/frozen-text.ts). */
+  private liveIssue(number: number) { return readFrozenIssue(this.github, this.config.manager.trustedActors, number); }
   private async execute(action: Action, task: Task, snapshot: Snapshot, decidedLabels: string[]): Promise<boolean> {
-    const live = await this.github.getIssue(task.issue.number);
+    const live = await this.liveIssue(task.issue.number);
     if (taskVersion(live) !== action.taskVersion || !live.labels.includes(managedLabel)) throw new Error('Task changed during execution; deferred to next run');
     if (live.labels.includes('harness:blocked') && (!task.issue.labels.includes('harness:blocked') ||
       lastBlockLabelEventId(live) !== lastBlockLabelEventId(task.issue))) throw new Error('Block changed during execution; deferred to next run');
@@ -380,8 +398,7 @@ export class Manager {
         // A missing grant is known before anything durable exists: do not leave an intent that can never start.
         if (this.config.execution.engine === 'temporal' && this.options.workerRuntime?.preflight) {
           // escalate and release name the agents the start would use, for the provider hold (SF #393).
-          // After a failed rework of revised text, the grant comes from that attempt, not from the earlier text's (SF #355).
-          try { await this.options.workerRuntime.preflight(live.number, rework && task.reworkBridge ? task.reworkBridge.input.executionId : previous, { escalate, released: !!release }); }
+          try { await this.options.workerRuntime.preflight(live.number, previous, { escalate, released: !!release }); }
           catch (error) {
             if (!(error instanceof RuntimeAdmissionRejected)) throw error;
             this.rejections.push({ issueNumber: live.number, code: error.code, recorded: false, ...(error.detail ? { detail: error.detail } : {}) }); return false;
@@ -392,7 +409,7 @@ export class Manager {
           issueNumber: live.number, ...(this.options.workerRuntime?.issueTitles === false ? {} : { title: live.title }), taskVersion: action.taskVersion, acceptanceCriteria: task.criteria,
           // An ops run (software-factory#540) carries the hang context the ops agent collected after the task text, within the harness limit.
           description: rework && task.reworkCause === 'ops' && task.reworkContext ? opsRunDescription(live.body, task.reworkContext) : opsRun && task.opsRun?.context ? opsRunDescription(live.body, task.opsRun.context) : live.body,
-          contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(previous && rework && task.reworkCause === 'conflict' ? [conflictReworkMarker] : []), ...(previous && rework && task.reworkCause === 'ops' ? [opsReworkMarker] : []), ...(opsRun ? [opsRunMarker] : []), ...(rework && task.reworkBridge ? [retryMarker(task.reworkBridge.input.executionId)] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
+          contextReferences: [`https://github.com/${this.github.repository}/issues/${live.number}`, ...(previous ? [rework ? reworkMarker(previous) : retryMarker(previous)] : []), ...(previous && rework && task.reworkCause === 'conflict' ? [conflictReworkMarker] : []), ...(previous && rework && task.reworkCause === 'ops' ? [opsReworkMarker] : []), ...(opsRun ? [opsRunMarker] : []), ...(escalate ? [escalationMarker] : []), ...(rescue ? [rescueMarker] : []),
             ...(release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live.number, task.version, release.executionId))] : []),
             // A rework after a merge review hands the worker what the review asked to change.
             ...(rework && task.reworkReview ? reviewEntries(task.reworkReview) : [])], executionId: id,
@@ -404,7 +421,7 @@ export class Manager {
           if (!this.options.workerRuntime) throw new Error('Temporal runtime is required; legacy dispatch is forbidden');
           const receipt = await this.admit(input, actionId(action, policyVersion(this.config)));
           if (!receipt) return false;
-          const fresh = await this.github.getIssue(live.number);
+          const fresh = await this.liveIssue(live.number);
           if (taskVersion(fresh) === action.taskVersion && fresh.state === 'open' && !fresh.labels.includes('harness:blocked')) {
             await this.github.updateIssue(live.number, { labels: withStatus(fresh, receipt.phase === 'awaiting-approval' ? 'awaiting-approval' : 'running') });
           }
@@ -415,7 +432,7 @@ export class Manager {
         if (!existing) await this.github.dispatch(this.config.manager.workflow, snapshot.defaultBranch, id, live.number);
         const run = existing ?? (await this.github.runs(this.config.manager.workflow)).find(r => r.title === `Factory worker ${id}`);
         if (run) await this.event(live.number, `receipt:${id}`, { type: 'receipt', executionId: id, runId: run.id });
-        const fresh = await this.github.getIssue(live.number);
+        const fresh = await this.liveIssue(live.number);
         if (taskVersion(fresh) === action.taskVersion && fresh.state === 'open' && !fresh.labels.includes('harness:blocked')) await this.github.updateIssue(live.number, { labels: withStatus(fresh, 'running') });
         return true;
       }
@@ -488,6 +505,7 @@ export class Manager {
     let snapshot = await this.snapshot();
     let tasks = reconstruct(snapshot, this.config, this.now());
     if (await this.recover(tasks, report)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
+    if (await this.recordDispatchRefusals(tasks)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
     if (await this.withdrawEdited(tasks, report)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
     if (await this.recordRefusedOpsOrders(tasks)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
     if (await this.recordSubscriptionApprovals(tasks)) { snapshot = await this.snapshot(); tasks = reconstruct(snapshot, this.config, this.now()); }
@@ -504,7 +522,7 @@ export class Manager {
         report.blockers.push(`#${t.issue.number}: dispatch outcome uncertain; inspect workflow runs and resolve explicitly`);
         report.nextSteps.push(`#${t.issue.number}: inspect actual Actions runs before manually resolving the original execution`);
       }
-      if (t.issue.state === 'open' && t.latest?.result && ['blocked', 'needs_approval'].includes(t.latest.result.status)) report.blockers.push(`#${t.issue.number}: worker reports ${t.latest.result.status}; revise task or provide missing input`);
+      if (t.issue.state === 'open' && t.latest?.result && ['blocked', 'needs_approval'].includes(t.latest.result.status)) report.blockers.push(`#${t.issue.number}: worker reports ${t.latest.result.status}; provide the missing input, or create a new task and close this one`);
       if (t.issue.state === 'open' && t.latest?.result && ['failed', 'cancelled'].includes(t.latest.result.status) && t.attemptsUsed >= t.attemptLimit) report.blockers.push(`#${t.issue.number}: retry budget exhausted`);
     }
     // A task in a loop (#675) or paused after runs without a result gets no new run of any kind until its input changes or the pause ends.
