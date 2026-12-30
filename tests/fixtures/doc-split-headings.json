@@ -18,7 +18,8 @@
   "## Check run on the pull request",
   "### Approval button",
   "## Technical gates remain mandatory",
-  "## Execution, CI and recovery"
+  "## Execution, CI and recovery",
+  "## Config pull requests of the SF Manager (#1163)"
  ],
  "operations": [
   "# Operations and recovery",

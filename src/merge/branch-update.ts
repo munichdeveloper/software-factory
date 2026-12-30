@@ -49,7 +49,8 @@ export async function laterCommits(this: MergeManager, f: MergeFacts, publishedH
   return null;
 }
 /** Merges the base into the branch (once per head and base), then dispatches the validation of the new head. */
-export async function updateBranch(this: MergeManager, f: MergeFacts, snapshot: Snapshot, ownership: Ownership | undefined, adopted: boolean, done: string): Promise<boolean> {
+export async function updateBranch(this: MergeManager, f: MergeFacts, snapshot: Snapshot, ownership: Ownership | undefined, adopted: boolean, done: string,
+  onConflict: () => Promise<void> = () => this.conflict(f, snapshot, ownership, adopted)): Promise<boolean> {
   // A rework publishes on this branch and moves it only from the head it continued (compare and swap): updating the branch
   // meanwhile would make its publication fail (EXECUTION_BRANCH_MOVED). The update follows on the rework's new head.
   if (ownership && !adopted && this.reworkRunning(f, snapshot, ownership)) {
@@ -72,7 +73,7 @@ export async function updateBranch(this: MergeManager, f: MergeFacts, snapshot: 
   try { head = await this.api.update(f.number, f.head); }
   catch (error) {
     if (!(error instanceof Error && error.message === 'MERGE_CONFLICT')) throw error;
-    await this.conflict(f, snapshot, ownership, adopted); return false;
+    await onConflict(); return false;
   }
   const updated = await this.read(f.number);
   if (updated.head !== head) { await this.explain(updated, 'Branch wurde erneut verändert; keine Freigabe für den ungeprüften Stand.'); return true; }
