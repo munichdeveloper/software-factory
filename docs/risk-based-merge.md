@@ -1,6 +1,6 @@
 # Konzept: Risikobasiertes Auto-Merge
 
-Status: **umgesetzt in der Factory** (Issue #80); Konfiguration und Verhalten siehe [merging.md](merging/risk-based-auto-merge.md#risk-based-auto-merge). Offen: SF-Manager-Oberfläche (sf-manager#33), Slack-Hinweis bei wartender Freigabe, Commit-Status `sf/risk`. Ursprünglicher Konzepttext: Dieses Dokument beschreibt, wie die Factory für jeden Merge-Kandidaten eine
+Status: **umgesetzt in der Factory** (Issue #80); Konfiguration und Verhalten siehe [merging.md](merging/risk-based-auto-merge.md#risk-based-auto-merge). Offen: SF-Manager-Oberfläche (sf-manager#33), Commit-Status `sf/risk`. Ursprünglicher Konzepttext: Dieses Dokument beschreibt, wie die Factory für jeden Merge-Kandidaten eine
 Risikoklasse bestimmt und davon abhängig macht, ob der Broker selbst merged oder eine menschliche Freigabe verlangt.
 Die Risikobewertung erfolgt standardmäßig durch KI. Pro Repository lassen sich Bereiche (Pfade) mit festen
 Risikoklassen hinterlegen, die die KI-Bewertung ergänzen oder ersetzen.

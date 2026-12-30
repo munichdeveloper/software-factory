@@ -97,6 +97,8 @@ pull request over. The `leadMedianMs` values cover Factory merges only.
 
 These endpoints take the manager token; `{id}` is the numeric ID of a bound repository and `{executionId}` the run's 32 hex characters. POST requests carry a JSON object.
 
+A refused request answers 409 `{ "code": "RUNTIME_OPERATION_BLOCKED" }` (for example an `actor` who may not approve, or a repository that is not bound), invalid input 400 `{ "code": "INVALID_REQUEST" }`. The exact reason appears only as `reason` in the broker's `factory-runtime-blocked` log line; only `/v1/worker/*` also returns it in the answer.
+
 | Endpoint | Body | Purpose |
 | --- | --- | --- |
 | `GET /runs` | | The repository's runs, as observations. |
@@ -105,7 +107,9 @@ These endpoints take the manager token; `{id}` is the numeric ID of a bound repo
 | `POST /runs/{executionId}/approve`, `…/revoke` | `{ "actor", "binding" }` | Grants or withdraws the run's approval; `actor` must be allowed to approve and `binding` must match the run. |
 | `POST /runs/{executionId}/cancel` | `{ "actor" }`, optional | Cancels the run; a given `actor` must be allowed to approve. |
 | `GET /deployment` | | The bound release, scope and approval settings, after a check that the worker is ready. |
-| `POST /reconcile` | `{ "actor" }` | Reconciles the repository now and answers with the report; `actor` must be allowed to approve, otherwise `ACTOR_NOT_AUTHORIZED`. |
+| `POST /reconcile` | `{ "actor" }` | Reconciles the repository now and answers with the report; `actor` must be allowed to approve, otherwise the request is refused (log `reason` `ACTOR_NOT_AUTHORIZED`). |
+| `POST /nudge` | `{ "event" }`, optional | Asks for a reconciliation in the background ([webhook nudge](webhook-reconcile.md)); answers 202 `{ "repositoryId", "accepted": true }`. |
+| `POST /check-approval` | `{ "repository", "pullRequest", "head", "identifier", "login", "deliveryId" }` | Forwards a click on the approval button of the [merge check run](merging/check-run-on-the-pull-request.md); answers 200 `{ "ok": true, "applied" }`. |
 | `GET /findings` | | The sanity check's findings (described below). |
 | `GET /events?since=<ISO>` | | The repository's [failure events](failure-events.md), oldest first, at most 500; without `since` the last 24 hours, at most 30 days back. |
 
