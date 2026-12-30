@@ -17,4 +17,4 @@ This collection document is split into topic files, so that changes to different
 - [Check run on the pull request](check-run-on-the-pull-request.md) (42 lines)
 - [Technical gates remain mandatory](technical-gates-remain-mandatory.md) (18 lines)
 - [Execution, CI and recovery](execution-ci-and-recovery.md) (33 lines)
-- [Config pull requests of the SF Manager (#1163)](config-pull-requests-of-the-sf-manager.md) (13 lines)
+- [Config pull requests of the SF Manager (#1163)](config-pull-requests-of-the-sf-manager.md) (9 lines)
