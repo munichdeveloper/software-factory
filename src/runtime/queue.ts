@@ -12,6 +12,7 @@ import type { LoopHold } from '../state/loop.js';
 import { reworkOf, retryOf } from './coding-context.js';
 import type { MergeProgress } from './merge.js';
 import { chatgptBusyCode, chatgptBusyReason, providerHoldCode, type AccountLimitView, type ProviderHoldView } from './provider-hold.js';
+import { opsRefusalOf, waitingRefusal } from './ops-refusal.js';
 
 /**
  * The Factory's job queue as the broker last saw it: every open managed task of every bound repository, with where it
@@ -23,6 +24,8 @@ import { chatgptBusyCode, chatgptBusyReason, providerHoldCode, type AccountLimit
  */
 export interface QueueEntry {
   issueNumber: number; title: string; url: string; stage: QueueStage;
+  /** The code of the task's latest ops order where it was refused and no newer one followed (#1167). */
+  refusedOrder?: string;
   /** The lifecycle label the Factory keeps on the issue. */
   status: Status;
   /** The labels the issue carries (the ops agent reads sf:needs-human, harness:failed and harness:blocked from them). */
@@ -154,6 +157,8 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
   merges: ReadonlyMap<number, MergeProgress>, hold?: string, providerHold?: string, prLimit?: { open: number; max: number }, overlapHold?: string): QueueEntry {
   const { stage: viewStage, reason: viewReason } = statusView(task, config, { repository, readyIsGrant: !!snapshot.readyIsGrant, rejection, queued: waitsForSlot, hold, prLimit, overlapHold });
   const active = task.executions.find(e => e.active), result = task.latest?.result;
+  const refusal = task.issue.state === 'open' && !active ? opsRefusalOf(task.events, task.version) : undefined;
+  const refusedOrder = refusal?.latest && !waitingRefusal(refusal.code) ? refusal.code : undefined;
   const label = task.issue.labels.find(l => priorityLabels.includes(l));
   const startedAt = active ? active.runtime?.createdAt ?? active.run?.createdAt ?? active.at : null;
   const fromResult = (result?.artifacts ?? []).filter(a => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[0-9]+$/.test(a));
@@ -207,6 +212,7 @@ function entry(task: Task, config: Config, snapshot: Snapshot, repository: strin
     status: task.desiredStatus, labels: task.issue.labels, priority: label ? label.replace('harness:priority-', '') as QueueEntry['priority'] : null,
     attempts: { used: task.attemptsUsed, max: task.attemptLimit },
     ...(task.loopDetected ? { loopDetected: task.loopDetected } : {}),
+    ...(refusedOrder ? { refusedOrder } : {}),
     since: startedAt ?? (stage === 'closed' ? merged?.mergedAt ?? task.issue.updatedAt : stage === 'queued' || stage === 'awaiting-grant' ? task.issue.readyAt ?? task.issue.updatedAt : task.latest?.at ?? task.issue.updatedAt),
     run: active && startedAt ? { executionId: active.input.executionId, phase: active.runtime?.phase ?? null, startedAt } : null,
     reason, retryAt: stage === 'refused' && task.refusal?.waiting ? task.refusal.until : null, waitsForSlot: stage === 'queued' && waitsForSlot,

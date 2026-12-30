@@ -5,6 +5,8 @@ import { settle } from './scenario-explore.js';
 import type { NotificationSink } from '../src/notifications/slack.js';
 import { maxConflictReworks, reconstruct } from '../src/state/reconstruct.js';
 import { encodeEvent, type HarnessEvent } from '../src/state/events.js';
+import { RuntimeAdmissionRejected } from '../src/runtime/contract.js';
+import { detectStuck, StateTracker, type OpsObservation } from '../src/runtime/ops-agent.js';
 
 const healthy = async (world: World) => expect(await settle(world), world.log.join('\n')).toEqual([]);
 const execution = (world: World, number: number) => world.running().find(r => r.snapshot.admission.input.issueNumber === number)!.snapshot.admission.input.executionId;
@@ -721,6 +723,21 @@ describe('the broker merges validated pull requests', () => {
     expect(task!.executions.find(e => e.input.executionId === second)).toMatchObject({ opsRework: true });
     expect(task).toMatchObject({ attemptsUsed: 1, opsReworks: 1 });
     expect(task!.opsRun).toBeUndefined();
+  });
+  it('journals the refusal of an ops order that gets no intent, once, and shows it in the queue (#1167)', async () => {
+    const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
+    await w.finish(execution(w, 1), 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
+    vi.spyOn(w.controller, 'preflight').mockRejectedValue(new RuntimeAdmissionRejected('READY_APPROVAL_REVOKED'));
+    orderOpsRun(w);
+    await w.tick(); await w.tick();
+    expect(w.running()).toEqual([]);
+    expect(w.events(1).filter(e => e.type === 'ops_order_refused')).toEqual([expect.objectContaining({ reviewKey: 'f'.repeat(64), code: 'READY_APPROVAL_REVOKED' })]);
+    const snapshot = await w.github.snapshot();
+    const [queued] = queueEntries(snapshot, w.cfg, { decisions: [] } as never, w.github.repository, new Map([[1, 'READY_APPROVAL_REVOKED']]), w.now);
+    expect(queued).toMatchObject({ stage: 'awaiting-grant', refusedOrder: 'READY_APPROVAL_REVOKED' });
+    const obs: OpsObservation = { repository: w.github.repository, repositoryId: 42, tasks: [{ number: 1, title: queued!.title, stage: queued!.stage, status: queued!.status, labels: queued!.labels,
+      since: queued!.since, reason: queued!.reason, pullRequests: [], refusedOrder: queued!.refusedOrder! }], pulls: [], findings: [], failure: null, maxCostUsd: null };
+    expect(detectStuck(obs, new StateTracker(), w.now).map(x => [x.task, x.kinds.includes('stalled')])).toContainEqual([1, true]);
   });
   it('starts exactly one ops run on a held loop; the next order of the ops agent starts none while the same result repeats (#676)', async () => {
     const failRun = async (w: World) => { await w.finish(execution(w, 1), 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick(); };

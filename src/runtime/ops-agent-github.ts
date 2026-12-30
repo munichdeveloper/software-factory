@@ -9,8 +9,8 @@ import type { QueueBoard } from './queue.js';
 import type { RuntimeMerge } from './merge.js';
 import type { RuntimeStore } from './store.js';
 import { factoryPullRequest } from './incidents.js';
-import { admissionRejectedSummary, infrastructureFailure } from '../state/reconstruct.js';
-import { subscriptionApprovalCode } from '../state/subscription-approval.js';
+import { infrastructureFailure } from '../state/reconstruct.js';
+import { opsRefusalOf, refusedExecutions, waitingRefusal } from './ops-refusal.js';
 import { opsOrdered } from './coding-context.js';
 import { frozenIssue } from '../state/frozen-text.js';
 import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, opsAskOf, opsAskMarker, opsFollowUpOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type AskAnswer, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
@@ -110,15 +110,20 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         (e.data.cause ?? 'review') === 'review' && e.data.head === head?.head.sha ? [e.data] : []).at(-1);
       // Work in progress: the latest run has no result yet, or a rework (ops or conflict) was ordered after it and has not started. Both end after activeRunMaxAgeMs.
       const lastIntent = events.findLastIndex(e => e.data.type === 'intent'), recent = (i: number) => i >= 0 && Date.now() - Date.parse(events[i]!.at) < activeRunMaxAgeMs;
-      const running = lastIntent >= 0 && recent(lastIntent) && !results.has((events[lastIntent]!.data as { input: { executionId: string } }).input.executionId);
+      const refusedIds = refusedExecutions(events), lastId = (events[lastIntent]?.data as { input: { executionId: string } } | undefined)?.input.executionId ?? '';
+      const running = lastIntent >= 0 && recent(lastIntent) && !results.has(lastId) && !refusedIds.has(lastId);
       const orderedAt = events.findLastIndex(e => e.data.type === 'ops_run_requested' || e.data.type === 'merge_changes_requested' && ['ops', 'conflict'].includes(e.data.cause ?? 'review'));
-      const activeRun = running || orderedAt > lastIntent && recent(orderedAt);
+      // A refused order is over at once (#1167); one refused for a provider limit or a release switch still waits for the Manager.
+      const ordered = events[orderedAt]?.data, orderKey = ordered?.type === 'ops_run_requested' || ordered?.type === 'merge_changes_requested' ? ordered.reviewKey : '';
+      const refusedOrder = events.some(e => e.data.type === 'ops_order_refused' && e.data.reviewKey === orderKey && !waitingRefusal(e.data.code));
+      const pending = orderedAt > lastIntent && !refusedOrder;
+      const activeRun = running || pending && recent(orderedAt);
       // An order the Manager has not started within stuckAfterMs: still work in progress for the start decision, but a hang without a run for the metric.
-      const orderNotStarted = !running && orderedAt > lastIntent && Date.now() - Date.parse(events[orderedAt]!.at) >= stuckAfterMs;
+      const orderNotStarted = !running && pending && Date.now() - Date.parse(events[orderedAt]!.at) >= stuckAfterMs;
       // The latest real attempt at the latest attempt's text, as the Manager sees it: a start the runtime refused or one held for the
       // subscription approval is none (reconstruct).
       const version = startedVersion ?? intents.at(-1)?.input.taskVersion;
-      const refused = (i: (typeof intents)[number]) => { const r = results.get(i.input.executionId); return r?.status === 'cancelled' && r.summary.startsWith(admissionRejectedSummary) || r?.status === 'failed' && r.error === subscriptionApprovalCode; };
+      const refused = (i: (typeof intents)[number]) => refusedIds.has(i.input.executionId);
       const real = intents.filter(i => i.input.taskVersion === version && !refused(i)).sort((x, y) => x.attempt - y.attempt).at(-1);
       const latestResult = real ? results.get(real.input.executionId) : undefined;
       const latestAttempt = real ? { executionId: real.input.executionId, status: latestResult?.status ?? 'running',
@@ -148,13 +153,8 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       // Cost of all runs of the current task version (the ops agent's cost ceiling), and the starts the runtime refused or held.
       const versionIds = intents.filter(i => i.input.taskVersion === version).map(i => i.input.executionId);
       const refusedStarts = intents.filter(i => i.input.taskVersion === version && refused(i) && !opsOrdered(i.input)).length;
-      // Ops orders the runtime refused at start: their rejection code is the outcome of the hang (#855), not a new state without end.
-      const opsRefused = intents.filter(i => i.input.taskVersion === version && refused(i) && opsOrdered(i.input));
-      // Orders the Manager could not start at all (#867) are journaled as ops_order_refused with a code: counted after the latest intent, like a refused start.
-      const lastIntentAt = events.findLastIndex(e => e.data.type === 'intent');
-      const unstarted = events.filter((e, i) => e.data.type === 'ops_order_refused' && i > lastIntentAt).map(e => e.data as { code: string });
-      const opsRefusals = opsRefused.length + unstarted.length ? { count: opsRefused.length + unstarted.length,
-        code: unstarted.at(-1)?.code ?? results.get(opsRefused.at(-1)!.input.executionId)?.error ?? 'UNKNOWN' } : undefined;
+      // Ops orders refused since the last real run (#855, #1167).
+      const opsRefusals = opsRefusalOf(events, version);
       // A loop (#644): only while the Manager's loop check holds the task (state/loop.ts, it knows the input, #1011). The last two runs
       // are handed to the ops agent's run, and whether its one run on this loop was already spent.
       const done = intents.filter(i => i.input.taskVersion === version && !refused(i) && results.has(i.input.executionId)).sort((x, y) => x.attempt - y.attempt);
@@ -256,7 +256,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       const empty = { repository: a.repository, repositoryId: a.repositoryId, tasks: [], pulls: [], findings: [], failure: null, maxCostUsd: null };
       if (config.execution.engine !== 'temporal') return empty;
       const view = a.queue.view([{ repositoryId: a.repositoryId, repository: a.repository }]).repositories[0];
-      const tasks = (view?.entries ?? []).map(e => ({ number: e.issueNumber, title: e.title, stage: e.stage, status: e.status, labels: e.labels, since: e.since, reason: e.reason,
+      const tasks = (view?.entries ?? []).map(e => ({ number: e.issueNumber, title: e.title, stage: e.stage, status: e.status, labels: e.labels, since: e.since, reason: e.reason, ...(e.refusedOrder ? { refusedOrder: e.refusedOrder } : {}),
         pullRequests: e.pullRequests.map(url => Number(/\/pull\/(\d+)$/.exec(url)?.[1] ?? url.split('/').pop())).filter(n => Number.isInteger(n) && n > 0) }));
       const progress = a.merge?.progress();
       const listed = await a.api.paginate(a.api.pulls.list, { owner, repo, state: 'open', per_page: 100 });

@@ -12,6 +12,7 @@ import { defaultCodingBudgetUsd } from './usage.js';
 import type { OpsInboxEvent, RuntimeEvent } from './events.js';
 import type { DeployFailure } from './deploy-events.js';
 import { cut, opsAuditContextMax, opsAuditRetentionDays, recordOpsAudit, untrustedSummary, type NewOpsAuditEntry } from './ops-audit.js';
+import { refusalText, waitingRefusal, type OpsRefusal } from './ops-refusal.js';
 import { factoryPullRequest, type Incident, type IncidentModule, type IncidentResult, type IncidentStore } from './incidents.js';
 
 /**
@@ -208,7 +209,9 @@ const nextStep: Record<StuckKind, string> = {
 
 // ---------------- Observation: what the broker already has ----------------
 
-export interface OpsTask { number: number; title: string; stage: QueueStage; status: Status; labels: string[]; since: string; reason: string | null; pullRequests: number[] }
+export interface OpsTask { number: number; title: string; stage: QueueStage; status: Status; labels: string[]; since: string; reason: string | null; pullRequests: number[];
+  /** The code of the task's latest ops order, refused and not replaced yet (#1167): a hang at once. */
+  refusedOrder?: string }
 export interface OpsPull {
   number: number; title: string; headBranch: string; head: string; base: string; baseBranch: string; draft: boolean; sameRepository: boolean;
   labels: string[]; mergeState: string;
@@ -285,8 +288,8 @@ export interface OpsContext {
   opsMinutes?: number;
   /** Starts of the current task version the runtime refused or held: each one is a change of state (the next run is not a repeat). */
   refusedStarts?: number;
-  /** Ops orders of the current task version the runtime refused at start (#855): how many and the latest rejection code. */
-  opsRefusals?: { count: number; code: string };
+  /** Ops orders refused since the last real run (#855, #1167): the latest code and how many orders were refused with it. */
+  opsRefusals?: Pick<OpsRefusal, 'code' | 'count'> & { order?: string };
 }
 /** What a red check of the head reports, for the ops run: the tail of an Actions job log, or a non-Actions check's own output. */
 export interface CheckOutput { name: string; source: 'actions-log' | 'check-output'; text: string }
@@ -538,7 +541,8 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
   }
 
   for (const t of obs.tasks) {
-    if (waitsForPerson.has(t.stage) || mergeWaits(t, obs)) continue;
+    // A refused order (#1167) is handled at once, also where the refusal left the task waiting for a grant.
+    if (!t.refusedOrder && (waitsForPerson.has(t.stage) || mergeWaits(t, obs))) continue;
     const taskPulls = t.pullRequests.map(n => obs.pulls.find(p => p.number === n));
     if (taskPulls.length && taskPulls.every(p => p && awaitsHeldApproval(p)) && !t.labels.some(l => l === 'harness:failed' || l === 'harness:blocked')) continue;
     const ownerless = ownerlessDependencies(t, obs);
@@ -549,7 +553,7 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     if (t.labels.includes('harness:failed')) kinds.push('failed');
     if (t.labels.includes('harness:blocked')) kinds.push('blocked');
     // A refused start is a settled state: a hang at once. The other moving stages are a hang after 30 minutes without change.
-    if (t.stage === 'refused' || movingStages.has(t.stage) && age(t.since, now) >= stuckAfterMs) kinds.push('stalled');
+    if (t.refusedOrder || t.stage === 'refused' || movingStages.has(t.stage) && age(t.since, now) >= stuckAfterMs) kinds.push('stalled');
     // An inbox event of the task (all attempts used up, blocked without a pull request) names it at once.
     const named = live.filter(l => l.event.issueNumber === t.number && (l.kind === 'failed' || l.kind === 'blocked'));
     for (const { kind } of named) if (!kinds.includes(kind)) kinds.push(kind);
@@ -558,7 +562,7 @@ export function detectStuck(obs: OpsObservation, tracker: StateTracker, now: Dat
     // A task whose pull request is stuck is part of that stuck item: one issue for both.
     const pull = t.pullRequests.map(n => stuck.get(`${obs.repository}#pr${n}`)).find(Boolean);
     if (!kinds.length) continue;
-    if (pull && !kinds.includes('stalled')) { pull.task ??= t.number; pull.reasons = [...new Set([...pull.reasons, ...reasons])]; continue; }
+    if (pull && (t.refusedOrder || !kinds.includes('stalled'))) { pull.task ??= t.number; pull.reasons = [...new Set([...pull.reasons, ...reasons])]; continue; }
     add({ scope: 'task', task: t.number, pullRequest: null, kinds, since: t.since, reasons, title: lineOf(t.title) });
   }
 
@@ -756,6 +760,11 @@ export function opsRunContext(s: Stuck, p: OpsPull | null, context: OpsContext |
     }
     head.push('');
   }
+  if (context?.opsRefusals) {
+    const code = blockLabel(context.opsRefusals.code), text = refusalText(code);
+    head.push('### Why the last order was refused', '', `The last order of the ops agent for this task was refused (code \`${code}\`) and no run started. The Factory's explanation (German):`,
+      `- Reason: ${text.why}`, `- What has to happen: ${text.action}`, '');
+  }
   if (context?.review) head.push('### Latest merge review', '', 'Its findings are in the context references (`sf-context review-finding`).', '',
     untrustedBlock(`review (${context.review.cause})`, lineOf(context.review.reason, 1000)));
   if (context?.loop) head.push('### Detected loop', '', 'The last two runs ended the same way on an input that has not changed. This is your one run on this loop: find what repeats and change the approach; if the same result comes again the task stays held.', '',
@@ -794,7 +803,7 @@ export interface PassReport { repositories: number; stuck: number; modelCalls: n
 /** What a pass did with a stuck item: an ops run was ordered, it waits for a stated reason, or it is a reported dead end (an issue for a person). */
 export type OpsOutcome = 'ordered' | 'waiting' | 'dead-end' | 'issue';
 export type OpsOutcomeCounts = Record<OpsOutcome, number>;
-export const waitReasons = ['active-run', 'waits-for-person', 'already-ordered', 'order-failed', 'ops-wait', 'ops-action', 'ops-ask'] as const;
+export const waitReasons = ['active-run', 'waits-for-person', 'already-ordered', 'order-failed', 'ops-wait', 'ops-action', 'ops-ask', 'ops-refusal-wait'] as const;
 /** The start of the reason of a task in the monitor that is stuck without an ops run (the monitor counts these as "Hänger ohne Lauf"). */
 export const withoutRunText = 'Hänger ohne Lauf';
 const newReport = (): PassReport => ({ repositories: 0, stuck: 0, modelCalls: 0, opsRuns: 0, actions: 0, issuesCreated: 0, issuesClosed: 0, skipped: false, outcomes: { ordered: 0, waiting: 0, 'dead-end': 0, issue: 0 }, withoutRun: 0 });
@@ -1218,6 +1227,21 @@ export class OpsAgent {
         details: { reason: why, code: reason, kinds: stuck.kinds, factoryReasons: stuck.reasons, escalated: true, ...numbers } }, now);
       return { handled: false, attempts: [line], quiet: true, outcome: 'dead-end', reason };
     };
+    // A refused order (#1167): where only a person can help, or the same code refused the next order too, it is a dead end with its plain
+    // reason, whatever changed in between. Any other first refusal is followed by one more order that knows the reason.
+    const refusal = context?.opsRefusals && !waitingRefusal(context.opsRefusals.code) ? context.opsRefusals : undefined;
+    if (refusal && (refusalText(refusal.code).person || refusal.count >= 2)) {
+      const code = lineOf(refusal.code, 80), text = refusalText(code), times = refusal.count === 1 ? 'einmal' : `${refusal.count}-mal`;
+      const key = `ops-refused:${port.repository}:${stuck.task}:${code}:${refusal.order ?? '-'}`;
+      // Slack gets it once, like the incident: only the first pass of this dead end sends it.
+      const known = (await store.incidentsOfIssue(port.repository, stuck.task)).some(x => x.keys.includes(key));
+      const decision = await deadEnd(key, `Ops-Lauf abgelehnt (${code}): ${text.why}`, `Ops-Bestellung ${times} abgelehnt (${code}), Sackgasse, eskaliert`,
+        `Sackgasse: die Ops-Bestellung wurde beim Start ${times} abgelehnt (Code \`${code}\`). ${text.why} Was zu tun ist: ${text.action}`,
+        'ops-order-refused', 'Bestellung abgelehnt', { code, refusals: refusal.count });
+      if (!known) try { await port.notify?.(`SF braucht dich: ${link(port.repository, 'issues', stuck.task)}\n${text.why} Was zu tun ist: ${text.action} (Code ${code})`); }
+      catch { /* Slack is an addition; the sf:ops issue carries the reason */ }
+      return decision;
+    }
     // The latest ops run proposed an action instead of a change (#817): the broker carries it out once; `wait` holds until the state changes.
     const proposed = context?.opsAction;
     // The latest ops run asked a person a question (software-factory#839): at most one open question per task; while it is open no further run is ordered.
@@ -1366,8 +1390,9 @@ export class OpsAgent {
     const fingerprint = createHash('sha256').update(JSON.stringify([stuck.kinds.filter(k => k !== 'stalled'),
       p ? [p.head, p.base, p.mergeState, [...p.labels].sort(), p.checks.map(c => `${c.name}=${c.state}`).sort(), p.mergeStep] : null,
       task ? [task.stage, task.status, [...task.labels].sort()] : null,
-      latest ? (proposed ? ['ops-action', ...(answered ? [answered.answers.at(-1)!.id] : []), ...(followed ? [proposed!.executionId] : [])] : latest.opsRun && lostStatuses.includes(latest.status) && !latest.infrastructure ? ['ops-lost'] : [latest.status, latest.infrastructure, latest.status === 'success' ? null : latest.executionId]) : null, context?.refusedStarts ?? 0, Math.min(context?.opsRefusals?.count ?? 0, 1)])).digest('hex').slice(0, 16);
-    const stateKey = `${stuck.key}@${fingerprint}`;
+      latest ? (proposed ? ['ops-action', ...(answered ? [answered.answers.at(-1)!.id] : []), ...(followed ? [proposed!.executionId] : [])] : latest.opsRun && lostStatuses.includes(latest.status) && !latest.infrastructure ? ['ops-lost'] : [latest.status, latest.infrastructure, latest.status === 'success' ? null : latest.executionId]) : null, context?.refusedStarts ?? 0])).digest('hex').slice(0, 16);
+    // A refused order is over: the next one is a new order for the same state.
+    const stateKey = `${stuck.key}@${fingerprint}${refusal ? `!${(refusal.order ?? refusal.code).slice(0, 16)}` : ''}`;
     // An order that could not be written is tried again on the next pass (at most three times per state).
     let key = stateKey, tries = 0;
     for (; tries < 3; tries++) {
@@ -1375,13 +1400,8 @@ export class OpsAgent {
       const known = await store.opsFind(port.repository, 'ops-run', key);
       if (!known) break;
       if (known.result === opsRunFailed) continue;
-      // The order was refused at start again (#855): its rejection is the outcome of this hang, not a reason to order the same again.
-      if (context?.opsRefusals && context.opsRefusals.count >= 2) {
-        const code = lineOf(context.opsRefusals.code, 80);
-        return deadEnd(`ops-refused:${port.repository}:${key}`, `Ops-Lauf vom Runtime beim Start abgelehnt: ${code}`, `Ops-Bestellung zweimal abgelehnt (${code}), Sackgasse, eskaliert`,
-          `Sackgasse: die Ops-Bestellung für diesen Stand wurde beim Start abgelehnt (Code \`${code}\`, ${context.opsRefusals.count} Ablehnungen) und wird nicht wiederholt. Eine Person muss entscheiden, wie es weitergeht.`, 'ops-order-refused',
-          'Bestellung abgelehnt', { orderedAt: known.at, stateKey: key, code: context.opsRefusals.code });
-      }
+      // Refused for a provider limit or a release switch (#1167): the Manager starts it once that is over, no dead end.
+      if (context?.opsRefusals && waitingRefusal(context.opsRefusals.code)) return waiting('ops-refusal-wait');
       // Ordered for this very state and nothing runs any more (an active run is skipped before): a run that changed nothing, a dead end.
       const last = context?.attempts.at(-1);
       const said = last && last.status !== 'running' && last.summary ? ` Letzte Meldung des Laufs (Zitat): \`${lineOf(last.summary, 600).replace(/`/g, "'")}\`.` : '';
