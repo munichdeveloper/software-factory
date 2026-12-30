@@ -226,6 +226,14 @@ describe('remote runner pool routes (#359)', () => {
     expect((await f.call('/v1/queue', undefined, 'p'.repeat(32), 'GET')).status).toBe(401);
     expect(warn.mock.calls.map(c => c[0])).toContain(JSON.stringify({ event: 'runner-pool-auth-failed', failuresThisMinute: 1 }));
   });
+  it('accepts a claim with or without the runner version and refuses a malformed one (#1151)', async () => {
+    const f = await poolServer(async () => null);
+    expect((await f.call('/v1/runner-pool/claim', { slot: 'r1', runnerVersion: '2.339.1' })).status).toBe(204);
+    expect((await f.call('/v1/runner-pool/claim', { slot: 'r1' })).status).toBe(204);
+    for (const runnerVersion of ['v2.339.1', '2..1', '2', '1.'.repeat(20) + '1', 2, null])
+      expect((await f.call('/v1/runner-pool/claim', { slot: 'r1', runnerVersion })).status).toBe(400);
+    expect(f.pool.claim.mock.calls).toEqual([['r1', '2.339.1'], ['r1', undefined]]);
+  });
   it('rate limits repeated failed authentication', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const f = await poolServer(async () => 'jit');

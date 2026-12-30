@@ -24,7 +24,7 @@ import type { AcceptanceStore } from './acceptance-store.js';
 import { loadOpsAudit, parseOpsAuditQuery } from './ops-audit.js';
 import { loadOpsReview, previousWeek } from './ops-review.js';
 import { loadIncidents, loadInterventionRate, type IncidentLog } from './incidents.js';
-import type { RemoteRunnerPool } from './runners.js';
+import { runnerVersionPattern, type RemoteRunnerPool } from './runners.js';
 import { rateLimitReset } from './quota.js';
 import { CodexLoginError, type CodexLogin } from './codex-login.js';
 import { OidcError, type GithubOidcVerifier } from './oidc.js';
@@ -336,9 +336,9 @@ export function runtimeServer(options: ServerOptions) {
           send(response, 401, { code: 'UNAUTHORIZED' }); return;
         }
         if (request.method !== 'POST') throw new Error('METHOD');
-        const { slot } = z.strictObject({ slot: z.string().regex(/^[a-z0-9-]{1,40}$/) }).parse(await read(request));
+        const { slot, runnerVersion } = z.strictObject({ slot: z.string().regex(/^[a-z0-9-]{1,40}$/), runnerVersion: z.string().regex(runnerVersionPattern).optional() }).parse(await read(request));
         if (path === '/v1/runner-pool/claim') {
-          const jitconfig = await options.runnerPool.pool.claim(slot);
+          const jitconfig = await options.runnerPool.pool.claim(slot, runnerVersion);
           if (jitconfig === null) { response.writeHead(204, { 'Cache-Control': 'no-store' }); response.end(); return; }
           send(response, 200, { jitconfig }); return;
         }
