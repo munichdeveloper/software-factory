@@ -55,6 +55,7 @@ export class GitHubMergePort implements MergePort {
       .map(p => p.number);
   }
   async configPullRequest(number: number): Promise<ConfigPullRequest> {
+    // One page each: a full list of commits is refused by the config step (merge/config-change.ts), as is any second file.
     const page = { ...this.target, pull_number: number, per_page: 100 };
     const [{ data: pr }, { data: repo }, { data: files }, { data: commits }] = await Promise.all([
       this.api.pulls.get({ ...this.target, pull_number: number }), this.api.repos.get(this.target), this.api.pulls.listFiles(page), this.api.pulls.listCommits(page)

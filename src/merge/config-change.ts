@@ -5,12 +5,17 @@
 import { hash } from '../state/identity.js';
 import { reconstruct } from '../state/reconstruct.js';
 import type { Snapshot } from '../types.js';
+import type { Config } from '../config/index.js';
 import { configBranch, type ConfigPullRequest, type MergeFacts } from './contract.js';
 import { mergeGate } from './gate.js';
 import type { MergeManager } from './manager.js';
-import { behind, blockedLabel, factsKey, type Work } from './shared.js';
+import { behind, blockedLabel, factsKey, passingStates, type Work } from './shared.js';
 
 const conflictHint = 'Der Branch hat Konflikte mit der Basis. Die Factory löst sie nicht auf; bitte im SF Manager eine neue Änderung vorbereiten.';
+
+/** The merge gate, and every check passed: no review judges the check of an external app here, so it gates like any other. */
+const closedGate = (f: MergeFacts, config: Config) => mergeGate(f, config) ??
+  (f.checks.every(c => passingStates.has(c.state)) ? null : 'Mindestens eine weitere Prüfung ist offen oder fehlgeschlagen.');
 
 /** The details of a config pull request of the SF Manager's own bot that changes the config file alone; null for anything else. */
 async function configPullRequest(this: MergeManager, f: MergeFacts): Promise<ConfigPullRequest | null> {
@@ -69,7 +74,7 @@ export async function configStep(this: MergeManager, { f, number, snapshot, pass
     if (await this.updateBranch(f, snapshot, undefined, false, 'Der Branch wurde auf die aktuelle Basis gebracht; der Merge folgt nach den Prüfungen.', conflict)) report.updated++;
     return true;
   }
-  const gate = mergeGate(f, this.config);
+  const gate = closedGate(f, this.config);
   if (gate) return stay('gate', gate);
   if (report.merged >= this.config.merge.maxActionsPerRun) {
     this.waitedForBudget.add(number);
@@ -79,9 +84,11 @@ export async function configStep(this: MergeManager, { f, number, snapshot, pass
   at.phase = 'Stand vor dem Merge prüfen';
   const live = await this.read(number);
   const still = await configPullRequest.call(this, live);
-  const current = this.tasks?.snapshot ? { ...await this.tasks.snapshot(this.config.manager.workflow), runtimeExecutions: snapshot.runtimeExecutions } : snapshot;
+  if (!this.tasks?.snapshot) return stay('waiting', 'Die aktiven Läufe lassen sich vor dem Merge nicht neu lesen; die Factory mergt nicht.');
+  // As the Manager reads it: the temporal engine has no legacy workflow runs to list.
+  const current = { ...await this.tasks.snapshot(this.config.execution.engine === 'temporal' ? null : this.config.manager.workflow), runtimeExecutions: snapshot.runtimeExecutions };
   if (codingActive.call(this, current)) return stay('waiting', busy);
-  if (!still || !onlyBaseUpdates.call(this, live, still.commits) || mergeGate(live, this.config) ||
+  if (!still || !onlyBaseUpdates.call(this, live, still.commits) || closedGate(live, this.config) ||
     hash(factsKey(live)) !== hash(factsKey(f))) return stay('waiting', 'Der Stand des PR hat sich vor dem Merge geändert; der nächste Durchlauf prüft erneut.');
   at.phase = 'GitHub-Merge';
   this.note(number, 'merging');

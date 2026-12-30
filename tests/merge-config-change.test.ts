@@ -20,7 +20,8 @@ function setup() {
   const fail = async (): Promise<never> => { throw new Error('no model may be called'); };
   const reviewer = { review: vi.fn(fail) };
   const notes: string[] = [];
-  const pass = (tasks?: ConstructorParameters<typeof MergeManager>[4]) => new MergeManager(x.api, x.cfg, reviewer, 'test', tasks,
+  const reread = { getIssue: vi.fn(), snapshot: vi.fn(async () => structuredClone(x.snapshot)) } as never;
+  const pass = (tasks: ConstructorParameters<typeof MergeManager>[4] = reread) => new MergeManager(x.api, x.cfg, reviewer, 'test', tasks,
     { configPath, assessor: { assess: fail } as never, objection: { check: fail } as never, observe: (_n, _step, detail) => { if (detail) notes.push(detail); } })
     .run(structuredClone(x.snapshot));
   return { ...x, pr, reviewer, notes, pass };
@@ -96,6 +97,28 @@ describe('config pull requests of the SF Manager', () => {
     expect(await x.pass()).toMatchObject({ merged: 0 });
     x.f.checks.pop(); x.f.labels = ['sf:blocked'];
     expect(await x.pass()).toMatchObject({ merged: 0 });
+    expect(x.api.merge).not.toHaveBeenCalled();
+  });
+
+  it.each(['failure', 'in_progress'])('does not merge while the check of an external app is %s', async state => {
+    const x = setup(); x.f.mergeState = 'UNSTABLE';
+    x.f.checks.push({ name: 'GitGuardian', state, external: true });
+    expect(await x.pass()).toMatchObject({ merged: 0, errors: [] });
+    expect(x.api.merge).not.toHaveBeenCalled();
+    expect(x.notes.join()).toContain('weitere Prüfung');
+  });
+
+  it('does not merge when an external check turned red before the merge', async () => {
+    const x = setup(); let reads = 0;
+    vi.mocked(x.api.facts).mockImplementation(async () => structuredClone(++reads > 1
+      ? { ...x.f, mergeState: 'UNSTABLE', checks: [...x.f.checks, { name: 'GitGuardian', state: 'failure', external: true }] } : x.f));
+    expect(await x.pass()).toMatchObject({ merged: 0, errors: [] });
+    expect(x.api.merge).not.toHaveBeenCalled();
+  });
+
+  it('does not merge when the active runs cannot be read again', async () => {
+    const x = setup();
+    expect(await x.pass({ getIssue: vi.fn() } as never)).toMatchObject({ merged: 0, errors: [] });
     expect(x.api.merge).not.toHaveBeenCalled();
   });
 
