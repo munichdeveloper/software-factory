@@ -28,6 +28,11 @@ export const behind = (f: MergeFacts, config: Config) => config.merge.protection
 export interface MergeOptions {
   /** Only pull requests the Factory published for its own tasks; no adoption by label (an issue-scoped broker). */
   ownedOnly?: boolean;
+  /**
+   * The repository's Factory config file. Set only where the config of the pass is the one of the default branch: it lets
+   * the pass merge the SF Manager's config pull requests (merge/config-change.ts).
+   */
+  configPath?: string;
   /** Assesses the risk class of a head when merge.risk is enabled; without it every assessment fails closed (critical). */
   assessor?: RiskAssessor;
   /** The objection check (#466) for merge.risk.objectionCheckFrom; without it every PR above the threshold waits for a person. */

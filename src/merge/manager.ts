@@ -20,13 +20,14 @@ import { reviewCache, reviewAndAssess } from './review.js';
 import { checkApproval, approvalOnTask, objectionCheck, approverOf, verdictStep, recheckStep, approvalStep } from './approval.js';
 import { failure } from './failure.js';
 import { dokuMark } from './doku.js';
+import { configStep } from './config-change.js';
 
 export { mergeGate } from './gate.js';
 export type { MergeOptions, ReviewHoldPort } from './shared.js';
 
 export class MergeManager {
   constructor(public api: MergePort, public config: Config, public reviewer: MergeReviewer, public correlationId: string,
-    public tasks?: Pick<GitHubPort, 'getIssue'> & Partial<Pick<GitHubPort, 'comments'>>, public options: MergeOptions = {}) {}
+    public tasks?: Pick<GitHubPort, 'getIssue'> & Partial<Pick<GitHubPort, 'comments' | 'snapshot'>>, public options: MergeOptions = {}) {}
   // The steps of the merge pass live in a module each (src/merge/*.ts) and run with this manager as `this`.
   events = events;
   event = event;
@@ -81,6 +82,7 @@ export class MergeManager {
   approvalStep = approvalStep;
   failure = failure;
   dokuMark = dokuMark;
+  configStep = configStep;
   /** The head each pull request had when this pass last read it, and the risk class seen for a head (check runs). */
   heads = new Map<number, string>();
   risks = new Map<string, string>();
@@ -130,6 +132,7 @@ export class MergeManager {
       timeline.push({ pullRequest: number, phases });
       try {
         f = await this.read(number);
+        if (await this.configStep({ f, number, snapshot, pass, at })) continue;
         if (!this.eligible(f, snapshot)) continue;
         const work: Work = { f, number, snapshot, pass, at };
         if (f.state === 'closed') { await this.closedPull(work); continue; }
