@@ -86,9 +86,8 @@ or `failed`, or when its state did not change for 30 minutes.
   - Provider limit or release switch under way (`PROVIDER_HOLD`, `CHATGPT_BUSY`, `SUBSCRIPTION_APPROVAL_REQUIRED`,
     `EXECUTOR_WRAPPER_RELEASE_MISMATCH`, `UNKNOWN_WORKER_DEPLOYMENT_VERSION`): no dead end and not counted; the order waits for the
     Manager to start it.
-
-  Refusals are counted per order since the last real run of the task; a real run resets the count. The dead end opens or updates the
-  `sf:ops` issue (reason `ops-order-refused`) with reason and action, and sends both to Slack once.
+  - Refusals count per order; a real run of the task resets them. The dead end (`sf:ops` issue, reason `ops-order-refused`) names
+    reason and action, and sends both to Slack once.
 - **Run history and minute ceiling** (software-factory#781). The hang context lists the earlier ops runs of the same task version, newest first (at most 12): time of the order, result status, error code and the start of the summary, in an `<untrusted-data>` block within `opsContextMax`. The instruction tells the run: if its finding is the same as that of an earlier run (cause in the infrastructure, nothing to do, the same red check), it reports `blocked` with the reason instead of trying again; that becomes the dead end (a) with the `sf:ops` issue as before. Because subscription runs cost 0 $ and never reach the cost ceiling, the run minutes of all ops runs of the task version (order until result, subscription and API) are summed as well. At `opsMinutesCeiling` (180 minutes, a constant in `ops-agent.ts` next to `opsCostCeilingFactor`, no setting) the task ends as a dead end with an `sf:ops` issue and an escalated incident that name the minutes.
 - **No budget** (software-factory#579): no daily limit and no limit per task version; the cost ceiling above ends a task visibly,
   and the global limit pause (credit, subscription quota, GitHub quota) holds every run. A run whose order could not be written is
