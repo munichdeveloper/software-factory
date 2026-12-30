@@ -91,7 +91,7 @@ describe('lifecycle scenarios', () => {
     await w.finish(execution(w, 1), 'blocked'); await w.tick(); await w.tick();
     expect(w.statusComments(1)[0]).toContain('**Blocked because the worker itself stopped**');
     expect(w.statusComments(1)[0]).toContain('> Worker blocked'); // the worker's reason, as a marked quotation
-    expect(w.statusComments(1)[0]).toContain('remove `harness:blocked`, then apply `harness:ready`');
+    expect(w.statusComments(1)[0]).toContain('create a new task with the changed text and close this one');
     await healthy(w);
   });
   it('announces once in Slack that a task waits only for the grant, and again for a further attempt (software-factory#127)', async () => {
@@ -301,46 +301,35 @@ describe('rework after a failed independent validation', () => {
     await healthy(w);
     expect(w.status(1)).toEqual(['awaiting-pr']);
   });
-  it('does not rework a task that a person blocked, or revised without a grant for the new text, after the failed validation', async () => {
-    for (const change of ['block', 'revise'] as const) {
+  it('does not rework a task that a person blocked after the failed validation', async () => {
+    for (const change of ['block'] as const) {
       const w = new World({ rework: true, readyLabel: true }); w.open(1); w.grant(1); await w.tick();
       await w.finishCoding(execution(w, 1), 'failed');
-      if (change === 'revise') w.revise(1); else w.github.human(1, [...w.issue(1).labels.filter(l => !l.startsWith('harness:') || l === 'harness:managed'), 'harness:blocked']);
+      w.github.human(1, [...w.issue(1).labels.filter(l => !l.startsWith('harness:') || l === 'harness:managed'), 'harness:blocked']);
       await healthy(w);
       expect(attempts(w, 1), change).toHaveLength(1);
       expect(w.running(), change).toEqual([]);
     }
   });
-  it('continues the open pull request when the task is revised while its rework waits (issue #188 step 5, variant A)', async () => {
-    const w = new World({ rework: true }); w.open(1); await w.tick();
-    const first = execution(w, 1);
-    await w.finishCoding(first, 'failed');
-    w.revise(1); await w.tick(); await w.tick(); await w.tick();
-    const second = execution(w, 1);
-    expect(second).not.toBe(first);
-    const input = w.store.rows.get(second)!.snapshot.admission.input;
-    expect(input.contextReferences).toContain(`urn:sf-rework:${first}`);
-    expect(input.taskVersion).not.toBe(w.store.rows.get(first)!.snapshot.admission.input.taskVersion);
-    await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
-    expect(w.status(1)).toEqual(['awaiting-pr']);
-    expect(openPRs(w).map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
-    await healthy(w);
-  });
-  it('needs a fresh grant for the revised text before it continues the open pull request (issue #188 step 5)', async () => {
-    const w = new World({ rework: true, readyLabel: true }); w.open(1); w.grant(1); await w.tick();
-    const first = execution(w, 1);
-    await w.finishCoding(first, 'failed');
-    w.revise(1); await w.tick(); await w.tick();
-    expect(w.running()).toEqual([]);
-    expect(w.status(1)).toEqual(['awaiting-pr']);
-    w.advance(5); w.grant(1); await w.tick(); await w.tick(); await w.tick();
-    const second = execution(w, 1);
-    expect(w.store.rows.get(second)!.snapshot.admission.input.contextReferences).toContain(`urn:sf-rework:${first}`);
-    expect(w.store.rows.get(second)!.snapshot.readyApproval).toBeDefined();
-    expect(w.store.rows.get(second)!.snapshot.readyApproval).not.toEqual(w.store.rows.get(first)!.snapshot.readyApproval);
-    await w.finishCoding(second, 'passed');
-    await healthy(w);
-    expect(w.status(1)).toEqual(['awaiting-pr']);
+  it('reworks with the text the task was started with when it is edited while its rework waits (software-factory#1166)', async () => {
+    for (const readyLabel of [false, true]) {
+      const w = new World({ rework: true, readyLabel }); w.open(1); if (readyLabel) w.grant(1); await w.tick();
+      const first = execution(w, 1), ordered = w.issue(1).body;
+      await w.finishCoding(first, 'failed');
+      w.revise(1); await w.tick(); await w.tick(); await w.tick();
+      const second = execution(w, 1);
+      expect(second).not.toBe(first);
+      const input = w.store.rows.get(second)!.snapshot.admission.input;
+      expect(input.contextReferences).toContain(`urn:sf-rework:${first}`);
+      expect(input.taskVersion).toBe(w.store.rows.get(first)!.snapshot.admission.input.taskVersion);
+      expect(input.description).toBe(ordered);
+      // No new grant: the one that admitted the first run carries the rework.
+      expect(w.store.rows.get(second)!.snapshot.readyApproval).toEqual(w.store.rows.get(first)!.snapshot.readyApproval);
+      await w.finishCoding(second, 'passed'); await w.tick(); await w.tick();
+      expect(w.status(1)).toEqual(['awaiting-pr']);
+      expect(openPRs(w).map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
+      await healthy(w);
+    }
   });
   it('starts one rescue attempt on retryAgents after the reworks are used up, then asks a person (issue #188 step 7)', async () => {
     const w = new World({ rework: true, maxRetries: 1 });
@@ -809,7 +798,8 @@ describe('the broker merges validated pull requests', () => {
     const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);
     await w.finish(first, 'failed', 'WORKER_FAILED'); await w.tick(); await w.tick(); await w.tick();
-    w.open(2, ['harness:managed', 'harness:blocked']); w.issue(1).body += '\nDepends on: #2\n';
+    // A native "blocked by" relation: an edit of the text has no effect any more.
+    w.open(2, ['harness:managed', 'harness:blocked']); w.github.state.nativeDependencies = new Map([[1, [2]]]); w.github.state.dependencyStates.set(2, false);
     orderOpsRun(w);
     await w.tick(); await w.tick();
     const task = reconstruct(await w.github.snapshot(), w.cfg, w.now).find(t => t.issue.number === 1)!;
@@ -891,26 +881,11 @@ describe('the broker merges validated pull requests', () => {
           findings: [{ path: 'Prüfung: test', severity: 'blocking', explanation: 'Die unabhängige Validierung ist fehlgeschlagen. expected 1 to be 2' }] } } }) });
     w.github.state.comments.set(1, rows);
   };
-  it('ends an ops order for a lost run of the previous task version with an open draft pull request with a code in the journal (#867)', async () => {
+  it('starts an ops order although the text was edited after the run (software-factory#1166)', async () => {
     const w = new World({ rework: true, maxRetries: 0 }); w.open(1); await w.tick();
     const first = execution(w, 1);
     await w.finishCoding(first, 'failed'); await w.tick(); await w.tick(); await w.tick();
     const pr = prs(w).filter(p => p.state === 'open')[0]!.number;
-    w.revise(1); await w.tick();
-    orderOpsRework(w, pr, first);
-    const before = w.events(1).filter(e => e.type === 'intent').length;
-    await w.tick(); await w.tick();
-    // The cause: the order names an attempt of the earlier text, so no start picks it up. It ends with a code instead of silence.
-    expect(w.events(1).filter(e => e.type === 'intent').length).toBe(before);
-    expect(w.events(1).filter(e => e.type === 'ops_order_refused')).toEqual([expect.objectContaining({ code: 'OPS_ORDER_SOURCE_OUTDATED', executionId: first })]);
-    await w.tick();
-    expect(w.events(1).filter(e => e.type === 'ops_order_refused')).toHaveLength(1);
-  });
-  it('journals no refusal for an ops order of a successful attempt of the previous task version: it starts as a rework (#867)', async () => {
-    const w = new World({ merging: true, rework: true, maxRetries: 0 }); w.open(1); await w.tick();
-    const first = execution(w, 1);
-    await w.finishCoding(first, 'passed'); await w.tick(); await w.tick();
-    const pr = prs(w)[0]!.number; w.refusedHeads.add(w.pulls.get(pr)!.head);
     w.revise(1); await w.tick();
     orderOpsRework(w, pr, first);
     const before = w.events(1).filter(e => e.type === 'intent').length;
@@ -1058,7 +1033,7 @@ describe('the broker merges validated pull requests', () => {
     expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);
     await healthy(w);
   });
-  it('reworks again after a failed rework of the revised text, on the grant for that text (success, change request, revision, failed rework)', async () => {
+  it('reworks again after a failed rework of an edited task, on its first grant (success, change request, edit, failed rework)', async () => {
     for (const readyLabel of [false, true]) {
       const w = new World({ merging: true, rework: true, readyLabel, maxRetries: 2 }); w.open(1); if (readyLabel) w.grant(1); await w.tick();
       const first = execution(w, 1);
@@ -1066,20 +1041,17 @@ describe('the broker merges validated pull requests', () => {
       const pr = prs(w)[0]!.number;
       await w.mergePass(); w.moveBase(); w.conflictingHeads.add(w.pulls.get(pr)!.head);
       await w.mergePass(); await w.mergePass();
-      // The text is revised (and, where ready is a grant, granted again) before the rework starts: it continues the pull request.
+      // The text is edited before the rework starts: that has no effect, and no new grant is needed.
       w.revise(1); await w.tick();
-      if (readyLabel) { w.advance(5); w.grant(1); }
       await w.tick(); await w.tick();
       const second = execution(w, 1); expect(second).not.toBe(first);
       expect(w.store.rows.get(second)!.snapshot.admission.input.contextReferences).toContain(`urn:sf-rework:${first}`);
       w.timeOut(second); await w.tick(); await w.tick(); await w.tick();
       const third = execution(w, 1); expect([first, second]).not.toContain(third);
       const input = w.store.rows.get(third)!.snapshot.admission.input;
-      expect(input.contextReferences).toEqual(expect.arrayContaining([`urn:sf-rework:${first}`, `urn:sf-retry:${second}`]));
-      expect(input.taskVersion).toBe(w.store.rows.get(second)!.snapshot.admission.input.taskVersion);
-      // The grant for the revised text carries over; the earlier text's grant does not.
-      expect(w.store.rows.get(third)!.snapshot.readyApproval).toEqual(w.store.rows.get(second)!.snapshot.readyApproval);
-      if (readyLabel) expect(w.store.rows.get(third)!.snapshot.readyApproval).not.toEqual(w.store.rows.get(first)!.snapshot.readyApproval);
+      expect(input.contextReferences).toContain(`urn:sf-rework:${first}`);
+      expect(input.taskVersion).toBe(w.store.rows.get(first)!.snapshot.admission.input.taskVersion);
+      expect(w.store.rows.get(third)!.snapshot.readyApproval).toEqual(w.store.rows.get(first)!.snapshot.readyApproval);
       expect(w.events(1).filter(e => e.type === 'admission_rejected')).toEqual([]);
       await w.finishCoding(third, 'passed'); await w.tick(); await w.tick();
       expect(prs(w).filter(p => p.state === 'open').map(p => p.headRefName)).toEqual([`sf/issue-1/${first}`]);

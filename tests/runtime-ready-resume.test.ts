@@ -75,22 +75,28 @@ function fixture() {
     const result: WorkerResult = { contractVersion: '1.0', executionId: input.executionId, issueNumber: 1, status: 'blocked', summary: 'Validation unavailable', artifacts: [], error: null, proposedActions: [] };
     await store.complete(42, input.executionId, result); status.set(row.workflowId, 'COMPLETED');
   };
+  /** The harness rejects the latest request itself: no run, so the text stays editable. */
+  const finishRejected = async () => {
+    const row = [...store.rows.values()].at(-1)!, input = row.snapshot.admission.input;
+    const result: WorkerResult = { contractVersion: '1.0', executionId: input.executionId, issueNumber: 1, status: 'failed', summary: 'Coding request rejected', artifacts: [], error: 'HARNESS_REQUEST_REJECTED', proposedActions: [] };
+    await store.complete(42, input.executionId, result); status.set(row.workflowId, 'COMPLETED');
+  };
   /** The worker of the latest execution fails without a refusal: a real attempt. */
   const finishFailed = async () => {
     const row = [...store.rows.values()].at(-1)!, input = row.snapshot.admission.input;
     const result: WorkerResult = { contractVersion: '1.0', executionId: input.executionId, issueNumber: 1, status: 'failed', summary: 'Tests failed', artifacts: [], error: 'CHECK_FAILED', proposedActions: [] };
     await store.complete(42, input.executionId, result); status.set(row.workflowId, 'COMPLETED');
   };
-  return { cfg, github, store, repo, manager, events, advance, finishBlocked, finishFailed,
+  return { cfg, github, store, repo, manager, events, advance, finishBlocked, finishFailed, finishRejected,
     unknownDeployment: () => { deploymentBuild = 'other'; }, knownDeployment: () => { deploymentBuild = release.buildId; }, failStart: (error: Error) => { startError = error; } };
 }
 const labels = (f: ReturnType<typeof fixture>) => f.github.state.issues[0]!.labels.filter(l => l !== 'harness:managed');
 
-/** First run ends blocked; the human revises the task, clears the block and merges the review PR into a test branch. */
+/** The harness rejects the first request, which is no run; the human revises the task and merges the review PR into a test branch. */
 async function blockedThenRevised(f: ReturnType<typeof fixture>) {
   f.github.human(1, ['harness:managed', 'harness:ready']);
   await f.manager(); expect(labels(f)).toEqual(['harness:running']);
-  await f.finishBlocked(); f.advance(10);
+  await f.finishRejected(); f.advance(10);
   await f.manager(); expect(labels(f)).toEqual(['harness:blocked']);
   f.advance(600);
   f.github.state.prs.push({ number: 14, state: 'open', merged: false, closingIssues: [], referencedIssues: [1], headRefName: 'sf/issue-1/earlier' });
@@ -102,7 +108,7 @@ async function blockedThenRevised(f: ReturnType<typeof fixture>) {
 }
 const intents = (f: ReturnType<typeof fixture>) => f.events().filter(e => e.type === 'intent').length;
 
-describe('resuming a ready-label task after a blocked run (Backofficer#13)', () => {
+describe('resuming a ready-label task after a rejected request (Backofficer#13)', () => {
   it('leaves the grant label to a person after a revision and creates no intent without it', async () => {
     const f = fixture(); await blockedThenRevised(f);
     // Reconciliation once moved awaiting-pr to ready on its own; the runtime then refused that label as a grant.

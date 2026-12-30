@@ -7,6 +7,7 @@ import { hash } from '../state/identity.js';
 import { policyVersion } from '../policies/engine.js';
 import { authorizeDelegation } from '../workers/execute-delegation.js';
 import { decodeEvent } from '../state/events.js';
+import { readFrozenIssue } from '../state/frozen-text.js';
 import { workerResultSchema, type WorkerInput, type WorkerResult } from '../workers/contract.js';
 import { RuntimeStore, type StoredRun } from './store.js';
 import { NoChangesOnContinuation } from './publisher.js';
@@ -145,17 +146,8 @@ export class RuntimeController implements WorkerRuntimePort {
     // request of the attempt where there is one, else the run starts from the base. Other causes keep the check above.
     const opsContinued = opsRework(input) && previous.terminal && previous.snapshot.admission.input.taskVersion === input.taskVersion;
     if (!failedValidation && !reviewed && !opsContinued) throw new Error('REWORK_SOURCE_INVALID');
-    // A revised task may continue the open pull request of an attempt at its earlier text (issue #188 step 5, variant A).
-    // The ready grant of that attempt was for the earlier text: it does not carry over, the revised text needs its own.
-    if (previous.snapshot.admission.input.taskVersion !== input.taskVersion) {
-      const { readyApproval: _grant, ...snapshot } = previous.snapshot; void _grant;
-      // A further rework after a failed rework at the current text names that attempt too (software-factory#355): its
-      // grant was for the current text, so it carries over.
-      const bridgeId = retryOf(input), bridge = bridgeId ? await this.store.get(this.repo.repositoryId, bridgeId) : null;
-      if (bridgeId && (!bridge || bridge.snapshot.admission.input.issueNumber !== input.issueNumber || bridge.snapshot.admission.input.taskVersion !== input.taskVersion ||
-        reworkOf(bridge.snapshot.admission.input) !== previousId || bridge.cancelled || !bridge.terminal || bridge.result?.status === 'success')) throw new Error('REWORK_SOURCE_INVALID');
-      return { ...previous, snapshot: { ...snapshot, ...(bridge?.snapshot.readyApproval ? { readyApproval: bridge.snapshot.readyApproval } : {}) } };
-    }
+    // A rework continues an attempt at the same text: a task keeps the text it was started with (state/frozen-text.ts).
+    if (previous.snapshot.admission.input.taskVersion !== input.taskVersion) throw new Error('REWORK_SOURCE_INVALID');
     return previous;
   }
   /** The Manager journaled on the task that it cancelled exactly this attempt for its time limit. */
@@ -194,7 +186,7 @@ export class RuntimeController implements WorkerRuntimePort {
     if (snapshot.readyApproval) {
       if (snapshot.requireHumanGate || !ready || hash(await ready(snapshot.admission.input.issueNumber, snapshot.readyApproval, (await this.reworked(snapshot.admission.input))?.snapshot.readyApproval)) !== hash(snapshot.readyApproval)) throw new Error('READY_APPROVAL_CHANGED');
     }
-    if (this.repo.repositoryId !== snapshot.repositoryId || this.repo.repository !== snapshot.repository || (await this.base(snapshot.admission.input.issueNumber)) !== snapshot.baseRef || this.repo.executorWorkflow !== snapshot.executorWorkflow || hash(this.repo.allowedPaths ?? null) !== hash(snapshot.allowedPaths ?? null) ||
+    if (this.repo.repositoryId !== snapshot.repositoryId || this.repo.repository !== snapshot.repository || (await this.base(snapshot.admission.input.issueNumber, config)) !== snapshot.baseRef || this.repo.executorWorkflow !== snapshot.executorWorkflow || hash(this.repo.allowedPaths ?? null) !== hash(snapshot.allowedPaths ?? null) ||
       ![this.repo.release, ...(this.repo.retainedReleases ?? [])].some(r => hash(r) === hash(snapshot.release)) || config.execution.engine !== 'temporal' ||
       hash(config) !== snapshot.configHash || policyVersion(config) !== snapshot.admission.policyHash || !await this.baseCurrent(snapshot)) throw new Error('STALE_SNAPSHOT');
     const auth = await authorizeDelegation(this.repo.github, config, snapshot.admission.input.issueNumber, snapshot.admission.input.executionId);
@@ -214,9 +206,9 @@ export class RuntimeController implements WorkerRuntimePort {
    * The branch a task's runs build on: the repository's fixed base ref where one is configured, else the stack branch
    * of a stack part (state/stack.ts), else the default branch (undefined).
    */
-  private async base(issueNumber: number): Promise<string | undefined> {
+  private async base(issueNumber: number, config?: Config): Promise<string | undefined> {
     if (this.repo.baseRef || !this.repo.stackRef) return this.repo.baseRef;
-    const member = stackOf(await this.repo.github.getIssue(issueNumber));
+    const member = stackOf(await readFrozenIssue(this.repo.github, (config ?? await this.repo.config()).manager.trustedActors, issueNumber));
     return member ? stackBranch(member.origin) : undefined;
   }
   get readyIsGrant() { return !!this.repo.readyApproval; }
@@ -312,7 +304,7 @@ export class RuntimeController implements WorkerRuntimePort {
         const release = await this.startRelease();
         if (!release) throw new Error('EXECUTOR_WRAPPER_RELEASE_MISMATCH');
         const admitted = admissionFor(release, admission);
-        const baseRef = await this.base(admission.input.issueNumber);
+        const baseRef = await this.base(admission.input.issueNumber, config);
         const stacked = !!baseRef && baseRef !== this.repo.baseRef && !!this.repo.stackRef;
         const snapshot = snapshotSchema.parse({ version: 1, repositoryId: this.repo.repositoryId, repository: this.repo.repository,
           release, admission: admitted, baseSha: stacked ? await this.repo.stackRef!(baseRef) : await this.repo.baseSha(), specHash: admission.input.taskVersion,

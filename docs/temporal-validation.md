@@ -85,8 +85,8 @@ allowed attempt, the task ends `blocked` with the original statuses, as before.
   the same task and version; the Manager then continues the open pull request or starts from the base. Only review and
   validation rework keep the check above.
 - In ready-label mode the grant that admitted the first attempt covers its rework: same timeline event, consumed only
-  by the Manager, task still in a status the Manager set. A new grant, a removed label, a person's `harness:blocked` or
-  a revised task text ends that coverage. No attempt beyond `maxRetries` is ever started.
+  by the Manager, task still in a status the Manager set. A new grant, a removed label or a person's
+  `harness:blocked` ends that coverage. No attempt beyond `maxRetries` is ever started.
 - The worker receives, as `contextReferences` of the unchanged request contract: the head of the previous attempt's
   branch, the failed checks with exit codes, and the tail of each failed check's output (three checks, 2,700 characters
   each at most, control sequences removed, labelled as untrusted output).
