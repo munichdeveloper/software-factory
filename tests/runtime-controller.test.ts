@@ -176,7 +176,8 @@ describe('Temporal admission, identity and approval', () => {
     await expect(f.controller.gate(f.result.executionId, row.binding, 'attacker', true)).rejects.toThrow('ACTOR_NOT_AUTHORIZED');
     await expect(f.controller.gate(f.result.executionId, 'f'.repeat(64), 'maintainer', true)).rejects.toThrow('STALE_APPROVAL');
     await f.controller.gate(f.result.executionId, row.binding, 'maintainer', true); await expect(f.controller.authorize(row.snapshot, row.binding)).resolves.toBeTruthy();
-    f.github.state.issues[0]!.body += '\nChanged scope'; await expect(f.controller.authorize(row.snapshot, row.binding)).rejects.toThrow('DELEGATION_REVOKED');
+    f.github.state.issues[0]!.body += '\nChanged scope'; await expect(f.controller.authorize(row.snapshot, row.binding)).resolves.toBeTruthy();
+    f.github.state.issues[0]!.state = 'closed'; await expect(f.controller.authorize(row.snapshot, row.binding)).rejects.toThrow('DELEGATION_REVOKED');
   });
   it('preserves a retained old release, but blocks unreviewed release/config/base changes', async () => {
     const f = await fixture(false); await f.controller.start(f.admission); const row = f.store.row!;

@@ -35,6 +35,10 @@ export interface Issue { number: number; title: string; body: string; state: 'op
   dokuLabelActors?: string[];
   /** When `harness:ready` was last applied, from the native timeline. */
   readyAt?: string;
+  /** Set once a run of the task started (state/frozen-text.ts): title and body are the text of that run, and this is its version. */
+  taskVersion?: string;
+  /** The issue's current title or description differ from the text its run was started with. */
+  textRevised?: boolean;
   /** Title and body changes, read for managed issues; absent only where nothing was read. */
   contentEdits?: ContentEdit[] }
 export interface Comment { id: number; body: string; author: string; createdAt: string }

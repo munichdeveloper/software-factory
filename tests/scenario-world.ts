@@ -144,6 +144,8 @@ export class World {
   /** Every merge the Factory performed: pull request, merged head and the head its review covered. */
   readonly factoryMerges: { pr: number; head: string; reviewed: boolean }[] = [];
   private reviewedHeads = new Set<string>();
+  /** The task text each independent review got. */
+  readonly reviewedTasks: ({ title: string; body: string } | undefined)[] = [];
   /** Heads the independent review asks to change instead of approving. */
   readonly refusedHeads = new Set<string>();
   /** The reason the review gives for a refused head. */
@@ -338,7 +340,8 @@ export class World {
       ready: async (number, head) => { const f = this.pulls.get(number)!; if (f.head !== head) throw new Error('changed'); f.draft = false; this.log.push(`PR ${number} ready`); },
       rerunFailed: async () => 0 };
     // A reviewer that approves acceptable code and asks for an update when the branch is behind.
-    const reviewer = { review: async (input: { facts: MergeFacts }) => {
+    const reviewer = { review: async (input: { facts: MergeFacts; sourceTask?: { title: string; body: string } }) => {
+      this.reviewedTasks.push(input.sourceTask);
       this.reviewedHeads.add(`${input.facts.number}:${input.facts.head}`);
       if (this.refusedHeads.has(input.facts.head)) return { decision: 'request_changes' as const, reason: this.refusalReason,
         findings: [{ path: 'src/change.txt', severity: 'blocking' as const, explanation: 'AVV-Angabe ohne Quelle.' }] };

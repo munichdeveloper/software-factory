@@ -2,6 +2,7 @@
 import type { GitHubPort } from '../github/port.js';
 import type { Config } from '../config/index.js';
 import { decodeEvent } from '../state/events.js';
+import { frozenIssue } from '../state/frozen-text.js';
 import { workerInputSchema, workerResultSchema, type WorkerResult } from './contract.js';
 import type { HarnessPort } from './harness-client.js';
 import { actionId, taskVersion } from '../state/identity.js';
@@ -11,9 +12,10 @@ import type { Action } from '../types.js';
 
 export async function authorizeDelegation(github: GitHubPort, config: Config, issueNumber: number, id: string) {
   if (!config.factory.enabled || config.execution.dryRun || config.autonomy.profile === 'advisory') throw new Error('Worker execution disabled by configuration');
-  const issue = await github.getIssue(issueNumber);
+  const live = await github.getIssue(issueNumber);
   const comments = await github.comments(issueNumber);
   const events = comments.flatMap(c => { const e = decodeEvent(c, config.manager.trustedActors); return e ? [e] : []; });
+  const issue = frozenIssue(live, events);
   const previous = events.find(e => e.data.type === 'result' && e.data.result.executionId === id);
   const event = events.find(e => e.data.type === 'intent' && e.data.input.executionId === id);
   if (event?.data.type !== 'intent') throw new Error('No trusted manager intent for this execution');

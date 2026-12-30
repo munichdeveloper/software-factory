@@ -57,14 +57,17 @@ it('publishes a correlated PR and persists the result once across repeated callb
   expect(f.repo.publish).toHaveBeenCalledTimes(1);
   expect(await prepareCoding(f.gh, f.cfg, f.repo, 1, f.id, 'test')).toBeNull();
 });
-it.each(['policy', 'task', 'block', 'closed'])('reauthorizes before publication after a %s change', async change => {
+it.each(['policy', 'block', 'closed'])('reauthorizes before publication after a %s change', async change => {
   const f = await fixture();
   if (change === 'policy') f.cfg.autonomy.overrides.start_worker = 'deny';
-  if (change === 'task') f.gh.state.issues[0]!.body += 'Changed';
   if (change === 'block') f.gh.labelBlock(1, true);
   if (change === 'closed') f.gh.state.issues[0]!.state = 'closed';
   expect((await publishCoding(f.gh, f.cfg, f.repo, 1, f.id, 'test', base, f.artifact)).status).toBe('cancelled');
   expect(f.repo.publish).not.toHaveBeenCalled();
+});
+it('publishes a started run although the task text was edited (software-factory#1166)', async () => {
+  const f = await fixture(); f.gh.state.issues[0]!.body += 'Changed';
+  expect((await publishCoding(f.gh, f.cfg, f.repo, 1, f.id, 'test', base, f.artifact)).status).toBe('success');
 });
 it('stops stale preparation before giving the worker a request', async () => {
   const f = await fixture(); f.gh.labelBlock(1, true);

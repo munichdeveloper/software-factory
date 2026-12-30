@@ -1,4 +1,5 @@
 import { judgedOnly, requiredNames } from './external-checks.js';
+import { frozenSnapshot, readFrozenIssue } from '../state/frozen-text.js';
 import type { Config } from '../config/index.js';
 import type { Snapshot } from '../types.js';
 import type { GitHubPort } from '../github/port.js';
@@ -27,7 +28,12 @@ export type { MergeOptions, ReviewHoldPort } from './shared.js';
 
 export class MergeManager {
   constructor(public api: MergePort, public config: Config, public reviewer: MergeReviewer, public correlationId: string,
-    public tasks?: Pick<GitHubPort, 'getIssue'> & Partial<Pick<GitHubPort, 'comments' | 'snapshot'>>, public options: MergeOptions = {}) {}
+    public tasks?: Pick<GitHubPort, 'getIssue'> & Partial<Pick<GitHubPort, 'comments' | 'snapshot'>>, public options: MergeOptions = {}) {
+    // Every read of a task sees the text it was started with (state/frozen-text.ts).
+    if (tasks) this.tasks = { getIssue: number => readFrozenIssue(tasks, config.manager.trustedActors, number),
+      ...(tasks.comments ? { comments: (number: number) => tasks.comments!(number) } : {}),
+      ...(tasks.snapshot ? { snapshot: async (workflow: string | null) => frozenSnapshot(await tasks.snapshot!(workflow, config.manager.trustedActors), config.manager.trustedActors) } : {}) };
+  }
   // The steps of the merge pass live in a module each (src/merge/*.ts) and run with this manager as `this`.
   events = events;
   event = event;
@@ -102,7 +108,7 @@ export class MergeManager {
     return f;
   }
   /** One merge pass; its model calls are recorded for analytics under the pull request (and issue) they review. */
-  run(snapshot: Snapshot) { return withLlmContext({}, () => this.pass(snapshot)); }
+  run(snapshot: Snapshot) { return withLlmContext({}, () => this.pass(frozenSnapshot(snapshot, this.config.manager.trustedActors))); }
   /** Pull requests the last pass left for lack of review or merge budget; the next pass handles them first (#381). */
   waitedForBudget = new Set<number>();
   /** Pull requests whose step failed in the last pass; the next pass handles them after all others (#391). */
