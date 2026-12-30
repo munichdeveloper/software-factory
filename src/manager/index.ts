@@ -401,7 +401,12 @@ export class Manager {
           try { await this.options.workerRuntime.preflight(live.number, previous, { escalate, released: !!release }); }
           catch (error) {
             if (!(error instanceof RuntimeAdmissionRejected)) throw error;
-            this.rejections.push({ issueNumber: live.number, code: error.code, recorded: false, ...(error.detail ? { detail: error.detail } : {}) }); return false;
+            this.rejections.push({ issueNumber: live.number, code: error.code, recorded: false, ...(error.detail ? { detail: error.detail } : {}) });
+            // A refused order of the ops agent is journaled with its code (#1167): no intent will ever tell the agent about it.
+            const order = opsRun || rework && task.reworkCause === 'ops' ? task.events.findLast(e => opsRun ? e.data.type === 'ops_run_requested' : e.data.type === 'merge_changes_requested' && e.data.cause === 'ops')?.data : undefined;
+            if ((order?.type === 'ops_run_requested' || order?.type === 'merge_changes_requested') && /^[A-Z][A-Z0-9_]{0,79}$/.test(error.code))
+              await this.event(live.number, `ops-order-refused:${order.reviewKey}:${error.code}`, { type: 'ops_order_refused', reviewKey: order.reviewKey, executionId: id, code: error.code });
+            return false;
           }
         }
         // Intent first. If dispatch or subsequent writes fail, a future run observes this intent AND actual runs.

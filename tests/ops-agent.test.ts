@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { activeRunMaxAgeMs, approvedActions, conflictCause, eventKind, conflictInstruction, conflictRunLimits, detectStuck, heldApprovalOf, opsActionOf, opsAskOf, opsFollowUpOf, maskSecrets, maxIssuesPerDay, OpsAgent, waitReasons, withoutRunText, opsInstruction, opsMinutesCeiling, opsRunContext,
   opsRunContextLimits, StateTracker, stuckAfterMs, untrustedText, type CheckOutput, type AskAnswer, type ConflictRunner, type ConflictRunResult, type OpsActionName, type OpsContext, type OpsIssue,
   type OpsObservation, type OpsPull, type OpsRepository, type OpsStore, type OpsTask } from '../src/runtime/ops-agent.js';
-import { opsContextMax, opsRunDescription } from '../src/runtime/coding-context.js';
+import { opsContextMax, opsRunDescription, opsRunMarker } from '../src/runtime/coding-context.js';
+import { refusalText } from '../src/runtime/ops-refusal.js';
 import { harnessRequestLimits } from '../src/runtime/coding-contract.js';
 import { setLlmCallSink, type LlmCallRecord } from '../src/llm/analytics.js';
 import type { Incident } from '../src/runtime/incidents.js';
@@ -1081,17 +1082,66 @@ describe('ops agent ops run', () => {
     expect(await w.pass()).toMatchObject({ opsRuns: 1, issuesCreated: 0 });
     expect(w.rework).toHaveBeenCalledTimes(4); expect(w.created).toEqual([]);
   });
-  it('orders once more after a first refused ops order, and ends as a dead end naming the code at the second refusal (#855)', async () => {
+  it('orders once more after a refused ops order, with the reason, and reports the dead end when the same code refuses that one too, also after a base update (#1167)', async () => {
     const w = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'], pullRequests: [5] })] } });
     await w.pass(); expect(w.rework).toHaveBeenCalledTimes(1);
-    w.context.opsRefusals = { count: 1, code: 'REWORK_SOURCE_INVALID' };
-    advance(stuckAfterMs / 60000);
+    w.context.opsRefusals = { count: 1, code: 'OPS_ORDER_SOURCE_UNLINKED', order: 'a'.repeat(64) };
     expect(await w.pass()).toMatchObject({ opsRuns: 1, issuesCreated: 0 });
-    w.context.opsRefusals = { count: 2, code: 'REWORK_SOURCE_INVALID' };
-    advance(stuckAfterMs / 60000);
+    expect(w.order(1).context).toContain('Why the last order was refused');
+    expect(w.order(1).context).toContain('nicht die Quelle des offenen Pull Requests');
+    w.context.opsRefusals = { count: 2, code: 'OPS_ORDER_SOURCE_UNLINKED', order: 'b'.repeat(64) };
+    w.obs.pulls[0]!.base = 'd'.repeat(40);
     expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
     expect(w.rework).toHaveBeenCalledTimes(2);
-    expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain('REWORK_SOURCE_INVALID');
+    expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain('OPS_ORDER_SOURCE_UNLINKED'); expect(w.created[0]).toContain('nicht die Quelle');
+  });
+  it('reports a missing or withdrawn grant as a dead end after the first refusal, to the issue and to Slack once (#1167)', async () => {
+    const w = runWorld({ obs: { tasks: [task({ stage: 'awaiting-grant', labels: ['harness:failed'], pullRequests: [5], refusedOrder: 'READY_APPROVAL_REVOKED' })] },
+      context: { opsRefusals: { count: 1, code: 'READY_APPROVAL_REVOKED', order: 'a'.repeat(64) } } });
+    const notify = vi.fn(async (text: string) => { void text; });
+    w.repo.notify = notify;
+    expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
+    await w.pass();
+    expect(w.rework).not.toHaveBeenCalled(); expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0]![0]).toContain('zurückgezogen'); expect(w.created[0]).toContain('`harness:ready` entfernen und neu setzen');
+  });
+  it('keeps waiting on a provider limit or a release switch, without a dead end (#1167)', async () => {
+    for (const code of ['PROVIDER_HOLD', 'EXECUTOR_WRAPPER_RELEASE_MISMATCH']) {
+      const w = runWorld({ obs: { tasks: [task({ stage: 'failed', labels: ['harness:failed'], pullRequests: [5] })] } });
+      await w.pass();
+      w.context.opsRefusals = { count: 3, code, order: 'a'.repeat(64) };
+      expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 0 });
+    }
+  });
+  it('names an unknown refusal code with a neutral sentence (#1167)', () => {
+    expect(refusalText('SOMETHING_NEW')).toEqual({ why: 'Der Lauf wurde mit dem Code SOMETHING_NEW abgelehnt.', action: expect.any(String) });
+  });
+  it('ends the wait for an order the Manager refused or whose start the runtime refused, and resets the count after a real run (#1167)', async () => {
+    const { githubOpsRepository } = await import('../src/runtime/ops-agent-github.js');
+    const comments: { id: number; body: string; user: { login: string }; created_at: string }[] = [];
+    const api = { paginate: async () => comments, issues: { get: async () => ({ data: { body: 'Aufgabentext' } }) } } as never;
+    const port = githubOpsRepository({ repositoryId: 1, repository: 'o/r', api, store: { usageCost: async () => 0 } as never, queue: { view: () => ({ repositories: [] }) } as never,
+      mergePort: () => ({}) as never, config: async () => ({ manager: { trustedActors: ['factory[bot]'] } }) as never });
+    const add = (data: unknown) => { const at = new Date().toISOString(); comments.push({ id: comments.length + 1, user: { login: 'factory[bot]' }, created_at: at,
+      body: encodeEvent({ version: 1, key: `k${comments.length}`, at, correlationId: 'x', data } as never) }); };
+    const order = (key: string) => add({ type: 'ops_run_requested', reviewKey: key.repeat(64) });
+    const intent = (id: string) => add({ type: 'intent', actionId: 'a'.repeat(64), attempt: 0, input: { contractVersion: '1.0', repository: 'o/r', issueNumber: 1, taskVersion: 'f'.repeat(64),
+      description: 'Aufgabe', acceptanceCriteria: ['Done'], contextReferences: [opsRunMarker], executionId: id, allowedActions: ['publish_result'], limits: { timeoutMinutes: 30, maxOutputBytes: 16000 }, operation: 'sha256', worker: 'test' } });
+    const read = () => port.context!({ task: 1, pullRequest: null });
+    order('1'); expect((await read()).activeRun).toBe(true);
+    add({ type: 'ops_order_refused', reviewKey: '1'.repeat(64), executionId: 'b'.repeat(32), code: 'OPS_ORDER_SOURCE_UNLINKED' });
+    expect(await read()).toMatchObject({ activeRun: false, orderNotStarted: false, opsRefusals: { count: 1, code: 'OPS_ORDER_SOURCE_UNLINKED' } });
+    // The start of the next order is refused by the runtime after its intent.
+    order('2'); intent('c'.repeat(32));
+    add({ type: 'dispatch_refused', executionId: 'c'.repeat(32) });
+    add({ type: 'result', result: { contractVersion: '1.0', executionId: 'c'.repeat(32), issueNumber: 1, status: 'failed', summary: 'refused', error: 'CODING_NOT_AUTHORIZED', artifacts: [], proposedActions: [] } });
+    expect(await read()).toMatchObject({ activeRun: false, opsRefusals: { count: 1, code: 'CODING_NOT_AUTHORIZED' } });
+    // A provider limit keeps the order waiting.
+    order('3'); add({ type: 'ops_order_refused', reviewKey: '3'.repeat(64), executionId: 'd'.repeat(32), code: 'PROVIDER_HOLD' });
+    expect((await read()).activeRun).toBe(true);
+    // A real run resets the count.
+    order('4'); intent('e'.repeat(32));
+    expect((await read()).opsRefusals).toBeUndefined();
   });
   it('orders again on the next pass when an order could not be written', async () => {
     const w = runWorld();
