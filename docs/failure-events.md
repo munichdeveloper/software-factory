@@ -39,10 +39,10 @@ Status: **in Umsetzung** (Issue #188, verwandt: #189). Alle Entscheidungen sind 
   Repository in 24 Stunden, nie ein Rettungsversuch für einen Rettungsversuch. Er läuft über den Coding-Executor in
   derselben Sandbox wie jeder Lauf, nicht im Broker-Prozess. Ereignis `rescue_started` (`tier: 3`); `attention_required`
   kommt erst, wenn auch er scheitert. Webhooks bleiben für externe Abnehmer.
-- Schritt 5 umgesetzt (6.2, Variante A): Wird der Issue-Text geändert, während der offene PR eines Versuchs auf eine
-  Nachbesserung wartet, startet die Nachbesserung für die neue Task-Version auf diesem PR (`urn:sf-rework:<alter Versuch>`).
-  Die Freigabe des alten Versuchs gilt nicht für den neuen Text: Wo `harness:ready` eine Freigabe ist, wartet das Issue
-  auf `awaiting-pr`, bis jemand den neuen Text freigibt.
+- Schritt 5 (6.2, Variante A) ist **überholt** (software-factory#1166): Ab dem ersten Lauf behält die Aufgabe den Titel
+  und Text, mit denen sie gestartet wurde. Spätere Änderungen erzeugen keine neue Task-Version. Eine vorgemerkte
+  Nachbesserung läuft mit dem alten Text, und der Statuskommentar sagt
+  „Textänderung nicht übernommen, bitte neue Aufgabe anlegen.“
 - Schritt 6 umgesetzt: Pusht jemand mit Schreibrechten auf den Branch eines blockierten Laufs, prüft die Factory den PR
   neu (unabhängige Validierung, Pflicht-Checks, KI-Review mit Hinweis auf die Reparatur) und kann ihn danach mergen.
 
@@ -172,6 +172,12 @@ Rollout-PRs gelaufen.
 
 ### 6.2 Manueller Neustart bei offener Nachbesserung
 
+**Überholt seit software-factory#1166.** Ab dem ersten Lauf behält die Aufgabe den Titel und Text, mit denen sie
+gestartet wurde (`src/state/frozen-text.ts`). Eine Textänderung erzeugt keine neue Task-Version: Die Nachbesserung läuft
+mit dem alten Text, und der Statuskommentar sagt „Textänderung nicht übernommen, bitte neue Aufgabe anlegen.“ Ändert
+ein Konto ohne Schreibrecht den Text nach der Freigabe, wird zusätzlich die Freigabe entzogen
+([Betriebsübersicht](operations/overview.md)). Der folgende Absatz beschreibt den früheren Stand.
+
 Wird der Issue-Text geändert, während eine Nachbesserung vorgemerkt ist und der zugehörige PR offen ist, verwirft der
 Broker die Nachbesserung nicht still. **Entschieden: Variante A.** Die neue Task-Version übernimmt den offenen PR
 als Ausgangspunkt einer Nachbesserung (wie heute bei `retry_worker` mit `reworkMarker`): der Worker bekommt die neue
@@ -236,4 +242,5 @@ Alle am 19.11.2026 entschieden, unter der Leitlinie aus Abschnitt 3: möglichst 
    (6.3).
 3. **Lärm:** Slack meldet nur, wenn nichts mehr automatisch geht (`attention_required`) und repo-weite
    `start_refused`. Jeder Fehlschlag steht trotzdem im Monitor.
-4. **Manueller Neustart:** Variante A, auf dem offenen PR weiterbauen (6.2).
+4. **Manueller Neustart:** Variante A, auf dem offenen PR weiterbauen (6.2). Überholt seit software-factory#1166: Eine
+   Textänderung nach dem ersten Lauf wird nicht übernommen.

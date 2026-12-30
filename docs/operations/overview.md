@@ -17,9 +17,13 @@ block and never inherits an older automatic origin, even for the same actor.
 Unknown/legacy block provenance is treated as explicit and requires manual clearing.
 
 **A started task keeps its text.** From its first run on, a task is worked on, reviewed and merged with the title and
-description it was started with (software-factory#1166). Later edits have no effect on its version, grant, acceptance
-criteria, dependencies or pull request; while the text differs, the status comment says
-`Textänderung nicht übernommen, bitte neue Aufgabe anlegen.` A change is ordered as a new task, and the old one is
+description it was started with (software-factory#1166). Later edits do not change the text in use: the task's version,
+acceptance criteria, dependencies and pull request stay as they were, and while the text differs, the status comment says
+`Textänderung nicht übernommen, bitte neue Aufgabe anlegen.` They can still cost the approval: if an account without
+write access changes the title or description after the approval, the Manager removes `harness:managed` and
+`harness:ready`, also from a started task (not in a dry run or with the advisory profile), and comments
+`approval withdrawn`; the policy denies every action except `cancel_worker` until a maintainer approves again
+(see [security](../security.md)). A change is ordered as a new task, and the old one is
 closed. Closing the issue still stops a running worker. A start the runtime refused and a request the harness rejected
 (`HARNESS_REQUEST_REJECTED`) are no run: until a run has started, editing works as described below. A start held for the
 subscription approval is none either; a run that failed in the infrastructure was started. The text is taken
