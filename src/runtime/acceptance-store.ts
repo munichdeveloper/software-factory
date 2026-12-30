@@ -92,6 +92,8 @@ export const runRecordSchema = z.strictObject({
   instance: z.string().min(1).max(20).optional(),
   /** Acceptance run (software-factory#778): the state the run was made against. */
   deployedState: deployedStateSchema.optional(),
+  /** Acceptance run that a failed or hanging deployment kept from starting (software-factory#1096): the environment and the commit of the newest deployment; `announced`: its ops issue (or the draft) names the task. */
+  deployBlock: z.strictObject({ environment: z.string(), sha: z.string(), announced: z.boolean() }).optional(),
   /** Doc-check run: the document, the checked commits and the deviations. */
   docCheck: docRunRecordSchema.optional(),
   /** Ui-review run: the design suggestions and what became of each (the defects are `findings`). */

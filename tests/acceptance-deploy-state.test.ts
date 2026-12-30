@@ -109,14 +109,6 @@ describe('deploy state of the acceptance run', () => {
     expect(calls.issues).toHaveLength(1);
     expect((await store.list(3, new Date(now.getTime() + 86400000))).filter(r => r.reason === 'Deploy-Stand passt nicht')).toHaveLength(2);
   });
-  it('treats a failed latest deployment as a deploy problem', async () => {
-    const { port, calls } = setup({ ...good, deployments: [{ sha: sha('e'), createdAt: '2026-12-09T04:00:00Z', state: 'failure' }, ...good.deployments] });
-    const { runner } = await run(port, async () => answer('failed'));
-    await runner.runDaily();
-    expect(calls.issues).toHaveLength(1);
-    expect(calls.issues[0]!.labels).toEqual(['sf:ops']);
-    expect(calls.labels).toEqual([]);
-  });
   it('keeps the ordinary fix follow-up when the state fits', async () => {
     const { port, calls } = setup();
     const { runner } = await run(port, async () => answer('failed', { app: sha('b'), deployment: sha('b'), matches: true, containsMerge: true }));
@@ -124,6 +116,81 @@ describe('deploy state of the acceptance run', () => {
     expect(calls.issues).toHaveLength(1);
     expect(calls.issues[0]!.labels).toEqual(['harness:managed', 'sf:abnahme']);
     expect(calls.labels).toEqual([[1, 'sf:abnahme-fehlgeschlagen']]);
+  });
+});
+
+describe('failed or hanging latest deployment (software-factory#1096)', () => {
+  const broken = (state: string, createdAt = '2026-12-09T04:00:00Z'): Omit<DeployContext, 'problem'> => ({ ...good, deployments: [{ sha: sha('e'), createdAt, state }, ...good.deployments] });
+  const task = (n: number): AcceptanceCandidate => ({ issue: { ...candidate.issue, number: n, title: `Task ${n}` }, pullRequest: { ...candidate.pullRequest, number: 100 + n } });
+  async function pass(context: Omit<DeployContext, 'problem'>, tasks = [candidate], maxTasksPerDay = 5) {
+    const s = setup(context);
+    s.port.config = async () => ({ acceptance: { ...acceptance, maxTasksPerDay } });
+    s.port.candidates = async () => tasks;
+    const store = new AcceptanceStore(await mkdtemp(join(tmpdir(), 'acc-')));
+    let services = 0;
+    const at = async (days: number) => { const time = new Date(now.getTime() + days * 86400000);
+      await new AcceptanceRunner({ ports: () => [s.port], store, service: async () => { services++; return answer('passed'); }, now: () => time, log: () => {} }).runDaily(); };
+    const records = () => store.list(10, new Date(now.getTime() + 2 * 86400000));
+    return { ...s, at, records, services: () => services };
+  }
+
+  it.each([['failure', '2026-12-09T04:59:00Z'], ['error', '2026-12-09T04:59:00Z'], ['in_progress', '2026-12-09T04:29:00Z']])('does not call the service (%s)', async (state, createdAt) => {
+    const s = await pass(broken(state, createdAt));
+    await s.at(0);
+    expect(s.services()).toBe(0);
+    expect(s.calls.comments).toEqual([]);
+    expect(s.calls.labels).toEqual([]);
+    expect(s.calls.issues).toMatchObject([{ labels: ['sf:ops'] }]);
+    expect(s.calls.issues[0]!.body).toContain('nicht gestartet');
+    expect(s.calls.issues[0]!.body).toContain(`Letztes erfolgreiches Deployment: ${sha('b')}`);
+    expect(await s.records()).toMatchObject([{ status: 'deferred', reason: 'Deploy-Stand passt nicht', outcome: 'not_testable', costUsd: 0, followUpIssue: 901,
+      deployBlock: { environment: 'production', sha: sha('e') } }]);
+  });
+
+  it('does not count against maxTasksPerDay and is not tried twice on a day', async () => {
+    const context = broken('failure');
+    const s = await pass(context, [task(1), task(2)], 1);
+    await s.at(0); await s.at(0);
+    expect(await s.records()).toHaveLength(2);
+    expect((await s.records()).reduce((sum, r) => sum + r.costUsd, 0)).toBe(0);
+    // The deploy recovers on the same day: the limit of one task is still free for one that was not tried.
+    s.port.candidates = async () => [task(1), task(2), task(3)];
+    context.deployments.shift();
+    await s.at(0);
+    expect(s.services()).toBe(1);
+    expect((await s.records()).filter(r => r.status === 'completed').map(r => r.issue)).toEqual([3]);
+  });
+
+  it('opens one ops issue per deployment and comments once per further task', async () => {
+    const s = await pass(broken('failure'), [task(1), task(2)]);
+    await s.at(0);
+    expect(s.calls.issues).toHaveLength(1);
+    expect(s.calls.issues[0]!.body).toContain('#1 (PR #101)');
+    expect(s.calls.comments).toHaveLength(1);
+    expect(s.calls.comments[0]![0]).toBe(901);
+    expect(s.calls.comments[0]![1]).toContain('#2 (PR #102)');
+    await s.at(1);
+    expect(s.calls.issues).toHaveLength(1);
+    expect(s.calls.comments).toHaveLength(1);
+    expect(await s.records()).toHaveLength(4);
+  });
+
+  it('retries a failed comment in a later pass', async () => {
+    const s = await pass(broken('failure'), [task(1), task(2)]);
+    const comment = s.port.comment;
+    s.port.comment = async () => { throw new Error('down'); };
+    await s.at(0);
+    s.port.comment = comment;
+    await s.at(1); await s.at(2);
+    expect(s.calls.comments.map(c => c[0])).toEqual([901]);
+  });
+
+  it('starts the run without a deploy context', async () => {
+    const s = await pass(broken('failure'));
+    delete s.port.deployContext;
+    await s.at(0);
+    expect(s.services()).toBe(1);
+    expect(s.calls.labels).toEqual([[1, 'sf:abgenommen']]);
   });
 });
 

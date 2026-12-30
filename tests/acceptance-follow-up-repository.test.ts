@@ -36,7 +36,7 @@ async function setup(options: { key?: boolean; service?: ServiceResponse } = {})
   const run = async (offset = 0) => { state.at = new Date(now.getTime() + offset * day);
     await new AcceptanceRunner({ ports: () => [port], store, service: async () => state.service, now: () => state.at, log: e => { logs.push(e); } }).runDaily(); };
   const records = () => store.list(30, state.at);
-  return { store, state, own, companion, comments, labels, logs, run, records, repo };
+  return { port, store, state, own, companion, comments, labels, logs, run, records, repo };
 }
 
 describe('acceptance.followUpRepository', () => {
@@ -87,11 +87,28 @@ describe('acceptance.followUpRepository', () => {
     expect(s.comments[0]).toContain('Ops-Issue: liegt im privaten Repo.');
   });
 
+  it('comments once per further task after a pending deploy issue was created', async () => {
+    const s = await setup();
+    const comments: [number, string][] = [];
+    s.repo.comment = async (n, body) => { comments.push([n, body]); };
+    s.port.candidates = async () => [task, { issue: { ...task.issue, number: 8 }, pullRequest: { ...task.pullRequest, number: 108 } }];
+    s.state.deployFailed = true; s.state.reachable = false;
+    await s.run();
+    expect(s.companion).toEqual([]);
+    expect((await s.records()).filter(r => r.pendingIssue)).toHaveLength(1);
+    s.state.reachable = true;
+    await s.run(1); await s.run(2);
+    expect(s.companion).toHaveLength(1);
+    expect(s.companion[0]!.body).toContain('o/app#7 (PR o/app#107)');
+    expect(comments).toEqual([[1, expect.stringContaining('o/app#8 (PR o/app#108)')]]);
+    expect(s.own).toEqual([]);
+  });
+
   it('creates „Deploy-Stand passt nicht“ there once', async () => {
     const s = await setup(); s.state.deployFailed = true;
     await s.run(); await s.run(1);
     expect(s.own).toEqual([]);
-    expect(s.companion).toMatchObject([{ title: 'Deploy-Stand passt nicht: Task 7', labels: ['sf:ops'] }]);
+    expect(s.companion).toMatchObject([{ title: 'Deploy-Stand passt nicht: Deployment sha8 (production)', labels: ['sf:ops'] }]);
     expect(s.companion[0]!.body).toContain('o/app#7 (PR o/app#107)');
   });
 
