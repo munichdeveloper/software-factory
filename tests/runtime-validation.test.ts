@@ -96,6 +96,16 @@ it('does not pass a Maven project whose tests fail or that has no POM, and keeps
   expect(() => validationPlanSchema.parse({ profile: 'npm', javaVersion: '21' })).toThrow();
   expect(() => validationPlanSchema.parse({ profile: 'maven', javaVersion: '11' })).toThrow();
 });
+it('gives every check step the rest of the plan time, so a step may run longer than 300 seconds', async () => {
+  const f = await fixture(), plan = validationPlanSchema.parse({ profile: 'npm-docker', composeProjectPrefix: 'application-ci', timeoutMinutes: 20 }); await materializeCodingArtifact(f.root, f.artifact, f.request);
+  const limits = new Map<string, number>();
+  const report = await runCodingValidation({ target: f.root, artifact: f.artifact, plan, workflowRunId: 25, hosted: true,
+    command: async (name, _args, seconds) => { limits.set(name, seconds); return name === 'test' ? 124 : 0; } });
+  for (const name of ['install', 'test', 'build', 'compose-config', 'docker-start', 'docker-smoke']) {
+    expect(limits.get(name)).toBeGreaterThan(1100); expect(limits.get(name)).toBeLessThanOrEqual(1200);
+  }
+  expect(report.checks.find(c => c.name === 'test')).toMatchObject({ status: 'failed', exitCode: 124, cause: 'timeout' });
+});
 const generatedPlan = () => validationPlanSchema.parse({ generated: [{ command: 'npm run bundle', paths: ['bundle'] }] });
 it('fails a plan whose generated files differ after regeneration, restores them and names command and paths', async () => {
   const f = await fixture(); await materializeCodingArtifact(f.root, f.artifact, f.request); const notes: string[] = [];

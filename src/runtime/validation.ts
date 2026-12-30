@@ -143,7 +143,7 @@ export async function runCodingValidation(options: { target: string; artifact: C
   if (options.docPaths?.length && artifact.changes.every(c => options.docPaths!.some(p => underDocPath(c.path, p))))
     return validationReportSchema.parse({ ...report, status: 'passed', reason: 'DOCS_ONLY', checks: [{ name: 'source-integrity', status: 'passed', exitCode: 0 }], workspaceUnchanged: true });
   const started = Date.now(), budget = plan.timeoutMinutes * 60;
-  const check = async (name: ValidationReport['checks'][number]['name'], args: string[], limit = 300) => {
+  const check = async (name: ValidationReport['checks'][number]['name'], args: string[], limit = budget) => {
     const remaining = Math.floor(budget - (Date.now() - started) / 1000);
     const exitCode = remaining > 0 ? await command(name, args, Math.min(limit, remaining), environment, capture(name)).catch(() => -1) : -1;
     const cause = exitCode === 0 ? null : environmentCause(exitCode, outputs.get(name) ?? '');
@@ -175,9 +175,9 @@ export async function runCodingValidation(options: { target: string; artifact: C
       report.status = 'failed'; report.reason = 'CHECK_FAILED';
       // validate resolves the project model; package builds every module without tests; verify runs unit and
       // integration tests (Testcontainers reach the disposable runner's Docker).
-      if (await check('install', [...mvn, 'validate'], 600)) {
-        await check('build', [...mvn, '-DskipTests', 'package'], 1200);
-        await check('test', [...mvn, 'verify'], 1500);
+      if (await check('install', [...mvn, 'validate'])) {
+        await check('build', [...mvn, '-DskipTests', 'package']);
+        await check('test', [...mvn, 'verify']);
       }
     } else {
       const packageFile = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as { scripts?: Record<string, string> };
@@ -226,9 +226,9 @@ export async function runCodingValidation(options: { target: string; artifact: C
         } else report.checks.push({ name: 'browser', status: 'skipped', exitCode: null });
         if (plan.profile === 'npm-docker') {
           const compose = ['docker', 'compose', '--file', 'compose.yaml', '--project-name', environment.COMPOSE_PROJECT_NAME];
-          if (await check('compose-config', [...compose, 'config', '--quiet'], 60)) {
+          if (await check('compose-config', [...compose, 'config', '--quiet'])) {
             docker = true;
-            if (await check('docker-start', [...compose, 'up', '--build', '-d', '--wait', '--wait-timeout', '180'], 600)) await check('docker-smoke', ['node', 'tests/docker-smoke.mjs'], 300);
+            if (await check('docker-start', [...compose, 'up', '--build', '-d', '--wait', '--wait-timeout', '180'])) await check('docker-smoke', ['node', 'tests/docker-smoke.mjs']);
           }
         }
       }
