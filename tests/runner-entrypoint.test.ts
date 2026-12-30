@@ -18,9 +18,10 @@ describe.skipIf(process.platform !== 'linux')('runner entrypoint: installed vers
   afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 
   it('starts the listener only as runner', () => {
-    const calls = script.split('\n').filter(line => !line.trimStart().startsWith('#') && line.includes('Runner.Listener'));
-    expect(calls.length).toBeGreaterThan(0);
-    for (const line of calls) expect(line).toContain(asRunner);
+    const code = script.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n');
+    expect(code).toContain(asRunner);
+    // Call by call, not line by line: a second call next to a correct one must not pass.
+    expect(code.replaceAll(asRunner, '')).not.toContain('Runner.Listener');
   });
 
   it('writes only the version number that the call as runner printed', async () => {

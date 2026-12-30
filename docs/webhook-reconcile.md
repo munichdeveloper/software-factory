@@ -83,7 +83,8 @@ Die Entprellung fängt das ab. Wenn das in den Logs zu viel wird, filtert der Ma
   setzt 900 s (15 min). Er fängt verlorene Webhooks, einen ausgefallenen Manager und zeitgesteuerte Dinge ab.
 - **Nudge-Endpunkt** `POST /v1/repositories/{id}/nudge`: Body optional `{event}` (Muster
   `^[a-z_]{1,40}(\.[a-z_]{1,40})?$`). Antwort 202 `{repositoryId, accepted: true}`; 404, wenn kein Nudge konfiguriert ist;
-  `UNKNOWN_REPOSITORY` bei unbekanntem Repo. Der Broker loggt `factory-nudge` mit `trigger` (= `event`). Auch
+  409 `{code: "RUNTIME_OPERATION_BLOCKED"}` bei unbekanntem Repo (`UNKNOWN_REPOSITORY` steht nur als `reason` in der
+  Logzeile `factory-runtime-blocked`); 400 `{code: "INVALID_REQUEST"}` bei ungültiger Eingabe. Der Broker loggt `factory-nudge` mit `trigger` (= `event`). Auch
   `/v1/worker/publish` löst einen Nudge aus, wenn unter den Artefakten eine PR-URL steht: Log `factory-nudge` mit
   `trigger: "result.published"` und `accepted` (#919).
 - **Zeitbasierte Prüfungen unabhängig vom Takt (umgesetzt).** Der Sanity-Check misst Serien in Zeit, nicht in
