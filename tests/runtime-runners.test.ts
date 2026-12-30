@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { persistentPoolLog, refusedForBilling, RemoteRunnerPool, RunnerDispenser, RunnerFallback, runnerLabel, runPageSize, startRunnerFallback, type RunnerJob, type RunnerRepositoryPort, type RunnerRun } from '../src/runtime/runners.js';
+import { latestRunnerRelease, persistentPoolLog, refusedForBilling, RemoteRunnerPool, RunnerDispenser, RunnerFallback, runnerLabel, runPageSize, startRunnerFallback, type RunnerJob, type RunnerRepositoryPort, type RunnerRun } from '../src/runtime/runners.js';
 
 const refusedJob = (runId: number): RunnerJob => ({ id: runId * 10, runId, status: 'completed', conclusion: 'failure', labels: ['ubuntu-latest'],
   runnerId: null, steps: 0, startedAt: '2026-11-17T15:08:58Z', completedAt: '2026-11-17T15:09:00Z' });
@@ -547,5 +547,98 @@ describe('pool dispensing after a restart, coding priority and wait log (#755)',
     const third = persistentPoolLog(file, { now: () => now, out: () => {} });
     third({ event: 'later' });
     await vi.waitFor(async () => { const text = await readFile(file, 'utf8'); expect(text).toContain('later'); expect(text).not.toContain('runner-dispensed'); });
+  });
+});
+
+describe('runner version and pool contact warnings (#1151)', () => {
+  const day = 86400000, published = Date.parse('2026-12-01T12:00:00Z');
+  const release = { version: '2.339.1', publishedAt: new Date(published).toISOString() };
+  const setup = async (stateFile?: string) => {
+    const posts: string[] = [], log: Record<string, unknown>[] = [];
+    const t = { now: published + 11 * day, slack: true, lookups: 0, lookupFails: false };
+    const make = () => new RemoteRunnerPool(new RunnerFallback([], { ...quiet, alerts: { post: async text => { if (!t.slack) throw new Error('SLACK_DELIVERY_FAILED'); posts.push(text); } } }), null, {
+      now: () => t.now, log: line => log.push(line), ...(stateFile ? { stateFile } : {}),
+      latestRelease: async () => { t.lookups++; if (t.lookupFails) throw Object.assign(new Error('x'), { status: 403 }); return release; },
+    });
+    return { posts, log, t, make, pool: make() };
+  };
+  const stateFile = async () => join(await mkdtemp(join(tmpdir(), 'sf-watch-')), 'state.json');
+
+  it('warns about an outdated slot with the date jobs stop, only after ten days', async () => {
+    const { posts, t, pool } = await setup();
+    t.now = published + 10 * day;
+    await pool.claim('r1', '2.338.0'); await pool.claim('r2', '2.339.1');
+    await pool.watch.check();
+    expect(posts).toEqual([]);
+    t.now += day;
+    await pool.claim('r1', '2.338.0'); await pool.claim('r2', '2.339.1');
+    await pool.watch.check();
+    expect(posts).toHaveLength(1);
+    for (const part of ['Slot r1', '2.338.0', '2.339.1', '31.12.2026']) expect(posts[0]).toContain(part);
+  });
+  it('repeats a finding after seven days at the earliest, also across a restart, and retries a failed delivery', async () => {
+    const { posts, t, make, pool } = await setup(await stateFile());
+    t.slack = false;
+    await pool.claim('r1', '2.9.0'); await pool.watch.check();
+    t.slack = true;
+    await pool.watch.check(); await pool.watch.flush();
+    expect(posts).toHaveLength(1);
+    const restarted = make();
+    t.now += 7 * day - 1;
+    await restarted.claim('r1', '2.9.0'); await restarted.watch.check();
+    expect(posts).toHaveLength(1);
+    t.now += 1;
+    await restarted.watch.check();
+    expect(posts).toHaveLength(2);
+  });
+  it('reports a silent slot once, also across a restart, and again only after it was back', async () => {
+    const { posts, t, make, pool } = await setup(await stateFile());
+    t.now = published;
+    await pool.claim('r1'); await pool.watch.flush();
+    t.now += day;
+    await pool.watch.check();
+    expect(posts).toEqual([]);
+    t.now += 1; t.slack = false;
+    await pool.watch.check();
+    t.slack = true;
+    await pool.watch.check(); await pool.watch.check(); await pool.watch.flush();
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toContain('antwortet nicht'); expect(posts[0]).toContain('Slot r1');
+    const restarted = make();
+    await restarted.watch.check();
+    expect(posts).toHaveLength(1);
+    restarted.release('r1'); await restarted.watch.flush();
+    t.now += day + 1;
+    await make().watch.check();
+    expect(posts).toHaveLength(2);
+  });
+  it('gives no version warning for an agent without the field', async () => {
+    const { posts, pool } = await setup();
+    await pool.claim('r1'); pool.release('r1');
+    await pool.watch.check();
+    expect(posts).toEqual([]);
+  });
+  it('logs a failed release lookup, keeps claims working, tries again and then reads at most every 12 hours', async () => {
+    const { posts, log, t, pool } = await setup();
+    t.lookupFails = true;
+    await pool.claim('r1', '2.338.0'); await pool.watch.check();
+    expect(log).toContainEqual({ event: 'runner-release-lookup-failed', reason: 'HTTP_403' });
+    expect(await pool.claim('r1', '2.338.0')).toBeNull();
+    t.lookupFails = false;
+    await pool.watch.check();
+    expect(posts).toHaveLength(1);
+    t.now += day / 2 - 1;
+    await pool.watch.check();
+    expect(t.lookups).toBe(2);
+    t.now += 1;
+    await pool.watch.check();
+    expect(t.lookups).toBe(3);
+  });
+  it('reads tag and publication time of the latest actions/runner release', async () => {
+    const urls: string[] = [];
+    const call = (async (url: string) => { urls.push(url); return Response.json({ tag_name: 'v2.339.1', published_at: release.publishedAt }); }) as typeof fetch;
+    expect(await latestRunnerRelease(call)).toEqual(release);
+    expect(urls).toEqual(['https://api.github.com/repos/actions/runner/releases/latest']);
+    await expect(latestRunnerRelease((async () => new Response(null, { status: 403 })) as typeof fetch)).rejects.toThrow('RELEASE_LOOKUP_FAILED');
   });
 });

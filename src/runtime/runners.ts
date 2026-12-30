@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { appendFile, mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { quota } from './quota.js';
@@ -487,6 +488,131 @@ export class RunnerDispenser {
   }
 }
 
+/** A runner version as a slot reports it and as a release tag names it: digits and dots, short. */
+export const runnerVersionPattern = /^(?=.{3,20}$)[0-9]+(\.[0-9]+){1,3}$/;
+export interface RunnerRelease { version: string; publishedAt: string }
+
+/** The latest release of the public repository actions/runner; unauthenticated, so no token leaves the broker for it. */
+export async function latestRunnerRelease(call: typeof fetch = fetch): Promise<RunnerRelease> {
+  const response = await call('https://api.github.com/repos/actions/runner/releases/latest', {
+    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'software-factory', 'X-GitHub-Api-Version': '2022-11-28' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) throw Object.assign(new Error('RELEASE_LOOKUP_FAILED'), { status: response.status });
+  const body = await response.json() as { tag_name?: unknown; published_at?: unknown };
+  const version = typeof body.tag_name === 'string' ? body.tag_name.replace(/^v/, '') : '';
+  if (!runnerVersionPattern.test(version) || typeof body.published_at !== 'string' || !Number.isFinite(Date.parse(body.published_at))) throw new Error('INVALID_RELEASE');
+  return { version, publishedAt: body.published_at };
+}
+const olderVersion = (a: string, b: string) => {
+  const left = a.split('.').map(Number), right = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(left.length, right.length); i++) if ((left[i] ?? 0) !== (right[i] ?? 0)) return (left[i] ?? 0) < (right[i] ?? 0);
+  return false;
+};
+const dayMs = 86400000, releaseMaxAgeMs = dayMs / 2, outdatedAfterMs = 10 * dayMs, repeatAfterMs = 7 * dayMs, jobsStopAfterMs = 30 * dayMs;
+const silentAfterMs = dayMs, contactSaveMs = 60000;
+const germanDate = (ms: number) => new Intl.DateTimeFormat('de-DE', { timeZone: 'Europe/Berlin', day: '2-digit', month: '2-digit', year: 'numeric' }).format(ms);
+
+interface SlotContact { seenAt: number; version?: string; silentReported?: boolean }
+interface PoolState {
+  slots: Record<string, SlotContact>;
+  /** When each finding (`slot|latest version`) was last delivered. */
+  reported: Record<string, number>;
+  release?: RunnerRelease & { readAt: number };
+}
+export interface RunnerPoolWatchOptions {
+  now?: () => number; log?: (line: Record<string, unknown>) => void;
+  /** Where contacts and delivered warnings survive a broker restart; without it they are kept in memory only. */
+  stateFile?: string;
+  latestRelease?: () => Promise<RunnerRelease>;
+}
+/**
+ * Watches the remote pool from outside (software-factory#1151): GitHub stops giving jobs to a runner that did not install
+ * a release within 30 days, so a slot that stays behind, or a pool that no longer answers, is reported in Slack.
+ */
+export class RunnerPoolWatch {
+  private state: PoolState = { slots: {}, reported: {} };
+  private saved = new Map<string, number>(); private chain: Promise<void> = Promise.resolve();
+  private now: () => number; private log: (line: Record<string, unknown>) => void;
+  constructor(private notify: (text: string) => Promise<boolean>, private options: RunnerPoolWatchOptions = {}) {
+    this.now = options.now ?? Date.now;
+    this.log = options.log ?? (line => console.log(JSON.stringify(line)));
+    if (!options.stateFile) return;
+    try {
+      const stored = JSON.parse(readFileSync(options.stateFile, 'utf8')) as Partial<PoolState>;
+      this.state = { slots: stored.slots ?? {}, reported: stored.reported ?? {}, ...(stored.release ? { release: stored.release } : {}) };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.log({ event: 'runner-state-file-failed', stage: 'read' });
+    }
+  }
+  private save() {
+    const file = this.options.stateFile;
+    if (!file) return;
+    this.chain = this.chain.then(async () => {
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(`${file}.tmp`, JSON.stringify(this.state));
+      await rename(`${file}.tmp`, file);
+    }).catch(() => { this.log({ event: 'runner-state-file-failed', stage: 'write' }); });
+  }
+  /** Resolves once every pending write of the state file has finished. */
+  flush(): Promise<void> { return this.chain; }
+  /** A slot contacted the broker. A claim states the slot's version (or none); a release says nothing about it. */
+  contact(slot: string, claim?: { version: string | undefined }) {
+    const known = this.state.slots[slot], at = this.now(), version = claim ? claim.version : known?.version;
+    this.state.slots[slot] = { seenAt: at, ...(version ? { version } : {}) };
+    if (known && !known.silentReported && known.version === version && at - (this.saved.get(slot) ?? 0) < contactSaveMs) return;
+    this.saved.set(slot, at);
+    this.save();
+  }
+  private async release(): Promise<RunnerRelease | undefined> {
+    const known = this.state.release;
+    if (known && this.now() - known.readAt < releaseMaxAgeMs) return known;
+    try {
+      const latest = await (this.options.latestRelease ?? latestRunnerRelease)();
+      this.state.release = { ...latest, readAt: this.now() };
+      this.save();
+      return this.state.release;
+    } catch (error) {
+      this.log({ event: 'runner-release-lookup-failed', reason: reason(error) });
+      return undefined;
+    }
+  }
+  /** One check: slots that went silent, then slots behind the latest release. A failed delivery is tried again. */
+  async check(): Promise<void> {
+    for (const [slot, contact] of Object.entries(this.state.slots)) {
+      if (contact.silentReported || this.now() - contact.seenAt <= silentAfterMs) continue;
+      const delivered = await this.notify(`SF Runner: Der Runner-Pool antwortet nicht. Slot ${slot} hat sich seit mehr als 24 Stunden nicht beim Broker gemeldet.`);
+      // A contact during the delivery replaced the entry: the slot is back and may be reported again later.
+      if (delivered && this.state.slots[slot] === contact) { contact.silentReported = true; this.save(); }
+    }
+    const latest = await this.release();
+    if (!latest) return;
+    const published = Date.parse(latest.publishedAt);
+    if (this.now() - published <= outdatedAfterMs) return;
+    for (const [key, at] of Object.entries(this.state.reported)) if (this.now() - at >= repeatAfterMs) delete this.state.reported[key];
+    for (const [slot, { seenAt, version }] of Object.entries(this.state.slots)) {
+      // A silent slot's version is old news (the slot may be gone for good); the silence warning covers it.
+      if (!version || this.now() - seenAt > silentAfterMs || !olderVersion(version, latest.version)) continue;
+      const key = `${slot}|${latest.version}`;
+      if (this.state.reported[key] !== undefined) continue;
+      this.log({ event: 'runner-version-outdated', slot, version, latest: latest.version });
+      const delivered = await this.notify(`SF Runner: Slot ${slot} läuft mit actions-runner ${version}, aktuell ist ${latest.version}. `
+        + `Ab dem ${germanDate(published + jobsStopAfterMs)} gibt GitHub diesem Slot keine Jobs mehr, wenn er bis dahin nicht aktualisiert ist.`);
+      if (delivered) { this.state.reported[key] = this.now(); this.save(); }
+    }
+  }
+  /** Checks shortly after the start (live slots have claimed by then) and then hourly; returns the stop function. */
+  start(intervalMs = 3600000, firstMs = 600000): () => void {
+    let stopped = false, timer: NodeJS.Timeout;
+    const run = async () => {
+      try { await this.check(); } catch (error) { this.log({ event: 'runner-pool-watch-failed', reason: reason(error) }); }
+      if (!stopped) timer = setTimeout(() => void run(), intervalMs);
+    };
+    timer = setTimeout(() => void run(), firstMs);
+    return () => { stopped = true; clearTimeout(timer); };
+  }
+}
+
 export type RunnerPoolMode = 'local' | 'remote' | 'draining';
 export interface RemoteRunnerPoolOptions {
   now?: () => number; log?: (line: Record<string, unknown>) => void;
@@ -497,6 +623,8 @@ export interface RemoteRunnerPoolOptions {
   /** How long one demand answer serves further claims: every slot polls, GitHub is asked once (default 30 s). */
   demandMaxAgeMs?: number;
   switchedMaxAgeMs?: number;
+  stateFile?: string;
+  latestRelease?: () => Promise<RunnerRelease>;
 }
 /**
  * Runner pool on another machine (software-factory#359). It cannot share a volume with the broker, so each of its
@@ -511,9 +639,13 @@ export class RemoteRunnerPool {
   /** The last refused configuration per repository, until a configuration for it is handed out again. */
   private failures = new Map<number, string>();
   private now: () => number; private log: (line: Record<string, unknown>) => void;
+  /** Version and last contact per slot, and the warnings about them. */
+  readonly watch: RunnerPoolWatch;
   constructor(private fallback: RunnerFallback, private local: RunnerDispenser | null, private options: RemoteRunnerPoolOptions = {}) {
     this.now = options.now ?? Date.now;
     this.log = options.log ?? (line => console.log(JSON.stringify(line)));
+    this.watch = new RunnerPoolWatch(text => fallback.notify(text), { now: this.now, log: this.log,
+      ...(options.stateFile ? { stateFile: options.stateFile } : {}), ...(options.latestRelease ? { latestRelease: options.latestRelease } : {}) });
   }
   live(): boolean { return this.lastSeen > 0 && this.now() - this.lastSeen <= (this.options.liveWindowMs ?? 300000); }
   /** Configurations handed out within the pickup window, per repository. */
@@ -536,9 +668,10 @@ export class RemoteRunnerPool {
     return value;
   }
   /** One idle slot asks for work: a configuration, or null when no job waits for the pool. */
-  async claim(slot: string): Promise<string | null> {
+  async claim(slot: string, runnerVersion?: string): Promise<string | null> {
     if (!runnerSlotPattern.test(slot)) throw new Error('INVALID_RUNNER_SLOT');
     this.lastSeen = this.now();
+    this.watch.contact(slot, { version: runnerVersion });
     // A slot that asks again is idle: whatever it received before was used or discarded.
     this.issued.delete(slot);
     const demand = await this.currentDemand();
@@ -566,6 +699,7 @@ export class RemoteRunnerPool {
   release(slot: string) {
     if (!runnerSlotPattern.test(slot)) throw new Error('INVALID_RUNNER_SLOT');
     this.lastSeen = this.now();
+    this.watch.contact(slot);
     this.issued.delete(slot);
   }
 }
