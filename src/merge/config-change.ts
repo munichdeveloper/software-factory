@@ -1,0 +1,94 @@
+/**
+ * The SF Manager's config pull requests. A person approved their content in the SF Manager, so no model judges them: the
+ * pass merges them itself once the merge gate is open and no coding run of the repository is active.
+ */
+import { hash } from '../state/identity.js';
+import { reconstruct } from '../state/reconstruct.js';
+import type { Snapshot } from '../types.js';
+import { configBranch, type ConfigPullRequest, type MergeFacts } from './contract.js';
+import { mergeGate } from './gate.js';
+import type { MergeManager } from './manager.js';
+import { behind, blockedLabel, factsKey, type Work } from './shared.js';
+
+const conflictHint = 'Der Branch hat Konflikte mit der Basis. Die Factory löst sie nicht auf; bitte im SF Manager eine neue Änderung vorbereiten.';
+
+/** The details of a config pull request of the SF Manager's own bot that changes the config file alone; null for anything else. */
+async function configPullRequest(this: MergeManager, f: MergeFacts): Promise<ConfigPullRequest | null> {
+  const path = this.options.configPath;
+  if (!path || this.options.ownedOnly || !this.api.configPullRequest || f.state !== 'open' || !f.sameRepository || !configBranch.test(f.headBranch)) return null;
+  const pr = await this.api.configPullRequest(f.number);
+  const ownBot = pr.author.endsWith('[bot]') && pr.author !== 'github-actions[bot]' && this.config.manager.trustedActors.includes(pr.author);
+  const configOnly = pr.files.length === 1 && pr.files[0]!.path === path && pr.files[0]!.status === 'modified';
+  return ownBot && configOnly && pr.defaultBranch === f.baseBranch && pr.head === f.head ? pr : null;
+}
+
+/**
+ * Whether the branch holds only its first commit and base updates of the Factory on top: a merge commit of a trusted
+ * account whose first parent is a head the journal holds a branch update for.
+ */
+function onlyBaseUpdates(this: MergeManager, f: MergeFacts, commits: ConfigPullRequest['commits']): boolean {
+  // GitHub lists at most 100 per page: a longer branch is never a config change with base updates worth verifying.
+  if (!commits.length || commits.length >= 100) return false;
+  const updated = new Set(this.events(f).flatMap(e => e.data.type === 'branch_update' ? [e.data.head] : []));
+  const own = new Set(commits.map(c => c.sha));
+  const first = commits.filter(c => c.parents.length === 1 && !own.has(c.parents[0]!));
+  if (first.length !== 1) return false;
+  let head = first[0]!.sha;
+  for (let i = 1; i < commits.length; i++) {
+    const next = commits.find(c => c.parents.length === 2 && c.parents[0] === head && !own.has(c.parents[1]!));
+    if (!next || !updated.has(head) || !this.config.manager.trustedActors.includes(next.author)) return false;
+    head = next.sha;
+  }
+  return head === f.head;
+}
+
+/** A coding run or rework of the repository is active; a task that only waits for its pull request has none. */
+function codingActive(this: MergeManager, snapshot: Snapshot): boolean {
+  return reconstruct(snapshot, this.config).some(t => t.executions.some(e => e.active));
+}
+
+/** The config step of the merge pass; true when the pull request is a config pull request and therefore done for this pass. */
+export async function configStep(this: MergeManager, { f, number, snapshot, pass, at }: Work): Promise<boolean> {
+  const pr = await configPullRequest.call(this, f);
+  if (!pr) return false;
+  const { report } = pass;
+  const stay = async (step: 'stopped' | 'waiting' | 'gate', why: string) => { this.note(number, step, why); await this.explain(f, why); return true; };
+  at.phase = 'Config-PR prüfen';
+  if (!onlyBaseUpdates.call(this, f, pr.commits)) return stay('stopped', 'Der Branch enthält neben dem ersten Commit weitere Commits, die keine Basis-Aktualisierung der Factory sind; die Factory mergt ihn nicht automatisch.');
+  const conflict = async () => {
+    this.note(number, 'conflict', conflictHint);
+    await this.event(f, 'merge-config-conflict', { type: 'merge_status', head: f.head, base: f.base, reason: conflictHint }, `**Noch kein Merge.** ${conflictHint}`);
+  };
+  if (f.mergeState === 'DIRTY') { await conflict(); return true; }
+  const busy = 'Im Repository läuft noch ein Coding-Lauf oder eine Nacharbeit; der Config-PR wartet bis zu dessen Ende.';
+  if (codingActive.call(this, snapshot)) return stay('waiting', busy);
+  if (this.config.merge.updateBranch && behind(f, this.config) && !f.draft && !blockedLabel(f) && !f.unresolvedThreads.length &&
+    !['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(f.reviewDecision ?? '')) {
+    at.phase = 'Branch-Aktualisierung';
+    this.note(number, 'branch-update', 'Branch wird auf die aktuelle Basis gebracht.');
+    if (await this.updateBranch(f, snapshot, undefined, false, 'Der Branch wurde auf die aktuelle Basis gebracht; der Merge folgt nach den Prüfungen.', conflict)) report.updated++;
+    return true;
+  }
+  const gate = mergeGate(f, this.config);
+  if (gate) return stay('gate', gate);
+  if (report.merged >= this.config.merge.maxActionsPerRun) {
+    this.waitedForBudget.add(number);
+    this.note(number, 'waiting', 'Merge folgt im nächsten Durchlauf gegen die neue Basis (Merge-Kontingent dieses Durchlaufs ausgeschöpft).'); return true;
+  }
+  // Read everything again right before the merge; a change waits for the next pass.
+  at.phase = 'Stand vor dem Merge prüfen';
+  const live = await this.read(number);
+  const still = await configPullRequest.call(this, live);
+  const current = this.tasks?.snapshot ? { ...await this.tasks.snapshot(this.config.manager.workflow), runtimeExecutions: snapshot.runtimeExecutions } : snapshot;
+  if (codingActive.call(this, current)) return stay('waiting', busy);
+  if (!still || !onlyBaseUpdates.call(this, live, still.commits) || mergeGate(live, this.config) ||
+    hash(factsKey(live)) !== hash(factsKey(f))) return stay('waiting', 'Der Stand des PR hat sich vor dem Merge geändert; der nächste Durchlauf prüft erneut.');
+  at.phase = 'GitHub-Merge';
+  this.note(number, 'merging');
+  // A config change is one commit for the base, whatever merge.method says.
+  const sha = await this.api.merge(number, f.head, 'squash'); report.merged++;
+  this.note(number, 'merged');
+  await this.event(live, `merge-completed:${f.head}`, { type: 'merge_completed', prNumber: number, head: f.head, mergeSha: sha },
+    `**Gemergt.** Config-Änderung aus dem SF Manager, ohne KI-Review: \`${sha}\`.`);
+  return true;
+}

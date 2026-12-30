@@ -285,7 +285,10 @@ export async function main(args = process.argv.slice(2)) {
       const source = new GitHubClient(item.repository, token, 30000, fetch, api);
       const github = item.issueNumbers ? new IssueScopedGitHub(source, item.issueNumbers) : source;
       const [owner, repo] = item.repository.split('/') as [string, string];
-      if ((await api.repos.get({ owner, repo })).data.id !== item.repositoryId) throw new Error('REPOSITORY_ID_MISMATCH');
+      const { data: bound } = await api.repos.get({ owner, repo });
+      if (bound.id !== item.repositoryId) throw new Error('REPOSITORY_ID_MISMATCH');
+      // The SF Manager's config pull requests merge only where the config is read from the default branch.
+      const defaultConfigPath = !item.baseRef || item.baseRef === bound.default_branch ? item.configPath : undefined;
       boundItems.add(item);
       addRunnerPort(item, api);
       deployPorts.set(item.repositoryId, githubDeployRunPort(item.repository, api));
@@ -424,7 +427,7 @@ export async function main(args = process.argv.slice(2)) {
       const mergeManager = (config: Config, observe?: MergeObserver, intervention?: (i: MergeIntervention) => void) => new MergeManager(
         new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi, config.merge.additionalBaseBranches, checksReadApi),
         config, reviewer(config), `temporal-merge:${item.repositoryId}`, github,
-        { ownedOnly: !!item.issueNumbers, assessor: assessor(config), objection: objectionChecker(config), ...(observe ? { observe } : {}), ...(intervention ? { intervention } : {}), ...(checkRuns ? { checkRuns, approvals } : {}),
+        { ownedOnly: !!item.issueNumbers, ...(defaultConfigPath ? { configPath: defaultConfigPath } : {}), assessor: assessor(config), objection: objectionChecker(config), ...(observe ? { observe } : {}), ...(intervention ? { intervention } : {}), ...(checkRuns ? { checkRuns, approvals } : {}),
           reviewHold: { held: () => providerHolds.reviewHeld(item), exhausted: accounts => providerHolds.reviewExhausted(item, accounts), succeeded: () => providerHolds.reviewSucceeded(item) } });
       const mergePort = (config: Config) => new GitHubMergePort(item.repository, api, config.factory.scope, config.merge.adoptLabel, fetch, 48 * 3600000, Date.now, config.manager.trustedActors, workflowsApi, config.merge.additionalBaseBranches, checksReadApi);
       const merge = new RuntimeMerge(item.repositoryId, (config, snapshot, observe, intervention) => mergeManager(config, observe, intervention).run(snapshot));

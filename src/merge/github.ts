@@ -2,7 +2,7 @@ import { heldBackTrailer, type HeldBackData } from './held-back.js';
 import { Octokit } from '@octokit/rest';
 import { parse } from 'yaml';
 import { structuredPatch } from 'diff';
-import { emptyChangeError, needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, type ReviewComment, type ReviewInput } from './contract.js';
+import { configBranch, emptyChangeError, needsHumanLabel, type ConfigPullRequest, type MergeFacts, type MergePort, type Predecessor, type ReviewComment, type ReviewInput } from './contract.js';
 import { findingMarker } from './review-comments.js';
 import { isWorkflowFile } from './workflow-risk.js';
 import { safeRepoPath } from './base-files.js';
@@ -50,9 +50,18 @@ export class GitHubMergePort implements MergePort {
   async candidates() {
     const { data: listed } = await this.api.pulls.list({ ...this.target, state: 'all', sort: 'updated', direction: 'desc', per_page: 100 });
     const prs = this.settledAfterMs === undefined ? listed : listed.filter(p => p.state === 'open' || this.now() - Date.parse(p.updated_at) < this.settledAfterMs!);
-    return prs.filter(p => p.labels.some(l => l.name === this.adoptLabel) || p.head.ref.startsWith('sf/issue-'))
+    return prs.filter(p => p.labels.some(l => l.name === this.adoptLabel) || p.head.ref.startsWith('sf/issue-') || (p.state === 'open' && configBranch.test(p.head.ref)))
       .sort((a, b) => Number(b.labels.some(l => l.name === this.adoptLabel)) - Number(a.labels.some(l => l.name === this.adoptLabel)) || a.number - b.number)
       .map(p => p.number);
+  }
+  async configPullRequest(number: number): Promise<ConfigPullRequest> {
+    const page = { ...this.target, pull_number: number, per_page: 100 };
+    const [{ data: pr }, { data: repo }, { data: files }, { data: commits }] = await Promise.all([
+      this.api.pulls.get({ ...this.target, pull_number: number }), this.api.repos.get(this.target), this.api.pulls.listFiles(page), this.api.pulls.listCommits(page)
+    ]);
+    return { author: pr.user?.login ?? '', head: pr.head.sha, defaultBranch: repo.default_branch,
+      files: files.map(f => ({ path: f.filename, status: f.status })),
+      commits: commits.map(c => ({ sha: c.sha, parents: c.parents.map(p => p.sha), author: c.author?.login ?? '' })) };
   }
   async facts(number: number): Promise<MergeFacts> {
     const checkOf = (c: CheckRun) => ({ name: c.name, state: c.status === 'completed' ? c.conclusion ?? 'unknown' : c.status,

@@ -40,6 +40,11 @@ export const plainReview = (review: LocatedReview): MergeReview => ({ decision: 
   findings: review.findings.map(({ path, severity, explanation }) => ({ path, severity, explanation })) });
 /** One inline comment of the GitHub pull request review, on a line of the head version that the diff shows. */
 export interface ReviewComment { path: string; line: number; body: string }
+/** The branch of a config change the SF Manager prepared (merge/config-change.ts). */
+export const configBranch = /^sf-manager\/config\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** What only a config pull request is judged by; `commits` are those on top of the base, in the order GitHub lists them. */
+export interface ConfigPullRequest { author: string; head: string; defaultBranch: string; files: { path: string; status: string }[];
+  commits: { sha: string; parents: string[]; author: string }[] }
 /** `context` error: the head adds nothing to the base. Not a limit: the pull request is closed, not handed to a person. */
 export const emptyChangeError = 'Change set is empty';
 export interface MergeFacts {
@@ -94,6 +99,8 @@ export interface MergePort {
   predecessor?(number: number): Promise<Predecessor | null>;
   candidates(): Promise<number[]>;
   facts(number: number): Promise<MergeFacts>;
+  /** Author, changed files and commits of a pull request on a config branch; lists longer than 100 entries are cut off. */
+  configPullRequest?(number: number): Promise<ConfigPullRequest>;
   /** Throws `emptyChangeError` for an empty comparison, unless `allowEmpty`: held-back files are then the whole change (#1083). */
   context(facts: MergeFacts, maxFiles: number, maxBytes: number, allowEmpty?: boolean): Promise<ReviewInput>;
   /** The files changed from commit `from` to commit `to` (patches clipped; `incomplete` names files cut off or without patch); null when `from` is no ancestor of `to` or GitHub cannot compare. */
