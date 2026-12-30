@@ -106,6 +106,31 @@ it('gives every check step the rest of the plan time, so a step may run longer t
   }
   expect(report.checks.find(c => c.name === 'test')).toMatchObject({ status: 'failed', exitCode: 124, cause: 'timeout' });
 });
+// The named command uses up the whole plan time, so every later step finds none left.
+async function exhaustedRun(last: string, exit: number, output = '') {
+  const f = await fixture(); await materializeCodingArtifact(f.root, f.artifact, f.request);
+  const commands: string[] = [], real = Date.now.bind(Date); let passed = 0;
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + passed);
+  try {
+    const report = await runCodingValidation({ target: f.root, artifact: f.artifact, plan: generatedPlan(), workflowRunId: 26, hosted: false,
+      command: async (name, _args, seconds, _env, capture) => { commands.push(name); if (name !== last) return 0; passed += seconds * 1000 + 1000; capture?.(output); return exit; } });
+    return { report, commands };
+  } finally { clock.mockRestore(); }
+}
+it('records a step that no plan time is left to start as a time limit, so a hanging step orders no rework', async () => {
+  const { report, commands } = await exhaustedRun('test', 124);
+  expect(commands).toEqual(['install', 'test']); expect(report.reason).toBe('TEST_INFRASTRUCTURE_FAILED');
+  for (const name of ['test', 'build']) expect(report.checks.find(c => c.name === name)).toMatchObject({ status: 'failed', exitCode: 124, cause: 'timeout' });
+});
+it('keeps a red test a finding when it used up the plan time', async () => {
+  const { report } = await exhaustedRun('test', 124, 'Tests  1 failed | 9 passed\n');
+  expect(report.reason).toBe('CHECK_FAILED'); expect(report.checks.find(c => c.name === 'test')?.cause).toBeUndefined();
+});
+it('records a generated check that no plan time is left to start as a time limit', async () => {
+  const { report, commands } = await exhaustedRun('build', 0);
+  expect(commands).toEqual(['install', 'test', 'build']); expect(report.reason).toBe('TEST_INFRASTRUCTURE_FAILED');
+  expect(report.checks.find(c => c.name === 'generated')).toMatchObject({ status: 'failed', exitCode: 124, cause: 'timeout', command: 'npm run bundle' });
+});
 const generatedPlan = () => validationPlanSchema.parse({ generated: [{ command: 'npm run bundle', paths: ['bundle'] }] });
 it('fails a plan whose generated files differ after regeneration, restores them and names command and paths', async () => {
   const f = await fixture(); await materializeCodingArtifact(f.root, f.artifact, f.request); const notes: string[] = [];
