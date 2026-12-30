@@ -87,8 +87,8 @@ files or servers. The action is approved in `approvedActions` (`ops-run`); `FACT
 conflict run on the pull request's branch with a fixed short order, without using an attempt of the task, limits in the code:
 one run per pair of head and base, 2 per pull request and day, 10 per repository and day, cost limit
 `workers.coding.maxCostUsd`, model calls recorded as step `ops-agent`), but it is approved only once a runner on the coding
-executor exists. Until then the merge pass reworks every conflict of a Factory pull request itself (`docs/merging.md`; also a draft, a `harness:blocked` or `harness:failed` task and a task without attempts left; it uses no attempt of the task, at most 6 per task over all versions of its text), and a conflict counts as stuck only
-once it was handed over (`sf:needs-human`) or did not change for 30 minutes.
+executor exists. Until then the merge pass reworks every conflict of a Factory pull request itself (`docs/merging.md`; also a draft, a `harness:blocked` or `harness:failed` task and a task without attempts left; it uses no attempt of the task, at most 6 per task over all versions of its text), and a conflict (`mergeState` `DIRTY`) counts as stuck at once
+when it was handed over (merge step `ops`, which is what the merge pass sets, without `sf:needs-human`; or the label `sf:needs-human`), otherwise once it did not change for 30 minutes. With the conflict action approved every conflict counts at once.
 
 **Status comment.** A task whose own pull request the merge review rejected and which cannot rework any more says so ("the independent
 merge review rejected the pull request and no rework is left") instead of "implemented and validated, waiting for a merge".
@@ -139,8 +139,8 @@ reconciliation uses. Settings:
 | `tests/ops-agent.test.ts` | Tests |
 
 **What survives a restart.** When a state was first seen unchanged is kept in the broker process and stored after every pass in
-`factory_ops_seen`; a restarted broker reads it back, so a "state unchanged for 30 minutes" item and a conflict without
-`sf:needs-human` (while the conflict action is not approved, a conflict counts only after 30 minutes unchanged) keep their clock.
+`factory_ops_seen`; a restarted broker reads it back, so a "state unchanged for 30 minutes" item and a conflict that was not
+handed over (neither merge step `ops` nor `sf:needs-human`; while the conflict action is not approved, it counts only after 30 minutes unchanged) keep their clock.
 Labels (`sf:needs-human`, `harness:failed`, `harness:blocked`) and sanity findings are found in the first pass, inbox events in
 the first inbox check. Its actions, limits and issues survive a restart as well (`factory_ops_actions`, `factory_ops_inbox` and
 the marker in each issue). Only the once-per-minute pause of the wake-up is kept in memory.
