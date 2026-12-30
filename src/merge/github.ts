@@ -2,7 +2,7 @@ import { heldBackTrailer, type HeldBackData } from './held-back.js';
 import { Octokit } from '@octokit/rest';
 import { parse } from 'yaml';
 import { structuredPatch } from 'diff';
-import { emptyChangeError, needsHumanLabel, type MergeFacts, type MergePort, type Predecessor, type ReviewComment, type ReviewInput } from './contract.js';
+import { configBranch, emptyChangeError, needsHumanLabel, type ConfigPullRequest, type MergeFacts, type MergePort, type Predecessor, type ReviewComment, type ReviewInput } from './contract.js';
 import { findingMarker } from './review-comments.js';
 import { isWorkflowFile } from './workflow-risk.js';
 import { safeRepoPath } from './base-files.js';
@@ -50,9 +50,33 @@ export class GitHubMergePort implements MergePort {
   async candidates() {
     const { data: listed } = await this.api.pulls.list({ ...this.target, state: 'all', sort: 'updated', direction: 'desc', per_page: 100 });
     const prs = this.settledAfterMs === undefined ? listed : listed.filter(p => p.state === 'open' || this.now() - Date.parse(p.updated_at) < this.settledAfterMs!);
-    return prs.filter(p => p.labels.some(l => l.name === this.adoptLabel) || p.head.ref.startsWith('sf/issue-'))
+    return prs.filter(p => p.labels.some(l => l.name === this.adoptLabel) || p.head.ref.startsWith('sf/issue-') || (p.state === 'open' && configBranch.test(p.head.ref)))
       .sort((a, b) => Number(b.labels.some(l => l.name === this.adoptLabel)) - Number(a.labels.some(l => l.name === this.adoptLabel)) || a.number - b.number)
       .map(p => p.number);
+  }
+  async configPullRequest({ number, base, head }: MergeFacts, path: string): Promise<ConfigPullRequest> {
+    // One page each: a full list of commits is refused by the config step (merge/config-change.ts), as is any second file.
+    const page = { ...this.target, pull_number: number, per_page: 100 };
+    const { data: pr } = await this.api.pulls.get({ ...this.target, pull_number: number });
+    const [{ data: repo }, { data: files }, { data: commits }, { data: activity }] = await Promise.all([
+      this.api.repos.get(this.target), this.api.pulls.listFiles(page), this.api.pulls.listCommits(page),
+      this.api.request('GET /repos/{owner}/{repo}/activity', { ...this.target, ref: `refs/heads/${pr.head.ref}`, per_page: 100 })
+    ]);
+    const contentAt = async (ref: string) => {
+      const { data } = await this.api.repos.getContent({ ...this.target, path, ref });
+      if (!('content' in data) || data.encoding !== 'base64') throw new Error('Config file cannot be read completely');
+      return Buffer.from(data.content, 'base64').toString('utf8');
+    };
+    const first = commits[0];
+    let contents: ConfigPullRequest['contents'];
+    if (first?.parents[0] && first.sha !== head) {
+      const { data: comparison } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${base}...${head}`, per_page: 1 });
+      const [before, own, merged, tip] = await Promise.all([first.parents[0].sha, first.sha, comparison.merge_base_commit.sha, head].map(contentAt));
+      contents = { before: before!, first: own!, base: merged!, head: tip! };
+    }
+    return { author: pr.user?.login ?? '', head: pr.head.sha, defaultBranch: repo.default_branch, files: files.map(f => ({ path: f.filename, status: f.status })),
+      commits: commits.map(c => ({ sha: c.sha, parents: c.parents.map(p => p.sha), author: c.author?.login ?? '' })), ...(contents ? { contents } : {}),
+      pushes: (activity as { after: string; actor?: { login?: string } | null }[]).map(a => ({ after: a.after, actor: a.actor?.login ?? '' })) };
   }
   async facts(number: number): Promise<MergeFacts> {
     const checkOf = (c: CheckRun) => ({ name: c.name, state: c.status === 'completed' ? c.conclusion ?? 'unknown' : c.status,
