@@ -373,9 +373,74 @@ export class AcceptanceRunner {
   }
 
   private async catchUpFollowUps(port: AcceptancePort): Promise<void> {
-    if (!(await port.config()).acceptance?.followUpRepository) return;
+    const acceptance = (await port.config()).acceptance;
+    if (!acceptance) return;
     const records = await this.deps.store.list(acceptanceLimits.retentionDays, this.now(), port.repository);
-    for (const r of records) if (r.pendingIssue) await this.deliverFollowUp(port, r);
+    if (acceptance.followUpRepository) for (const r of records) if (r.pendingIssue) await this.deliverFollowUp(port, r);
+    // Tasks that a deploy problem's ops issue does not name yet (the issue did not exist, or the comment failed).
+    const open = new Map(records.flatMap(r => r.deployBlock && !r.deployBlock.announced ? [[`${r.deployBlock.environment}\n${r.deployBlock.sha}`, r.deployBlock] as const] : []));
+    for (const block of open.values()) await this.announceDeployTasks(port, block);
+  }
+
+  /**
+   * Comments on the ops issue of a deploy problem (software-factory#1096) once for every task that it does not name yet. Without an issue (still a
+   * `pendingIssue`) or after a failed comment the task stays open and a later pass tries again.
+   */
+  private async announceDeployTasks(port: AcceptancePort, problem: { environment: string; sha: string }): Promise<void> {
+    const records = (await this.deps.store.list(acceptanceLimits.retentionDays, this.now(), port.repository))
+      .filter(r => r.deployBlock?.environment === problem.environment && r.deployBlock.sha === problem.sha);
+    const known = records.find(r => r.followUpIssue);
+    if (!known?.followUpIssue) return;
+    const { followUpIssue, followUpRepository } = known;
+    const key = (r: RunRecord) => issueKey(port.repository, r.issueRepository, r.issue);
+    const named = new Set(records.filter(r => r.deployBlock!.announced).map(key));
+    for (const r of records) {
+      if (named.has(key(r))) continue;
+      named.add(key(r));
+      // An issue in the checked repository never names anything of the private one.
+      const task = followUpRepository ? `${r.issueRepository ?? r.repository}#${r.issue} (PR ${r.repository}#${r.pullRequest})`
+        : r.issueRepository ? 'einer Aufgabe im privaten Repo' : `#${r.issue} (PR #${r.pullRequest})`;
+      try {
+        const target = await this.issueTarget(port, followUpRepository);
+        await target.comment(followUpIssue, `Auch die Abnahme von ${task} wurde wegen dieses Deploys nicht gestartet.`);
+        await this.deps.store.write({ ...r, followUpIssue, ...(followUpRepository ? { followUpRepository } : {}), deployBlock: { ...r.deployBlock!, announced: true } });
+      } catch (error) {
+        this.log({ repository: port.repository, issue: r.issue, outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' });
+      }
+    }
+  }
+
+  /**
+   * The newest deployment failed or hangs (software-factory#1096): the service is not called. The run costs nothing, leaves the task untouched and
+   * opens at most one ops issue per environment and commit of that deployment.
+   */
+  private async deferForDeploy(port: AcceptancePort, base: AcceptanceConfig, task: AcceptanceCandidate, record: RunRecord, context: DeployContext, environment: string): Promise<void> {
+    const problem = { environment, sha: context.deployments[0]!.sha };
+    const detail = context.problem === 'failed' ? 'das letzte Deployment ist fehlgeschlagen' : 'das letzte Deployment hängt';
+    const history = await this.deps.store.list(acceptanceLimits.retentionDays, this.now(), port.repository);
+    const same = history.filter(r => r.deployBlock?.environment === problem.environment && r.deployBlock.sha === problem.sha);
+    const known = same.find(r => r.followUpIssue);
+    const key = issueKey(port.repository, record.issueRepository, record.issue);
+    let announced = same.some(r => r.deployBlock!.announced && issueKey(port.repository, r.issueRepository, r.issue) === key);
+    let ops = known?.followUpIssue ?? null;
+    let pendingIssue: RunRecord['pendingIssue'];
+    if (!ops && !same.some(r => r.pendingIssue)) {
+      const slug = base.followUpRepository, from = slug ? port.repository : '';
+      const list = context.deployments.map(d => `- ${d.sha} ${d.createdAt} ${d.state}`).join('\n');
+      const title = `Deploy-Stand passt nicht: Deployment ${problem.sha.slice(0, 7)} (${environment})`.slice(0, 250);
+      const text = `Die Abnahme von ${record.issueRepository ?? from}#${record.issue} (PR ${from}#${record.pullRequest}) wurde nicht gestartet: ${detail}.\n\nUmgebung: ${environment}\nMerge-Commit: ${task.pullRequest.mergeSha}\nLetztes erfolgreiches Deployment: ${context.deployedSha ?? 'keines'}\n\nLetzte Deployments (neueste zuerst):\n${list}\n\nWeitere betroffene Aufgaben folgen als Kommentar. Die Abnahme wird an einem späteren Tag erneut versucht. Bitte den Deploy prüfen.`;
+      if (slug) pendingIssue = { title, body: text, labels: [opsLabel] };
+      else ops = await port.createIssue(title, text, [opsLabel]).catch(() => null);
+      announced = !!(pendingIssue || ops);
+    }
+    const deferred: RunRecord = { ...record, finishedAt: this.now().toISOString(), status: 'deferred', reason: deployMismatchReason, outcome: 'not_testable',
+      summary: `${deployMismatchReason}: ${detail}. Der Lauf wurde nicht gestartet.`, followUpIssue: ops, ...(known?.followUpRepository ? { followUpRepository: known.followUpRepository } : {}),
+      ...(pendingIssue ? { pendingIssue } : {}), deployBlock: { ...problem, announced }, published: { followUp: true, comment: true, label: true } };
+    await this.deps.store.create(deferred.id);
+    if (pendingIssue) await this.deliverFollowUp(port, deferred);
+    else await this.deps.store.write(deferred);
+    await this.announceDeployTasks(port, problem);
+    this.log({ repository: port.repository, issue: record.issue, outcome: 'deploy-state-mismatch', detail });
   }
 
   /**
@@ -466,27 +531,38 @@ export class AcceptanceRunner {
       }
     }
     // maxTasksPerDay counts every attempt of the Berlin day, so a restart of the broker after the daily time never gives a second batch.
-    const attemptsToday = records.filter(r => r.day === day).length, quota = acceptance.maxTasksPerDay - attemptsToday;
+    // A run that a deploy problem kept from starting (software-factory#1096) is no attempt for that limit.
+    const today = records.filter(r => r.day === day), attemptsToday = today.filter(r => !r.deployBlock).length, quota = acceptance.maxTasksPerDay - attemptsToday;
     if (quota <= 0) { this.log({ repository: port.repository, outcome: 'daily-task-limit', attemptsToday }); return 'done'; }
     const source: Parameters<typeof selectAcceptanceTasks>[0] = { candidates: at => this.candidatesOf(port, at), deployed: (...args) => port.deployed(...args), files: n => port.files(n) };
-    const selected = await selectAcceptanceTasks(source, acceptance.maxTasksPerDay + attemptsToday, now,
-      (c, reason) => this.log({ repository: port.repository, issue: c.issue.number, outcome: 'skipped', reason }), acceptance);
-    let taken = 0;
-    for (const task of selected) {
-      if (taken >= quota) break;
-      // One attempt per task and day; a task with a completed run that was not published yet is not run again.
-      // A person's sf:abnahme-wiederholen lifts the earlier result (its label was removed); the attempt of today still counts.
-      const repeat = task.issue.labels.includes(repeatLabel);
-      const key = issueKey(port.repository, task.issue.repository, task.issue.number);
-      if (records.some(r => issueKey(port.repository, r.issueRepository, r.issue) === key && (r.day === day || !repeat && (r.status === 'completed' || r.status === 'escalated')))) continue;
-      const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;
-      if (remaining <= 0.01) { this.log({ repository: port.repository, outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
-      taken++;
-      const state = await this.runTask(port, acceptance, task, Math.min(acceptanceLimits.runUsd, remaining), records);
-      if (state === 'stop') return 'stop';
+    const tried = new Set<string>();
+    let taken = 0, limit = acceptance.maxTasksPerDay + today.length;
+    for (;;) {
+      const selected = await selectAcceptanceTasks(source, limit, now,
+        (c, reason) => this.log({ repository: port.repository, issue: c.issue.number, outcome: 'skipped', reason }), acceptance);
+      let blocked = 0;
+      for (const task of selected) {
+        if (taken >= quota) break;
+        // One attempt per task and day; a task with a completed run that was not published yet is not run again.
+        // A person's sf:abnahme-wiederholen lifts the earlier result (its label was removed); the attempt of today still counts.
+        const repeat = task.issue.labels.includes(repeatLabel);
+        const key = issueKey(port.repository, task.issue.repository, task.issue.number);
+        if (tried.has(key) || records.some(r => issueKey(port.repository, r.issueRepository, r.issue) === key && (r.day === day || !repeat && (r.status === 'completed' || r.status === 'escalated')))) continue;
+        const spent = await this.spentToday(day), remaining = acceptanceLimits.dayUsd - spent;
+        if (remaining <= 0.01) { this.log({ repository: port.repository, outcome: 'daily-cost-limit', spentUsd: spent }); return 'stop'; }
+        tried.add(key);
+        const state = await this.runTask(port, acceptance, task, Math.min(acceptanceLimits.runUsd, remaining), records);
+        if (state === 'stop') return 'stop';
+        if (state === 'blocked') blocked++;
+        else taken++;
+      }
+      // Blocked tasks must not crowd out others (another instance's environment): look further.
+      if (!blocked || taken >= quota || selected.length < limit) {
+        this.log({ repository: port.repository, outcome: 'pass-done', selected: selected.length, run: taken });
+        return 'done';
+      }
+      limit += blocked;
     }
-    this.log({ repository: port.repository, outcome: 'pass-done', selected: selected.length, run: taken });
-    return 'done';
   }
 
   /** The deploy context of a run (software-factory#778); absent when the port or GitHub cannot give it. */
@@ -500,7 +576,7 @@ export class AcceptanceRunner {
     } catch { return undefined; }
   }
 
-  private async runTask(port: AcceptancePort, base: AcceptanceConfig, task: AcceptanceCandidate, budget: number, earlier: RunRecord[]): Promise<'ok' | 'stop'> {
+  private async runTask(port: AcceptancePort, base: AcceptanceConfig, task: AcceptanceCandidate, budget: number, earlier: RunRecord[]): Promise<'ok' | 'stop' | 'blocked'> {
     const now = this.now();
     const chosen = await chooseInstance(base, task.issue.labels, () => port.files(task.pullRequest.number)), acceptance = chosen.acceptance;
     this.log({ repository: port.repository, issue: task.issue.number, outcome: 'instance-chosen', instance: chosen.id ?? 'default' });
@@ -511,12 +587,16 @@ export class AcceptanceRunner {
     const record: RunRecord = { id, repository: port.repository, repositoryId: port.repositoryId, issue: task.issue.number, issueTitle: task.issue.title.slice(0, 300), ...(issueRepository ? { issueRepository } : {}),
       pullRequest: task.pullRequest.number, status: 'running', outcome: null, trigger: this.dailyTrigger, day: berlinTime(now).day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0,
       criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, instance: chosen.id ?? 'default', ...(task.chain ? { chain: task.chain.issues } : {}), published: { followUp: false, comment: false, label: false } };
+    const deployCtx = await this.deployContextOf(port, task.pullRequest.mergeSha, chosen.environment);
+    if (deployCtx?.problem) {
+      await this.deferForDeploy(port, base, task, record, deployCtx, chosen.environment ?? base.deploymentEnvironment ?? 'production');
+      return 'blocked';
+    }
     await this.deps.store.create(id);
     await this.deps.store.write(record);
-    let response: ServiceResponse | null = null, unavailable = false, deployCtx: DeployContext | undefined;
+    let response: ServiceResponse | null = null, unavailable = false;
     const others = otherInstances(base, chosen.id);
     try {
-      deployCtx = await this.deployContextOf(port, task.pullRequest.mergeSha, chosen.environment);
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, ...(chosen.id ? { instance: chosen.id } : {}), ...(others.length ? { otherInstances: others } : {}),
         ...(acceptance.versionUrl ? { versionUrl: acceptance.versionUrl } : {}), ...(deployCtx ? { deployContext: deployCtx } : {}),
         ...(acceptance.notes ? { notes: acceptance.notes } : {}), ...(acceptance.testData ? { testData: acceptance.testData } : {}), ...(acceptance.api ? { api: acceptance.api } : {}), ...(acceptance.database ? { database: acceptance.database } : {}),
@@ -574,14 +654,14 @@ export class AcceptanceRunner {
     const reported = answer.deployedState;
     const deployedState: DeployedState | undefined = deployCtx || reported ? { app: reported?.app ?? notDetermined, deployment: deployCtx?.deployedSha ?? reported?.deployment ?? notDetermined,
       matches: reported?.matches ?? null, containsMerge: deployCtx ? deployCtx.deployedSha !== null && reported?.containsMerge !== false : reported?.containsMerge ?? true } : undefined;
-    if (answer.outcome !== 'passed' && (deployCtx?.problem || deployedState && (deployedState.matches === false || !deployedState.containsMerge))) {
+    if (answer.outcome !== 'passed' && deployedState && (deployedState.matches === false || !deployedState.containsMerge)) {
       // A deploy problem is a possible cause: no fix follow-up. The ops issue is opened once per task; the task is chosen again the next day.
       const reason = deployMismatchReason;
-      const detail = deployCtx?.problem === 'failed' ? 'das letzte Deployment ist fehlgeschlagen' : deployCtx?.problem === 'hanging' ? 'das letzte Deployment hängt' : deployedState?.matches === false ? 'die laufende App passt nicht zum Deployment' : 'das Deployment enthält den Merge nicht';
+      const detail = deployedState.matches === false ? 'die laufende App passt nicht zum Deployment' : 'das Deployment enthält den Merge nicht';
       const slug = base.followUpRepository;
       // With the private repository the number may be on an older record than `earlier` holds (created by the catch-up).
       const history = slug ? await this.deps.store.list(acceptanceLimits.retentionDays, now, port.repository) : earlier;
-      const same = history.filter(r => sameTask(r) && r.reason === reason);
+      const same = history.filter(r => sameTask(r) && r.reason === reason && !r.deployBlock);
       const known = same.find(r => r.followUpIssue);
       const opsRepository = known?.followUpRepository;
       let ops = known?.followUpIssue ?? null;
