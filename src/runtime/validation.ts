@@ -143,9 +143,10 @@ export async function runCodingValidation(options: { target: string; artifact: C
   if (options.docPaths?.length && artifact.changes.every(c => options.docPaths!.some(p => underDocPath(c.path, p))))
     return validationReportSchema.parse({ ...report, status: 'passed', reason: 'DOCS_ONLY', checks: [{ name: 'source-integrity', status: 'passed', exitCode: 0 }], workspaceUnchanged: true });
   const started = Date.now(), budget = plan.timeoutMinutes * 60;
-  const check = async (name: ValidationReport['checks'][number]['name'], args: string[], limit = 300) => {
+  const check = async (name: ValidationReport['checks'][number]['name'], args: string[], limit = budget) => {
     const remaining = Math.floor(budget - (Date.now() - started) / 1000);
-    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit, remaining), environment, capture(name)).catch(() => -1) : -1;
+    // No plan time left: the step is not started and counts as run into its time limit, like one `timeout` ended.
+    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit, remaining), environment, capture(name)).catch(() => -1) : 124;
     const cause = exitCode === 0 ? null : environmentCause(exitCode, outputs.get(name) ?? '');
     if (cause) causes.set(name, { cause, command: args.join(' ').slice(0, 300) });
     record(name, exitCode); return exitCode === 0;
@@ -175,9 +176,9 @@ export async function runCodingValidation(options: { target: string; artifact: C
       report.status = 'failed'; report.reason = 'CHECK_FAILED';
       // validate resolves the project model; package builds every module without tests; verify runs unit and
       // integration tests (Testcontainers reach the disposable runner's Docker).
-      if (await check('install', [...mvn, 'validate'], 600)) {
-        await check('build', [...mvn, '-DskipTests', 'package'], 1200);
-        await check('test', [...mvn, 'verify'], 1500);
+      if (await check('install', [...mvn, 'validate'])) {
+        await check('build', [...mvn, '-DskipTests', 'package']);
+        await check('test', [...mvn, 'verify']);
       }
     } else {
       const packageFile = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as { scripts?: Record<string, string> };
@@ -226,18 +227,19 @@ export async function runCodingValidation(options: { target: string; artifact: C
         } else report.checks.push({ name: 'browser', status: 'skipped', exitCode: null });
         if (plan.profile === 'npm-docker') {
           const compose = ['docker', 'compose', '--file', 'compose.yaml', '--project-name', environment.COMPOSE_PROJECT_NAME];
-          if (await check('compose-config', [...compose, 'config', '--quiet'], 60)) {
+          if (await check('compose-config', [...compose, 'config', '--quiet'])) {
             docker = true;
-            if (await check('docker-start', [...compose, 'up', '--build', '-d', '--wait', '--wait-timeout', '180'], 600)) await check('docker-smoke', ['node', 'tests/docker-smoke.mjs'], 300);
+            if (await check('docker-start', [...compose, 'up', '--build', '-d', '--wait', '--wait-timeout', '180'])) await check('docker-smoke', ['node', 'tests/docker-smoke.mjs']);
           }
         }
       }
     }
     if (plan.generated?.length && report.status === 'failed' && report.checks.length && report.checks.every(c => c.status !== 'failed')) {
-      const messages: string[] = []; let ok = true;
+      const messages: string[] = []; let ok = true, late = '';
       for (const entry of plan.generated) {
         const was = await snapshot(root, entry.paths), remaining = Math.floor(budget - (Date.now() - started) / 1000);
-        const exitCode = remaining > 0 ? await command('generated', entry.command.split(' '), Math.min(600, remaining), environment, capture('generated')).catch(() => -1) : -1;
+        if (remaining <= 0) { late ||= entry.command; continue; }
+        const exitCode = await command('generated', entry.command.split(' '), Math.min(600, remaining), environment, capture('generated')).catch(() => -1);
         const now = await snapshot(root, entry.paths), changed = [...new Set([...was.keys(), ...now.keys()])].filter(path => {
           const a = was.get(path), b = now.get(path); return !a || !b || !a.data.equals(b.data) || a.mode !== b.mode; }).sort();
         if (changed.length) {
@@ -249,7 +251,9 @@ export async function runCodingValidation(options: { target: string; artifact: C
         if (exitCode !== 0 || changed.length) ok = false;
       }
       if (!ok) outputs.set('generated', (outputs.get('generated') ?? '') + messages.join('\n') + '\n');
-      record('generated', ok ? 0 : 1);
+      // Only commands left unstarted: a time limit as in `check`; a finding of an earlier command stays one.
+      if (ok && late) causes.set('generated', { cause: 'timeout', command: late.slice(0, 300) });
+      record('generated', !ok ? 1 : late ? 124 : 0);
       if (!ok) await options.note?.('generated', messages.join('\n') + '\n').catch(() => undefined);
     }
   } catch { report.status = 'unsupported'; report.reason = 'UNSUPPORTED_PROJECT'; }
