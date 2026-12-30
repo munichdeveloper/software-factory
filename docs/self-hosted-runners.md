@@ -137,6 +137,23 @@ GitHub gives jobs only to runners that installed each new release within 30 days
 4. The pool machine takes the change in its nightly update and rebuilds everything once a week
    ([README](../operations/runner-pool/README.md#automatic-updates)).
 
+The broker warns when this chain breaks (software-factory#1151). Each slot writes its installed runner version to
+`/jit/version` when it starts, and the pool agent sends it with every claim (`runnerVersion`, optional; an agent that
+gets status 400 for it claims again without). The broker checks ten minutes after its start and then hourly, and posts
+to `FACTORY_RUNNER_ALERT_CHANNEL` (in German):
+
+- **Outdated slot:** a slot runs a version older than the latest release of `actions/runner` and that release is more
+  than 10 days old. The message names the slot, both versions and the date GitHub stops giving it jobs (publication of
+  the latest release plus 30 days). The same slot and release are reported again after 7 days at the earliest. The
+  latest release is read from GitHub's public API at most every 12 hours; a failed lookup is logged as
+  `runner-release-lookup-failed` and tried again at the next check.
+- **Silent slot:** a slot seen before has not claimed or released for more than 24 hours (the pool does not answer).
+  It is reported once, and again only after it was back in between. A slot removed on purpose is reported once too.
+
+A message Slack did not accept is sent again at the next check. Versions, contacts and delivered warnings are kept in
+`runner-pool-state.json` next to `FACTORY_RUNNER_LOG_FILE`, so they survive a broker restart; without that variable
+they are lost with it.
+
 ### Configuration
 
 | Broker environment             | Meaning                                                        |

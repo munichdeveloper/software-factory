@@ -1,14 +1,17 @@
-/* global process, console, fetch, setTimeout, AbortSignal, URL */
+/* global process, console, fetch, setTimeout, AbortSignal, URL, Buffer */
 // Pool agent of a remote runner pool (software-factory#360). It is the only process of the pool that holds the pool
 // token: it asks the broker for work for each idle slot (POST /v1/runner-pool/claim) and writes the one-job
 // just-in-time configuration into that slot's volume, where the slot's runner takes it exactly as on the runtime host
 // (operations/runner/entrypoint.sh). When a slot is idle again it reports that (POST /v1/runner-pool/release).
 // Jobs run in the runner containers and never see this container, its environment or the token file.
-import { readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const slotPattern = /^[a-z0-9-]{1,40}$/;
 export const tokenPattern = /^[A-Za-z0-9._~+/=-]+$/;
+// The broker accepts exactly this (runnerVersionPattern in src/runtime/runners.ts).
+const versionPattern = /^(?=.{3,20}$)[0-9]+(\.[0-9]+){1,3}$/;
 const exists = path => stat(path).then(() => true, () => false);
 
 /** Slot directories below the slots root; their names are the slot names the broker sees. */
@@ -20,6 +23,21 @@ export async function slots(root) {
 /** A slot is busy while it holds a configuration or its runner runs a job ('busy', written by the runner). */
 export async function busy(root, slot) {
   return await exists(join(root, slot, 'jitconfig')) || await exists(join(root, slot, 'busy'));
+}
+
+/**
+ * The runner version the slot wrote at its start, or undefined. Jobs can write to the slot volume: only the start of a
+ * regular file is read (no link is followed, no pipe blocks), and only a version number is taken from it.
+ */
+export async function version(root, slot) {
+  let file;
+  try {
+    file = await open(join(root, slot, 'version'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (!(await file.stat()).isFile()) return undefined;
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(64), 0, 64, 0);
+    const text = buffer.toString('utf8', 0, bytesRead).trim();
+    return versionPattern.test(text) ? text : undefined;
+  } catch { return undefined; } finally { await file?.close(); }
 }
 
 /**
@@ -38,8 +56,8 @@ export function cause(error) {
 
 export function createAgent({ root, url, token, call = fetch, log = line => console.log(JSON.stringify(line)) }) {
   const known = new Map(), failing = new Set();
-  const post = async (path, slot) => call(`${url.replace(/\/$/, '')}/v1/runner-pool/${path}`, {
-    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ slot }),
+  const post = async (path, slot, extra) => call(`${url.replace(/\/$/, '')}/v1/runner-pool/${path}`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ slot, ...extra }),
     signal: AbortSignal.timeout(30000),
   });
   /** One pass over all slots. Returns the number of configurations written. */
@@ -54,7 +72,10 @@ export function createAgent({ root, url, token, call = fetch, log = line => cons
           log({ event: 'pool-agent-released', slot });
         }
         known.set(slot, 'idle');
-        const response = await post('claim', slot);
+        const runnerVersion = await version(root, slot);
+        let response = await post('claim', slot, runnerVersion && { runnerVersion });
+        // A broker older than the field refuses it: claim without.
+        if (runnerVersion && response.status === 400) response = await post('claim', slot);
         // Successful claims stay silent; say once that the broker answers again after network failures.
         if (failing.delete(slot)) log({ event: 'pool-agent-recovered', slot, status: response.status });
         if (response.status === 204) continue;
