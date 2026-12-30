@@ -37,7 +37,7 @@ function onlyBaseUpdates(this: MergeManager, f: MergeFacts, commits: ConfigPullR
   const updated = new Set(this.events(f).flatMap(e => e.data.type === 'branch_update' ? [e.data.head] : []));
   const own = new Set(commits.map(c => c.sha));
   const first = commits.filter(c => c.parents.length === 1 && !own.has(c.parents[0]!));
-  if (first.length !== 1) return false;
+  if (first.length !== 1 || first[0] !== commits[0]) return false;
   let head = first[0]!.sha;
   for (let i = 1; i < commits.length; i++) {
     const next = commits.find(c => c.parents.length === 2 && c.parents[0] === head && !own.has(c.parents[1]!));
@@ -45,6 +45,20 @@ function onlyBaseUpdates(this: MergeManager, f: MergeFacts, commits: ConfigPullR
     head = next.sha;
   }
   return head === f.head;
+}
+
+/**
+ * Why the branch does not hold the change the SF Manager's bot pushed; null when it does. The pull request stays the bot's
+ * when someone else replaces its commit, and the author of a commit is free text: the account that pushed it counts. A
+ * merge commit can carry any content, so what lands on the base must still be the change of that first commit.
+ */
+function branchProblem(this: MergeManager, f: MergeFacts, pr: ConfigPullRequest): string | null {
+  if (!onlyBaseUpdates.call(this, f, pr.commits)) return 'Der Branch enthält neben dem ersten Commit weitere Commits, die keine Basis-Aktualisierung der Factory sind; die Factory mergt ihn nicht automatisch.';
+  if (!pr.pushes.some(p => p.after === pr.commits[0]!.sha && p.actor === pr.author)) return 'Für den ersten Commit ist kein Push des SF-Manager-Bots belegt; die Factory mergt ihn nicht automatisch.';
+  const file = pr.files[0]!, first = pr.firstFiles[0];
+  if (pr.firstFiles.length !== 1 || first!.path !== file.path || !file.changes || first!.changes !== file.changes)
+    return 'Die Änderung des PR ist nicht die des ersten Commits; die Factory mergt ihn nicht automatisch.';
+  return null;
 }
 
 /** A coding run or rework of the repository is active; a task that only waits for its pull request has none. */
@@ -59,7 +73,8 @@ export async function configStep(this: MergeManager, { f, number, snapshot, pass
   const { report } = pass;
   const stay = async (step: 'stopped' | 'waiting' | 'gate', why: string) => { this.note(number, step, why); await this.explain(f, why); return true; };
   at.phase = 'Config-PR prüfen';
-  if (!onlyBaseUpdates.call(this, f, pr.commits)) return stay('stopped', 'Der Branch enthält neben dem ersten Commit weitere Commits, die keine Basis-Aktualisierung der Factory sind; die Factory mergt ihn nicht automatisch.');
+  const problem = branchProblem.call(this, f, pr);
+  if (problem) return stay('stopped', problem);
   const conflict = async () => {
     this.note(number, 'conflict', conflictHint);
     await this.event(f, 'merge-config-conflict', { type: 'merge_status', head: f.head, base: f.base, reason: conflictHint }, `**Noch kein Merge.** ${conflictHint}`);
@@ -88,7 +103,7 @@ export async function configStep(this: MergeManager, { f, number, snapshot, pass
   // As the Manager reads it: the temporal engine has no legacy workflow runs to list.
   const current = { ...await this.tasks.snapshot(this.config.execution.engine === 'temporal' ? null : this.config.manager.workflow), runtimeExecutions: snapshot.runtimeExecutions };
   if (codingActive.call(this, current)) return stay('waiting', busy);
-  if (!still || !onlyBaseUpdates.call(this, live, still.commits) || closedGate(live, this.config) ||
+  if (!still || branchProblem.call(this, live, still) || closedGate(live, this.config) ||
     hash(factsKey(live)) !== hash(factsKey(f))) return stay('waiting', 'Der Stand des PR hat sich vor dem Merge geändert; der nächste Durchlauf prüft erneut.');
   at.phase = 'GitHub-Merge';
   this.note(number, 'merging');

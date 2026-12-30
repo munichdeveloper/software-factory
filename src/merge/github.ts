@@ -57,12 +57,17 @@ export class GitHubMergePort implements MergePort {
   async configPullRequest(number: number): Promise<ConfigPullRequest> {
     // One page each: a full list of commits is refused by the config step (merge/config-change.ts), as is any second file.
     const page = { ...this.target, pull_number: number, per_page: 100 };
-    const [{ data: pr }, { data: repo }, { data: files }, { data: commits }] = await Promise.all([
-      this.api.pulls.get({ ...this.target, pull_number: number }), this.api.repos.get(this.target), this.api.pulls.listFiles(page), this.api.pulls.listCommits(page)
+    const { data: pr } = await this.api.pulls.get({ ...this.target, pull_number: number });
+    const [{ data: repo }, { data: files }, { data: commits }, { data: activity }] = await Promise.all([
+      this.api.repos.get(this.target), this.api.pulls.listFiles(page), this.api.pulls.listCommits(page),
+      this.api.request('GET /repos/{owner}/{repo}/activity', { ...this.target, ref: `refs/heads/${pr.head.ref}`, per_page: 100 })
     ]);
-    return { author: pr.user?.login ?? '', head: pr.head.sha, defaultBranch: repo.default_branch,
-      files: files.map(f => ({ path: f.filename, status: f.status })),
-      commits: commits.map(c => ({ sha: c.sha, parents: c.parents.map(p => p.sha), author: c.author?.login ?? '' })) };
+    const first = commits[0] ? (await this.api.repos.getCommit({ ...this.target, ref: commits[0].sha })).data.files ?? [] : [];
+    const fileOf = (f: { filename: string; status: string; patch?: string }) =>
+      ({ path: f.filename, status: f.status, changes: (f.patch ?? '').split('\n').filter(l => /^[+-]/.test(l)).join('\n') });
+    return { author: pr.user?.login ?? '', head: pr.head.sha, defaultBranch: repo.default_branch, files: files.map(fileOf),
+      commits: commits.map(c => ({ sha: c.sha, parents: c.parents.map(p => p.sha), author: c.author?.login ?? '' })), firstFiles: first.map(fileOf),
+      pushes: (activity as { after: string; actor?: { login?: string } | null }[]).map(a => ({ after: a.after, actor: a.actor?.login ?? '' })) };
   }
   async facts(number: number): Promise<MergeFacts> {
     const checkOf = (c: CheckRun) => ({ name: c.name, state: c.status === 'completed' ? c.conclusion ?? 'unknown' : c.status,

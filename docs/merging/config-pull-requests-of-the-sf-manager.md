@@ -6,7 +6,7 @@ The merge pass merges the SF Manager's config changes itself, without AI review,
 - its author is the SF Manager's bot (a `[bot]` login in `manager.trustedActors`, not `github-actions[bot]`),
 - it modifies the Factory config file and nothing else.
 
-The author of the first commit is not checked, so whoever may push to the branch can replace that commit.
+The pull request keeps its author when someone else replaces its commit, so the first commit must also have been pushed by that bot (GitHub's repository activity of the branch; the commit author is free text and does not count), and what the pull request changes in the config file must be the added and removed lines of that commit, also after base updates. Otherwise it is not merged automatically.
 
 Every other pull request is handled as before. The pull request is not merged automatically when its branch holds commits beyond the first one that are no base update of the Factory. It waits while a coding run or rework of the repository is active (a task waiting for its pull request does not count). Then the usual [merge gate](technical-gates-remain-mandatory.md) applies, and every check must have passed, including those of external apps that are not required (no review judges them here); a stale branch is updated, and on a conflict the pull request stays open with one note to prepare a new change in the SF Manager. Head, files, checks and active runs are read again right before the merge, which is always a squash of the checked head and counts towards `merge.maxActionsPerRun`.
 

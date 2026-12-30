@@ -42,9 +42,15 @@ export const plainReview = (review: LocatedReview): MergeReview => ({ decision: 
 export interface ReviewComment { path: string; line: number; body: string }
 /** The branch of a config change the SF Manager prepared (merge/config-change.ts). */
 export const configBranch = /^sf-manager\/config\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A changed file; `changes` are the added and removed lines of its patch, empty when GitHub shows no patch. */
+export interface ConfigFile { path: string; status: string; changes: string }
 /** What only a config pull request is judged by; `commits` are those on top of the base, in the order GitHub lists them. */
-export interface ConfigPullRequest { author: string; head: string; defaultBranch: string; files: { path: string; status: string }[];
-  commits: { sha: string; parents: string[]; author: string }[] }
+export interface ConfigPullRequest { author: string; head: string; defaultBranch: string; files: ConfigFile[];
+  commits: { sha: string; parents: string[]; author: string }[];
+  /** The files of the oldest commit alone. */
+  firstFiles: ConfigFile[];
+  /** Changes of the branch ref: the commit it pointed to afterwards and the account GitHub authenticated for it. */
+  pushes: { after: string; actor: string }[] }
 /** `context` error: the head adds nothing to the base. Not a limit: the pull request is closed, not handed to a person. */
 export const emptyChangeError = 'Change set is empty';
 export interface MergeFacts {
@@ -99,7 +105,7 @@ export interface MergePort {
   predecessor?(number: number): Promise<Predecessor | null>;
   candidates(): Promise<number[]>;
   facts(number: number): Promise<MergeFacts>;
-  /** Author, changed files and commits of a pull request on a config branch; lists longer than 100 entries are cut off. */
+  /** Author, changed files, commits and pushes of a pull request on a config branch; lists longer than 100 entries are cut off. */
   configPullRequest?(number: number): Promise<ConfigPullRequest>;
   /** Throws `emptyChangeError` for an empty comparison, unless `allowEmpty`: held-back files are then the whole change (#1083). */
   context(facts: MergeFacts, maxFiles: number, maxBytes: number, allowEmpty?: boolean): Promise<ReviewInput>;
