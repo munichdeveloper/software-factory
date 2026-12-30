@@ -194,7 +194,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       }
       const report = await new MergeManager(new GitHubMergePort(repository, process.env.GITHUB_TOKEN ?? '', config.factory.scope, config.merge.adoptLabel, fetch, undefined, Date.now, config.manager.trustedActors, undefined, config.merge.additionalBaseBranches),
         config, new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? '', config), correlationId, github,
-        { configPath: values['config-path'], assessor: new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? '', config), objection: new OpenAIObjectionChecker(process.env.OPENAI_API_KEY ?? '', config) }).run(await github.snapshot(config.manager.workflow));
+        { configPath: values['config-path'], assessor: new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? '', config), objection: new OpenAIObjectionChecker(process.env.OPENAI_API_KEY ?? '', config) }).run(await github.snapshot(config.manager.workflow, config.manager.trustedActors));
       console.log(JSON.stringify({ correlationId, ...report }));
       if (report.errors.length) process.exitCode = 1;
       return;
@@ -207,7 +207,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       console.log(JSON.stringify({ correlationId, slackConnection: 'verified', configuredChannel: config.notifications.slack.channel })); return;
     }
     if (command === 'notify') {
-      const errors = await deliverNotifications(github, config, await github.snapshot(config.manager.workflow),
+      const errors = await deliverNotifications(github, config, await github.snapshot(config.manager.workflow, config.manager.trustedActors),
         new SlackSink(process.env.SLACK_BOT_TOKEN ?? ''), correlationId, new Date());
       console.log(JSON.stringify({ correlationId, outcome: errors.length ? 'partial' : 'success', errors }));
       if (errors.length) process.exitCode = 1;

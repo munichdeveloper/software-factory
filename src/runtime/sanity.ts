@@ -28,7 +28,7 @@ export function inspect(tasks: Task[], config: Config, settings: MonitoringSetti
     for (const execution of task.executions.filter(e => e.active)) {
       const id = execution.input.executionId, since = Date.parse(execution.runtime?.createdAt ?? execution.run?.createdAt ?? execution.at);
       const age = now.getTime() - since;
-      if (execution.orphaned) found.push(finding('run_orphaned', n, `Run ${id} still active although its task was closed or revised`, id));
+      if (execution.orphaned) found.push(finding('run_orphaned', n, `Run ${id} still active although its task was closed`, id));
       if (execution.ambiguous) found.push(finding('dispatch_unresolved', n, `Start of run ${id} unconfirmed for ${minutes(age)} min`, id));
       if (execution.runtime?.phase === 'awaiting-approval') {
         if (age > settings.approvalWaitHours * 3600000) found.push(finding('approval_waiting', n, `Run ${id} waits for approval for ${Math.floor(age / 3600000)} h`, id));

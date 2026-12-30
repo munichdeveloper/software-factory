@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { statusComment, statusView } from '../src/manager/status.js';
-import { reconstruct, type Task } from '../src/state/reconstruct.js';
+import { harnessRejectedBlockReason, reconstruct, type Task } from '../src/state/reconstruct.js';
 import { World } from './scenario-world.js';
 
 const context = { repository: 'owner/target', readyIsGrant: true };
@@ -28,7 +28,7 @@ describe('status comment of a blocked task', () => {
     expect(text).toContain('Validation run: https://github.com/owner/target/actions/runs/4711');
     expect(text).toContain(`download the artifact \`coding-validation-logs-${task.latest!.input.executionId}\` in the "Artifacts" section`);
     expect(text).toContain('The worker itself reported success; it could not run these checks in its isolated environment.');
-    expect(text).toContain('**Needed from you:** The Factory does not repair a failed validation on its own in this installation. Either fix the failing checks in the draft pull request and merge it yourself, or revise the task text and remove `harness:blocked`, then apply `harness:ready` to start a new run.');
+    expect(text).toContain('**Needed from you:** The Factory does not repair a failed validation on its own in this installation. Either fix the failing checks in the draft pull request and merge it yourself; if the task has to change, create a new task with the changed text and close this one.');
     expect(text).toContain('> Camera action implemented; 31 tests passed.');
     expect(text).toContain('**Pull request:** https://github.com/owner/target/pull/22');
     expect(text).not.toContain('Review the result');
@@ -50,7 +50,7 @@ describe('status comment of a blocked task', () => {
     const text = statusComment(task, cfg, { ...context, readyIsGrant: false });
     expect(text).toContain('**Blocked because the worker itself stopped**, although the independent validation passed.');
     expect(text).toContain('> Blocked pending human review of the generated text.');
-    expect(text).toContain('remove `harness:blocked` to start a new run');
+    expect(text).toContain('if the task has to change, create a new task with the changed text and close this one');
     expect(text).not.toContain('apply `harness:ready`');
   });
   it('does not take a validation verdict from worker text and renders that text inert', async () => {
@@ -61,6 +61,31 @@ describe('status comment of a blocked task', () => {
     expect(text).not.toContain('although the independent validation passed');
     const quote = text.split('\n').find(line => line.startsWith('> '))!;
     for (const forbidden of ['<', '>img', 'https://', '@', '#', '**', '](']) expect(quote.slice(2)).not.toContain(forbidden);
+  });
+});
+describe('status comment: what to do about a block, before and after the first run', () => {
+  const newTask = 'create a new task with the changed text and close this one';
+  it('advises editing open dependencies only before the first run', async () => {
+    const fresh = new World(); fresh.open(1); fresh.issue(1).body += '\nDepends on: #99\n';
+    const before = reconstruct(structuredClone(fresh.github.state), fresh.cfg, fresh.now)[0]!;
+    const unstarted = statusComment(before, fresh.cfg, context);
+    expect(unstarted).toContain('**Needed from you:** Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.');
+    expect(unstarted).not.toContain(newTask);
+    const { task, cfg } = await blockedTask('Stopped.', []);
+    const text = statusComment({ ...task, blockReason: 'Unresolved dependencies: #99', automaticBlockCause: 'dependencies' }, cfg, context);
+    expect(text).toContain('Close the issues this task depends on; an entry that is only in GitHub\'s "blocked by" list can also be removed there.');
+    expect(text).toContain(`are not changed any more: otherwise ${newTask}.`);
+    expect(text).not.toContain('or remove them from its `Depends on:` line');
+  });
+  it('asks for a new task instead of a revised text after a planner block or a rejected rework of a started task', async () => {
+    const { task, cfg } = await blockedTask('Stopped.', []);
+    const planner = statusComment({ ...task, latest: undefined, blockReason: 'Planner marked task blocked', automaticBlockCause: 'planner' }, cfg, context);
+    expect(planner).toContain('or create a new task with the changed text and close this one.');
+    expect(planner).not.toContain('Revise the task text');
+    const rejected = statusComment({ ...task, latest: undefined, blockReason: harnessRejectedBlockReason('too big', true), automaticBlockCause: 'specification' }, cfg, context);
+    expect(rejected).toContain('Bitte eine neue Aufgabe anlegen und diese schließen.');
+    expect(rejected).toContain(`The text of a task that has run is not changed any more: ${newTask}.`);
+    expect(rejected).not.toContain('Shorten the task text');
   });
 });
 describe('status comment of a failed task waiting for a new grant', () => {

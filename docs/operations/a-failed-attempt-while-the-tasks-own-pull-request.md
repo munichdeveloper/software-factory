@@ -4,15 +4,13 @@
   Factory pull requests, and the merge review or a conflict (`merge_changes_requested`) was recorded for the attempt that
   published that pull request, the Manager proposes the same rework from that pull request again, within the attempt limit
   (the failed rework used an attempt, so the repeat stops there; a conflict rework is the exception: only `maxConflictReworks` bounds it, whatever attempts the task used).
-  In ready-label mode the grant that admitted that attempt covers the rework (same task text): the Manager does not move
-  the task to `ready` and never applies `harness:ready` itself.
-  This also holds after the text was revised: when the pull request belongs to an attempt at the earlier text and a rework
-  at the revised text failed, the next rework continues that pull request and names the failed rework too
-  (`urn:sf-retry:<id>`). The grant for the revised text that admitted the failed rework carries over; the earlier text's
-  grant never does.
+  In ready-label mode the grant that admitted that attempt covers the rework: the Manager does not move the task to
+  `ready` and never applies `harness:ready` itself. A task keeps the text it was started with, so an edit of the issue
+  changes none of this.
 - **No retry, no rework.** A plain retry never starts while a pull request of the task is open. If no rework applies
   either, the queue stage is `failed` with the reason `RETRY_BLOCKED_BY_OPEN_PR` (not `retry`), and the status comment
-  says what to do: merge or close the open pull request (the Factory then retries on its own), or revise the task text.
+  says what to do: merge or close the open pull request (the Factory then retries on its own), or create a new task and
+  close this one.
 - The queue lists every open pull request on the task's own branches (`sf/issue-<n>/<executionId>` of any attempt), also
   when the latest attempt published none.
 - **One pull request per task.** The publisher titles a pull request like its issue as admitted (`<issue title> (#n)`,

@@ -10,9 +10,9 @@ export class IssueScopedGitHub implements GitHubPort {
   }
   private check(number: number) { if (!this.allowed.has(number)) throw new Error('ISSUE_OUTSIDE_RUNTIME_SCOPE'); }
   readConfig(path: string) { return this.source.readConfig(path); }
-  async snapshot(workflow: string | null) {
+  async snapshot(workflow: string | null, trustedActors?: string[]) {
     if (workflow !== null) throw new Error('LEGACY_DISPATCH_FORBIDDEN_IN_SCOPED_RUNTIME');
-    const snapshot = await this.source.snapshot(null);
+    const snapshot = await this.source.snapshot(null, trustedActors);
     return { ...snapshot, issues: snapshot.issues.filter(i => this.allowed.has(i.number)),
       comments: new Map([...snapshot.comments].filter(([number]) => this.allowed.has(number))) };
   }

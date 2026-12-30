@@ -7,6 +7,7 @@ import type { ReadyApproval } from '../runtime/contract.js';
 import { allLabels, declaredDependencies, dokuLabel, externalDependencies, managedLabel } from '../state/lifecycle.js';
 import { parseMeta } from '../state/meta.js';
 import { encodeEvent, type HarnessEvent } from '../state/events.js';
+import { frozenSnapshot } from '../state/frozen-text.js';
 
 type RawIssue = { number: number; title: string; body?: string | null; state: string; labels: (string | { name?: string })[]; updated_at: string; created_at?: string; user?: { type?: string; login?: string } | null };
 const normalizeIssue = (i: RawIssue): Issue => ({ number: i.number, title: i.title, body: i.body ?? '',
@@ -217,7 +218,7 @@ export class GitHubClient implements GitHubPort {
     } while (cursor);
     return { blockers, closed, external };
   }
-  async snapshot(workflow: string | null): Promise<Snapshot> {
+  async snapshot(workflow: string | null, trustedActors: string[] = []): Promise<Snapshot> {
     const [{ data: repo }, rows, prs, runs] = await Promise.all([
       this.api.repos.get(this.target),
       this.api.paginate(this.api.issues.listForRepo, { ...this.target, labels: managedLabel, state: 'all', per_page: 100 }),
@@ -226,17 +227,19 @@ export class GitHubClient implements GitHubPort {
     if (!repo.has_issues) throw new Error('GitHub Issues must be enabled');
     // Repository push is contents-write, not issues/actions-write. A least-privilege
     // GITHUB_TOKEN intentionally has push=false; concrete APIs enforce their own scopes.
-    const issues = rows.filter(i => !i.pull_request).map(normalizeIssue);
+    const live = rows.filter(i => !i.pull_request).map(normalizeIssue);
     // Native label events identify the current block; comments alone cannot prove its origin.
     // A task closed and untouched for two days is settled: its journal cannot change what the Manager does, and
     // reading the timeline and comments of every task ever closed on each reconciliation is what exhausts the
     // installation's rate limit as a repository ages. Any write to such an issue makes it current again.
-    const current = issues.filter(i => i.state === 'open' || Date.now() - Date.parse(i.updatedAt) < settledAfterMs);
+    const current = live.filter(i => i.state === 'open' || Date.now() - Date.parse(i.updatedAt) < settledAfterMs);
     // Same set as the comments: the Manager compares a task's block history with the live issue before it acts,
     // also on a closed task it still moves to done; a task without that history would never pass the check.
     for (const issue of current) await this.withTimeline(issue);
-    const comments = new Map<number, Comment[]>(issues.map(i => [i.number, []]));
+    const comments = new Map<number, Comment[]>(live.map(i => [i.number, []]));
     for (const issue of current) comments.set(issue.number, await this.comments(issue.number));
+    // Dependencies are those of the text a task was started with (state/frozen-text.ts).
+    const { issues } = frozenSnapshot({ issues: live, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates: new Map() }, trustedActors);
     const dependencyStates = new Map<number, boolean>();
     const native = await this.nativeDependencies();
     for (const [n, isClosed] of native.closed) dependencyStates.set(n, isClosed);

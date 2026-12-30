@@ -96,8 +96,7 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
     // A run beyond the Claude subscription's daily cap waits for a person's approval of exactly that run (SF #330).
     if (task.subscriptionApproval && !task.subscriptionApproval.approved) return deny('Subscription approval required: the daily cap of the Claude subscription is reached; waiting for /harness approve');
     if (action.kind === 'retry_worker') {
-      // A rework of a revised task continues the attempt at the earlier text whose pull request is still open (#188 step 5).
-      const source = task.latest ?? (rework ? task.reworkFrom : undefined);
+      const source = task.latest;
       // An ops run of a task without a pull request (software-factory#579) continues from whatever the latest attempt was.
       const opsRun = !!task.opsRun;
       if (!source?.result || !rework && !opsRun && !['failed', 'cancelled'].includes(source.result.status)) return deny('No failed execution to retry');
@@ -105,7 +104,7 @@ export function evaluate(action: Action, ctx: PolicyContext): Decision {
       if (task.attemptsUsed >= task.attemptLimit && !(rework && (task.reworkCause === 'conflict' || task.reworkCause === 'ops')) && !opsRun) return deny('Maximum retries reached');
       if (action.attempt !== task.nextAttempt) return deny('Retry proposal is not bound to the next concrete attempt');
     } else {
-      if (task.latest) return deny('Current task version already executed; use retry for failures or revise the task');
+      if (task.latest) return deny('Current task version already executed; use retry for failures or create a new task');
       // Where ready is a person's grant, a start without the label is refused by the runtime every time (SF #319): don't propose it.
       // An approved run beyond the subscription cap continues the held execution, whose grant carries over (SF #330).
       if (ctx.readyIsGrant && !task.subscriptionApproval?.approved && !hasReadyGrant(task.issue, config.manager.trustedActors)) return deny('Awaiting a person\'s grant: harness:ready is missing');
