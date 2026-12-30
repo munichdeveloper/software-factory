@@ -634,7 +634,7 @@ export class Manager {
     }
     if (this.config.notifications.slack.enabled && !this.config.execution.dryRun && this.config.autonomy.profile !== 'advisory') {
       try { report.errors.push(...await deliverNotifications(this.github, this.config,
-        await this.github.snapshot(this.config.manager.workflow), this.options.notifications, this.options.correlationId, this.now(), this.grantWaits)); }
+        await this.github.snapshot(this.config.manager.workflow, this.config.manager.trustedActors), this.options.notifications, this.options.correlationId, this.now(), this.grantWaits)); }
       catch { report.errors.push('Slack notification reconciliation failed; repository actions remain committed'); }
     }
     if (report.errors.length) report.outcome = 'partial';

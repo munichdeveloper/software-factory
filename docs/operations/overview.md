@@ -21,7 +21,8 @@ description it was started with (software-factory#1166). Later edits have no eff
 criteria, dependencies or pull request; while the text differs, the status comment says
 `Textänderung nicht übernommen, bitte neue Aufgabe anlegen.` A change is ordered as a new task, and the old one is
 closed. Closing the issue still stops a running worker. A start the runtime refused and a request the harness rejected
-(`HARNESS_REQUEST_REJECTED`) are no run: until a run has started, editing works as described below. The text is taken
+(`HARNESS_REQUEST_REJECTED`) are no run: until a run has started, editing works as described below. A start held for the
+subscription approval is none either; a run that failed in the infrastructure was started. The text is taken
 from the trusted journal: the latest started attempt (`src/state/frozen-text.ts`).
 
 ### Unblocking a task
@@ -30,8 +31,8 @@ Why a task is blocked decides how to resume it:
 
 - **Blocked by a person** (`harness:blocked` applied by hand): remove the label.
 - **Specification or dependencies** (missing acceptance criteria, an open `Depends on`, a text beyond the coding
-  request limits): before the first run, fix the issue text or close the dependency; the block clears on the next
-  reconciliation.
+  request limits): close the dependency, before or after the first run, or (before the first run only) fix the issue
+  text; the block clears on the next reconciliation. A task that has run and needs another text is created anew.
 - **Blocked by the worker** (its result was `blocked`, for example because the sandbox could not run a check): removing
   the label is not enough. The journal still holds that result for this task version, so the Manager applies the label
   again, and editing the text has no effect. Create a new task that says what changed, for example that a dependency is

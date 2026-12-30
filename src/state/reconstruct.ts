@@ -51,11 +51,13 @@ export const freeInfrastructureFailures = 3;
  */
 export const harnessRejectedCode = 'HARNESS_REQUEST_REJECTED';
 export const harnessRejectedSummary = 'The coding harness rejected the request or its artifact';
+/** Ends a block reason that only a changed text would repair, for a task that has run and so keeps its text. */
+export const startedTextBlockSuffix = 'Bitte eine neue Aufgabe anlegen und diese schließen';
 /** The block reason of a task whose latest attempt the harness rejected, quoting the rejection inertly. */
-export function harnessRejectedBlockReason(summary: string): string {
+export function harnessRejectedBlockReason(summary: string, started = false): string {
   const text = summary.startsWith(`${harnessRejectedSummary}: `) ? summary.slice(harnessRejectedSummary.length + 2) : summary;
   const inert = [...text].filter(c => c >= ' ' && c !== '`' && c !== String.fromCharCode(127)).join('').trim().slice(0, 300);
-  return `Der Coding-Harness hat die Anfrage abgelehnt (\`${inert || 'ohne Angabe'}\`). ${requestLimitBlockSuffix}`;
+  return `Der Coding-Harness hat die Anfrage abgelehnt (\`${inert || 'ohne Angabe'}\`). ${started ? startedTextBlockSuffix : requestLimitBlockSuffix}`;
 }
 export const admissionBackoffMinutes = (refusals: number) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 /** Refusal codes whose cause the runtime can check again on its own (issue #188 step 3). */
@@ -315,7 +317,7 @@ export function reconstruct(source: Snapshot, config: Config, now = new Date()):
     // The text goes to the harness as it is; beyond its request limits it would be rejected on every attempt.
     const requestLimits = issue.state === 'open' ? requestLimitViolation({ description: issue.body, acceptanceCriteria: acceptanceCriteriaItems(issue.body) }) : undefined;
     // The harness rejected this very text anyway: no retry repairs that. It is no run, so a revised text starts again.
-    const rejectedRequest = issue.state === 'open' && latest?.result?.error === harnessRejectedCode ? harnessRejectedBlockReason(latest.result.summary) : undefined;
+    const rejectedRequest = issue.state === 'open' && latest?.result?.error === harnessRejectedCode ? harnessRejectedBlockReason(latest.result.summary, !!issue.taskVersion) : undefined;
     const nativeDeps = snapshot.nativeDependencies?.get(issue.number) ?? [];
     const deps = [...new Set([...declaredDependencies(issue), ...nativeDeps])];
     const metaProblems = issue.state === 'open' ? issueMeta(issue).problems : [];
@@ -333,7 +335,7 @@ export function reconstruct(source: Snapshot, config: Config, now = new Date()):
       : requestLimits ? requestLimits
       : rejectedRequest ? rejectedRequest
       : explicitBlock ? 'Issue explicitly marked blocked; clear the blocked label to resume'
-      : semanticBlock ? 'Planner marked task blocked; revise the task or clear the blocked label' : undefined;
+      : semanticBlock ? `Planner marked task blocked; ${issue.taskVersion ? 'clear the blocked label, or create a new task and close this one' : 'revise the task or clear the blocked label'}` : undefined;
     const automaticBlockCause: BlockCause | undefined = executions.some(e => e.ambiguous) ? 'dispatch'
       : unresolvedNames.length ? 'dependencies' : !criteria.length || protectedPaths || requestLimits || rejectedRequest ? 'specification'
       : semanticBlock ? 'planner' : latest?.result?.status === 'blocked' ? 'worker' : undefined;

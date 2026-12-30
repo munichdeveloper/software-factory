@@ -928,7 +928,7 @@ describe('ops agent ops run', () => {
     const w = runWorld({ context: { costUsd: 15.5 } });
     expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
     expect(w.rework).not.toHaveBeenCalled();
-    expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain('15.50 $'); expect(w.created[0]).toContain('15.00 $'); expect(w.created[0]).toContain('Eine Person muss entscheiden');
+    expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain('15.50 $'); expect(w.created[0]).toContain('15.00 $'); expect(w.created[0]).toContain('Eine Person muss entscheiden, ob eine neue Aufgabe (bei Bedarf geteilt oder anders beschrieben) angelegt und diese geschlossen wird oder ob die Grenze angehoben wird.');
     expect(w.st.incidents).toMatchObject([{ result: 'eskaliert', escalation: true, measure: expect.stringContaining('Kostengrenze') }]);
     await w.pass(); expect(w.created).toHaveLength(1);
     // Below the ceiling the run starts.
@@ -943,6 +943,7 @@ describe('ops agent ops run', () => {
     expect(await w.pass()).toMatchObject({ opsRuns: 0, issuesCreated: 1 });
     expect(w.rework).not.toHaveBeenCalled();
     expect(w.created[0]).toContain('Sackgasse'); expect(w.created[0]).toContain(`${opsMinutesCeiling + 5} Minuten`);
+    expect(w.created[0]).toContain('ob eine neue Aufgabe (bei Bedarf geteilt oder anders beschrieben) angelegt und diese geschlossen wird oder ob die Ursache außerhalb des Codes behoben wird.');
     expect(w.st.incidents).toMatchObject([{ result: 'eskaliert', escalation: true, measure: expect.stringContaining('Minutengrenze') }]);
     const below = runWorld({ context: { costUsd: 0, opsMinutes: opsMinutesCeiling - 1 } });
     expect(await below.pass()).toMatchObject({ opsRuns: 1, issuesCreated: 0 });
@@ -1488,6 +1489,7 @@ describe('ops agent outcomes (software-factory#594)', () => {
     await active.pass(); expect(items(active.logs)).toMatchObject([{ outcome: 'waiting', reason: 'active-run' }]);
     const again = setup(); await again.pass(); again.logs.length = 0; await again.pass();
     expect(items(again.logs)).toMatchObject([{ outcome: 'dead-end', reason: 'ops-run-unchanged' }]);
+    expect(JSON.stringify(again.issues)).toContain('ob eine neue Aufgabe (bei Bedarf geteilt oder anders beschrieben) angelegt und diese geschlossen wird oder ob eine Einstellung fehlt.');
     const person = setup({ obs: { tasks: [task({ number: 1, stage: 'closed', pullRequests: [5] })], pulls: [pull({ labels: ['sf:needs-human'] })] } }); await person.pass();
     expect(items(person.logs)).toMatchObject([{ outcome: 'waiting', reason: 'waits-for-person' }]);
   });

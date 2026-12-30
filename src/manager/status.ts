@@ -1,5 +1,5 @@
 import type { Config } from '../config/index.js';
-import type { Task } from '../state/reconstruct.js';
+import { startedTextBlockSuffix, type Task } from '../state/reconstruct.js';
 import { hasReadyGrant } from '../state/lifecycle.js';
 import { routeNoteEn } from '../llm/router.js';
 import { usageNoteEn } from '../runtime/usage.js';
@@ -116,9 +116,11 @@ export function statusView(task: Task, config: Config, context: StatusContext): 
   else if (running) { state = ['A worker is running.']; stage = 'running'; }
   else if (task.blockReason && !(result?.status === 'blocked' && task.automaticBlockCause === 'worker')) {
     state = [`**Blocked: ${task.blockReason}.**`]; stage = 'blocked';
-    needs = task.blockReason.startsWith('Unresolved dependencies') ? 'Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.'
-      // A task that has run keeps its text, so no edit of it helps any more.
-      : task.issue.taskVersion && (task.blockReason.startsWith('Missing Acceptance') || task.blockReason.startsWith(protectedPathBlockPrefix) || task.blockReason.endsWith(requestLimitBlockSuffix)) ? `The text of a task that has run is not changed any more: ${newTask}.`
+    // A task that has run keeps its text, so no edit of it helps any more; GitHub's "blocked by" list is not part of the text.
+    needs = task.blockReason.startsWith('Unresolved dependencies') ? task.issue.taskVersion
+      ? `Close the issues this task depends on; an entry that is only in GitHub's "blocked by" list can also be removed there. The \`Depends on:\` line and the \`sf:meta\` block of a task that has run are not changed any more: otherwise ${newTask}.`
+      : 'Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.'
+      : task.issue.taskVersion && (task.blockReason.startsWith('Missing Acceptance') || task.blockReason.startsWith(protectedPathBlockPrefix) || task.blockReason.endsWith(startedTextBlockSuffix) || task.blockReason.endsWith(requestLimitBlockSuffix)) ? `The text of a task that has run is not changed any more: ${newTask}.`
       : task.blockReason.startsWith('Missing Acceptance') ? 'Add a section `## Acceptance criteria` with at least one list item to the task text.'
       : task.blockReason.startsWith(protectedPathBlockPrefix) ? 'The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally.'
       : task.blockReason.endsWith(requestLimitBlockSuffix) ? `Shorten the task text or split it into smaller tasks: the coding request allows at most ${harnessRequestLimits.acceptanceCriteria} acceptance criteria of at most ${harnessRequestLimits.acceptanceCriterionChars} characters each and a description of at most ${harnessRequestLimits.descriptionChars} characters. The edited text is a new task version and starts again${context.readyIsGrant ? ' once `harness:ready` is applied' : ' on its own'}.`

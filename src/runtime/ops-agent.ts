@@ -1343,14 +1343,14 @@ export class OpsAgent {
     if (context?.costUsd !== undefined && context.costUsd >= ceiling) {
       const costText = `${context.costUsd.toFixed(2)} $ von höchstens ${ceiling.toFixed(2)} $ (${opsCostCeilingFactor}-fache Kostengrenze je Lauf)`;
       return deadEnd(`ops-cost:${port.repository}:${stuck.task}@${context.taskVersion ?? '-'}`, `Kostengrenze der Aufgabe erreicht: ${costText}`, `Kostengrenze der Aufgabe erreicht (${costText}), Sackgasse, eskaliert`,
-        `Sackgasse: die Kosten der Läufe dieser Aufgabe haben die Grenze erreicht: ${costText}. Eine Person muss entscheiden, ob die Aufgabe geteilt, anders beschrieben oder abgebrochen wird oder ob die Grenze angehoben wird.`, 'cost-ceiling',
+        `Sackgasse: die Kosten der Läufe dieser Aufgabe haben die Grenze erreicht: ${costText}. Eine Person muss entscheiden, ob eine neue Aufgabe (bei Bedarf geteilt oder anders beschrieben) angelegt und diese geschlossen wird oder ob die Grenze angehoben wird.`, 'cost-ceiling',
         'Kostengrenze', { costUsd: context.costUsd, ceilingUsd: ceiling, maxCostUsd: stuck.maxCostUsd ?? defaultCodingBudgetUsd, factor: opsCostCeilingFactor });
     }
     // The run-minute ceiling of the task version: the cost ceiling is 0 $ under the subscription, so minutes bound the runs as well.
     if (context?.opsMinutes !== undefined && context.opsMinutes >= opsMinutesCeiling) {
       const minutesText = `${Math.round(context.opsMinutes)} Minuten von höchstens ${opsMinutesCeiling} Minuten Laufzeit aller Ops-Läufe`;
       return deadEnd(`ops-minutes:${port.repository}:${stuck.task}@${context.taskVersion ?? '-'}`, `Minutengrenze der Aufgabe erreicht: ${minutesText}`, `Minutengrenze der Aufgabe erreicht (${minutesText}), Sackgasse, eskaliert`,
-        `Sackgasse: die Ops-Läufe dieser Aufgabe haben die Minutengrenze erreicht: ${minutesText}. Eine Person muss entscheiden, ob die Aufgabe geteilt, anders beschrieben oder abgebrochen wird oder ob die Ursache außerhalb des Codes behoben wird.`, 'minutes-ceiling',
+        `Sackgasse: die Ops-Läufe dieser Aufgabe haben die Minutengrenze erreicht: ${minutesText}. Eine Person muss entscheiden, ob eine neue Aufgabe (bei Bedarf geteilt oder anders beschrieben) angelegt und diese geschlossen wird oder ob die Ursache außerhalb des Codes behoben wird.`, 'minutes-ceiling',
         'Minutengrenze', { opsMinutes: context.opsMinutes, ceilingMinutes: opsMinutesCeiling });
     }
     // One run per held loop (#676): the run the agent ordered on it ended the same way again, the task stays held for a person.
@@ -1386,7 +1386,7 @@ export class OpsAgent {
       const last = context?.attempts.at(-1);
       const said = last && last.status !== 'running' && last.summary ? ` Letzte Meldung des Laufs (Zitat): \`${lineOf(last.summary, 600).replace(/`/g, "'")}\`.` : '';
       return deadEnd(`ops-unchanged:${port.repository}:${key}`, 'Der Ops-Lauf hat den Stand nicht verändert', `Ops-Lauf ${known.at} ohne Änderung, Sackgasse, eskaliert`,
-        `Sackgasse: Ops-Lauf für diesen Stand angeordnet (${known.at}); der Stand ist seither unverändert und nichts läuft, der Lauf hat nichts verändert.${said} Eine Person muss entscheiden, ob die Aufgabe anders beschrieben, geteilt oder geschlossen wird oder ob eine Einstellung fehlt.`, 'ops-run-unchanged',
+        `Sackgasse: Ops-Lauf für diesen Stand angeordnet (${known.at}); der Stand ist seither unverändert und nichts läuft, der Lauf hat nichts verändert.${said} Eine Person muss entscheiden, ob eine neue Aufgabe (bei Bedarf geteilt oder anders beschrieben) angelegt und diese geschlossen wird oder ob eine Einstellung fehlt.`, 'ops-run-unchanged',
         'Lauf ohne Änderung', { orderedAt: known.at, stateKey: key, lastRun: last ? { attempt: last.attempt, status: last.status, summary: untrustedSummary(last.summary) } : null });
     }
     if (tries >= 3) return none('order-failed', 'Der Ops-Lauf für diesen Stand konnte dreimal nicht angeordnet werden.');

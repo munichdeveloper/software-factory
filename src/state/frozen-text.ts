@@ -7,17 +7,22 @@ import type { Comment, Issue, Snapshot } from '../types.js';
 import { decodeEvent, type HarnessEvent } from './events.js';
 import { hash } from './identity.js';
 import { admissionRejectedSummary, harnessRejectedCode } from './reconstruct.js';
+import { subscriptionApprovalCode } from './subscription-approval.js';
 import { opsRunMarker, opsReworkMarker } from '../runtime/coding-context.js';
 
 /** The separator `opsRunDescription` puts between the task text and the hang context of an ops run. */
 const contextSeparator = '\n\n---\n\n';
 
-/** The text of the latest attempt that really started: a start the runtime refused and a request the harness rejected are no run. */
+/**
+ * The text of the latest attempt that really started: a start the runtime refused or held for the subscription approval and a
+ * request the harness rejected are no run. A run that failed in the infrastructure or met used-up providers was started.
+ */
 function startedText(issue: Issue, events: HarnessEvent[]) {
   const intents = events.flatMap(e => e.data.type === 'intent' && e.data.input.issueNumber === issue.number ? [e.data.input] : []);
   const noRun = (id: string) => events.some(e => (e.data.type === 'admission_rejected' || e.data.type === 'dispatch_refused') && e.data.executionId === id ||
     e.data.type === 'result' && e.data.result.executionId === id && e.data.result.issueNumber === issue.number &&
-    (e.data.result.error === harnessRejectedCode || e.data.result.status === 'cancelled' && e.data.result.summary.startsWith(admissionRejectedSummary)));
+    (e.data.result.error === harnessRejectedCode || e.data.result.status === 'failed' && e.data.result.error === subscriptionApprovalCode ||
+      e.data.result.status === 'cancelled' && e.data.result.summary.startsWith(admissionRejectedSummary)));
   const version = intents.filter(i => !noRun(i.executionId)).at(-1)?.taskVersion;
   if (!version) return undefined;
   // The description of an ops run is the task text plus the hang context: only what hashes to the version is the task text.

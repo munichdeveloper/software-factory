@@ -75,14 +75,14 @@ describe('a coding run beyond the Claude subscription cap', () => {
     expect(started(w)).toEqual([]);
   });
 
-  it('keeps an approval for the held task although its text was edited, and binds it to version and task', async () => {
+  it('does not carry an approval over to a new task version or another task', async () => {
     const { w, approvalId } = await held();
     w.github.approve(1, approvalId, 'maintainer');
     w.revise(1); w.grant(1);
     await w.tick();
-    // The held run was started: the edited text is no new task version (software-factory#1166).
+    // The revised text starts as a fresh task, without the approval.
     expect(started(w)).toHaveLength(1);
-    expect(subscriptionApprovalOf(started(w)[0]!)).toBe(approvalId);
+    expect(subscriptionApprovalOf(started(w)[0]!)).toBeNull();
     expect(subscriptionApprovalId('owner/target', 1, 'a'.repeat(64), 'a'.repeat(32))).not.toBe(subscriptionApprovalId('owner/target', 2, 'a'.repeat(64), 'a'.repeat(32)));
     expect(subscriptionApprovalId('owner/target', 1, 'a'.repeat(64), 'a'.repeat(32))).not.toBe(subscriptionApprovalId('owner/target', 1, 'b'.repeat(64), 'a'.repeat(32)));
     expect(subscriptionApprovalId('owner/target', 1, 'a'.repeat(64), 'a'.repeat(32))).not.toBe(subscriptionApprovalId('owner/other', 1, 'a'.repeat(64), 'a'.repeat(32)));

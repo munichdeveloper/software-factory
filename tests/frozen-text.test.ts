@@ -7,6 +7,7 @@ import { decodeEvent, encodeEvent, type HarnessEvent } from '../src/state/events
 import { hash, taskVersion } from '../src/state/identity.js';
 import { opsRunDescription, opsRunMarker } from '../src/runtime/coding-context.js';
 import { textRevisedLine } from '../src/manager/status.js';
+import { subscriptionApprovalCode, subscriptionApprovalSummary } from '../src/state/subscription-approval.js';
 import { githubOpsRepository } from '../src/runtime/ops-agent-github.js';
 
 /** software-factory#1166: a task keeps the text it was started with. */
@@ -97,6 +98,16 @@ describe('before the first run the text stays editable', () => {
     await w.finish(running(w).executionId, 'failed', 'HARNESS_REQUEST_REJECTED', 'Coding request rejected'); await ticks(w);
     expect(w.running()).toEqual([]);
     w.revise(1); await started(w);
+  });
+
+  it('takes an edit while the only start is held for the subscription approval', async () => {
+    const w = new World(); w.open(1); await w.tick();
+    await w.finish(running(w).executionId, 'failed', subscriptionApprovalCode, subscriptionApprovalSummary(12, 12)); await ticks(w);
+    w.revise(1);
+    const seen = (await task(w)).issue;
+    expect(seen.taskVersion).toBeUndefined();
+    expect(seen.textRevised).toBeUndefined();
+    await started(w);
   });
 
   it('takes an edit after a dispatch the runtime refused', async () => {

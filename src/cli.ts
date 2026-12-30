@@ -207,7 +207,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       console.log(JSON.stringify({ correlationId, slackConnection: 'verified', configuredChannel: config.notifications.slack.channel })); return;
     }
     if (command === 'notify') {
-      const errors = await deliverNotifications(github, config, await github.snapshot(config.manager.workflow),
+      const errors = await deliverNotifications(github, config, await github.snapshot(config.manager.workflow, config.manager.trustedActors),
         new SlackSink(process.env.SLACK_BOT_TOKEN ?? ''), correlationId, new Date());
       console.log(JSON.stringify({ correlationId, outcome: errors.length ? 'partial' : 'success', errors }));
       if (errors.length) process.exitCode = 1;
