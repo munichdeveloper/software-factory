@@ -2,6 +2,7 @@
  * The SF Manager's config pull requests. A person approved their content in the SF Manager, so no model judges them: the
  * pass merges them itself once the merge gate is open and no coding run of the repository is active.
  */
+import { diffArrays } from 'diff';
 import { hash } from '../state/identity.js';
 import { reconstruct } from '../state/reconstruct.js';
 import type { Snapshot } from '../types.js';
@@ -21,19 +22,20 @@ const closedGate = (f: MergeFacts, config: Config) => mergeGate(f, config) ??
 async function configPullRequest(this: MergeManager, f: MergeFacts): Promise<ConfigPullRequest | null> {
   const path = this.options.configPath;
   if (!path || this.options.ownedOnly || !this.api.configPullRequest || f.state !== 'open' || !f.sameRepository || !configBranch.test(f.headBranch)) return null;
-  const pr = await this.api.configPullRequest(f.number);
+  const pr = await this.api.configPullRequest(f, path);
   const ownBot = pr.author.endsWith('[bot]') && pr.author !== 'github-actions[bot]' && this.config.manager.trustedActors.includes(pr.author);
   const configOnly = pr.files.length === 1 && pr.files[0]!.path === path && pr.files[0]!.status === 'modified';
   return ownBot && configOnly && pr.defaultBranch === f.baseBranch && pr.head === f.head ? pr : null;
 }
 
 /**
- * Whether the branch holds only its first commit and base updates of the Factory on top: a merge commit of a trusted
- * account whose first parent is a head the journal holds a branch update for.
+ * Whether the branch holds only its first commit and base updates of the Factory on top: a merge commit pushed and authored
+ * by a trusted account, whose first parent is a head the journal holds a branch update for.
  */
-function onlyBaseUpdates(this: MergeManager, f: MergeFacts, commits: ConfigPullRequest['commits']): boolean {
+function onlyBaseUpdates(this: MergeManager, f: MergeFacts, { commits, pushes }: ConfigPullRequest): boolean {
   // GitHub lists at most 100 per page: a longer branch is never a config change with base updates worth verifying.
   if (!commits.length || commits.length >= 100) return false;
+  const trusted = this.config.manager.trustedActors;
   const updated = new Set(this.events(f).flatMap(e => e.data.type === 'branch_update' ? [e.data.head] : []));
   const own = new Set(commits.map(c => c.sha));
   const first = commits.filter(c => c.parents.length === 1 && !own.has(c.parents[0]!));
@@ -41,23 +43,48 @@ function onlyBaseUpdates(this: MergeManager, f: MergeFacts, commits: ConfigPullR
   let head = first[0]!.sha;
   for (let i = 1; i < commits.length; i++) {
     const next = commits.find(c => c.parents.length === 2 && c.parents[0] === head && !own.has(c.parents[1]!));
-    if (!next || !updated.has(head) || !this.config.manager.trustedActors.includes(next.author)) return false;
+    if (!next || !updated.has(head) || !trusted.includes(next.author) || !pushes.some(p => p.after === next.sha && trusted.includes(p.actor))) return false;
     head = next.sha;
   }
   return head === f.head;
 }
 
+/** The replaced line ranges that turn `from` into `to`, in line numbers of `from`. */
+function edits(from: string[], to: string[]) {
+  const list: { start: number; end: number; lines: string[] }[] = [];
+  let at = 0, open: (typeof list)[number] | undefined;
+  for (const part of diffArrays(from, to)) {
+    if (!part.added && !part.removed) { at += part.value.length; open = undefined; continue; }
+    if (!open) list.push(open = { start: at, end: at, lines: [] });
+    if (part.removed) { at += part.value.length; open.end = at; } else open.lines.push(...part.value);
+  }
+  return list;
+}
+
+/** `base` with the change from `before` to `changed` at its own place; null when both changed the same or adjacent lines. */
+function appliedOn(before: string, changed: string, base: string): string | null {
+  const [from, to, other] = [before, changed, base].map(text => text.split(/(?<=\n)/));
+  const approved = edits(from!, to!), others = edits(from!, other!);
+  if (approved.some(a => others.some(b => a.start <= b.end && b.start <= a.end))) return null;
+  const merged = [...from!];
+  // From the end, so the line numbers of the edits still to apply stay valid.
+  for (const e of [...approved, ...others].sort((a, b) => b.start - a.start)) merged.splice(e.start, e.end - e.start, ...e.lines);
+  return merged.join('');
+}
+
 /**
  * Why the branch does not hold the change the SF Manager's bot pushed; null when it does. The pull request stays the bot's
  * when someone else replaces its commit, and the author of a commit is free text: the account that pushed it counts. A
- * merge commit can carry any content, so what lands on the base must still be the change of that first commit.
+ * merge commit can carry any content, so the config file at the head must be exactly that first commit's change, at its
+ * place, on the base the head contains; the pull request changes no other file.
  */
 function branchProblem(this: MergeManager, f: MergeFacts, pr: ConfigPullRequest): string | null {
-  if (!onlyBaseUpdates.call(this, f, pr.commits)) return 'Der Branch enthält neben dem ersten Commit weitere Commits, die keine Basis-Aktualisierung der Factory sind; die Factory mergt ihn nicht automatisch.';
-  if (!pr.pushes.some(p => p.after === pr.commits[0]!.sha && p.actor === pr.author)) return 'Für den ersten Commit ist kein Push des SF-Manager-Bots belegt; die Factory mergt ihn nicht automatisch.';
-  const file = pr.files[0]!, first = pr.firstFiles[0];
-  if (pr.firstFiles.length !== 1 || first!.path !== file.path || !file.changes || first!.changes !== file.changes)
-    return 'Die Änderung des PR ist nicht die des ersten Commits; die Factory mergt ihn nicht automatisch.';
+  if (!onlyBaseUpdates.call(this, f, pr)) return 'Der Branch enthält neben dem ersten Commit weitere Commits, die keine Basis-Aktualisierung der Factory sind; die Factory mergt ihn nicht automatisch.';
+  const first = pr.commits[0]!.sha;
+  if (!pr.pushes.some(p => p.after === first && p.actor === pr.author)) return 'Für den ersten Commit ist kein Push des SF-Manager-Bots belegt; die Factory mergt ihn nicht automatisch.';
+  const c = pr.contents;
+  if (f.head !== first && (!c || appliedOn(c.before, c.first, c.base) !== c.head))
+    return 'Die Config-Datei enthält nicht genau die Änderung des ersten Commits auf der Basis; die Factory mergt den PR nicht automatisch. Bitte im SF Manager eine neue Änderung vorbereiten.';
   return null;
 }
 

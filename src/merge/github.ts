@@ -54,7 +54,7 @@ export class GitHubMergePort implements MergePort {
       .sort((a, b) => Number(b.labels.some(l => l.name === this.adoptLabel)) - Number(a.labels.some(l => l.name === this.adoptLabel)) || a.number - b.number)
       .map(p => p.number);
   }
-  async configPullRequest(number: number): Promise<ConfigPullRequest> {
+  async configPullRequest({ number, base, head }: MergeFacts, path: string): Promise<ConfigPullRequest> {
     // One page each: a full list of commits is refused by the config step (merge/config-change.ts), as is any second file.
     const page = { ...this.target, pull_number: number, per_page: 100 };
     const { data: pr } = await this.api.pulls.get({ ...this.target, pull_number: number });
@@ -62,11 +62,20 @@ export class GitHubMergePort implements MergePort {
       this.api.repos.get(this.target), this.api.pulls.listFiles(page), this.api.pulls.listCommits(page),
       this.api.request('GET /repos/{owner}/{repo}/activity', { ...this.target, ref: `refs/heads/${pr.head.ref}`, per_page: 100 })
     ]);
-    const first = commits[0] ? (await this.api.repos.getCommit({ ...this.target, ref: commits[0].sha })).data.files ?? [] : [];
-    const fileOf = (f: { filename: string; status: string; patch?: string }) =>
-      ({ path: f.filename, status: f.status, changes: (f.patch ?? '').split('\n').filter(l => /^[+-]/.test(l)).join('\n') });
-    return { author: pr.user?.login ?? '', head: pr.head.sha, defaultBranch: repo.default_branch, files: files.map(fileOf),
-      commits: commits.map(c => ({ sha: c.sha, parents: c.parents.map(p => p.sha), author: c.author?.login ?? '' })), firstFiles: first.map(fileOf),
+    const contentAt = async (ref: string) => {
+      const { data } = await this.api.repos.getContent({ ...this.target, path, ref });
+      if (!('content' in data) || data.encoding !== 'base64') throw new Error('Config file cannot be read completely');
+      return Buffer.from(data.content, 'base64').toString('utf8');
+    };
+    const first = commits[0];
+    let contents: ConfigPullRequest['contents'];
+    if (first?.parents[0] && first.sha !== head) {
+      const { data: comparison } = await this.api.repos.compareCommitsWithBasehead({ ...this.target, basehead: `${base}...${head}`, per_page: 1 });
+      const [before, own, merged, tip] = await Promise.all([first.parents[0].sha, first.sha, comparison.merge_base_commit.sha, head].map(contentAt));
+      contents = { before: before!, first: own!, base: merged!, head: tip! };
+    }
+    return { author: pr.user?.login ?? '', head: pr.head.sha, defaultBranch: repo.default_branch, files: files.map(f => ({ path: f.filename, status: f.status })),
+      commits: commits.map(c => ({ sha: c.sha, parents: c.parents.map(p => p.sha), author: c.author?.login ?? '' })), ...(contents ? { contents } : {}),
       pushes: (activity as { after: string; actor?: { login?: string } | null }[]).map(a => ({ after: a.after, actor: a.actor?.login ?? '' })) };
   }
   async facts(number: number): Promise<MergeFacts> {

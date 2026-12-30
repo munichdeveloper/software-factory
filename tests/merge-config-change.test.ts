@@ -13,8 +13,7 @@ function setup() {
   x.f.headBranch = 'sf-manager/config/0f8fad5b-d9cb-469f-a165-70867728950e';
   x.f.checks = x.cfg.merge.requiredChecks.map(name => ({ name, state: 'success' }));
   x.cfg.manager.trustedActors = ['github-actions[bot]', bot];
-  const file = () => ({ path: configPath, status: 'modified', changes: '-old: 1\n+new: 2' });
-  const pr: ConfigPullRequest = { author: bot, head: x.f.head, defaultBranch: 'main', files: [file()], firstFiles: [file()],
+  const pr: ConfigPullRequest = { author: bot, head: x.f.head, defaultBranch: 'main', files: [{ path: configPath, status: 'modified' }],
     commits: [{ sha: x.f.head, parents: ['1'.repeat(40)], author: bot }], pushes: [{ after: x.f.head, actor: bot }] };
   x.api.configPullRequest = vi.fn(async () => structuredClone({ ...pr, head: x.f.head }));
   vi.mocked(x.api.comment).mockImplementation(async (_n, body) => { x.f.comments.push({ id: x.f.comments.length + 1, body, author: bot, createdAt: new Date().toISOString() }); });
@@ -41,7 +40,7 @@ describe('config pull requests of the SF Manager', () => {
   it.each<[string, (x: ReturnType<typeof setup>) => void]>([
     ['a foreign author', x => { x.pr.author = 'someone'; }],
     ['github-actions[bot] as author', x => { x.pr.author = 'github-actions[bot]'; }],
-    ['an additional file', x => { x.pr.files.push({ path: 'src/index.ts', status: 'modified', changes: '+x' }); }],
+    ['an additional file', x => { x.pr.files.push({ path: 'src/index.ts', status: 'modified' }); }],
     ['a removed config file', x => { x.pr.files[0]!.status = 'removed'; }],
     ['another branch name', x => { x.f.headBranch = 'sf-manager/update/0f8fad5b-d9cb-469f-a165-70867728950e'; }],
     ['a fork', x => { x.f.sameRepository = false; }],
@@ -64,9 +63,7 @@ describe('config pull requests of the SF Manager', () => {
 
   it.each<[string, (x: ReturnType<typeof setup>) => void]>([
     ['someone else pushed the only commit', x => { x.pr.pushes = [{ after: x.f.head, actor: 'maintainer' }]; }],
-    ['no push of the commit is listed', x => { x.pr.pushes = []; }],
-    ['the change is not the one of the first commit', x => { x.pr.files[0]!.changes += '\n+trustedActors: [someone]'; }],
-    ['GitHub shows no patch', x => { x.pr.files[0]!.changes = x.pr.firstFiles[0]!.changes = ''; }]
+    ['no push of the commit is listed', x => { x.pr.pushes = []; }]
   ])('does not merge when %s', async (_name, change) => {
     const x = setup(); change(x);
     expect(await x.pass()).toMatchObject({ merged: 0, errors: [] });
@@ -74,12 +71,38 @@ describe('config pull requests of the SF Manager', () => {
     expect(x.notes.join()).toContain('nicht automatisch');
   });
 
-  it('updates a stale branch and then merges the base update of the Factory', async () => {
+  const before = 'a:\n  enabled: true\nother: 1\nb:\n  enabled: true\n';
+  const approved = 'a:\n  enabled: false\nother: 1\nb:\n  enabled: true\n';
+  const moved = 'a:\n  enabled: true\nother: 1\nb:\n  enabled: false\n';
+  /** The Factory updates the stale branch; `merged` is what the branch then holds on top of the bot's commit. */
+  async function updated(contents: NonNullable<ConfigPullRequest['contents']>, pusher = bot) {
     const x = setup(); x.f.behindBy = 1;
     expect(await x.pass()).toMatchObject({ updated: 1, merged: 0 });
     x.f.behindBy = 0; x.f.checks = x.cfg.merge.requiredChecks.map(name => ({ name, state: 'success' }));
     x.pr.commits.push({ sha: x.f.head, parents: ['a'.repeat(40), 'b'.repeat(40)], author: bot });
-    expect(await x.pass()).toMatchObject({ merged: 1 });
+    x.pr.pushes.unshift({ after: x.f.head, actor: pusher });
+    x.pr.contents = contents;
+    return x;
+  }
+
+  it.each<[string, NonNullable<ConfigPullRequest['contents']>]>([
+    ['the base left the config file alone', { before, first: approved, base: before, head: approved }],
+    ['the base changed another place of it', { before, first: approved, base: `${before}new: 1\n`, head: `${approved}new: 1\n` }]
+  ])('updates a stale branch and then merges the base update when %s', async (_name, contents) => {
+    expect(await (await updated(contents)).pass()).toMatchObject({ merged: 1, errors: [] });
+  });
+
+  it.each<[string, NonNullable<ConfigPullRequest['contents']>, string?]>([
+    ['the merge commit applies the same lines at another place', { before, first: approved, base: before, head: moved }],
+    ['the merge commit adds a line', { before, first: approved, base: before, head: `${approved}new: 1\n` }],
+    ['the merge commit drops a change of the base', { before, first: approved, base: `${before}new: 1\n`, head: approved }],
+    ['the base changed the same lines', { before, first: approved, base: before.replace('true', 'null'), head: approved }],
+    ['someone else pushed the merge commit', { before, first: approved, base: before, head: approved }, 'maintainer']
+  ])('does not merge an updated branch when %s', async (_name, contents, pusher) => {
+    const x = await updated(contents, pusher);
+    expect(await x.pass()).toMatchObject({ merged: 0, errors: [] });
+    expect(x.api.merge).not.toHaveBeenCalled();
+    expect(x.notes.join()).toContain('nicht automatisch');
   });
 
   it('waits while a coding run is active, but not for a task awaiting its pull request', async () => {
@@ -167,26 +190,29 @@ describe('config pull requests of the SF Manager', () => {
   });
 });
 
-it('lists open config branches as candidates and reads author, files, commits and pushes', async () => {
+it('lists open config branches as candidates and reads author, files, commits, pushes and the config file', async () => {
   const ref = 'sf-manager/config/0f8fad5b-d9cb-469f-a165-70867728950e';
-  const file = { filename: configPath, status: 'modified', patch: '@@ -1 +1 @@\n context\n-old: 1\n+new: 2' };
+  const [parent, first, mergeBase, head] = ['b', 'a', 'c', 'd'].map(c => c.repeat(40)) as [string, string, string, string];
   const asked: (string | null)[] = [];
   const fetcher = (async input => {
     const url = new URL(String(input)), path = url.pathname;
     if (path.endsWith('/activity')) asked.push(url.searchParams.get('ref'));
     const value = path.endsWith('/pulls') ? [{ number: 5, state: 'open', labels: [], head: { ref } }, { number: 6, state: 'closed', labels: [], head: { ref } },
       { number: 7, state: 'open', labels: [], head: { ref: 'sf-manager/update/1' } }]
-      : path.endsWith('/files') ? [file]
-      : path.endsWith(`/commits/${'a'.repeat(40)}`) ? { files: [file] }
-      : path.endsWith('/commits') ? [{ sha: 'a'.repeat(40), parents: [{ sha: 'b'.repeat(40) }], author: { login: bot } }]
-      : path.endsWith('/activity') ? [{ after: 'a'.repeat(40), actor: { login: bot } }]
-      : path.endsWith('/pulls/5') ? { user: { login: bot }, head: { ref, sha: 'a'.repeat(40) } } : { default_branch: 'main' };
+      : path.endsWith('/files') ? [{ filename: configPath, status: 'modified' }]
+      : path.includes('/contents/') ? { encoding: 'base64', content: Buffer.from(url.searchParams.get('ref')!).toString('base64') }
+      : path.includes('/compare/') ? { merge_base_commit: { sha: mergeBase } }
+      : path.endsWith('/commits') ? [{ sha: first, parents: [{ sha: parent }], author: { login: bot } }]
+      : path.endsWith('/activity') ? [{ after: first, actor: { login: bot } }]
+      : path.endsWith('/pulls/5') ? { user: { login: bot }, head: { ref, sha: head } } : { default_branch: 'main' };
     return Response.json(value);
   }) as typeof fetch;
   const port = new GitHubMergePort('owner/target', 'test-token', 'C', 'sf:automerge', fetcher);
   expect(await port.candidates()).toEqual([5]);
-  const files = [{ path: configPath, status: 'modified', changes: '-old: 1\n+new: 2' }];
-  expect(await port.configPullRequest(5)).toEqual({ author: bot, head: 'a'.repeat(40), defaultBranch: 'main', files, firstFiles: files,
-    commits: [{ sha: 'a'.repeat(40), parents: ['b'.repeat(40)], author: bot }], pushes: [{ after: 'a'.repeat(40), actor: bot }] });
-  expect(asked).toEqual([`refs/heads/${ref}`]);
+  const read = { author: bot, head, defaultBranch: 'main', files: [{ path: configPath, status: 'modified' }],
+    commits: [{ sha: first, parents: [parent], author: bot }], pushes: [{ after: first, actor: bot }] };
+  const facts = { ...setup().f, number: 5, base: 'e'.repeat(40), head };
+  expect(await port.configPullRequest(facts, configPath)).toEqual({ ...read, contents: { before: parent, first, base: mergeBase, head } });
+  expect(await port.configPullRequest({ ...facts, head: first }, configPath)).toEqual(read);
+  expect(asked).toEqual([`refs/heads/${ref}`, `refs/heads/${ref}`]);
 });
