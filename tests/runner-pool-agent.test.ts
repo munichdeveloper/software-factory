@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error plain JavaScript module of the remote pool (operations/runner-pool, #360)
@@ -78,5 +78,34 @@ describe('remote pool agent (#360)', () => {
     const b = broker({});
     await createAgent({ root, url: 'https://broker.example.test', token, call: b.call, log: quiet }).pass();
     expect(b.calls.map(c => c.slot)).toEqual(['1']);
+  });
+});
+
+describe('runner version in claims (#1151)', () => {
+  const answering = (status: number) => {
+    const bodies: unknown[] = [];
+    const call = async (_url: string, init: { body: string }) => {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      return new Response(null, { status: body.runnerVersion ? status : 204 });
+    };
+    return { bodies, call };
+  };
+  it('sends the version the slot wrote, and nothing for a missing, malformed or linked file', async () => {
+    const root = await slotsDir('1', '2', '3', '4');
+    await writeFile(join(root, '1', 'version'), '2.339.1\n');
+    await writeFile(join(root, '2', 'version'), 'not a version\n');
+    await symlink(join(root, '1', 'version'), join(root, '4', 'version'));
+    const b = answering(204);
+    await createAgent({ root, url: 'https://broker.example.test', token, call: b.call, log: quiet }).pass();
+    expect(b.bodies).toEqual([{ slot: '1', runnerVersion: '2.339.1' }, { slot: '2' }, { slot: '3' }, { slot: '4' }]);
+  });
+  it('repeats a claim without the field when an older broker answers 400', async () => {
+    const root = await slotsDir('1');
+    await writeFile(join(root, '1', 'version'), '2.339.1');
+    const b = answering(400), lines: unknown[] = [];
+    await createAgent({ root, url: 'https://broker.example.test', token, call: b.call, log: (l: unknown) => lines.push(l) }).pass();
+    expect(b.bodies).toEqual([{ slot: '1', runnerVersion: '2.339.1' }, { slot: '1' }]);
+    expect(lines).toEqual([]);
   });
 });

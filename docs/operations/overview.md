@@ -16,15 +16,13 @@ does not depend on `reporting.persistDecisions`. A later remove/reapply is a new
 block and never inherits an older automatic origin, even for the same actor.
 Unknown/legacy block provenance is treated as explicit and requires manual clearing.
 
-### A started task keeps its text
-
-From its first run on, a task is worked on, reviewed and merged with the title and description it was started with
-(software-factory#1166). Later edits have no effect on its version, grant, acceptance criteria, dependencies or pull
-request; while the text differs, the status comment says `Textänderung nicht übernommen, bitte neue Aufgabe anlegen.`
-A change is ordered as a new task, and the old one is closed. Closing the issue still stops a running worker. A start
-the runtime refused and a request the harness rejected (`HARNESS_REQUEST_REJECTED`) are no run: until a run has started,
-editing works as described below. The text is taken from the trusted journal: the latest started attempt
-(`src/state/frozen-text.ts`).
+**A started task keeps its text.** From its first run on, a task is worked on, reviewed and merged with the title and
+description it was started with (software-factory#1166). Later edits have no effect on its version, grant, acceptance
+criteria, dependencies or pull request; while the text differs, the status comment says
+`Textänderung nicht übernommen, bitte neue Aufgabe anlegen.` A change is ordered as a new task, and the old one is
+closed. Closing the issue still stops a running worker. A start the runtime refused and a request the harness rejected
+(`HARNESS_REQUEST_REJECTED`) are no run: until a run has started, editing works as described below. The text is taken
+from the trusted journal: the latest started attempt (`src/state/frozen-text.ts`).
 
 ### Unblocking a task
 

@@ -1,6 +1,6 @@
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
@@ -504,7 +504,10 @@ export async function main(args = process.argv.slice(2)) {
       const logFile = process.env.FACTORY_RUNNER_LOG_FILE, log = logFile ? persistentPoolLog(logFile) : undefined;
       const fallback = new RunnerFallback(runnerPorts, { ...(slack ? { alerts: { post: text => slack.post(channel!, text) } } : {}), ...(log ? { log } : {}) });
       const slots = process.env.FACTORY_RUNNER_SLOTS_DIR, dispenser = slots ? new RunnerDispenser(fallback, slots, log) : null;
-      const token = process.env.FACTORY_RUNNER_POOL_TOKEN || undefined, remote = token ? new RemoteRunnerPool(fallback, dispenser, log ? { log } : {}) : undefined;
+      const token = process.env.FACTORY_RUNNER_POOL_TOKEN || undefined;
+      // Slot versions, contacts and delivered warnings sit next to the pool log, on the same volume.
+      const state = logFile ? { stateFile: join(dirname(logFile), 'runner-pool-state.json') } : {};
+      const remote = token ? new RemoteRunnerPool(fallback, dispenser, { ...state, ...(log ? { log } : {}) }) : undefined;
       if (remote) dispenser?.attach(remote);
       return { fallback, dispenser, runnerPool: token && remote ? { token, pool: remote } : undefined };
     })() : undefined;
@@ -597,6 +600,7 @@ export async function main(args = process.argv.slice(2)) {
     // Own interval (software-factory#197): refused jobs must move to the own runner quickly even when the schedule runs every 15 minutes.
     const runnerInterval = z.coerce.number().int().min(60).max(3600).parse(process.env.FACTORY_RUNNER_INTERVAL_SECONDS ?? '180');
     const stopRunners = runnerFallback ? startRunnerFallback(runnerFallback.fallback, runnerFallback.dispenser, runnerInterval * 1000) : () => {};
+    const stopPoolWatch = runnerFallback?.runnerPool?.pool.watch.start() ?? (() => {});
     // Crashes of the broker and task queues no worker polls go to Slack (software-factory#194).
     const runtimeChannel = process.env.FACTORY_RUNTIME_ALERT_CHANNEL, runtimeSink = process.env.SLACK_BOT_TOKEN && runtimeChannel ? new SlackSanityAlerts(process.env.SLACK_BOT_TOKEN) : undefined;
     const life = new BrokerLife(store, randomUUID(), runtimeSink, runtimeChannel);
@@ -618,7 +622,7 @@ export async function main(args = process.argv.slice(2)) {
     void providerHolds.probeDeactivated().catch(() => undefined);
     console.log(JSON.stringify({ service: 'factory-runtime', port, addresses, reconcileIntervalSeconds: interval, repositories: bindings.map(b => b.repository.repositoryId) }));
     await new Promise<void>(resolve => {
-      const stop = () => { void life.stopped(); clearInterval(watch); stopRunners(); clearInterval(report); clearInterval(reactivation); void stopSchedule().finally(() => Promise.all(servers.map(server => new Promise<void>(done => server.close(() => done())))).then(() => resolve())); };
+      const stop = () => { void life.stopped(); clearInterval(watch); stopRunners(); stopPoolWatch(); clearInterval(report); clearInterval(reactivation); void stopSchedule().finally(() => Promise.all(servers.map(server => new Promise<void>(done => server.close(() => done())))).then(() => resolve())); };
       process.once('SIGINT', stop); process.once('SIGTERM', stop);
     });
   } finally { await connection.close(); await store.pool.end(); }

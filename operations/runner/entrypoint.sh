@@ -7,6 +7,13 @@ chmod 0777 "$slot"
 rm -f "$slot/busy"
 # The workspace is a volume shared with the slot's Docker daemon; it starts out owned by root.
 chown runner:runner "$work"
+# The installed runner version, which the pool agent reports to the broker (software-factory#1151). The listener also
+# prints log lines in this image: the version is the line that is only a version number. As 'runner', so that nothing
+# it writes belongs to root.
+rm -f "$slot/version"
+version=$(timeout 60 runuser -u runner -- env HOME=/home/runner /home/runner/bin/Runner.Listener --version 2>/dev/null \
+  | tr -d '\r' | grep -xE '[0-9]+(\.[0-9]+)+' | tail -n 1)
+if [[ -n "$version" ]]; then printf '%s\n' "$version" > "$slot/version"; fi
 # The Factory's coding job creates its own isolated accounts (Harness); their homes hold agent state of the job. The
 # Harness also bind-mounts the job's browser cache into the account's home and limits the account's egress with owner
 # rules in OUTPUT. A mount keeps the home from being removed, and the rules live in the network namespace of the slot's
