@@ -65,6 +65,12 @@ Nur wenn `acceptance.database` gesetzt ist, startet der Dienst den MCP-Server `s
 
 **Voraussetzung (macht ein Mensch, nicht Teil des Werkzeugs):** Die DB-Rolle muss eine eigene Rolle nur mit SELECT auf die erlaubten Schemas sein (Pflicht: die Werkzeugprüfungen sind nur eine zusätzliche Absicherung); außerdem Netzwerkzugang des Abnahmedienstes zur Test-Datenbank und das Secret im Deploy.
 
+**Postfach-Werkzeug (`acceptance.mailbox`)**
+
+Ist `acceptance.mailbox` gesetzt ([Konfiguration](../configuration/acceptance-run-acceptance.md#acceptance-run-acceptance)) und das Secret vorhanden, startet der Dienst den MCP-Server `src/acceptance/mail-tool.ts` (stdio, Server `mail`) mit `mail_search` (`to`, `subject`, `limit` Standard 10, höchstens 20) und `mail_read` (`id`; Betreff, Absender, Empfänger, Datum, Text bis 50 KB und höchstens 50 Links aus Text und HTML). Nur GET auf `/api/v1/search`, `/api/v1/messages` und `/api/v1/message/<ID>`, keine Weiterleitung auf andere Origins, Zeitlimit 15 s, Antwortkörper höchstens 200 KB. Jede Anfrage landet als `mail-<n>.json` im Laufverzeichnis; Zugangsdaten werden darin maskiert.
+
+Das Secret `SF_ACCEPTANCE_<repository id>_MAILBOX_AUTH` (`user:password`) erreicht den Dienst wie die anderen `SF_ACCEPTANCE_`-Werte über `acceptance-env` des Deploy-Wrappers in `.sf-acceptance.env`; ein Mensch trägt es dort ein.
+
 **Rollen (Roles) des Abnahme-Dienstes**
 
 Der Dienst `runtime-acceptance` hat ein Rollen-Profil statt einer eigenen Implementierung je Aufgabe (software-factory#716). Eine **Rolle** besteht aus einem Briefing (Systemprompt), Werkzeugen, einem Auslöser und einem Budget. Es gibt eine Dienstimplementierung (`src/acceptance/service.ts`) und einen Vertrag (`src/acceptance/contract.ts`); die Anfrage trägt das Feld `role`.

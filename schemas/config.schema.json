@@ -1715,6 +1715,30 @@
           ],
           "additionalProperties": false
         },
+        "mailbox": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "mailpit"
+            },
+            "baseUrl": {
+              "type": "string",
+              "maxLength": 500,
+              "format": "uri"
+            },
+            "authEnv": {
+              "type": "string",
+              "pattern": "^SF_ACCEPTANCE_[1-9][0-9]{0,19}_MAILBOX_AUTH$"
+            }
+          },
+          "required": [
+            "kind",
+            "baseUrl",
+            "authEnv"
+          ],
+          "additionalProperties": false
+        },
         "logins": {
           "maxItems": 10,
           "type": "array",
