@@ -19,7 +19,7 @@ export interface ApiCallResult { ok: boolean; text: string; file?: string }
 
 const mask = (value: string, secrets: (string | undefined)[]) => secrets.reduce<string>((text, secret) => secret ? text.split(secret).join('***') : text, value);
 
-async function readBody(response: Response): Promise<{ body: string; truncated: boolean }> {
+export async function readBody(response: Response): Promise<{ body: string; truncated: boolean }> {
   if (!response.body) return { body: '', truncated: false };
   const chunks: Buffer[] = []; let size = 0, truncated = false;
   const reader = response.body.getReader();

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { parseDocument } from 'yaml';
 import { globPattern, riskClassSchema } from '../merge/risk.js';
-import { acceptanceApiSchema, acceptanceDatabaseSchema, acceptanceEnvName, acceptanceExtraLoginsSchema, acceptanceLoginLabel, acceptanceRolesSchema, docKind } from '../acceptance/contract.js';
+import { acceptanceApiSchema, acceptanceDatabaseSchema, acceptanceMailboxSchema, acceptanceEnvName, acceptanceExtraLoginsSchema, acceptanceLoginLabel, acceptanceRolesSchema, docKind } from '../acceptance/contract.js';
 import { knownModelName, modelProvider, unknownModelMessage } from '../llm/model-catalog.js';
 
 export const actionKinds = ['transition', 'close_issue', 'create_followup', 'prioritize', 'approve_task',
@@ -150,6 +150,8 @@ export const acceptanceSchema = z.strictObject({
   api: acceptanceApiSchema.optional(),
   /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */
   database: acceptanceDatabaseSchema.optional(),
+  /** Test mailbox the agent reads mails from (software-factory#1194). Without it nothing changes. authEnv must be exactly SF_ACCEPTANCE_<repository id>_MAILBOX_AUTH. */
+  mailbox: acceptanceMailboxSchema.optional(),
   /** Additional test accounts for the roles (software-factory#716); the names are bound to the repository (acceptanceLogins). */
   logins: acceptanceExtraLoginsSchema.optional(),
   /** Further roles of the acceptance service (the first: bug-hunt, weekly). Without it only the acceptance runs. */

@@ -139,6 +139,18 @@ export const acceptanceDatabaseSchema = z.strictObject({
   urlEnv: acceptanceEnvName,
   schemas: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,62}$/)).min(1).max(20)
 });
+/** The only mailbox-credential name a repository may use: `SF_ACCEPTANCE_<repository id>_MAILBOX_AUTH`, bound to the repository like the login. */
+export const acceptanceMailboxAuthName = (repositoryId: number) => ['SF_ACCEPTANCE', String(repositoryId), 'MAILBOX_AUTH'].join('_');
+export const acceptanceMailboxBound = (repositoryId: number, authEnv: string | undefined) => authEnv === undefined || authEnv === acceptanceMailboxAuthName(repositoryId);
+/**
+ * Test mailbox (`acceptance.mailbox`, software-factory#1194): the agent gets the read-only tools mail_search and mail_read. The configuration check does not know the
+ * repository id, so it checks the form of the name; broker and service check the id. The value of `authEnv` is `user:password` (HTTP Basic auth).
+ */
+export const acceptanceMailboxSchema = z.strictObject({
+  kind: z.literal('mailpit'),
+  baseUrl: z.url({ protocol: /^https$/ }).max(500),
+  authEnv: z.string().regex(/^SF_ACCEPTANCE_[1-9][0-9]{0,19}_MAILBOX_AUTH$/)
+});
 const text = (max: number) => z.string().min(1).max(max);
 const fileName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/);
 
@@ -277,6 +289,8 @@ const requestBase = z.strictObject({
   /** Test API of the repository (`acceptance.api`): the agent gets the read-only http_get tool for it. */
   api: acceptanceApiSchema.optional(),
   database: acceptanceDatabaseSchema.optional(),
+  /** Role acceptance: the repository's test mailbox (`acceptance.mailbox`). */
+  mailbox: acceptanceMailboxSchema.optional(),
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
   maxCostUsd: z.number().positive().max(pentestMaxUsd),
   timeoutMs: z.number().int().min(10000).max(pentestMaxMs),
@@ -325,7 +339,7 @@ export const serviceRequestSchema = requestBase.superRefine((request, context) =
     // The service refuses bodies above 200000 bytes (acceptanceServer): do not accept requests it would never take.
     if (request.docCheck && JSON.stringify(request.docCheck).length > docCheckMaxBytes) context.addIssue({ code: 'custom', path: ['docCheck'], message: `docCheck is at most ${docCheckMaxBytes} characters` });
     if (request.maxCostUsd > docCheckMaxUsd) context.addIssue({ code: 'custom', path: ['maxCostUsd'], message: `doc-check costs at most ${docCheckMaxUsd} USD` });
-    if (request.task || request.origin || request.database || request.api || request.logins || request.source || request.known || request.browsers || request.viewports || request.url || request.usernameEnv || request.passwordEnv || request.notes || request.deployContext || request.versionUrl) context.addIssue({ code: 'custom', path: ['role'], message: 'doc-check takes only the document, the directories and the changes' });
+    if (request.task || request.origin || request.database || request.mailbox || request.api || request.logins || request.source || request.known || request.browsers || request.viewports || request.url || request.usernameEnv || request.passwordEnv || request.notes || request.deployContext || request.versionUrl) context.addIssue({ code: 'custom', path: ['role'], message: 'doc-check takes only the document, the directories and the changes' });
     return;
   }
   if (request.docCheck) context.addIssue({ code: 'custom', path: ['docCheck'], message: 'docCheck belongs to the doc-check role' });
@@ -334,6 +348,7 @@ export const serviceRequestSchema = requestBase.superRefine((request, context) =
   if (!hunting && !uiReview && !request.task) context.addIssue({ code: 'custom', path: ['task'], message: 'the acceptance role needs a task' });
   if ((hunting || uiReview) && (request.task || request.origin || request.database)) context.addIssue({ code: 'custom', path: ['role'], message: 'bug-hunt, pentest and ui-review take neither task, origin nor database' });
   if (!hunting && !uiReview && (request.logins || request.source || request.known || request.recheck || request.model || request.reasoningEffort)) context.addIssue({ code: 'custom', path: ['role'], message: 'logins, source, known and model belong to the bug-hunt, pentest and ui-review roles' });
+  if ((hunting || uiReview) && request.mailbox) context.addIssue({ code: 'custom', path: ['mailbox'], message: 'mailbox belongs to the acceptance role' });
   if (uiReview && (request.logins || request.source)) context.addIssue({ code: 'custom', path: ['role'], message: 'ui-review takes neither logins nor source' });
   if (!uiReview && (request.browsers || request.viewports)) context.addIssue({ code: 'custom', path: ['role'], message: 'browsers and viewports belong to the ui-review role' });
   if (!pentest && request.hints) context.addIssue({ code: 'custom', path: ['hints'], message: 'hints belong to the pentest role' });
