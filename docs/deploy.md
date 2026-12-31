@@ -155,8 +155,11 @@ deployments like every other mutation.
 The acceptance service (`runtime-acceptance`) gets its model credentials (`ANTHROPIC_API_KEY`, then
 `CLAUDE_CODE_OAUTH_TOKEN`; taken from the secrets `BROKER_ANTHROPIC_API_KEY` and `BROKER_CLAUDE_CODE_OAUTH_TOKEN`),
 the test logins (`SF_ACCEPTANCE_<repository id>_USERNAME` / `_PASSWORD`), the logins of further accounts and instances
-(`SF_ACCEPTANCE_<repository id>_ADMIN_USERNAME` / `_PASSWORD`, `_PREMIUM_USERNAME` / `_PASSWORD`) and the read-only
-test database (`SF_ACCEPTANCE_<repository id>_DATABASE_URL`) from the
+(`SF_ACCEPTANCE_<repository id>_ADMIN_USERNAME` / `_PASSWORD`, `_PREMIUM_USERNAME` / `_PASSWORD`), the read-only
+test database (`SF_ACCEPTANCE_<repository id>_DATABASE_URL`), the API tokens (`acceptance.api.tokenEnv`:
+`SF_ACCEPTANCE_<repository id>_API_TOKEN`, for further instances `SF_ACCEPTANCE_<repository id>_<ID>_API_TOKEN`) and the
+test mailbox credentials (`acceptance.mailbox`: `SF_ACCEPTANCE_<repository id>_MAILBOX_AUTH`, value `user:password`; if
+missing or unusable, the acceptance run continues without the mail tools and logs `mailbox-skipped`) from the
 secrets of the GitHub environment `production` of software-factory. The deploy wrapper passes them in the action's
 `acceptance-env` input, same format as `deploy-env`; nothing is maintained on the host. Example with the letterflow
 names:
