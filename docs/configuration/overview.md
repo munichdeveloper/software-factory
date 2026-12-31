@@ -90,7 +90,7 @@ Generated JSON schemas share the executable Zod source.
 | `deploy.project` | `null` | Compose project; default last path segment |
 | `deploy.envFile` | `.env` | Host env file linked into each release; `null` disables |
 | `deploy.healthcheck.url`/`timeoutSeconds` | `null`/`180` | Optional HTTP check on the host; wait timeout 10–900 |
-| `deploy.rollback`/`keepReleases`/`timeoutMinutes` | `true`/`5`/`30` | Restart previous release on failure; releases kept 1–20; per-step timeout 5–60 |
+| `deploy.rollback`/`keepReleases`/`timeoutMinutes` | `true`/`5`/`30` | Restart previous release on failure; releases kept 1–20; total time limit for all deployment phases together, 5–60 (each remote call gets only what is left; the process is killed one minute later) |
 | `deploy.verify.script` | `null` | Relative `.sh` path of an end-to-end check run after the release is healthy (e.g. the runtime canary); a failure fails the deployment. `null`: no check |
 | `deploy.verify.timeoutSeconds` | `900` | 30–3600 |
 | `deploy.verify.rollback` | `false` | `true`: a failed check starts the previous release again; otherwise the new release keeps running |
