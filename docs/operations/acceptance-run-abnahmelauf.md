@@ -71,7 +71,7 @@ Der Dienst `runtime-acceptance` hat ein Rollen-Profil statt einer eigenen Implem
 
 | Rolle | Auslöser | Werkzeuge | Modell | Budget |
 | --- | --- | --- | --- | --- |
-| `acceptance` (Abnahme, bestehend) | täglich ab `FACTORY_ACCEPTANCE_AT`, gemergte und deployte Issues | Browser, optional `http_get`, optional `sql_query` | Sonnet 5.6, medium | 2 USD und 15 Minuten je Lauf |
+| `acceptance` (Abnahme, bestehend) | täglich ab `FACTORY_ACCEPTANCE_AT`, gemergte und deployte Issues | Browser, optional `http_get`, optional `sql_query`, optional `mail_search` und `mail_read` (lesend, MCP-Server `mail`, Nachweise `mail-<n>.json`; nur diese Rolle, nur mit `acceptance.mailbox` und nutzbaren Zugangsdaten) | Sonnet 5.6, medium | 2 USD und 15 Minuten je Lauf |
 | `bug-hunt` (Fehlersuche) | wöchentlich je Repository, am konfigurierten Wochentag | Browser, optional `http_get`, Quelltext lesen/suchen | Opus, high (`claude-opus-5-6`), je Rolle änderbar | `maxCostUsd` (höchstens 10 USD) und `maxMinutes` (5 bis 60) |
 | `ui-review` (UI-Prüfung) | wöchentlich je Repository, am konfigurierten Wochentag, nach der Fehlersuche | je Browser (Chromium, Firefox, WebKit) ein Playwright-MCP-Server, optional `http_get` | Sonnet 5.6, medium (`claude-sonnet-5-6`), je Rolle änderbar | `maxCostUsd` (empfohlen 3 USD, höchstens 10 USD) und `maxMinutes` (5 bis 60) |
 | `pentest` (Penetrationstest) | wöchentlich je Repository, am konfigurierten Wochentag, nach Abnahme und allen anderen Rollen; nie gegen Produktion | Browser, optional `http_get`, Quelltext lesen/suchen | Opus, high (`claude-opus-5-6`), je Rolle änderbar | `maxCostUsd` (höchstens 15 USD) und `maxMinutes` (5 bis 90) |
