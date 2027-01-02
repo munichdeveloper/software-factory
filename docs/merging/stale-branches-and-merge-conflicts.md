@@ -1,11 +1,13 @@
 ## Stale branches and merge conflicts
 
 With `merge.updateBranch: true` (the default) the Factory brings a branch that is
-behind its base up to date itself, before any AI review: once the required checks of
-the current head are green and that head was not already rejected, it merges the base
-into the branch (GitHub "Update branch"), dispatches the validation workflow for the
-new head and reviews only that head. A review of a stale state would only be repeated
-after the update. Each head/base pair is updated at most once.
+behind its base up to date itself, before any AI review: it merges the base into the
+branch (GitHub "Update branch"), dispatches the validation workflow for the new head and
+reviews only that head. A review of a stale state would only be repeated after the
+update. Green required checks are no precondition (see below). With green required checks,
+a head whose AI rejection still stands is not updated: a newer base alone does not change
+the rejection. With red or pending required checks the update comes first, regardless of an
+earlier rejection. Each head/base pair is updated at most once.
 
 A moved base alone does not repeat a verdict (#728, #735). With the same own change (`ownKey`: the
 change's own diff, the checks, the labels and the policy), a positive AI verdict (`merge_review` with that `ownKey` and no
@@ -15,7 +17,9 @@ rejection) is reused (`reusedOwn`) like a rejection: no new review, the verdict 
 same, neither updates the branch nor reviews it nor comments when the base moves. Only after an own change it is updated and reviewed again.
 The status hint is "Nur ein Mensch kann diesen PR mergen ...".
 
-A red or pending required check does not skip this update: a branch behind its base is
+A red or pending required check does not skip this update: a branch behind its base (in the
+same repository, without a block label, without unresolved review threads and with neither
+`CHANGES_REQUESTED` nor `REVIEW_REQUIRED`) is
 brought up to date first (note "Basis hat sich geändert; Branch wird aktualisiert und neu
 geprüft"), without a rework attempt, and only an updated head that is still red goes to the
 rework or hand-over described below (no automatic re-run of the checks; only the ops result

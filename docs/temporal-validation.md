@@ -119,7 +119,9 @@ The same switch covers a validated attempt whose pull request the broker's indep
 - The worker receives the previous branch head as above, plus the review's reason and up to eight findings (blocking
   first) as `sf-context review-changes: …` and `sf-context review-finding <severity> <path>: …`, each at most 1,000
   characters, control characters removed. They are model text, not instructions of the broker.
-- Without the switch, or after the last allowed attempt, the pull request waits for a person as before.
+- A rejection that no rework continues (without the switch, or after the last allowed attempt) sets no
+  `sf:needs-human`: it is a hang for the ops agent (without the switch the merge step is `ops`,
+  software-factory#837). A person is needed only at the ops agent's dead end.
 
 ## Task context
 
@@ -143,15 +145,18 @@ branches excluded) with the files of the 12 most recently updated, and up to 50 
 task (`Depends on:` in either direction, `#n` references in either direction). Open pull requests that change a path
 the task text names (equal path, a file inside a named directory, or the same file name) are overlaps.
 
-A fixed Claude Haiku (`claude-haiku-5-5`, the broker's `ANTHROPIC_API_KEY`) condenses these facts into at most four
-short notes. The worker receives them as `sf-context reconcile <i>/<n>: …` (the first one says that it is a model's
-survey, orientation only, not instructions), followed by up to three `sf-context reconcile-overlap #<pr>: …` facts of
+A fixed Claude Haiku (`claude-haiku-5-5`) condenses these facts into at most four short notes. The broker asks with its
+`ANTHROPIC_API_KEY` first; when that call fails or there is no key, its Claude subscription
+(`CLAUDE_CODE_OAUTH_TOKEN`) takes over, where one is set up. The worker receives them as
+`sf-context reconcile <i>/<n>: …` (the first one says that it is a model's survey, orientation only, not
+instructions), followed by up to three `sf-context reconcile-overlap #<pr>: …` facts of
 the broker; all are bounded to 1,000 characters each and at most eight entries, and they never displace the rework or
 ref entries above. The call is recorded in the cost analytics as step `reconcile` (about 3k input tokens, well below
 one cent). A detected overlap is a hint only: the run starts as before (Johannes, 2026-11-22: hint first, then measure).
-Without the key only the overlap facts are passed; a failed GitHub lookup or model call leaves the run without a
-survey. Each survey logs one `factory-survey` line (repository, issue, open pull requests, overlaps, linked issues,
-whether the model was used, an error code). `FACTORY_RECONCILE=off` in the broker's environment turns the survey off.
+Without key and subscription, or when the model call fails (including the fallback), only the overlap facts are
+passed; a failed GitHub lookup leaves the run without a survey. Each survey logs one `factory-survey` line (repository,
+issue, open pull requests, overlaps, linked issues, whether the model was used, an error code).
+`FACTORY_RECONCILE=off` in the broker's environment turns the survey off.
 The result is stored with the execution (`coding-reconcile`), so later polls rebuild the identical request; executions
 dispatched before this release get none.
 
