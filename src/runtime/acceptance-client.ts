@@ -1,6 +1,7 @@
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { serviceResponseSchema, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { acceptanceLimits, serviceResponseSchema, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 
 /**
  * The broker's call to the acceptance service. Not `fetch`: Node's built-in fetch (undici) ends a request after 300 seconds without
@@ -20,6 +21,25 @@ export function postJson(url: string, body: unknown, timeoutMs: number, socketPa
     req.on('error', reject);
     req.end(payload);
   });
+}
+
+/** The service was still busy with another run after the longest time one run may take. */
+export class ServiceBusyError extends Error { constructor() { super('ACCEPTANCE_SERVICE_BUSY'); } }
+const busyRetryMs = 30000;
+
+/**
+ * The service works on one run at a time and answers 409 while busy. That is no outage: the same call is repeated until the service
+ * accepts it, for at most the longest run allowed. The run's own time limit (the timeout of each `post`) starts anew with every attempt.
+ */
+export async function postWhenFree<T extends { status: number }>(post: () => Promise<T>,
+  clock: { now(): number; wait(ms: number): Promise<unknown> } = { now: Date.now, wait: ms => sleep(ms) }): Promise<T> {
+  const deadline = clock.now() + acceptanceLimits.pentestMaxMs;
+  for (;;) {
+    const response = await post();
+    if (response.status !== 409) return response;
+    if (clock.now() >= deadline) throw new ServiceBusyError();
+    await clock.wait(busyRetryMs);
+  }
 }
 
 /**
