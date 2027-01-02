@@ -53,7 +53,6 @@ acceptance:
 - Unbekannte Felder werden abgelehnt.
 
 Beispiel für eine App mit Login-Token (`POST /api/auth/login` mit `username` und `password` liefert `{ "token": "…" }`):
-
 ```yaml
 acceptance:
   api:
@@ -61,7 +60,6 @@ acceptance:
     login:
       path: /api/auth/login
       tokenField: token
-      # usernameField: email   # optional; ohne den Schlüssel: username
 ```
 
 **`acceptance.database` (optional): lesende Datenbankabfragen für Backend-Tickets**
