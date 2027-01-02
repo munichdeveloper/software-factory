@@ -9,6 +9,7 @@ import type { DocCheckRequest } from '../acceptance/contract.js';
 import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceMailboxBound, acceptanceMailboxAuthName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, instanceApiTokenName, instanceLabelPrefix, instanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, knownInstances, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type CriterionResult, type DeployContext, type DeployedState, deployMismatchReason, notDetermined, type PentestArea, type PentestHints, type OtherInstance, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, DocRunRecord, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
+import { ServiceBusyError } from './acceptance-client.js';
 import { resolveModel } from '../llm/model-catalog.js';
 
 /**
@@ -204,6 +205,12 @@ export async function selectAcceptanceTasks(port: Pick<AcceptancePort, 'candidat
   }
   return out;
 }
+
+/** Why a call of the service gave no answer. */
+type CallFailure = 'service-unavailable' | 'service-busy';
+const callFailure = (error: unknown): CallFailure => error instanceof ServiceBusyError ? 'service-busy' : 'service-unavailable';
+/** A service that stayed busy never accepted the run, so it cost nothing; else the service may have used the budget before the connection broke. */
+const failureCost = (failure: CallFailure, budget: number) => failure === 'service-busy' ? 0 : budget;
 
 /** Why the run record is `invalid`: the service's reason, else (no readable or an unexpected response) `invalid-answer`. */
 function invalidReason(response: ServiceResponse | null): string { return response?.status === 'invalid' && response.reason || 'invalid-answer'; }
@@ -598,7 +605,7 @@ export class AcceptanceRunner {
     }
     await this.deps.store.create(id);
     await this.deps.store.write(record);
-    let response: ServiceResponse | null = null, unavailable = false;
+    let response: ServiceResponse | null = null, failure: CallFailure | null = null;
     const others = otherInstances(base, chosen.id);
     try {
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, ...(chosen.id ? { instance: chosen.id } : {}), ...(others.length ? { otherInstances: others } : {}),
@@ -610,10 +617,9 @@ export class AcceptanceRunner {
             files: (await port.files(task.pullRequest.number).catch(() => [])).slice(0, 200).map(f => f.slice(0, 300)) } } };
       const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));
       response = parsed.success ? parsed.data : null;
-    } catch { unavailable = true; }
+    } catch (error) { failure = callFailure(error); }
     const finished = { ...record, finishedAt: this.now().toISOString() };
-    // The service may have used its budget before the connection broke, so the run's budget counts against the day.
-    if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); return 'stop'; }
+    if (failure) { await this.deps.store.write({ ...finished, status: 'deferred', reason: failure, costUsd: failureCost(failure, budget) }); return 'stop'; }
     // A cost that is not credible still counts against the day at the run's budget.
     const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
     if (!response || response.status === 'invalid' || response.status === 'findings' || response.status === 'pentest' || response.status === 'ui-review' || response.status === 'doc-check') {
@@ -741,7 +747,7 @@ export class AcceptanceRunner {
       day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], instance: chosen.id ?? 'default', ...(weekly.retryOf ? { retryOf: weekly.retryOf } : {}), published: { followUp: true, comment: true, label: true } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
-    let response: ServiceResponse | null = null, unavailable = false, recheck: { number: number; title: string; body: string }[] = [], priv: PrivateRepositoryPort | null = null;
+    let response: ServiceResponse | null = null, failure: CallFailure | null = null, recheck: { number: number; title: string; body: string }[] = [], priv: PrivateRepositoryPort | null = null;
     try {
       // The source text only of a public repository, and only of the commit that is deployed on the test instance.
       const isPublic = await hunt.isPublic().catch(() => false), sha = isPublic ? await hunt.deployedCommit(...(chosen.environment ? [chosen.environment] : [])).catch(() => null) : null;
@@ -768,10 +774,9 @@ export class AcceptanceRunner {
         maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: role.maxMinutes * 60000 };
       const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));
       response = parsed.success ? parsed.data : null;
-    } catch { unavailable = true; }
+    } catch (error) { failure = callFailure(error); }
     const finished = { ...record, finishedAt: this.now().toISOString() };
-    // The service may have used its budget before the connection broke, so the run's budget counts against the day.
-    if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); this.log({ repository: port.repository, role: kind, outcome: 'service-unavailable' }); return 'stop'; }
+    if (failure) { await this.deps.store.write({ ...finished, status: 'deferred', reason: failure, costUsd: failureCost(failure, budget) }); this.log({ repository: port.repository, role: kind, outcome: failure }); return 'stop'; }
     const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
     const result = response?.status === 'findings' && !pentest ? response : response?.status === 'pentest' && pentest ? response : null;
     if (!response || !result) {
@@ -869,7 +874,7 @@ export class AcceptanceRunner {
       day, startedAt: now.toISOString(), finishedAt: null, costUsd: 0, criteria: [], summary: '', followUp: null, files: [], followUpIssue: null, findings: [], suggestions: [], instance: chosen.id ?? 'default', ...(weekly.retryOf ? { retryOf: weekly.retryOf } : {}), published: { followUp: true, comment: true, label: true } };
     await this.deps.store.create(id);
     await this.deps.store.write(record);
-    let response: ServiceResponse | null = null, unavailable = false;
+    let response: ServiceResponse | null = null, failure: CallFailure | null = null;
     try {
       const deployCtx = await this.deployContextOf(port, undefined, chosen.environment);
       const known = (await review.openIssueTitles().catch(() => [])).map(t => t.slice(0, 300)).slice(0, 200);
@@ -882,9 +887,9 @@ export class AcceptanceRunner {
         maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: role.maxMinutes * 60000 };
       const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));
       response = parsed.success ? parsed.data : null;
-    } catch { unavailable = true; }
+    } catch (error) { failure = callFailure(error); }
     const finished = { ...record, finishedAt: this.now().toISOString() };
-    if (unavailable) { await this.deps.store.write({ ...finished, status: 'deferred', reason: 'service-unavailable', costUsd: budget }); this.log({ repository: port.repository, role: 'ui-review', outcome: 'service-unavailable' }); return 'stop'; }
+    if (failure) { await this.deps.store.write({ ...finished, status: 'deferred', reason: failure, costUsd: failureCost(failure, budget) }); this.log({ repository: port.repository, role: 'ui-review', outcome: failure }); return 'stop'; }
     const cost = response ? Math.min(response.costUsd, budget * 1.5) : budget;
     if (!response || response.status !== 'ui-review') {
       if (response?.status === 'limit') {
@@ -1182,7 +1187,7 @@ export class AcceptanceRunner {
     await this.deps.store.write(record);
     const finish = (patch: Partial<RunRecord>): RunRecord => ({ ...record, finishedAt: this.now().toISOString(), ...patch });
     const base = join(this.deps.store.dir, '.archive', id), codeDir = join(base, 'code'), docDir = a.docRepository === port.repository && a.docSha === a.codeSha ? codeDir : join(base, 'doc');
-    let response: ServiceResponse | null = null, unavailable = false, inProgress: NonNullable<DocCheckRequest['inProgress']> = { issues: [], pullRequests: [] };
+    let response: ServiceResponse | null = null, failure: CallFailure | null = null, inProgress: NonNullable<DocCheckRequest['inProgress']> = { issues: [], pullRequests: [] };
     try {
       const loaded = await docsPort.archive(port.repository, a.codeSha, codeDir);
       const loadedDoc = loaded.status === 'loaded' && docDir !== codeDir ? await docsPort.archive(a.docRepository, a.docSha, docDir) : loaded;
@@ -1205,9 +1210,9 @@ export class AcceptanceRunner {
       }
       const parsed = serviceResponseSchema.safeParse(await this.deps.service(request));
       response = parsed.success ? parsed.data : null;
-    } catch { unavailable = true; }
+    } catch (error) { failure = callFailure(error); }
     finally { await removeTree(base); }
-    if (unavailable) { await this.deps.store.write(finish({ status: 'deferred', reason: 'service-unavailable', costUsd: a.budget })); this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: 'service-unavailable' }); return 'stop'; }
+    if (failure) { await this.deps.store.write(finish({ status: 'deferred', reason: failure, costUsd: failureCost(failure, a.budget) })); this.log({ repository: port.repository, role: 'doc-check', document: asset.id, outcome: failure }); return 'stop'; }
     const cost = response ? Math.min(response.costUsd, a.budget * 1.5) : a.budget;
     if (response?.status === 'limit') {
       // A limit is no result: the next night checks again.

@@ -38,7 +38,7 @@ import { ClaudeOpsReviewer, FallbackOpsReviewer, OpenAIOpsReviewer, OpsReviewSer
 import { githubOpsRepository } from './ops-agent-github.js';
 import { AcceptanceRunner, startAcceptanceSchedule, startDocsMergeSchedule } from './acceptance.js';
 import { AcceptanceStore } from './acceptance-store.js';
-import { postJson, readServiceResponse } from './acceptance-client.js';
+import { postJson, postWhenFree, readServiceResponse } from './acceptance-client.js';
 import { githubAcceptancePort, BoundRepositories } from './acceptance-github.js';
 import { acceptanceLimits } from '../acceptance/contract.js';
 import type { MergeIntervention } from '../merge/contract.js';
@@ -522,7 +522,7 @@ export async function main(args = process.argv.slice(2)) {
     const acceptance = new AcceptanceRunner({ store: acceptanceStore, ports: () => bindings.flatMap(b => b.acceptance ? [b.acceptance()] : []),
       ...(process.env.FACTORY_ACCEPTANCE_MONITOR_URL ? { monitorUrl: process.env.FACTORY_ACCEPTANCE_MONITOR_URL } : {}),
       service: async request => {
-        const response = await postJson(new URL('/v1/run', acceptanceService).toString(), request, Math.max(acceptanceLimits.runMs, request.timeoutMs) + 60000);
+        const response = await postWhenFree(() => postJson(new URL('/v1/run', acceptanceService).toString(), request, Math.max(acceptanceLimits.runMs, request.timeoutMs) + 60000));
         if (response.status !== 200) throw new Error('ACCEPTANCE_SERVICE_UNAVAILABLE');
         return readServiceResponse(response.json(), request);
       } });
