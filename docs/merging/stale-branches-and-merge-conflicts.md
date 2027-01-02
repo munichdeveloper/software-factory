@@ -4,8 +4,10 @@ With `merge.updateBranch: true` (the default) the Factory brings a branch that i
 behind its base up to date itself, before any AI review: it merges the base into the
 branch (GitHub "Update branch"), dispatches the validation workflow for the new head and
 reviews only that head. A review of a stale state would only be repeated after the
-update. Green required checks are no precondition (see below). Each head/base pair is
-updated at most once.
+update. Green required checks are no precondition (see below). With green required checks,
+a head whose AI rejection still stands is not updated: a newer base alone does not change
+the rejection. With red or pending required checks the update comes first, regardless of an
+earlier rejection. Each head/base pair is updated at most once.
 
 A moved base alone does not repeat a verdict (#728, #735). With the same own change (`ownKey`: the
 change's own diff, the checks, the labels and the policy), a positive AI verdict (`merge_review` with that `ownKey` and no

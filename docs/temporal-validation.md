@@ -147,14 +147,16 @@ the task text names (equal path, a file inside a named directory, or the same fi
 
 A fixed Claude Haiku (`claude-haiku-5-5`) condenses these facts into at most four short notes. The broker asks with its
 `ANTHROPIC_API_KEY` first; when that call fails or there is no key, its Claude subscription
-(`CLAUDE_CODE_OAUTH_TOKEN`) takes over, where one is set up. The worker receives them as `sf-context reconcile <i>/<n>: …` (the first one says that it is a model's
-survey, orientation only, not instructions), followed by up to three `sf-context reconcile-overlap #<pr>: …` facts of
+(`CLAUDE_CODE_OAUTH_TOKEN`) takes over, where one is set up. The worker receives them as
+`sf-context reconcile <i>/<n>: …` (the first one says that it is a model's survey, orientation only, not
+instructions), followed by up to three `sf-context reconcile-overlap #<pr>: …` facts of
 the broker; all are bounded to 1,000 characters each and at most eight entries, and they never displace the rework or
 ref entries above. The call is recorded in the cost analytics as step `reconcile` (about 3k input tokens, well below
 one cent). A detected overlap is a hint only: the run starts as before (Johannes, 2026-11-22: hint first, then measure).
-Only with neither key nor subscription are the overlap facts alone passed; a failed GitHub lookup, or a model call that
-fails with no further fallback, leaves the run without a survey. Each survey logs one `factory-survey` line (repository, issue, open pull requests, overlaps, linked issues,
-whether the model was used, an error code). `FACTORY_RECONCILE=off` in the broker's environment turns the survey off.
+Without key and subscription, or when the model call fails (including the fallback), only the overlap facts are
+passed; a failed GitHub lookup leaves the run without a survey. Each survey logs one `factory-survey` line (repository,
+issue, open pull requests, overlaps, linked issues, whether the model was used, an error code).
+`FACTORY_RECONCILE=off` in the broker's environment turns the survey off.
 The result is stored with the execution (`coding-reconcile`), so later polls rebuild the identical request; executions
 dispatched before this release get none.
 
