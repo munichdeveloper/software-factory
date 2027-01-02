@@ -7,13 +7,13 @@ import { fileURLToPath } from 'node:url';
  * A small MCP server (stdio, JSON-RPC) with one read-only tool, `http_get`, for the acceptance agent (software-factory#708).
  * Only GET and HEAD, only paths on the origin of the configured base URL, no redirect to another origin, 15 s limit, body cut to 200 KB.
  * The token is set as a header by this server; the agent never sees it and it is masked in answers and evidence files (api-<n>.json).
- * With `login` (acceptance.api.login) the server signs in itself with the test login: one POST with JSON {username, password} to the login path on the
- * origin, the token is the string field `tokenField` of the answer. That POST is the only non-GET request and is not reachable by the agent; after a 401
+ * With `login` (acceptance.api.login) the server signs in itself with the test login: one POST with JSON {username, password} (the name of the first field is
+ * `usernameField` if set) to the login path on the origin, the token is the string field `tokenField` of the answer. That POST is the only non-GET request and is not reachable by the agent; after a 401
  * the server signs in once more and repeats the call. Username, password and token are masked like a fixed token.
  */
 export const apiLimits = { timeoutMs: 15000, bodyBytes: 200 * 1024, evidenceChars: 20000, maxRedirects: 3 } as const;
 
-export interface ApiLoginOptions { path: string; tokenField: string; username: string; password: string }
+export interface ApiLoginOptions { path: string; tokenField: string; usernameField?: string | undefined; username: string; password: string }
 export interface ApiToolOptions { baseUrl: string; token?: string | undefined; login?: ApiLoginOptions | undefined; outputDir: string; /** Prefix of the evidence files (default `api`); one per test instance, so they never overwrite each other. */ filePrefix?: string | undefined; fetch?: typeof fetch }
 export interface ApiCallResult { ok: boolean; text: string; file?: string }
 
@@ -48,7 +48,7 @@ export function createApiTool(options: ApiToolOptions) {
     const fail = (status: number, detail = '') => `API-Login fehlgeschlagen, Status ${status}${detail}`;
     try {
       const response = await doFetch(new URL(login.path, origin + '/'), { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(apiLimits.timeoutMs),
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ username: login.username, password: login.password }) });
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ [login.usernameField ?? 'username']: login.username, password: login.password }) });
       if (response.status < 200 || response.status >= 300) { await response.body?.cancel().catch(() => undefined); return fail(response.status); }
       let field: unknown;
       try { field = (JSON.parse((await readBody(response)).body) as Record<string, unknown> | null)?.[login.tokenField]; } catch { return fail(response.status, ' (keine JSON-Antwort)'); }
@@ -121,12 +121,13 @@ export async function handleMessage(httpGet: ReturnType<typeof createApiTool>, m
   }
 }
 
-/** The login (path, tokenField, username, password) from the service as JSON in SF_API_LOGIN; undefined without it. */
+/** The login (path, tokenField, optional usernameField, username, password) from the service as JSON in SF_API_LOGIN; undefined without it. */
 function parseLogin(raw: string | undefined): ApiLoginOptions | undefined {
   if (!raw) return undefined;
   const login = JSON.parse(raw) as Partial<ApiLoginOptions>;
   if (typeof login.path !== 'string' || typeof login.tokenField !== 'string' || typeof login.username !== 'string' || typeof login.password !== 'string') throw new Error('API_TOOL_LOGIN_INVALID');
-  return { path: login.path, tokenField: login.tokenField, username: login.username, password: login.password };
+  if (login.usernameField !== undefined && typeof login.usernameField !== 'string') throw new Error('API_TOOL_LOGIN_INVALID');
+  return { path: login.path, tokenField: login.tokenField, usernameField: login.usernameField, username: login.username, password: login.password };
 }
 
 async function main() {

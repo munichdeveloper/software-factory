@@ -830,6 +830,19 @@ describe('acceptance API tool (#708)', () => {
       expect(seen[2]!.auth).toBe(`Bearer ${jwt}`);
       expect(seen[0]!.auth).toBeUndefined();
     });
+    it('names the user name field after usernameField, also for the repeated sign-in after a 401 (#1209)', async () => {
+      let logins = 0;
+      const { tool, seen, dir } = await setupLogin(req => {
+        if (req.method === 'POST') return { status: 200, body: JSON.stringify({ token: ++logins === 1 ? jwt : jwt2 }) };
+        return req.auth === `Bearer ${jwt2}` ? { status: 200, body: JSON.stringify({ echo: req.auth, u: user, p: pass }) } : { status: 401, body: '{}' };
+      }, { ...loginOptions, usernameField: 'email' });
+      const r = await tool({ path: '/a' });
+      expect(r.ok).toBe(true);
+      const posts = seen.filter(s => s.method === 'POST').map(s => JSON.parse(s.body!) as unknown);
+      expect(posts).toStrictEqual([{ email: user, password: pass }, { email: user, password: pass }]);
+      const file = await readFile(join(dir, 'api-1.json'), 'utf8');
+      for (const text of [r.text, file]) for (const secret of [user, pass, jwt, jwt2]) expect(text).not.toContain(secret);
+    });
     it('still allows only GET and HEAD for the agent', async () => {
       const { tool, seen } = await setupLogin(() => ({ status: 200, body: JSON.stringify({ token: jwt }) }));
       expect((await tool({ method: 'POST', path: '/api/auth/login' })).ok).toBe(false);
@@ -866,6 +879,15 @@ describe('acceptance API tool (#708)', () => {
       expect(seen).toHaveLength(1);
       const noToken = await setupLogin(() => ({ status: 200, body: '{"other":"x"}' }));
       expect((await noToken.tool({ path: '/a' })).text).toContain('API-Login fehlgeschlagen, Status 200');
+    });
+    it('accepts usernameField with letters, digits, _ and - only and sets no default (#1209)', async () => {
+      const { acceptanceSchema } = await import('../src/config/index.js');
+      const login = { path: '/api/auth/login', tokenField: 'token' };
+      const parse = (over: Record<string, unknown>) => acceptanceSchema.safeParse({ ...acceptance, api: { baseUrl: 'https://api.example.test', login: { ...login, ...over } } });
+      // Without the key the parsed login is the configured one, so the configuration hash stays.
+      expect(parse({}).data?.api?.login).toStrictEqual(login);
+      for (const usernameField of ['email', 'user_Name-1', 'x'.repeat(100)]) expect(parse({ usernameField }).data?.api?.login).toStrictEqual({ ...login, usernameField });
+      for (const usernameField of ['', 'x'.repeat(101), 'e mail', 'user.email', 'e"mail', 1]) expect(parse({ usernameField }).success).toBe(false);
     });
     it('rejects login together with tokenEnv and unknown login fields', async () => {
       const { acceptanceSchema } = await import('../src/config/index.js');
@@ -1621,6 +1643,11 @@ describe('bug hunt: service', () => {
     expect(env.SF_API_TOKEN).toBeUndefined();
     const { seen: plain } = await play({ api: { baseUrl: 'https://api.example.test/v1' } });
     expect((plain[0]!.mcp.mcpServers.api as unknown as { env: Record<string, string> }).env.SF_API_LOGIN).toBeUndefined();
+  });
+  it('hands usernameField on to the API tool (#1209)', async () => {
+    const { seen } = await play({ api: { baseUrl: 'https://api.example.test/v1', login: { path: '/api/auth/login', tokenField: 'token', usernameField: 'email' } } });
+    const env = (seen[0]!.mcp.mcpServers.api as unknown as { env: Record<string, string> }).env;
+    expect(JSON.parse(env.SF_API_LOGIN!)).toMatchObject({ usernameField: 'email' });
   });
   it('lets the browser reach the app origin and the test API origin only, and offers the API tool read-only', async () => {
     const { seen } = await play({ api: { baseUrl: 'https://api.example.test/v1' } });
