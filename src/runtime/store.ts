@@ -16,7 +16,7 @@ import { outcomeClasses, type Outcome, type OutcomeResult, type PendingOutcome, 
 import { escalationMarker, opsReworkMarker } from './coding-context.js';
 import type { Incident, IncidentApproval, IncidentStore } from './incidents.js';
 import type { ReviewAuditRow, ReviewCompletedRow, ReviewRunRow } from './ops-review.js';
-import type { NewOpsAuditEntry, OpsAuditAction, OpsAuditEntry, OpsAuditQuery } from './ops-audit.js';
+import { opsAuditRetentionDays, opsDecisionRetentionDays, type NewOpsAuditEntry, type OpsAuditAction, type OpsAuditEntry, type OpsAuditQuery } from './ops-audit.js';
 import type { OpsInboxEvent, RuntimeEvent, RuntimeEventStore, RuntimeEventType, StoredRuntimeEvent } from './events.js';
 
 export interface Registration { repositoryId: number; repository: string; githubInstallationId: number }
@@ -724,7 +724,11 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
       audit: audit.rows.map(r => ({ repository: r.repository, issueNumber: r.issue_number, action: r.action, executionId: r.execution_id, details: r.details })),
       completed: completed.rows.map(r => ({ repository: r.repository, issueNumber: r.issue_number, runs: Number(r.runs) })) };
   }
-  async opsAuditPrune(before: Date): Promise<void> { await this.db().query('DELETE FROM factory_ops_audit WHERE at < $1', [before]); }
+  /** `before` is the cutoff of the usual retention; decisions are kept until the longer one of theirs. */
+  async opsAuditPrune(before: Date): Promise<void> {
+    const decisionsBefore = new Date(before.getTime() - (opsDecisionRetentionDays - opsAuditRetentionDays) * 86400000);
+    await this.db().query("DELETE FROM factory_ops_audit WHERE at < CASE WHEN action='ops-decision' THEN $2::timestamptz ELSE $1::timestamptz END", [before, decisionsBefore]);
+  }
   /** Open findings and those resolved in the last week, newest first. */
   async findings(repositoryId: number): Promise<StoredFinding[]> {
     const { rows } = await this.db().query<{ key: string; kind: FindingKind; issue_number: number | null; detail: string; first_seen: Date; last_seen: Date; resolved_at: Date | null }>(
