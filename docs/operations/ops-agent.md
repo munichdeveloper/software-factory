@@ -19,12 +19,7 @@ above the subscription limit (the quota pause).
 
 **Inbox and wake-up** (software-factory#482): task events wake the agent within a minute; see [ops-agent-inbox-and-wake-up.md](ops-agent-inbox-and-wake-up.md).
 
-**Actions instead of a change** (software-factory#817): besides code, an ops run may propose one of seven actions (`rerun_failed_checks`, `wait`, `update_branch`, `ready_for_review`, `rereview`, `ask`, `follow_up_issue`); see [ops-run-actions.md](ops-run-actions.md).
-
-**Rules for solutions** (software-factory#1216): every ops run assigns its solution to Rule 1 (free, easy to reverse, no real downside: done
-at once, reported on the task issue) or Rule 3 (ask first: money, login, permissions, migrations, new services or packages, and whatever is
-unclear) in a `Decision:` block. **No entry, no solution:** without a valid block and its `ops-decision` entry the Factory publishes nothing, runs
-no action and asks nothing. Block, checks and report: [ops-run-actions.md](ops-run-actions.md).
+**Actions instead of a change** (software-factory#817): besides code, an ops run may propose one of seven actions (`rerun_failed_checks`, `wait`, `update_branch`, `ready_for_review`, `rereview`, `ask`, `follow_up_issue`); see [ops-run-actions.md](ops-run-actions.md). **Rules for solutions** (software-factory#1216): every solution is assigned to Rule 1 (free, easy to reverse, no real downside: done at once, reported on the task issue) or Rule 3 (ask first: money, login, permissions, migrations, new services or packages, and whatever is unclear) in a `Decision:` block. **No entry, no solution:** without a valid block and its `ops-decision` entry the Factory publishes nothing, runs no action and asks nothing.
 
 **Nothing while work runs.** An item whose task has an active run gets neither an ops run nor an issue, whether it comes from
 an event, from `stalled` or from any other detection: the task is starting or running, its latest run (an ops run included) has no
@@ -151,14 +146,13 @@ reconciliation uses. Settings:
 
 | File | Role |
 | --- | --- |
-| `src/runtime/ops-agent.ts` | Core: detection (`detectStuck`, inbox events through `eventKind`), the ops run (`opsRunContext`, limits, masking), issue text, daily limits, `approvedActions`, `resolveConflict`, the `OpsAgent` timers (full pass, inbox check) |
+| `src/runtime/ops-agent.ts` | Core: detection (`detectStuck`, inbox events through `eventKind`), the ops run (`opsRunContext`, limits, masking), issue text, daily limits, `approvedActions`, `resolveConflict`, the `OpsAgent` timers (full pass, inbox check); `ops-decision.ts` beside it: the `Decision:` block, its check, the `ops-decision` entry and the report on the task issue |
 | `src/runtime/ops-agent-github.ts` | One repository as the agent sees it: queue view, merge pass steps, open pull requests, sanity findings, the ops run's order and job-log tails, the `sf:ops` issue calls |
 | `src/runtime/main.ts` | Builds one such repository view per binding and starts the agent next to the reconcile schedule |
 | `src/runtime/store.ts` | Tables (runtime PostgreSQL) `factory_ops_actions`: every action and issue once per key, the counts behind the limits; `factory_ops_inbox`: the agent's inbox of events; `factory_ops_seen`: the first-seen time of each state (stalled clock); for `deploy-failed`: `factory_deploy_state`: the deploy state per repository and environment; `factory_deploy_cursor`: the event bus cursor |
 | `src/runtime/deploy-events.ts` | Deploy events of the event bus: poller, event filter, state per repository and environment |
 | `src/runtime/deploy-rerun.ts` | Restart of a deploy whose SSH connection timed out before the upload |
 | `src/runtime/incidents.ts` | Incident log and intervention rate (software-factory#437) it writes into |
-| `src/runtime/ops-decision.ts` | The `Decision:` block, its check, the `ops-decision` entry and the report on the task issue |
 | `tests/ops-agent.test.ts` | Tests |
 
 **What survives a restart.** When a state was first seen unchanged is kept in the broker process and stored after every pass in
