@@ -124,6 +124,8 @@ Each repository entry also takes these optional fields:
 - `configPath`: the Factory configuration; default `.github/software-factory.yml`, only YAML files directly under `.github/`.
 - `issueNumbers`: limits the runtime to these issues (1 to 100).
 - `allowedPaths`: limits the files a coding run may change to these exact paths (1 to 100).
+- `approvalMode`: `manual` or `ready-label`; default `manual`. `ready-label` requires `requireHumanGate: false`.
+- `validateCoding`: boolean, whether coding runs are validated independently; default `true`.
 
 Repositories the SF Manager rolls out to Temporal need no entry here. The Manager registers them with `PUT /v1/repositories/{id}/registration` (`{ "repository": "owner/name", "githubInstallationId": 123 }`, manager token). The broker verifies the installation allowlist and the live repository ID, binds the repository at once and stores the registration in its database, so a restart binds it again. A registered repository is served with the PINNED worker release (`FACTORY_RELEASE_FILE`, required), the `harness:ready` label as grant without a manual gate, and independent validation. Its executor wrapper is `.github/workflows/factory-manager.yml` (the broker sets `executorWorkflow: 'factory-manager.yml'`). Repeating a registration is idempotent; another name for a registered ID is refused. A static entry for the same ID takes precedence. A registration that cannot be bound at startup is logged and skipped; the repositories of the static registry still start.
 

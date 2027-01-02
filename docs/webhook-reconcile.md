@@ -43,7 +43,7 @@ Es fehlt also nur das Stück dazwischen: Webhook → „Factory-Abgleich für Re
 ## 4. Lösung
 
 ```
-GitHub App ──Webhook──▶ SF Manager /api/webhooks ──Queue: factory-reconcile (je Repo entprellt)──▶ Broker POST /v1/repositories/{id}/reconcile
+GitHub App ──Webhook──▶ SF Manager /api/webhooks ──Queue: factory-reconcile (je Repo entprellt)──▶ Broker POST /v1/repositories/{id}/nudge
                                                                     ▲
                            Broker-Takt (Sicherheitsnetz, z. B. 15 min) ┘ ruft reconcileBinding selbst auf
 ```
@@ -118,8 +118,8 @@ verwechseln mit dem Manager-Queue-Job `factory-reconcile` aus §4.
 
 ## 6. Umsetzung in Schritten
 
-1. **sf-manager**: Ereignisliste erweitern und Job `factory-reconcile` mit Entprellung pro Repo, Aufruf über
-   `factoryCommand(..., 'reconcile')`. Den No-op-Job `reconcile-factory-tasks` dabei entfernen. Tests für Filter,
+1. **sf-manager**: Ereignisliste erweitern und Job `factory-reconcile` mit Entprellung pro Repo, Aufruf von
+   `POST /v1/repositories/{id}/nudge` (§4.2). Den No-op-Job `reconcile-factory-tasks` dabei entfernen. Tests für Filter,
    Entprellung und nicht installierte Repos.
 2. **GitHub-App-Einstellungen** (Johannes, einmalig): Ereignisse `issues`, `issue_comment`, `pull_request_review`,
    `check_suite`, `status` abonnieren. Manager und Factory-Runtime nutzen dieselbe App (Johannes, 2026-11-18). Die

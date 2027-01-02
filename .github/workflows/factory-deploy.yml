@@ -42,7 +42,7 @@ jobs:
       deployments: write
       actions: read
     steps:
-      - uses: munichdeveloper/software-factory@8b4f125ace459ecfb4ac748a42e1f374e61eed0f
+      - uses: munichdeveloper/software-factory@ba8cd641f8ee8e0b1d707f17650fc64f90a72b26
         with:
           mode: deploy
           dry-run: ${{ inputs.dry_run || false }}
@@ -70,7 +70,7 @@ jobs:
           # and the test logins, exactly SF_ACCEPTANCE_<repository id>_USERNAME/_PASSWORD (1465464184 = letterflow),
           # plus the read-only test database of acceptance.database (_DATABASE_URL, #709) and the logins of acceptance.instances
           # (SF_ACCEPTANCE_<repository id>_<INSTANCE>_*, #988; PREMIUM = controla premium test instance, controla #318),
-          # and the Basic-auth value user:password of the shared test mailbox (acceptance.mailbox, _MAILBOX_AUTH, #1194).
+          # and the Basic-auth value user:password of the shared test mailbox (acceptance.mailbox, _MAILBOX_AUTH, #1194). 1119171656 = kitly.
           acceptance-env: |
             ANTHROPIC_API_KEY=${{ secrets.BROKER_ANTHROPIC_API_KEY }}
             CLAUDE_CODE_OAUTH_TOKEN=${{ secrets.BROKER_CLAUDE_CODE_OAUTH_TOKEN }}
@@ -84,3 +84,5 @@ jobs:
             SF_ACCEPTANCE_1120548532_PREMIUM_USERNAME=${{ secrets.SF_ACCEPTANCE_1120548532_PREMIUM_USERNAME }}
             SF_ACCEPTANCE_1120548532_PREMIUM_PASSWORD=${{ secrets.SF_ACCEPTANCE_1120548532_PREMIUM_PASSWORD }}
             SF_ACCEPTANCE_1120548532_MAILBOX_AUTH=${{ secrets.SF_ACCEPTANCE_1120548532_MAILBOX_AUTH }}
+            SF_ACCEPTANCE_1119171656_USERNAME=${{ secrets.SF_ACCEPTANCE_1119171656_USERNAME }}
+            SF_ACCEPTANCE_1119171656_PASSWORD=${{ secrets.SF_ACCEPTANCE_1119171656_PASSWORD }}

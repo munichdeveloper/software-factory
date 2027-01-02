@@ -65774,6 +65774,11 @@ var acceptanceDatabaseSchema = external_exports.strictObject({
   urlEnv: acceptanceEnvName,
   schemas: external_exports.array(external_exports.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,62}$/)).min(1).max(20)
 });
+var acceptanceMailboxSchema = external_exports.strictObject({
+  kind: external_exports.literal("mailpit"),
+  baseUrl: external_exports.url({ protocol: /^https$/ }).max(500),
+  authEnv: external_exports.string().regex(/^SF_ACCEPTANCE_[1-9][0-9]{0,19}_MAILBOX_AUTH$/)
+});
 var text = (max) => external_exports.string().min(1).max(max);
 var fileName = external_exports.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/);
 var followUpKind = external_exports.enum(["fix", "precondition"]);
@@ -65796,7 +65801,9 @@ var agentAnswerSchema = external_exports.strictObject({
     result: criterionResult,
     observed: text(600),
     screenshots: external_exports.array(fileName).max(10),
-    evidenceFiles: external_exports.array(fileName).max(20).default([])
+    evidenceFiles: external_exports.array(fileName).max(20).default([]),
+    /** The test instance the criterion was checked on (`default` or an id); absent: the main instance. Deliberately unchecked here: an unknown name is dropped, never a rejected answer. */
+    instance: external_exports.string().optional()
   })).min(1).max(30),
   summary: text(3e3),
   deployedState: deployedStateSchema.optional(),
@@ -65851,6 +65858,17 @@ var pentestHintsSchema = external_exports.strictObject({
   codeScanning: external_exports.array(external_exports.strictObject({ rule: external_exports.string().max(200), file: external_exports.string().max(500), line: external_exports.number().int().nonnegative().nullable(), severity: external_exports.string().max(40) })).max(pentestHintLimits.alerts).default([]),
   pullRequests: external_exports.array(external_exports.strictObject({ number: external_exports.number().int().positive(), title: external_exports.string().max(300), files: external_exports.array(external_exports.string().max(500)).max(50), reasons: external_exports.array(external_exports.string().max(100)).max(10) })).max(pentestHintLimits.pullRequests).default([])
 });
+var runInstanceName = external_exports.union([external_exports.literal("default"), acceptanceLoginLabel.refine((id) => id !== "DEFAULT")]);
+var otherInstanceSchema = external_exports.strictObject({
+  instance: runInstanceName,
+  url: external_exports.url({ protocol: /^https?$/ }).max(500),
+  usernameEnv: acceptanceEnvName,
+  passwordEnv: acceptanceEnvName,
+  notes: external_exports.string().max(2e3).optional(),
+  testData: external_exports.enum(["read-only", "may-change"]).optional(),
+  api: acceptanceApiSchema.optional(),
+  versionUrl: external_exports.string().regex(/^\/(?!\/)[^\s\\]{0,299}$/).optional()
+});
 var requestBase = external_exports.strictObject({
   runId: external_exports.string().regex(/^[a-z0-9-]{8,80}$/),
   /** GitHub id of the repository the run is for; the login names must be exactly its names (acceptanceLoginNames). */
@@ -65861,12 +65879,16 @@ var requestBase = external_exports.strictObject({
   passwordEnv: acceptanceEnvName.optional(),
   /** Id of the additional test instance (`acceptance.instances`) the run is for; absent: the default instance. The login and API token names must be bound to it. */
   instance: acceptanceLoginLabel.optional(),
+  /** Role acceptance: all other test instances of the repository; absent without `acceptance.instances`. */
+  otherInstances: external_exports.array(otherInstanceSchema).min(1).max(3).optional(),
   notes: external_exports.string().max(2e3).optional(),
   /** Role acceptance: `may-change` extends the rules of the system prompt (trusted, from the repository configuration). */
   testData: external_exports.enum(["read-only", "may-change"]).optional(),
   /** Test API of the repository (`acceptance.api`): the agent gets the read-only http_get tool for it. */
   api: acceptanceApiSchema.optional(),
   database: acceptanceDatabaseSchema.optional(),
+  /** Role acceptance: the repository's test mailbox (`acceptance.mailbox`). */
+  mailbox: acceptanceMailboxSchema.optional(),
   /** The most this run may cost; the service passes it to Claude Code as its budget. */
   maxCostUsd: external_exports.number().positive().max(pentestMaxUsd),
   timeoutMs: external_exports.number().int().min(1e4).max(pentestMaxMs),
@@ -65905,11 +65927,16 @@ var requestBase = external_exports.strictObject({
   docCheck: docCheckRequestSchema.optional()
 });
 var serviceRequestSchema = requestBase.superRefine((request2, context2) => {
+  if (request2.otherInstances) {
+    const names = [request2.instance ?? "default", ...request2.otherInstances.map((i) => i.instance)];
+    if ((request2.role ?? "acceptance") !== "acceptance") context2.addIssue({ code: "custom", path: ["otherInstances"], message: "otherInstances belong to the acceptance role" });
+    if (new Set(names).size !== names.length) context2.addIssue({ code: "custom", path: ["otherInstances"], message: "instances must be unique" });
+  }
   if (request2.role === "doc-check") {
     if (!request2.docCheck) context2.addIssue({ code: "custom", path: ["docCheck"], message: "doc-check needs docCheck" });
     if (request2.docCheck && JSON.stringify(request2.docCheck).length > docCheckMaxBytes) context2.addIssue({ code: "custom", path: ["docCheck"], message: `docCheck is at most ${docCheckMaxBytes} characters` });
     if (request2.maxCostUsd > docCheckMaxUsd) context2.addIssue({ code: "custom", path: ["maxCostUsd"], message: `doc-check costs at most ${docCheckMaxUsd} USD` });
-    if (request2.task || request2.origin || request2.database || request2.api || request2.logins || request2.source || request2.known || request2.browsers || request2.viewports || request2.url || request2.usernameEnv || request2.passwordEnv || request2.notes || request2.deployContext || request2.versionUrl) context2.addIssue({ code: "custom", path: ["role"], message: "doc-check takes only the document, the directories and the changes" });
+    if (request2.task || request2.origin || request2.database || request2.mailbox || request2.api || request2.logins || request2.source || request2.known || request2.browsers || request2.viewports || request2.url || request2.usernameEnv || request2.passwordEnv || request2.notes || request2.deployContext || request2.versionUrl) context2.addIssue({ code: "custom", path: ["role"], message: "doc-check takes only the document, the directories and the changes" });
     return;
   }
   if (request2.docCheck) context2.addIssue({ code: "custom", path: ["docCheck"], message: "docCheck belongs to the doc-check role" });
@@ -65918,6 +65945,7 @@ var serviceRequestSchema = requestBase.superRefine((request2, context2) => {
   if (!hunting && !uiReview && !request2.task) context2.addIssue({ code: "custom", path: ["task"], message: "the acceptance role needs a task" });
   if ((hunting || uiReview) && (request2.task || request2.origin || request2.database)) context2.addIssue({ code: "custom", path: ["role"], message: "bug-hunt, pentest and ui-review take neither task, origin nor database" });
   if (!hunting && !uiReview && (request2.logins || request2.source || request2.known || request2.recheck || request2.model || request2.reasoningEffort)) context2.addIssue({ code: "custom", path: ["role"], message: "logins, source, known and model belong to the bug-hunt, pentest and ui-review roles" });
+  if ((hunting || uiReview) && request2.mailbox) context2.addIssue({ code: "custom", path: ["mailbox"], message: "mailbox belongs to the acceptance role" });
   if (uiReview && (request2.logins || request2.source)) context2.addIssue({ code: "custom", path: ["role"], message: "ui-review takes neither logins nor source" });
   if (!uiReview && (request2.browsers || request2.viewports)) context2.addIssue({ code: "custom", path: ["role"], message: "browsers and viewports belong to the ui-review role" });
   if (!pentest && request2.hints) context2.addIssue({ code: "custom", path: ["hints"], message: "hints belong to the pentest role" });
@@ -66129,7 +66157,7 @@ var maxWorkerTimeoutMinutes = 60;
 var maxDispatchGraceMinutes = 60;
 var acceptanceInstanceSchema = external_exports.strictObject({
   /** 1 to 20 characters of A–Z and 0–9; binds the login names (`SF_ACCEPTANCE_<repository id>_<ID>_…`) and the label `sf:abnahme-ziel-<id>`. */
-  id: acceptanceLoginLabel,
+  id: acceptanceLoginLabel.refine((id) => id !== "DEFAULT", { message: "the instance id DEFAULT is reserved for the default instance" }),
   url: external_exports.url({ protocol: /^https?$/ }).max(500),
   login: external_exports.strictObject({ usernameEnv: acceptanceEnvName, passwordEnv: acceptanceEnvName }),
   /** When a task goes to this instance: issue labels and/or globs on the changed files of the merged pull request; at least one of them. */
@@ -66160,6 +66188,8 @@ var acceptanceSchema = external_exports.strictObject({
   api: acceptanceApiSchema.optional(),
   /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */
   database: acceptanceDatabaseSchema.optional(),
+  /** Test mailbox the agent reads mails from (software-factory#1194). Without it nothing changes. authEnv must be exactly SF_ACCEPTANCE_<repository id>_MAILBOX_AUTH. */
+  mailbox: acceptanceMailboxSchema.optional(),
   /** Additional test accounts for the roles (software-factory#716); the names are bound to the repository (acceptanceLogins). */
   logins: acceptanceExtraLoginsSchema.optional(),
   /** Further roles of the acceptance service (the first: bug-hunt, weekly). Without it only the acceptance runs. */
@@ -70632,6 +70662,7 @@ var plainReview = (review) => ({
   reason: review.reason,
   findings: review.findings.map(({ path: path4, severity, explanation }) => ({ path: path4, severity, explanation }))
 });
+var configBranch = /^sf-manager\/config\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var emptyChangeError = "Change set is empty";
 
 // src/runtime/coding-context.ts
@@ -70703,6 +70734,8 @@ var eventSchema = external_exports.strictObject({
       limitMinutes: external_exports.number().int().positive()
     }),
     external_exports.strictObject({ type: external_exports.literal("admission_rejected"), executionId: external_exports.string().length(32), code: external_exports.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/), policyHash: external_exports.string().length(64) }),
+    // A dispatch the runtime refused before any executor run existed, as its observation said: no run (state/frozen-text.ts).
+    external_exports.strictObject({ type: external_exports.literal("dispatch_refused"), executionId: external_exports.string().length(32) }),
     external_exports.strictObject({ type: external_exports.literal("block_intent"), taskVersion: external_exports.string().length(64), cause: blockCauseSchema, afterLabelEventId: external_exports.number().int().nonnegative() }),
     external_exports.strictObject({ type: external_exports.literal("issue_creation_intent"), followupKey: external_exports.string().regex(/^[a-f0-9]{64}$/), actionId: external_exports.string().regex(/^[a-f0-9]{64}$/) }),
     external_exports.strictObject({ type: external_exports.literal("notification_sent"), deliveryId: external_exports.string().regex(/^[a-f0-9]{64}$/), channel: external_exports.string().max(100), timestamp: external_exports.string().max(100) }),
@@ -71025,13 +71058,62 @@ function canonical(value) {
   return value;
 }
 var hash2 = (value) => (0, import_node_crypto.createHash)("sha256").update(JSON.stringify(canonical(value))).digest("hex");
-var taskVersion = (issue2) => hash2({ title: issue2.title, body: issue2.body });
+var taskVersion = (issue2) => issue2.taskVersion ?? hash2({ title: issue2.title, body: issue2.body });
 function actionId(action, policyVersion2) {
   const { reason: _reason, ...semantic } = action;
   void _reason;
   return hash2({ action: semantic, policyVersion: policyVersion2 });
 }
 var executionId = (repo, issue2, attempt) => hash2({ repo, issue: issue2.number, version: taskVersion(issue2), attempt }).slice(0, 32);
+
+// src/state/subscription-approval.ts
+var subscriptionApprovalCode = "SUBSCRIPTION_APPROVAL_REQUIRED";
+function subscriptionApprovalUsage(summary2) {
+  const match = summary2.match(/\((\d+) of (\d+) runs in 24 hours\)/);
+  return match ? { runs: Number(match[1]), max: Number(match[2]) } : null;
+}
+var subscriptionApprovalId = (repository, issueNumber, taskVersion2, heldExecutionId) => hash2({ kind: "subscription-approval", repository: repository.toLowerCase(), issueNumber, taskVersion: taskVersion2, heldExecutionId });
+var subscriptionApprovalLine = (approvalId) => `/harness approve ${approvalId}`;
+var subscriptionApprovalMarker = (approvalId) => `urn:sf-subscription-approval:${approvalId}`;
+
+// src/state/frozen-text.ts
+var contextSeparator = "\n\n---\n\n";
+function startedText(issue2, events2) {
+  const intents = events2.flatMap((e) => e.data.type === "intent" && e.data.input.issueNumber === issue2.number ? [e.data.input] : []);
+  const noRun = (id) => events2.some((e) => (e.data.type === "admission_rejected" || e.data.type === "dispatch_refused") && e.data.executionId === id || e.data.type === "result" && e.data.result.executionId === id && e.data.result.issueNumber === issue2.number && (e.data.result.error === harnessRejectedCode || e.data.result.status === "failed" && e.data.result.error === subscriptionApprovalCode || e.data.result.status === "cancelled" && e.data.result.summary.startsWith(admissionRejectedSummary)));
+  const version2 = intents.filter((i) => !noRun(i.executionId)).at(-1)?.taskVersion;
+  if (!version2) return void 0;
+  for (const input2 of intents.filter((i) => i.taskVersion === version2).reverse()) {
+    const title = input2.title ?? issue2.title;
+    for (let end = input2.description.length; end >= 0; end = end ? input2.description.lastIndexOf(contextSeparator, end - 1) : -1) {
+      const body = input2.description.slice(0, end);
+      if (hash2({ title, body }) === version2) return { version: version2, title, body };
+    }
+    if (input2.title === void 0 && !input2.contextReferences.some((r) => r === opsRunMarker || r === opsReworkMarker))
+      return { version: version2, title, body: input2.description };
+  }
+  return { version: version2, title: issue2.title, body: issue2.body };
+}
+function frozenIssue(issue2, events2) {
+  if (issue2.taskVersion !== void 0) return issue2;
+  const started = startedText(issue2, events2);
+  if (!started) return issue2;
+  return {
+    ...issue2,
+    title: started.title,
+    body: started.body,
+    taskVersion: started.version,
+    ...hash2({ title: issue2.title, body: issue2.body }) !== started.version ? { textRevised: true } : {}
+  };
+}
+var journal = (comments, trustedActors) => comments.flatMap((c) => decodeEvent(c, trustedActors) ?? []);
+function frozenSnapshot(snapshot2, trustedActors) {
+  return { ...snapshot2, issues: snapshot2.issues.map((i) => frozenIssue(i, journal(snapshot2.comments.get(i.number) ?? [], trustedActors))) };
+}
+async function readFrozenIssue(source, trustedActors, number5) {
+  const issue2 = await source.getIssue(number5);
+  return source.comments ? frozenIssue(issue2, journal(await source.comments(number5), trustedActors)) : issue2;
+}
 
 // src/state/loop.ts
 var normalizeNull = (v) => v ?? null;
@@ -71177,16 +71259,6 @@ function stackComplete(origin, issues) {
   return members2.length >= expected ? members2.sort((a, b) => (stackOf(a).part ?? a.number) - (stackOf(b).part ?? b.number) || a.number - b.number) : null;
 }
 
-// src/state/subscription-approval.ts
-var subscriptionApprovalCode = "SUBSCRIPTION_APPROVAL_REQUIRED";
-function subscriptionApprovalUsage(summary2) {
-  const match = summary2.match(/\((\d+) of (\d+) runs in 24 hours\)/);
-  return match ? { runs: Number(match[1]), max: Number(match[2]) } : null;
-}
-var subscriptionApprovalId = (repository, issueNumber, taskVersion2, heldExecutionId) => hash2({ kind: "subscription-approval", repository: repository.toLowerCase(), issueNumber, taskVersion: taskVersion2, heldExecutionId });
-var subscriptionApprovalLine = (approvalId) => `/harness approve ${approvalId}`;
-var subscriptionApprovalMarker = (approvalId) => `urn:sf-subscription-approval:${approvalId}`;
-
 // src/policies/engine.ts
 var defaults2 = {
   advisory: { transition: "deny", close_issue: "deny", create_followup: "deny", prioritize: "deny", approve_task: "deny", start_worker: "deny", retry_worker: "deny", cancel_worker: "deny", expand_scope: "deny", merge_pr: "deny" },
@@ -71255,13 +71327,13 @@ function evaluate(action, ctx) {
     if (task.refusal?.waiting) return deny(`Runtime refused the last start (${task.refusal.code}); waiting for a new grant, a policy or configuration change, or until ${task.refusal.until}`);
     if (task.subscriptionApproval && !task.subscriptionApproval.approved) return deny("Subscription approval required: the daily cap of the Claude subscription is reached; waiting for /harness approve");
     if (action.kind === "retry_worker") {
-      const source = task.latest ?? (rework ? task.reworkFrom : void 0);
+      const source = task.latest;
       const opsRun = !!task.opsRun;
       if (!source?.result || !rework && !opsRun && !["failed", "cancelled"].includes(source.result.status)) return deny("No failed execution to retry");
       if (task.attemptsUsed >= task.attemptLimit && !(rework && (task.reworkCause === "conflict" || task.reworkCause === "ops")) && !opsRun) return deny("Maximum retries reached");
       if (action.attempt !== task.nextAttempt) return deny("Retry proposal is not bound to the next concrete attempt");
     } else {
-      if (task.latest) return deny("Current task version already executed; use retry for failures or revise the task");
+      if (task.latest) return deny("Current task version already executed; use retry for failures or create a new task");
       if (ctx.readyIsGrant && !task.subscriptionApproval?.approved && !hasReadyGrant(task.issue, config2.manager.trustedActors)) return deny("Awaiting a person's grant: harness:ready is missing");
       if (action.attempt !== task.nextAttempt) return deny("Initial execution must use the next free attempt number");
     }
@@ -71301,10 +71373,11 @@ var providerExhaustedCode = "PROVIDER_EXHAUSTED";
 var freeInfrastructureFailures = 3;
 var harnessRejectedCode = "HARNESS_REQUEST_REJECTED";
 var harnessRejectedSummary = "The coding harness rejected the request or its artifact";
-function harnessRejectedBlockReason(summary2) {
+var startedTextBlockSuffix = "Bitte eine neue Aufgabe anlegen und diese schlie\xDFen";
+function harnessRejectedBlockReason(summary2, started = false) {
   const text3 = summary2.startsWith(`${harnessRejectedSummary}: `) ? summary2.slice(harnessRejectedSummary.length + 2) : summary2;
   const inert = [...text3].filter((c) => c >= " " && c !== "`" && c !== String.fromCharCode(127)).join("").trim().slice(0, 300);
-  return `Der Coding-Harness hat die Anfrage abgelehnt (\`${inert || "ohne Angabe"}\`). ${requestLimitBlockSuffix}`;
+  return `Der Coding-Harness hat die Anfrage abgelehnt (\`${inert || "ohne Angabe"}\`). ${started ? startedTextBlockSuffix : requestLimitBlockSuffix}`;
 }
 var admissionBackoffMinutes = (refusals) => Math.min(15 * 2 ** Math.max(0, refusals - 1), 360);
 var clearableRefusals = ["EXECUTOR_WRAPPER_RELEASE_MISMATCH", "UNKNOWN_WORKER_DEPLOYMENT_VERSION"];
@@ -71318,7 +71391,8 @@ ${f.explanation}`;
 var validationAllowanceMinutes = 40;
 var overallLimitMinutes = (codingMinutes, dispatchGraceMinutes, validated = false) => codingMinutes + (validated ? validationAllowanceMinutes : 0) + dispatchGraceMinutes;
 var executionTimeoutCode = "EXECUTION_TIMEOUT";
-function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
+function reconstruct(source, config2, now = /* @__PURE__ */ new Date()) {
+  const snapshot2 = frozenSnapshot(source, config2.manager.trustedActors);
   const dayAgo = now.getTime() - 24 * 3600 * 1e3;
   const rescuesToday = [...snapshot2.comments.values()].reduce((n, comments) => n + comments.filter((c) => {
     const event2 = c.body.includes(rescueMarker) ? decodeEvent(c, config2.manager.trustedActors) : null;
@@ -71412,7 +71486,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
         ...!rejected && result?.status === "failed" && result.error === subscriptionApprovalCode ? { subscriptionHeld: true } : {},
         ...!rejected && result?.status === "failed" && result.error === providerExhaustedCode ? { exhausted: true } : {},
         ...rejected ? { rejected, ...rejection?.data.type === "admission_rejected" ? { rejectedPolicy: rejection.data.policyHash } : {} } : {},
-        orphaned: active && !!runtime && (issue2.state === "closed" || input2.taskVersion !== version2),
+        orphaned: active && !!runtime && issue2.state === "closed",
         ambiguous: !runtime && !run2 && !result && elapsed > config2.execution.dispatchGraceMinutes * 6e4,
         timedOut: runtime?.phase !== "awaiting-approval" && !!(run2 || runtime) && active && elapsed > overallLimitMinutes(input2.limits.timeoutMinutes, config2.execution.dispatchGraceMinutes, runtime?.validated) * 6e4
       });
@@ -71469,7 +71543,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     } : void 0;
     const criteria = acceptanceCriteria(issue2.body);
     const requestLimits = issue2.state === "open" ? requestLimitViolation({ description: issue2.body, acceptanceCriteria: acceptanceCriteriaItems(issue2.body) }) : void 0;
-    const rejectedRequest = issue2.state === "open" && latest?.result?.error === harnessRejectedCode ? harnessRejectedBlockReason(latest.result.summary) : void 0;
+    const rejectedRequest = issue2.state === "open" && latest?.result?.error === harnessRejectedCode ? harnessRejectedBlockReason(latest.result.summary, !!issue2.taskVersion) : void 0;
     const nativeDeps = snapshot2.nativeDependencies?.get(issue2.number) ?? [];
     const deps = [.../* @__PURE__ */ new Set([...declaredDependencies(issue2), ...nativeDeps])];
     const metaProblems = issue2.state === "open" ? issueMeta(issue2).problems : [];
@@ -71479,7 +71553,7 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const explicitBlock = issue2.labels.includes("harness:blocked") && !automaticBlock;
     const semanticBlock = automaticBlock?.cause === "planner" && automaticBlock.taskVersion === version2;
     const protectedPaths = issue2.state === "open" && !dokuOrder(issue2, config2.manager.trustedActors) ? protectedPathBlockReason(issue2.title, issue2.body) : void 0;
-    const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : requestLimits ? requestLimits : rejectedRequest ? rejectedRequest : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? "Planner marked task blocked; revise the task or clear the blocked label" : void 0;
+    const blockReason = unresolvedNames.length ? `Unresolved dependencies: ${unresolvedNames.join(", ")}` : !criteria.length ? "Missing Acceptance criteria section" : protectedPaths ? protectedPaths : requestLimits ? requestLimits : rejectedRequest ? rejectedRequest : explicitBlock ? "Issue explicitly marked blocked; clear the blocked label to resume" : semanticBlock ? `Planner marked task blocked; ${issue2.taskVersion ? "clear the blocked label, or create a new task and close this one" : "revise the task or clear the blocked label"}` : void 0;
     const automaticBlockCause = executions.some((e) => e.ambiguous) ? "dispatch" : unresolvedNames.length ? "dependencies" : !criteria.length || protectedPaths || requestLimits || rejectedRequest ? "specification" : semanticBlock ? "planner" : latest?.result?.status === "blocked" ? "worker" : void 0;
     const ownBranch = (p) => !p.foreignHead ? p.headRefName : void 0;
     const publishedBy = (p, e) => ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}` || !!ownBranch(p)?.startsWith(`sf/issue-${issue2.number}/`) && !!e.result?.artifacts.some((a) => /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)$/.exec(a)?.[1] === String(p.number));
@@ -71489,18 +71563,16 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const hasClosingMerge = linked.some((p) => p.merged && p.closingIssues.includes(issue2.number) && (!issue2.reopenedAt || !!p.mergedAt && p.mergedAt > issue2.reopenedAt));
     const dokuAbandoned = issue2.state === "open" && dokuOrder(issue2, config2.manager.trustedActors) && !hasOpenPR && !hasClosingMerge && !executions.some((e) => e.active) && linked.some((p) => p.state === "closed" && !p.merged && executions.some((e) => e.result?.status === "success" && publishedBy(p, e)));
     const ownPRsOnly = linked.filter((p) => p.state === "open").every((p) => executions.some((e) => ownBranch(p) === `sf/issue-${issue2.number}/${e.input.executionId}`));
-    const carried = !latest && hasOpenPR && (!snapshot2.readyIsGrant || hasReadyGrant(issue2, config2.manager.trustedActors)) ? executions.filter((e) => e.input.taskVersion !== version2 && !e.rejected && !!e.result && linked.some((p) => p.state === "open" && publishedBy(p, e))).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
     const lostReworkOf = latest?.infrastructure && latest.result?.error === lostRunCode ? reworkOf(latest.input) : null;
     const lostReworkSource = lostReworkOf ? executions.find((e) => e.input.executionId === lostReworkOf && e.result?.status === "success") : void 0;
     const failedLatest = !!latest?.result && ["failed", "cancelled"].includes(latest.result.status) && !latest.infrastructure && !infrastructureFailure(latest.result.error);
-    const bridges = (e) => executions.some((x) => x.input.taskVersion === version2 && reworkOf(x.input) === e.input.executionId);
-    const publisher = failedLatest && hasOpenPR ? executions.filter((e) => e !== latest && (e.input.taskVersion === version2 || bridges(e)) && !e.rejected && e.result?.status === "success" && linked.some((p) => p.state === "open" && publishedBy(p, e)) && events2.some((ev) => ev.data.type === "merge_changes_requested" && ev.data.executionId === e.input.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
-    const source = lostReworkSource ?? latest ?? carried;
-    const failedValidation = source?.runtime?.validation;
-    const blockedByChecks = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED";
-    const blockedByValidation = source?.result?.status === "blocked" && failedValidation?.status === "failed";
-    const baseRequestedFor = source?.result?.status === "success" ? source : publisher ?? (blockedByValidation ? source : void 0);
-    const baseRequestedAt = baseRequestedFor && hasOpenPR ? events2.findLastIndex((e) => e.data.type === "merge_changes_requested" && e.data.executionId === baseRequestedFor.input.executionId && (baseRequestedFor !== source || source?.result?.status === "success" || e.data.cause === "conflict" || e.data.cause === "ops" && blockedByChecks)) : -1;
+    const publisher = failedLatest && hasOpenPR ? executions.filter((e) => e !== latest && e.input.taskVersion === version2 && !e.rejected && e.result?.status === "success" && linked.some((p) => p.state === "open" && publishedBy(p, e)) && events2.some((ev) => ev.data.type === "merge_changes_requested" && ev.data.executionId === e.input.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : void 0;
+    const source2 = lostReworkSource ?? latest;
+    const failedValidation = source2?.runtime?.validation;
+    const blockedByChecks = source2?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED";
+    const blockedByValidation = source2?.result?.status === "blocked" && failedValidation?.status === "failed";
+    const baseRequestedFor = source2?.result?.status === "success" ? source2 : publisher ?? (blockedByValidation ? source2 : void 0);
+    const baseRequestedAt = baseRequestedFor && hasOpenPR ? events2.findLastIndex((e) => e.data.type === "merge_changes_requested" && e.data.executionId === baseRequestedFor.input.executionId && (baseRequestedFor !== source2 || source2?.result?.status === "success" || e.data.cause === "conflict" || e.data.cause === "ops" && blockedByChecks)) : -1;
     const orderedAt = hasOpenPR ? events2.findLastIndex((ev) => {
       const d = ev.data;
       return d.type === "merge_changes_requested" && d.cause === "ops" && executions.some((e) => e.input.executionId === d.executionId && e.input.taskVersion === version2 && linked.some((p) => p.state === "open" && publishedBy(p, e)));
@@ -71514,17 +71586,13 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     const requestedBy = requestedEvent?.type === "merge_changes_requested" ? requestedEvent : void 0;
     const lastOpsOrderAt = hasOpenPR ? events2.findLastIndex((ev) => ev.data.type === "merge_changes_requested" && ev.data.cause === "ops") : -1;
     const lastOpsOrder = events2[lastOpsOrderAt]?.data;
-    const opsOrderRefused = lastOpsOrder?.type === "merge_changes_requested" && !events2.slice(lastOpsOrderAt + 1).some((ev) => ev.data.type === "merge_changes_requested") && lastOpsOrderAt !== requestedAt && lastOpsOrderAt > events2.findLastIndex((ev) => ev.data.type === "intent") && !events2.some((ev) => ev.data.type === "ops_order_refused" && ev.data.reviewKey === lastOpsOrder.reviewKey) ? {
-      reviewKey: lastOpsOrder.reviewKey,
-      executionId: lastOpsOrder.executionId,
-      code: executions.find((e) => e.input.executionId === lastOpsOrder.executionId)?.input.taskVersion === version2 ? "OPS_ORDER_SOURCE_UNLINKED" : "OPS_ORDER_SOURCE_OUTDATED"
-    } : void 0;
+    const opsOrderRefused = lastOpsOrder?.type === "merge_changes_requested" && !events2.slice(lastOpsOrderAt + 1).some((ev) => ev.data.type === "merge_changes_requested") && lastOpsOrderAt !== requestedAt && lastOpsOrderAt > events2.findLastIndex((ev) => ev.data.type === "intent") && !events2.some((ev) => ev.data.type === "ops_order_refused" && ev.data.reviewKey === lastOpsOrder.reviewKey) ? { reviewKey: lastOpsOrder.reviewKey, executionId: lastOpsOrder.executionId, code: "OPS_ORDER_SOURCE_UNLINKED" } : void 0;
     const requested = requestedBy?.review;
     const opsOrderSpent = requestedBy?.cause === "ops" && executions.some((e) => e.opsRework && !e.rejected && !e.subscriptionHeld && !e.infrastructure && events2.findIndex((ev) => ev.data.type === "intent" && ev.data.input.executionId === e.input.executionId) > requestedAt);
-    const repairable = source?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
+    const repairable = source2?.result?.status === "blocked" && failedValidation?.status === "failed" && failedValidation.reason === "CHECK_FAILED" || !!requested;
     const rescue = config2.execution.rescue, coding = config2.workers.coding;
     const rescueUsed = real.some((e) => e.input.contextReferences.includes(rescueMarker));
-    const agentOwned = !!source?.result && requestedBy?.cause !== "conflict" && requestedBy?.cause !== "ops" && (repairable || source.result.status === "failed" && !infrastructureFailure(source.result.error) && source.result.error !== providerExhaustedCode);
+    const agentOwned = !!source2?.result && requestedBy?.cause !== "conflict" && requestedBy?.cause !== "ops" && (repairable || source2.result.status === "failed" && !infrastructureFailure(source2.result.error) && source2.result.error !== providerExhaustedCode);
     const rescueAvailable = !rescueUsed && !!rescue?.enabled && config2.execution.engine === "temporal" && !!coding && coding.enabled && !!coding.retryAgents && agentOwned && attemptsUsed === config2.execution.maxRetries + 1 && rescuesToday < rescue.maxPerDay;
     const baseLimit = config2.execution.maxRetries + 1 + (rescueUsed || rescueAvailable ? 1 : 0);
     const counted = real.filter((e) => !e.infrastructure);
@@ -71543,9 +71611,8 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
     // bounds it. A failed conflict rework counts as an attempt but does not stop the next one.
     repairable && (requestedBy?.cause === "ops" ? !opsOrderSpent : requestedBy?.cause === "conflict" ? conflictReworkAllowed : attemptsUsed < attemptLimit);
     const rejectedNoRework = issue2.state === "open" && !!requested && ["review", "ops"].includes(requestedBy?.cause ?? "review") && requestedFor?.result?.status !== "blocked" && !reworkable && !blockReason && !executions.some((e) => e.active);
-    const reworkReview = reworkable && (source?.result?.status === "success" || publisher || requestedBy?.cause === "ops" || requestedBy?.cause === "conflict") ? requested : void 0;
-    const reworkFrom = reworkable ? opsSource ?? lostReworkSource ?? (!latest ? carried : publisher) : void 0;
-    const reworkBridge = reworkFrom && reworkFrom === publisher && latest && reworkFrom.input.taskVersion !== version2 ? latest : void 0;
+    const reworkReview = reworkable && (source2?.result?.status === "success" || publisher || requestedBy?.cause === "ops" || requestedBy?.cause === "conflict") ? requested : void 0;
+    const reworkFrom = reworkable ? opsSource ?? lostReworkSource ?? publisher : void 0;
     const opsRunAt = events2.findLastIndex((e) => e.data.type === "ops_run_requested");
     const opsRunData = events2[opsRunAt]?.data;
     const opsRunOrder = issue2.state === "open" && !hasOpenPR && !hasClosingMerge && !dokuAbandoned && opsUnblocked && !executions.some((e) => e.active) && opsRunAt >= 0 && opsRunAt > events2.findLastIndex((e) => e.data.type === "intent") && !refusal?.waiting && !(subscriptionApproval && !subscriptionApproval.approved) && config2.execution.engine === "temporal";
@@ -71615,7 +71682,6 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
       reworkable,
       ...reworkReview ? { reworkReview, reworkCause: requestedBy?.cause ?? "review", ...requestedBy?.cause === "ops" && requestedBy.opsContext ? { reworkContext: requestedBy.opsContext } : {} } : {},
       ...reworkFrom ? { reworkFrom } : {},
-      ...reworkBridge ? { reworkBridge } : {},
       ...member ? { stack: member.origin } : {}
     };
   });
@@ -71630,12 +71696,13 @@ function reconstruct(snapshot2, config2, now = /* @__PURE__ */ new Date()) {
 // src/workers/execute-delegation.ts
 async function authorizeDelegation(github, config2, issueNumber, id) {
   if (!config2.factory.enabled || config2.execution.dryRun || config2.autonomy.profile === "advisory") throw new Error("Worker execution disabled by configuration");
-  const issue2 = await github.getIssue(issueNumber);
+  const live2 = await github.getIssue(issueNumber);
   const comments = await github.comments(issueNumber);
   const events2 = comments.flatMap((c) => {
     const e = decodeEvent(c, config2.manager.trustedActors);
     return e ? [e] : [];
   });
+  const issue2 = frozenIssue(live2, events2);
   const previous = events2.find((e) => e.data.type === "result" && e.data.result.executionId === id);
   const event2 = events2.find((e) => e.data.type === "intent" && e.data.input.executionId === id);
   if (event2?.data.type !== "intent") throw new Error("No trusted manager intent for this execution");
@@ -72439,7 +72506,7 @@ var GitHubClient = class {
     } while (cursor);
     return { blockers, closed, external };
   }
-  async snapshot(workflow) {
+  async snapshot(workflow, trustedActors = []) {
     const [{ data: repo }, rows, prs, runs] = await Promise.all([
       this.api.repos.get(this.target),
       this.api.paginate(this.api.issues.listForRepo, { ...this.target, labels: managedLabel, state: "all", per_page: 100 }),
@@ -72447,11 +72514,12 @@ var GitHubClient = class {
       workflow === null ? Promise.resolve([]) : this.runs(workflow)
     ]);
     if (!repo.has_issues) throw new Error("GitHub Issues must be enabled");
-    const issues = rows.filter((i) => !i.pull_request).map(normalizeIssue);
-    const current = issues.filter((i) => i.state === "open" || Date.now() - Date.parse(i.updatedAt) < settledAfterMs);
+    const live2 = rows.filter((i) => !i.pull_request).map(normalizeIssue);
+    const current = live2.filter((i) => i.state === "open" || Date.now() - Date.parse(i.updatedAt) < settledAfterMs);
     for (const issue2 of current) await this.withTimeline(issue2);
-    const comments = new Map(issues.map((i) => [i.number, []]));
+    const comments = new Map(live2.map((i) => [i.number, []]));
     for (const issue2 of current) comments.set(issue2.number, await this.comments(issue2.number));
+    const { issues } = frozenSnapshot({ issues: live2, comments, prs, runs, defaultBranch: repo.default_branch, dependencyStates: /* @__PURE__ */ new Map() }, trustedActors);
     const dependencyStates = /* @__PURE__ */ new Map();
     const native = await this.nativeDependencies();
     for (const [n, isClosed] of native.closed) dependencyStates.set(n, isClosed);
@@ -72823,7 +72891,7 @@ function reconciliationPlan(tasks) {
   return tasks.flatMap((t) => {
     const actions = [];
     if (t.executions.some((e) => e.active && e.timedOut && (e.run || e.runtime))) actions.push(proposal(t, "cancel_worker", "Worker exceeded its configured time limit"));
-    else if (t.executions.some((e) => e.orphaned)) actions.push(proposal(t, "cancel_worker", "Task was closed or revised while its worker was running"));
+    else if (t.executions.some((e) => e.orphaned)) actions.push(proposal(t, "cancel_worker", "Task was closed while its worker was running"));
     if (t.issue.state === "open" && t.hasClosingMerge && !t.executions.some((e) => e.active)) {
       actions.push(proposal(t, "close_issue", "Verified native closing reference to a merged pull request"));
     } else if (t.issue.state === "open" && t.dokuAbandoned && !t.executions.some((e) => e.active)) {
@@ -72890,10 +72958,10 @@ function previousOutcome(event2) {
     success: "der vorige Lauf ein Ergebnis lieferte, das nachgebessert wird"
   }[status];
 }
-function runStartDetail(journal, executionId2, startedAt, now, maxRetries) {
-  const intentOf = (id) => journal.find((e) => e.data.type === "intent" && e.data.input.executionId === id);
+function runStartDetail(journal2, executionId2, startedAt, now, maxRetries) {
+  const intentOf = (id) => journal2.find((e) => e.data.type === "intent" && e.data.input.executionId === id);
   const intent = intentOf(executionId2), started = Date.parse(startedAt);
-  const previous = journal.filter((e) => Date.parse(e.at) <= started && (e.data.type === "result" && e.data.result.executionId !== executionId2 || e.data.type === "admission_rejected" && e.data.executionId !== executionId2)).at(-1);
+  const previous = journal2.filter((e) => Date.parse(e.at) <= started && (e.data.type === "result" && e.data.result.executionId !== executionId2 || e.data.type === "admission_rejected" && e.data.executionId !== executionId2)).at(-1);
   const lines2 = [];
   if (intent?.data.type === "intent") {
     const attempt = intent.data.attempt, version2 = intent.data.input.taskVersion;
@@ -72996,7 +73064,7 @@ async function deliverNotifications(github, config2, snapshot2, sink2, correlati
 ${riskDetail(record2, config2.merge.risk)}` : "";
   };
   const afterStart = (date5) => !settings.since || !!date5 && Date.parse(date5) >= Date.parse(settings.since);
-  const deliver = async (journal, notification) => {
+  const deliver = async (journal2, notification) => {
     const rule = settings.events[notification.event];
     if (!rule?.enabled) return;
     const channel = rule.channel ?? settings.channel;
@@ -73014,18 +73082,18 @@ ${riskDetail(record2, config2.merge.risk)}` : "";
       ...notification.reviewKey ? { reviewKey: notification.reviewKey } : {},
       ...notification.event === "grant_required" ? { after: notification.after ?? null } : {}
     });
-    const deliveries = (await github.comments(journal)).flatMap((c) => {
+    const deliveries = (await github.comments(journal2)).flatMap((c) => {
       const e = decodeEvent(c, config2.manager.trustedActors);
       return e && "deliveryId" in e.data && e.data.deliveryId === deliveryId ? [e] : [];
     });
     if (deliveries.some((e) => e.data.type === "notification_sent")) return;
     if (deliveries.at(-1)?.data.type === "notification_attempt") {
-      errors.push(`Slack ${notification.event} #${notification.number}: previous delivery unconfirmed; inspect Slack and reconcile journal #${journal}; automatic resend blocked`);
+      errors.push(`Slack ${notification.event} #${notification.number}: previous delivery unconfirmed; inspect Slack and reconcile journal #${journal2}; automatic resend blocked`);
       return;
     }
     if (attempts >= settings.maxPerRun) return;
     attempts++;
-    const event2 = (type) => github.writeEvent(journal, {
+    const event2 = (type) => github.writeEvent(journal2, {
       version: 1,
       key: `${type}:${deliveryId}`,
       at: now.toISOString(),
@@ -73035,7 +73103,7 @@ ${riskDetail(record2, config2.merge.risk)}` : "";
     try {
       await event2("notification_attempt");
     } catch (error62) {
-      errors.push(`Slack ${notification.event} #${notification.number}: cannot persist delivery attempt on #${journal}${httpStatus(error62)}; nothing sent; check GitHub comment write permissions`);
+      errors.push(`Slack ${notification.event} #${notification.number}: cannot persist delivery attempt on #${journal2}${httpStatus(error62)}; nothing sent; check GitHub comment write permissions`);
       return;
     }
     let receipt;
@@ -73050,11 +73118,11 @@ ${riskDetail(record2, config2.merge.risk)}` : "";
           return;
         }
         errors.push(`Slack ${notification.event} #${notification.number}: provider rejected delivery; retry next manager run`);
-      } else errors.push(`Slack ${notification.event} #${notification.number}: delivery unconfirmed; inspect Slack and reconcile journal #${journal}; automatic resend blocked`);
+      } else errors.push(`Slack ${notification.event} #${notification.number}: delivery unconfirmed; inspect Slack and reconcile journal #${journal2}; automatic resend blocked`);
       return;
     }
     try {
-      await github.writeEvent(journal, {
+      await github.writeEvent(journal2, {
         version: 1,
         key: `notification:${deliveryId}`,
         at: now.toISOString(),
@@ -73062,7 +73130,7 @@ ${riskDetail(record2, config2.merge.risk)}` : "";
         data: { type: "notification_sent", deliveryId, channel: receipt.channel, timestamp: receipt.timestamp }
       });
     } catch (error62) {
-      errors.push(`Slack ${notification.event} #${notification.number}: Slack accepted delivery but receipt persistence failed${httpStatus(error62)} on #${journal}; automatic resend blocked`);
+      errors.push(`Slack ${notification.event} #${notification.number}: Slack accepted delivery but receipt persistence failed${httpStatus(error62)} on #${journal2}; automatic resend blocked`);
     }
   };
   if (settings.events.run_started?.enabled) for (const task of snapshot2.issues) for (const event2 of events2(task.number)) {
@@ -73187,8 +73255,8 @@ Decision: ${intent.actionId}
       return e?.data.type === "merge_intent" && e.data.prNumber === pr.number && e.data.head === pr.headSha;
     });
     const parent = snapshot2.issues.find((i) => events2(i.number).some((e) => e.data.type === "result" && pr.headRefName === `sf/issue-${i.number}/${e.data.result.executionId}` && e.data.result.artifacts.includes(`https://github.com/${github.repository}/pull/${pr.number}`)));
-    const journal = mergedByFactory ? pr.number : parent?.number;
-    if (journal !== void 0) await deliver(journal, {
+    const journal2 = mergedByFactory ? pr.number : parent?.number;
+    if (journal2 !== void 0) await deliver(journal2, {
       event: "pr_merged",
       number: pr.number,
       title: pr.title ?? `PR #${pr.number}`,
@@ -73208,6 +73276,8 @@ var reviewPausedText = "KI-Review pausiert: alle Review-Konten ersch\xF6pft";
 
 // src/manager/status.ts
 var statusMarker = "<!-- software-factory:status -->";
+var textRevisedLine = "Text\xE4nderung nicht \xFCbernommen, bitte neue Aufgabe anlegen.";
+var newTask = "create a new task with the changed text and close this one";
 function quoted(text3) {
   const plain = text3.replace(/[<>`*_~|[\]()!]/g, " ").replace(/https?:\/\/\S+/gi, " ").replace(/[@#]/g, " ").replace(/\s+/g, " ").trim();
   return plain.length > 700 ? `${plain.slice(0, 700)} \u2026` : plain;
@@ -73222,13 +73292,13 @@ var validationReasons = {
   DOCS_ONLY: "only documentation changed, no install, test or build needed",
   TEST_INFRASTRUCTURE_FAILED: "the test infrastructure did not work (the services.postgres database did not start, or the browser setup (`browser-install`) or launch failed, or a check ran into its time limit without a failed test or a program was missing); no rework is started, fix the validation plan or runner and retry"
 };
-function blocked(task, repository, readyIsGrant, config2) {
+function blocked(task, repository, config2) {
   const result = task.latest.result, validation = task.latest.runtime?.validation;
   const brokerLine = result.artifacts.some((a) => a.startsWith("urn:sf-validation:")) ? result.summary.match(/\nOriginal model status: ([a-z_]+)\. Independent automated validation: ([a-z]+)\. Manual acceptance is not implied\.$/) : null;
   const model2 = brokerLine?.[1], verdict = validation?.status ?? brokerLine?.[2];
   const own2 = quoted(brokerLine ? result.summary.slice(0, brokerLine.index) : result.summary);
   const state = [];
-  const again = `revise the task text and remove \`harness:blocked\`${readyIsGrant ? ", then apply `harness:ready`" : ""} to start a new run`;
+  const again = `if the task has to change, ${newTask}`;
   let needs;
   if (verdict && verdict !== "passed") {
     const failed = validation?.failed.map((c) => `\`${c.name}\`${c.exitCode === null ? "" : ` (exit code ${c.exitCode})`}`) ?? [];
@@ -73241,10 +73311,10 @@ function blocked(task, repository, readyIsGrant, config2) {
       `Complete output of the checks: download the artifact \`coding-validation-logs-${task.latest.input.executionId}\` in the "Artifacts" section at the bottom of that run page (one log file per check, kept for 7 days).`
     );
     state.push(model2 === "success" ? "The worker itself reported success; it could not run these checks in its isolated environment." : `The worker itself reported \`${model2 ?? "blocked"}\`.`);
-    needs = `${task.reworkable ? "" : config2.execution.rework && task.attemptsUsed > 1 ? `The automatic rework attempts are used up (${task.attemptsUsed} of ${task.attemptLimit} attempts). ` : "The Factory does not repair a failed validation on its own in this installation. "}Either fix the failing checks in the draft pull request and merge it yourself, or ${again}.`;
+    needs = `${task.reworkable ? "" : config2.execution.rework && task.attemptsUsed > 1 ? `The automatic rework attempts are used up (${task.attemptsUsed} of ${task.attemptLimit} attempts). ` : "The Factory does not repair a failed validation on its own in this installation. "}Either fix the failing checks in the draft pull request and merge it yourself; ${again}.`;
   } else {
     state.push(`**Blocked because the worker itself stopped**${verdict === "passed" ? ", although the independent validation passed" : ""}. It did not consider the task complete.`);
-    needs = `Read the worker's explanation below. If its changes are acceptable, continue in the draft pull request yourself; if the task has to change, ${again}.`;
+    needs = `Read the worker's explanation below. If its changes are acceptable, continue in the draft pull request yourself; ${again}.`;
   }
   if (own2) state.push("", "The worker's own explanation (unverified, repeated as plain text):", `> ${own2}`);
   return { state, needs };
@@ -73286,13 +73356,13 @@ function statusView(task, config2, context2) {
   } else if (task.blockReason && !(result?.status === "blocked" && task.automaticBlockCause === "worker")) {
     state = [`**Blocked: ${task.blockReason}.**`];
     stage = "blocked";
-    needs = task.blockReason.startsWith("Unresolved dependencies") ? 'Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.' : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.blockReason.endsWith(requestLimitBlockSuffix) ? `Shorten the task text or split it into smaller tasks: the coding request allows at most ${harnessRequestLimits.acceptanceCriteria} acceptance criteria of at most ${harnessRequestLimits.acceptanceCriterionChars} characters each and a description of at most ${harnessRequestLimits.descriptionChars} characters. The edited text is a new task version and starts again${context2.readyIsGrant ? " once `harness:ready` is applied" : " on its own"}.` : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
+    needs = task.blockReason.startsWith("Unresolved dependencies") ? task.issue.taskVersion ? `Close the issues this task depends on; an entry that is only in GitHub's "blocked by" list can also be removed there. The \`Depends on:\` line and the \`sf:meta\` block of a task that has run are not changed any more: otherwise ${newTask}.` : 'Close the issues this task depends on, or remove them from its `Depends on:` line, `sf:meta` block or GitHub "blocked by" list.' : task.issue.taskVersion && (task.blockReason.startsWith("Missing Acceptance") || task.blockReason.startsWith(protectedPathBlockPrefix) || task.blockReason.endsWith(startedTextBlockSuffix) || task.blockReason.endsWith(requestLimitBlockSuffix)) ? `The text of a task that has run is not changed any more: ${newTask}.` : task.blockReason.startsWith("Missing Acceptance") ? "Add a section `## Acceptance criteria` with at least one list item to the task text." : task.blockReason.startsWith(protectedPathBlockPrefix) ? "The coding worker may not change agent instruction files, CODEOWNERS, `.gitmodules` or the Factory files the SF Manager owns (`.github/software-factory.yml`, `.github/software-factory.validation.json`). A maintainer makes that part of the change, then removes it from the task text (or moves it to a section `## Out of scope` / `## Nicht enthalten`); the task then starts normally." : task.blockReason.endsWith(requestLimitBlockSuffix) ? `Shorten the task text or split it into smaller tasks: the coding request allows at most ${harnessRequestLimits.acceptanceCriteria} acceptance criteria of at most ${harnessRequestLimits.acceptanceCriterionChars} characters each and a description of at most ${harnessRequestLimits.descriptionChars} characters. The edited text is a new task version and starts again${context2.readyIsGrant ? " once `harness:ready` is applied" : " on its own"}.` : task.automaticBlockCause === "planner" && task.issue.taskVersion ? `The planner judged this task text unclear or too large for one run. Remove the label \`harness:blocked\` to continue it as it is, or ${newTask}.` : task.automaticBlockCause === "planner" ? "The planner judged this task text unclear or too large for one run. Revise the task text (a revised text is judged again), or remove the label `harness:blocked` to start it as it is." : "Remove the label `harness:blocked` when the task may continue.";
   } else if (task.loop?.waiting && !(result?.status === "success" && !task.reworkReview)) {
     if (task.loop.kind === "result") {
       stage = "failed";
       reason = task.loop.reason;
       state = ["**Schleife erkannt.** Die letzten zwei L\xE4ufe endeten gleich, und an der Eingabe hat sich seitdem nichts ge\xE4ndert.", "", `Wiederholtes Ergebnis: ${quoted(task.loop.repeated)}`];
-      needs = "Nichts, die Aufgabe wartet auf eine \xC4nderung (Basis-Commit, PR-Head, Aufgabentext, Factory-Release, Konfiguration, Abh\xE4ngigkeiten oder Freigabe). Danach l\xE4uft sie im n\xE4chsten Durchlauf weiter.";
+      needs = "Nichts, die Aufgabe wartet auf eine \xC4nderung (Basis-Commit, PR-Head, Factory-Release, Konfiguration, Abh\xE4ngigkeiten oder Freigabe). Danach l\xE4uft sie im n\xE4chsten Durchlauf weiter.";
     } else {
       stage = "retry";
       state = [`Die letzten ${task.loop.runs} L\xE4ufe endeten ohne Ergebnis. Die n\xE4chste Wiederholung wartet bis ${task.loop.until}.`];
@@ -73333,13 +73403,13 @@ function statusView(task, config2, context2) {
     stage = "failed";
     reason = "REVIEW_REJECTED_NO_REWORK";
     state = ["**The independent merge review rejected the pull request and no rework is left.** It will not be merged as it is."];
-    needs = "Nothing is merging. A person decides: rework the pull request by hand, close it, or revise the task text to start over. The ops agent has been notified.";
+    needs = "Nothing is merging. A person decides: rework the pull request by hand, close it, or create a new task and close this one. The ops agent has been notified.";
   } else if (result?.status === "success") {
     stage = "awaiting-pr";
     state = ["Implemented and independently validated."];
     needs = "Review and merge the pull request. The Factory does not merge on its own in this installation.";
   } else if (result?.status === "blocked") {
-    ({ state, needs } = blocked(task, context2.repository, context2.readyIsGrant, config2));
+    ({ state, needs } = blocked(task, context2.repository, config2));
     stage = "blocked";
     if (task.reworkable) {
       stage = "retry";
@@ -73353,7 +73423,7 @@ function statusView(task, config2, context2) {
   } else if (result) {
     const left = task.attemptsUsed <= config2.execution.maxRetries, code = result.error && /^[A-Z_]{1,60}$/.test(result.error) ? ` (\`${result.error}\`)` : "";
     state = [task.latest.infrastructure ? `The last run failed before the agent started${code}, while setting up the runner or workspace. Nothing of the task ran, so this costs no attempt (${task.attemptsUsed} of ${config2.execution.maxRetries + 1} used).` : `The last run ${result.status === "cancelled" ? "was cancelled" : "failed"}${code} (attempt ${task.attemptsUsed} of ${task.attemptLimit}).`];
-    needs = left ? "Nothing; the Factory retries on its own." : "The retry limit is reached. Revise the task text to start over.";
+    needs = left ? "Nothing; the Factory retries on its own." : `The retry limit is reached. To go on, ${newTask}.`;
     stage = left ? "retry" : "failed";
     if (task.reworkReview) {
       stage = "retry";
@@ -73363,12 +73433,12 @@ function statusView(task, config2, context2) {
       stage = "failed";
       reason = "REVIEW_REJECTED_NO_REWORK";
       state.push("", "**The independent merge review rejected the open pull request of this task and no rework is left.** It will not be merged as it is.");
-      needs = "A person decides: rework the pull request by hand, close it, or revise the task text to start over. The ops agent has been notified.";
+      needs = "A person decides: rework the pull request by hand, close it, or create a new task and close this one. The ops agent has been notified.";
     } else if (left && task.hasOpenPR && !task.reworkable) {
       stage = "failed";
       reason = "RETRY_BLOCKED_BY_OPEN_PR";
       state.push("", "**No automatic retry:** a pull request of this task is open, and no rework applies to it (`RETRY_BLOCKED_BY_OPEN_PR`).");
-      needs = "Merge or close the open pull request of this task, then the Factory retries on its own; or revise the task text to start over.";
+      needs = "Merge or close the open pull request of this task, then the Factory retries on its own; or create a new task and close this one.";
     } else if (left && context2.prLimit) {
       state.push("", `The next attempt waits: ${prLimitText(context2.prLimit)}. It starts after one of them is merged or closed.`);
       needs = "Nothing; the Factory retries on its own once an open Factory pull request is merged or closed.";
@@ -73403,6 +73473,7 @@ function statusView(task, config2, context2) {
     `**Software Factory** \xB7 \`${task.desiredStatus}\``,
     "",
     ...state,
+    ...task.issue.state === "open" && task.issue.textRevised ? ["", textRevisedLine] : [],
     ...model2,
     ...extra,
     "",
@@ -73482,7 +73553,7 @@ var Manager = class {
     return new Map(this.rejections.filter((r) => !r.recorded).map((r) => [r.issueNumber, r.code]));
   }
   async snapshot() {
-    const snapshot2 = await this.github.snapshot(this.config.execution.engine === "temporal" ? null : this.config.manager.workflow);
+    const snapshot2 = await this.github.snapshot(this.config.execution.engine === "temporal" ? null : this.config.manager.workflow, this.config.manager.trustedActors);
     if (this.config.execution.engine === "temporal") {
       if (!this.options.workerRuntime) throw new Error("Temporal runtime is required; legacy dispatch is forbidden");
       const ids = [...new Set([...snapshot2.comments.values()].flatMap((comments) => comments.flatMap((comment) => {
@@ -73540,6 +73611,21 @@ var Manager = class {
       if (await this.github.canApprove(comment.author)) return comment.author;
     }
     return null;
+  }
+  /**
+   * A dispatch the runtime refused is only known from its observation. Journaled, it is no run for every reader of the
+   * journal, so the task's text stays editable (state/frozen-text.ts). True when one was written.
+   */
+  async recordDispatchRefusals(tasks) {
+    if (this.config.execution.dryRun || this.config.autonomy.profile === "advisory") return false;
+    let written = false;
+    for (const task of tasks) for (const e of task.executions) {
+      const id = e.input.executionId;
+      if (!e.rejected || !e.runtime?.dispatchRefused || task.events.some((x) => x.data.type === "dispatch_refused" && x.data.executionId === id)) continue;
+      await this.event(task.issue.number, `dispatch-refused:${id}`, { type: "dispatch_refused", executionId: id });
+      written = true;
+    }
+    return written;
   }
   /** Journals the outcome of each ops order that cannot start (#867), so it never ends silently; true when one was written. */
   async recordRefusedOpsOrders(tasks) {
@@ -73713,8 +73799,12 @@ var Manager = class {
     const at = snapshot2.readyIsGrant ? task.issue.readyAt : task.issue.managedAt;
     return at?.replace(/\D/g, "").slice(0, 17) || void 0;
   }
+  /** A live read with the task's frozen text (state/frozen-text.ts). */
+  liveIssue(number5) {
+    return readFrozenIssue(this.github, this.config.manager.trustedActors, number5);
+  }
   async execute(action, task, snapshot2, decidedLabels) {
-    const live2 = await this.github.getIssue(task.issue.number);
+    const live2 = await this.liveIssue(task.issue.number);
     if (taskVersion(live2) !== action.taskVersion || !live2.labels.includes(managedLabel)) throw new Error("Task changed during execution; deferred to next run");
     if (live2.labels.includes("harness:blocked") && (!task.issue.labels.includes("harness:blocked") || lastBlockLabelEventId(live2) !== lastBlockLabelEventId(task.issue))) throw new Error("Block changed during execution; deferred to next run");
     switch (action.kind) {
@@ -73821,10 +73911,13 @@ ${marker2}`;
         const escalate = !opsRun && !!previous && !!this.config.workers.coding && !!this.config.workers.coding.retryAgents && (rescue || rework && task.reworkCause !== "conflict" && task.reworkCause !== "ops" || task.executions.some((e) => e.input.taskVersion === task.version && !e.rejected && !!e.result && e.result.status !== "success" && !infrastructureFailure(e.result.error) && e.result.error !== subscriptionApprovalCode && e.result.error !== providerExhaustedCode));
         if (this.config.execution.engine === "temporal" && this.options.workerRuntime?.preflight) {
           try {
-            await this.options.workerRuntime.preflight(live2.number, rework && task.reworkBridge ? task.reworkBridge.input.executionId : previous, { escalate, released: !!release });
+            await this.options.workerRuntime.preflight(live2.number, previous, { escalate, released: !!release });
           } catch (error62) {
             if (!(error62 instanceof RuntimeAdmissionRejected)) throw error62;
             this.rejections.push({ issueNumber: live2.number, code: error62.code, recorded: false, ...error62.detail ? { detail: error62.detail } : {} });
+            const order = opsRun || rework && task.reworkCause === "ops" ? task.events.findLast((e) => opsRun ? e.data.type === "ops_run_requested" : e.data.type === "merge_changes_requested" && e.data.cause === "ops")?.data : void 0;
+            if ((order?.type === "ops_run_requested" || order?.type === "merge_changes_requested") && /^[A-Z][A-Z0-9_]{0,79}$/.test(error62.code))
+              await this.event(live2.number, `ops-order-refused:${order.reviewKey}:${error62.code}`, { type: "ops_order_refused", reviewKey: order.reviewKey, executionId: id, code: error62.code });
             return false;
           }
         }
@@ -73843,7 +73936,6 @@ ${marker2}`;
             ...previous && rework && task.reworkCause === "conflict" ? [conflictReworkMarker] : [],
             ...previous && rework && task.reworkCause === "ops" ? [opsReworkMarker] : [],
             ...opsRun ? [opsRunMarker] : [],
-            ...rework && task.reworkBridge ? [retryMarker(task.reworkBridge.input.executionId)] : [],
             ...escalate ? [escalationMarker] : [],
             ...rescue ? [rescueMarker] : [],
             ...release ? [subscriptionApprovalMarker(subscriptionApprovalId(this.github.repository, live2.number, task.version, release.executionId))] : [],
@@ -73861,7 +73953,7 @@ ${marker2}`;
           if (!this.options.workerRuntime) throw new Error("Temporal runtime is required; legacy dispatch is forbidden");
           const receipt = await this.admit(input2, actionId(action, policyVersion(this.config)));
           if (!receipt) return false;
-          const fresh2 = await this.github.getIssue(live2.number);
+          const fresh2 = await this.liveIssue(live2.number);
           if (taskVersion(fresh2) === action.taskVersion && fresh2.state === "open" && !fresh2.labels.includes("harness:blocked")) {
             await this.github.updateIssue(live2.number, { labels: withStatus(fresh2, receipt.phase === "awaiting-approval" ? "awaiting-approval" : "running") });
           }
@@ -73871,7 +73963,7 @@ ${marker2}`;
         if (!existing) await this.github.dispatch(this.config.manager.workflow, snapshot2.defaultBranch, id, live2.number);
         const run2 = existing ?? (await this.github.runs(this.config.manager.workflow)).find((r) => r.title === `Factory worker ${id}`);
         if (run2) await this.event(live2.number, `receipt:${id}`, { type: "receipt", executionId: id, runId: run2.id });
-        const fresh = await this.github.getIssue(live2.number);
+        const fresh = await this.liveIssue(live2.number);
         if (taskVersion(fresh) === action.taskVersion && fresh.state === "open" && !fresh.labels.includes("harness:blocked")) await this.github.updateIssue(live2.number, { labels: withStatus(fresh, "running") });
         return true;
       }
@@ -73955,6 +74047,10 @@ ${marker2}`;
       snapshot2 = await this.snapshot();
       tasks = reconstruct(snapshot2, this.config, this.now());
     }
+    if (await this.recordDispatchRefusals(tasks)) {
+      snapshot2 = await this.snapshot();
+      tasks = reconstruct(snapshot2, this.config, this.now());
+    }
     if (await this.withdrawEdited(tasks, report)) {
       snapshot2 = await this.snapshot();
       tasks = reconstruct(snapshot2, this.config, this.now());
@@ -73979,7 +74075,7 @@ ${marker2}`;
         report.blockers.push(`#${t.issue.number}: dispatch outcome uncertain; inspect workflow runs and resolve explicitly`);
         report.nextSteps.push(`#${t.issue.number}: inspect actual Actions runs before manually resolving the original execution`);
       }
-      if (t.issue.state === "open" && t.latest?.result && ["blocked", "needs_approval"].includes(t.latest.result.status)) report.blockers.push(`#${t.issue.number}: worker reports ${t.latest.result.status}; revise task or provide missing input`);
+      if (t.issue.state === "open" && t.latest?.result && ["blocked", "needs_approval"].includes(t.latest.result.status)) report.blockers.push(`#${t.issue.number}: worker reports ${t.latest.result.status}; provide the missing input, or create a new task and close this one`);
       if (t.issue.state === "open" && t.latest?.result && ["failed", "cancelled"].includes(t.latest.result.status) && t.attemptsUsed >= t.attemptLimit) report.blockers.push(`#${t.issue.number}: retry budget exhausted`);
     }
     const looped = new Set(tasks.filter((t) => t.loop?.waiting).map((t) => t.issue.number));
@@ -74118,7 +74214,7 @@ ${marker2}`;
         report.errors.push(...await deliverNotifications(
           this.github,
           this.config,
-          await this.github.snapshot(this.config.manager.workflow),
+          await this.github.snapshot(this.config.manager.workflow, this.config.manager.trustedActors),
           this.options.notifications,
           this.options.correlationId,
           this.now(),
@@ -75289,7 +75385,23 @@ var GitHubMergePort = class {
   async candidates() {
     const { data: listed } = await this.api.pulls.list({ ...this.target, state: "all", sort: "updated", direction: "desc", per_page: 100 });
     const prs = this.settledAfterMs === void 0 ? listed : listed.filter((p) => p.state === "open" || this.now() - Date.parse(p.updated_at) < this.settledAfterMs);
-    return prs.filter((p) => p.labels.some((l) => l.name === this.adoptLabel) || p.head.ref.startsWith("sf/issue-")).sort((a, b) => Number(b.labels.some((l) => l.name === this.adoptLabel)) - Number(a.labels.some((l) => l.name === this.adoptLabel)) || a.number - b.number).map((p) => p.number);
+    return prs.filter((p) => p.labels.some((l) => l.name === this.adoptLabel) || p.head.ref.startsWith("sf/issue-") || p.state === "open" && configBranch.test(p.head.ref)).sort((a, b) => Number(b.labels.some((l) => l.name === this.adoptLabel)) - Number(a.labels.some((l) => l.name === this.adoptLabel)) || a.number - b.number).map((p) => p.number);
+  }
+  async configPullRequest({ number: number5 }) {
+    const { data: pr } = await this.api.pulls.get({ ...this.target, pull_number: number5 });
+    const [{ data: repo }, { data: files2 }, { data: activity }] = await Promise.all([
+      this.api.repos.get(this.target),
+      this.api.pulls.listFiles({ ...this.target, pull_number: number5, per_page: 100 }),
+      this.api.request("GET /repos/{owner}/{repo}/activity", { ...this.target, ref: `refs/heads/${pr.head.ref}`, direction: "desc", per_page: 1 })
+    ]);
+    const newest = activity[0];
+    return {
+      author: pr.user?.login ?? "",
+      head: pr.head.sha,
+      defaultBranch: repo.default_branch,
+      files: files2.map((f) => ({ path: f.filename, status: f.status })),
+      ...newest ? { lastWrite: { after: newest.after, actor: newest.actor?.login ?? "" } } : {}
+    };
   }
   async facts(number5) {
     const checkOf = (c) => ({
@@ -76003,13 +76115,13 @@ function events(f) {
 }
 async function event(f, key, data, text3 = "") {
   if (this.events(f).some((e) => e.key === key)) return;
-  const journal = encodeEvent({ version: 1, key, at: (/* @__PURE__ */ new Date()).toISOString(), correlationId: this.correlationId, data });
+  const journal2 = encodeEvent({ version: 1, key, at: (/* @__PURE__ */ new Date()).toISOString(), correlationId: this.correlationId, data });
   const summary2 = text3 ? Buffer.from(`
 
 ### Software Factory \u2013 Mergepr\xFCfung
 
 ${safe2(text3)}`) : Buffer.alloc(0);
-  await this.api.comment(f.number, journal + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal) - 4)).toString("utf8"));
+  await this.api.comment(f.number, journal2 + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal2) - 4)).toString("utf8"));
 }
 async function explain(f, reason) {
   await this.event(
@@ -76026,7 +76138,7 @@ async function changesRequested(f, task, snapshot2, reviewKey, review) {
   if (!executionId2) return;
   const key = `merge-changes-requested:${reviewKey}`;
   if ((snapshot2.comments.get(task.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) return;
-  const journal = encodeEvent({
+  const journal2 = encodeEvent({
     version: 1,
     key,
     at: (/* @__PURE__ */ new Date()).toISOString(),
@@ -76039,7 +76151,7 @@ async function changesRequested(f, task, snapshot2, reviewKey, review) {
 ### Software Factory \u2013 Review verlangt \xC4nderungen
 
 ${safe2(`Das unabh\xE4ngige KI-Review von #${f.number} verlangt \xC4nderungen. ${next}`)}`);
-  await this.api.comment(task.number, journal + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal) - 4)).toString("utf8"));
+  await this.api.comment(task.number, journal2 + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal2) - 4)).toString("utf8"));
 }
 function approved(pr, c, id, approval) {
   this.intervene({ kind: "approval", pullRequest: pr, key: `${approval}:${c.id}:${id.slice(0, 16)}`, approval, at: c.createdAt });
@@ -76299,7 +76411,7 @@ async function conflict(f, snapshot2, ownership2, adopted) {
   if (task && executionId2 && this.config.execution.rework && !limit3 && continuable) {
     const key = `merge-changes-requested:${conflictKey}`;
     if (!(snapshot2.comments.get(task.issue.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
-      const journal = encodeEvent({
+      const journal2 = encodeEvent({
         version: 1,
         key,
         at: (/* @__PURE__ */ new Date()).toISOString(),
@@ -76311,7 +76423,7 @@ async function conflict(f, snapshot2, ownership2, adopted) {
 ### Software Factory \u2013 Merge-Konflikt
 
 ${safe2(`Der Branch von #${f.number} hat Merge-Konflikte mit ${f.baseBranch}. Die Factory startet selbst eine Nacharbeit, die die \xC4nderungen auf der aktuellen Basis fortsetzt und die Konflikte aufl\xF6st. Sie z\xE4hlt nicht als Versuch der Aufgabe (h\xF6chstens ${maxConflictReworks} je Aufgabe).`)}`;
-      await this.api.comment(task.issue.number, journal + summary2);
+      await this.api.comment(task.issue.number, journal2 + summary2);
     }
     await this.explain(f, "Der Branch hat Merge-Konflikte mit der Basis. Die Factory l\xF6st sie mit einer Nacharbeit auf der aktuellen Basis auf; der neue Stand durchl\xE4uft danach Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.");
     return;
@@ -76330,7 +76442,7 @@ async function reworkOrHandOver(f, snapshot2, ownership2, adopted, spec) {
   if (!blocker && task && executionId2) {
     const key = `merge-changes-requested:${spec.key}`;
     if (!(snapshot2.comments.get(task.issue.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) {
-      const journal = encodeEvent({
+      const journal2 = encodeEvent({
         version: 1,
         key,
         at: (/* @__PURE__ */ new Date()).toISOString(),
@@ -76342,7 +76454,7 @@ async function reworkOrHandOver(f, snapshot2, ownership2, adopted, spec) {
 ### Software Factory \u2013 Nacharbeit n\xF6tig
 
 ${safe2(`${spec.what} bei #${f.number}. Die Factory startet selbst einen weiteren Versuch, der die \xC4nderungen des PR fortsetzt (bis zur Grenze von \`execution.maxRetries\`); danach wird der neue Stand erneut gepr\xFCft.`)}`;
-      await this.api.comment(task.issue.number, journal + summary2);
+      await this.api.comment(task.issue.number, journal2 + summary2);
     }
     this.note(f.number, spec.step, `${spec.what}; Nacharbeit wird gestartet.`);
     await this.needsHuman(f, false);
@@ -76394,7 +76506,7 @@ async function laterCommits(f, publishedHead) {
   await this.explain(f, `Nachtr\xE4gliche Commits von ${who} (Schreibrecht im Repository) werden \xFCbernommen: der neue Head durchl\xE4uft Pflichtpr\xFCfungen, Validierung und ein neues KI-Review.`);
   return null;
 }
-async function updateBranch(f, snapshot2, ownership2, adopted, done) {
+async function updateBranch(f, snapshot2, ownership2, adopted, done, onConflict = () => this.conflict(f, snapshot2, ownership2, adopted)) {
   if (ownership2 && !adopted && this.reworkRunning(f, snapshot2, ownership2)) {
     const why = "Eine Nacharbeit dieses PR l\xE4uft und ver\xF6ffentlicht auf diesem Branch; die Branch-Aktualisierung folgt nach ihrer Ver\xF6ffentlichung.";
     this.note(f.number, "waiting", why);
@@ -76422,7 +76534,7 @@ async function updateBranch(f, snapshot2, ownership2, adopted, done) {
     head = await this.api.update(f.number, f.head);
   } catch (error62) {
     if (!(error62 instanceof Error && error62.message === "MERGE_CONFLICT")) throw error62;
-    await this.conflict(f, snapshot2, ownership2, adopted);
+    await onConflict();
     return false;
   }
   const updated = await this.read(f.number);
@@ -77229,7 +77341,7 @@ async function checkApproval(click) {
 async function approvalOnTask(task, snapshot2, data, sensitiveChange = false) {
   const key = `merge-approval-required:${data.approvalId}`;
   if ((snapshot2.comments.get(task.number) ?? []).some((c) => decodeEvent(c, this.config.manager.trustedActors)?.key === key)) return;
-  const journal = encodeEvent({ version: 1, key, at: (/* @__PURE__ */ new Date()).toISOString(), correlationId: this.correlationId, data });
+  const journal2 = encodeEvent({ version: 1, key, at: (/* @__PURE__ */ new Date()).toISOString(), correlationId: this.correlationId, data });
   const summary2 = Buffer.from(`
 
 ### Software Factory \u2013 Freigabe n\xF6tig
@@ -77237,7 +77349,7 @@ async function approvalOnTask(task, snapshot2, data, sensitiveChange = false) {
 ${safe2(`PR #${data.prNumber} ist gepr\xFCft, wartet aber auf eine menschliche Freigabe: ${data.lapsed ? `Die Freigabe von @${data.lapsed.approver} gilt nicht mehr, weil ${data.lapsed.reason}. ` : ""}${sensitiveChange ? "Sensible \xC4nderung im GitHub-Ordner (nie allein auf Grund der Klasse gemergt)." : riskRank(data.riskClass) > riskRank(data.autoMergeUpTo) ? `Risiko ${data.riskClass} liegt \xFCber der Schwelle ${data.autoMergeUpTo} f\xFCr automatisches Mergen.` : `Risiko ${data.riskClass}: der PR ber\xFChrt sensible Bereiche und mergt nie allein auf Grund der Klasse.`} Freigeben mit diesem Kommentar am PR #${data.prNumber}:`)}
 
 \`/harness approve ${data.approvalId}\``);
-  await this.api.comment(task.number, journal + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal) - 4)).toString("utf8"));
+  await this.api.comment(task.number, journal2 + summary2.subarray(0, Math.max(0, 6e4 - Buffer.byteLength(journal2) - 4)).toString("utf8"));
 }
 async function objectionCheck(load2, plan, review, risk, standing) {
   const checker = this.options.objection;
@@ -77680,6 +77792,89 @@ async function dokuMark(f, number5, owner) {
   f.labels = [...f.labels, dokuLabel];
 }
 
+// src/merge/config-change.ts
+var conflictHint = "Der Branch hat Konflikte mit der Basis. Die Factory l\xF6st sie nicht auf; bitte im SF Manager eine neue \xC4nderung vorbereiten.";
+var foreignHint = "Zuletzt hat ein anderes Konto als der SF-Manager-Bot in den Branch geschrieben; die Factory aktualisiert und mergt ihn nicht. Bitte im SF Manager eine neue \xC4nderung vorbereiten.";
+var closedGate = (f, config2) => mergeGate(f, config2) ?? (f.checks.every((c) => passingStates.has(c.state)) ? null : "Mindestens eine weitere Pr\xFCfung ist offen oder fehlgeschlagen.");
+async function configPullRequest(f) {
+  const path4 = this.options.configPath;
+  if (!path4 || this.options.ownedOnly || !this.api.configPullRequest || f.state !== "open" || !f.sameRepository || !configBranch.test(f.headBranch)) return null;
+  const pr = await this.api.configPullRequest(f);
+  const ownBot = pr.author.endsWith("[bot]") && pr.author !== "github-actions[bot]" && this.config.manager.trustedActors.includes(pr.author);
+  const configOnly = pr.files.length === 1 && pr.files[0].path === path4 && pr.files[0].status === "modified";
+  return ownBot && configOnly && pr.defaultBranch === f.baseBranch && pr.head === f.head ? pr : null;
+}
+function lastWrite(pr) {
+  if (pr.lastWrite?.after !== pr.head) return "unknown";
+  return pr.lastWrite.actor === pr.author ? "own" : "foreign";
+}
+function codingActive(snapshot2) {
+  return reconstruct(snapshot2, this.config).some((t) => t.executions.some((e) => e.active));
+}
+async function configStep({ f, number: number5, snapshot: snapshot2, pass, at }) {
+  const pr = await configPullRequest.call(this, f);
+  if (!pr) return false;
+  const { report } = pass;
+  const stay = async (step, why) => {
+    this.note(number5, step, why);
+    await this.explain(f, why);
+    return true;
+  };
+  at.phase = "Config-PR pr\xFCfen";
+  const writer = lastWrite(pr);
+  if (writer === "foreign") {
+    this.note(number5, "stopped", foreignHint);
+    await this.event(f, "merge-config-foreign-write", { type: "merge_status", head: f.head, base: f.base, reason: foreignHint }, `**Noch kein Merge.** ${foreignHint}`);
+    return true;
+  }
+  if (writer === "unknown") {
+    this.note(number5, "waiting", "Die Branch-Aktivit\xE4t nennt den aktuellen Head noch nicht; der n\xE4chste Durchlauf pr\xFCft erneut.");
+    return true;
+  }
+  const conflict2 = async () => {
+    this.note(number5, "conflict", conflictHint);
+    await this.event(f, "merge-config-conflict", { type: "merge_status", head: f.head, base: f.base, reason: conflictHint }, `**Noch kein Merge.** ${conflictHint}`);
+  };
+  if (f.mergeState === "DIRTY") {
+    await conflict2();
+    return true;
+  }
+  const busy = "Im Repository l\xE4uft noch ein Coding-Lauf oder eine Nacharbeit; der Config-PR wartet bis zu dessen Ende.";
+  if (codingActive.call(this, snapshot2)) return stay("waiting", busy);
+  if (this.config.merge.updateBranch && behind(f, this.config) && !f.draft && !blockedLabel(f) && !f.unresolvedThreads.length && !["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(f.reviewDecision ?? "")) {
+    at.phase = "Branch-Aktualisierung";
+    this.note(number5, "branch-update", "Branch wird auf die aktuelle Basis gebracht.");
+    if (await this.updateBranch(f, snapshot2, void 0, false, "Der Branch wurde auf die aktuelle Basis gebracht; der Merge folgt nach den Pr\xFCfungen.", conflict2)) report.updated++;
+    return true;
+  }
+  const gate = closedGate(f, this.config);
+  if (gate) return stay("gate", gate);
+  if (report.merged >= this.config.merge.maxActionsPerRun) {
+    this.waitedForBudget.add(number5);
+    this.note(number5, "waiting", "Merge folgt im n\xE4chsten Durchlauf gegen die neue Basis (Merge-Kontingent dieses Durchlaufs ausgesch\xF6pft).");
+    return true;
+  }
+  at.phase = "Stand vor dem Merge pr\xFCfen";
+  const live2 = await this.read(number5);
+  const still = await configPullRequest.call(this, live2);
+  if (!this.tasks?.snapshot) return stay("waiting", "Die aktiven L\xE4ufe lassen sich vor dem Merge nicht neu lesen; die Factory mergt nicht.");
+  const current = { ...await this.tasks.snapshot(this.config.execution.engine === "temporal" ? null : this.config.manager.workflow), runtimeExecutions: snapshot2.runtimeExecutions };
+  if (codingActive.call(this, current)) return stay("waiting", busy);
+  if (!still || lastWrite(still) !== "own" || closedGate(live2, this.config) || hash2(factsKey(live2)) !== hash2(factsKey(f))) return stay("waiting", "Der Stand des PR hat sich vor dem Merge ge\xE4ndert; der n\xE4chste Durchlauf pr\xFCft erneut.");
+  at.phase = "GitHub-Merge";
+  this.note(number5, "merging");
+  const sha6 = await this.api.merge(number5, f.head, "squash");
+  report.merged++;
+  this.note(number5, "merged");
+  await this.event(
+    live2,
+    `merge-completed:${f.head}`,
+    { type: "merge_completed", prNumber: number5, head: f.head, mergeSha: sha6 },
+    `**Gemergt.** Config-\xC4nderung aus dem SF Manager, ohne KI-Review: \`${sha6}\`.`
+  );
+  return true;
+}
+
 // src/merge/manager.ts
 var MergeManager = class {
   constructor(api, config2, reviewer, correlationId, tasks, options = {}) {
@@ -77689,6 +77884,11 @@ var MergeManager = class {
     this.correlationId = correlationId;
     this.tasks = tasks;
     this.options = options;
+    if (tasks) this.tasks = {
+      getIssue: (number5) => readFrozenIssue(tasks, config2.manager.trustedActors, number5),
+      ...tasks.comments ? { comments: (number5) => tasks.comments(number5) } : {},
+      ...tasks.snapshot ? { snapshot: async (workflow) => frozenSnapshot(await tasks.snapshot(workflow, config2.manager.trustedActors), config2.manager.trustedActors) } : {}
+    };
   }
   api;
   config;
@@ -77750,6 +77950,7 @@ var MergeManager = class {
   approvalStep = approvalStep;
   failure = failure2;
   dokuMark = dokuMark;
+  configStep = configStep;
   /** The head each pull request had when this pass last read it, and the risk class seen for a head (check runs). */
   heads = /* @__PURE__ */ new Map();
   risks = /* @__PURE__ */ new Map();
@@ -77765,7 +77966,7 @@ var MergeManager = class {
   }
   /** One merge pass; its model calls are recorded for analytics under the pull request (and issue) they review. */
   run(snapshot2) {
-    return withLlmContext({}, () => this.pass(snapshot2));
+    return withLlmContext({}, () => this.pass(frozenSnapshot(snapshot2, this.config.manager.trustedActors)));
   }
   /** Pull requests the last pass left for lack of review or merge budget; the next pass handles them first (#381). */
   waitedForBudget = /* @__PURE__ */ new Set();
@@ -77802,6 +78003,7 @@ var MergeManager = class {
       timeline.push({ pullRequest: number5, phases });
       try {
         f = await this.read(number5);
+        if (await this.configStep({ f, number: number5, snapshot: snapshot2, pass, at })) continue;
         if (!this.eligible(f, snapshot2)) continue;
         const work = { f, number: number5, snapshot: snapshot2, pass, at };
         if (f.state === "closed") {
@@ -78753,9 +78955,9 @@ async function runCodingValidation(options) {
   if (options.docPaths?.length && artifact.changes.every((c) => options.docPaths.some((p) => underDocPath(c.path, p))))
     return validationReportSchema.parse({ ...report, status: "passed", reason: "DOCS_ONLY", checks: [{ name: "source-integrity", status: "passed", exitCode: 0 }], workspaceUnchanged: true });
   const started = Date.now(), budget = plan.timeoutMinutes * 60;
-  const check2 = async (name, args, limit3 = 300) => {
+  const check2 = async (name, args, limit3 = budget) => {
     const remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit3, remaining), environment, capture(name)).catch(() => -1) : -1;
+    const exitCode = remaining > 0 ? await command(name, args, Math.min(limit3, remaining), environment, capture(name)).catch(() => -1) : 124;
     const cause = exitCode === 0 ? null : environmentCause(exitCode, outputs.get(name) ?? "");
     if (cause) causes.set(name, { cause, command: args.join(" ").slice(0, 300) });
     record2(name, exitCode);
@@ -78785,9 +78987,9 @@ async function runCodingValidation(options) {
       before = await fingerprint(root, paths);
       report.status = "failed";
       report.reason = "CHECK_FAILED";
-      if (await check2("install", [...mvn, "validate"], 600)) {
-        await check2("build", [...mvn, "-DskipTests", "package"], 1200);
-        await check2("test", [...mvn, "verify"], 1500);
+      if (await check2("install", [...mvn, "validate"])) {
+        await check2("build", [...mvn, "-DskipTests", "package"]);
+        await check2("test", [...mvn, "verify"]);
       }
     } else {
       const packageFile = JSON.parse(await (0, import_promises4.readFile)((0, import_node_path4.join)(root, "package.json"), "utf8"));
@@ -78837,19 +79039,23 @@ async function runCodingValidation(options) {
         } else report.checks.push({ name: "browser", status: "skipped", exitCode: null });
         if (plan.profile === "npm-docker") {
           const compose = ["docker", "compose", "--file", "compose.yaml", "--project-name", environment.COMPOSE_PROJECT_NAME];
-          if (await check2("compose-config", [...compose, "config", "--quiet"], 60)) {
+          if (await check2("compose-config", [...compose, "config", "--quiet"])) {
             docker = true;
-            if (await check2("docker-start", [...compose, "up", "--build", "-d", "--wait", "--wait-timeout", "180"], 600)) await check2("docker-smoke", ["node", "tests/docker-smoke.mjs"], 300);
+            if (await check2("docker-start", [...compose, "up", "--build", "-d", "--wait", "--wait-timeout", "180"])) await check2("docker-smoke", ["node", "tests/docker-smoke.mjs"]);
           }
         }
       }
     }
     if (plan.generated?.length && report.status === "failed" && report.checks.length && report.checks.every((c) => c.status !== "failed")) {
       const messages = [];
-      let ok = true;
+      let ok = true, late = "";
       for (const entry2 of plan.generated) {
         const was = await snapshot(root, entry2.paths), remaining = Math.floor(budget - (Date.now() - started) / 1e3);
-        const exitCode = remaining > 0 ? await command("generated", entry2.command.split(" "), Math.min(600, remaining), environment, capture("generated")).catch(() => -1) : -1;
+        if (remaining <= 0) {
+          late ||= entry2.command;
+          continue;
+        }
+        const exitCode = await command("generated", entry2.command.split(" "), Math.min(600, remaining), environment, capture("generated")).catch(() => -1);
         const now = await snapshot(root, entry2.paths), changed2 = [.../* @__PURE__ */ new Set([...was.keys(), ...now.keys()])].filter((path4) => {
           const a = was.get(path4), b = now.get(path4);
           return !a || !b || !a.data.equals(b.data) || a.mode !== b.mode;
@@ -78864,7 +79070,8 @@ async function runCodingValidation(options) {
         if (exitCode !== 0 || changed2.length) ok = false;
       }
       if (!ok) outputs.set("generated", (outputs.get("generated") ?? "") + messages.join("\n") + "\n");
-      record2("generated", ok ? 0 : 1);
+      if (ok && late) causes.set("generated", { cause: "timeout", command: late.slice(0, 300) });
+      record2("generated", !ok ? 1 : late ? 124 : 0);
       if (!ok) await options.note?.("generated", messages.join("\n") + "\n").catch(() => void 0);
     }
   } catch {
@@ -79350,8 +79557,8 @@ sha=${decision.deploy ? decision.sha : ""}
         new OpenAIMergeReviewer(process.env.OPENAI_API_KEY ?? "", config2),
         correlationId,
         github,
-        { assessor: new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? "", config2), objection: new OpenAIObjectionChecker(process.env.OPENAI_API_KEY ?? "", config2) }
-      ).run(await github.snapshot(config2.manager.workflow));
+        { configPath: values["config-path"], assessor: new OpenAIRiskAssessor(process.env.OPENAI_API_KEY ?? "", config2), objection: new OpenAIObjectionChecker(process.env.OPENAI_API_KEY ?? "", config2) }
+      ).run(await github.snapshot(config2.manager.workflow, config2.manager.trustedActors));
       console.log(JSON.stringify({ correlationId, ...report2 }));
       if (report2.errors.length) process.exitCode = 1;
       return;
@@ -79369,7 +79576,7 @@ sha=${decision.deploy ? decision.sha : ""}
       const errors = await deliverNotifications(
         github,
         config2,
-        await github.snapshot(config2.manager.workflow),
+        await github.snapshot(config2.manager.workflow, config2.manager.trustedActors),
         new SlackSink(process.env.SLACK_BOT_TOKEN ?? ""),
         correlationId,
         /* @__PURE__ */ new Date()

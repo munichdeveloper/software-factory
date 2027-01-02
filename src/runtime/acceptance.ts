@@ -6,7 +6,7 @@ import { removeTree } from '../acceptance/source.js';
 import type { SourceResult } from '../acceptance/source.js';
 import { docPathsInRepository, isDocLoop, touchesDocument, type MergedPullRequest } from './docs-prefilter.js';
 import type { DocCheckRequest } from '../acceptance/contract.js';
-import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, instanceApiTokenName, instanceLabelPrefix, instanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, knownInstances, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type CriterionResult, type DeployContext, type DeployedState, deployMismatchReason, notDetermined, type PentestArea, type PentestHints, type OtherInstance, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
+import { docCheckMaxBytes, docLabel, docLimits, acceptanceLabels, acceptanceLimits, acceptanceApiBound, acceptanceDatabaseBound, acceptanceDatabaseUrlName, acceptanceMailboxBound, acceptanceMailboxAuthName, acceptanceApiTokenName, acceptanceLoginBound, acceptanceLoginNames, instanceApiTokenName, instanceLabelPrefix, instanceLoginNames, extraLoginBound, extraLoginNames, followUpLabel, knownInstances, maxFindings, maxFollowUpChain, repeatLabel, serviceResponseSchema, uiDefectLabel, uiSuggestionLabel, maxUiDefects, maxUiSuggestions, pentestAreas, pentestHintLimits, pentestLabel, weekdays, type AcceptanceResult, type CriterionResult, type DeployContext, type DeployedState, deployMismatchReason, notDetermined, type PentestArea, type PentestHints, type OtherInstance, type ServiceRequest, type ServiceResponse } from '../acceptance/contract.js';
 import type { AcceptanceStore, DocRunRecord, FindingRecord, RunRecord, SuggestionRecord } from './acceptance-store.js';
 import { opsLabel } from './ops-agent.js';
 import { resolveModel } from '../llm/model-catalog.js';
@@ -474,7 +474,7 @@ export class AcceptanceRunner {
     for (const r of records) await this.publishFindings(port, r, true).catch(error => this.log({ repository: port.repository, role: r.role, outcome: 'publish-error', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown' }));
   }
 
-  /** The names of logins, API token and database URL must be this repository's own (the Factory's names); otherwise no run starts and nothing is spent. */
+  /** The names of logins, API token, database URL and mailbox credentials must be this repository's own (the Factory's names); otherwise no run starts and nothing is spent. */
   private bound(port: AcceptancePort, acceptance: AcceptanceConfig): boolean {
     if (!acceptanceLoginBound(port.repositoryId, acceptance.login.usernameEnv, acceptance.login.passwordEnv)) {
       this.log({ repository: port.repository, outcome: 'login-not-bound', expected: acceptanceLoginNames(port.repositoryId) });
@@ -501,6 +501,10 @@ export class AcceptanceRunner {
     }
     if (!acceptanceDatabaseBound(port.repositoryId, acceptance.database?.urlEnv)) {
       this.log({ repository: port.repository, outcome: 'database-url-not-bound', expected: acceptanceDatabaseUrlName(port.repositoryId) });
+      return false;
+    }
+    if (!acceptanceMailboxBound(port.repositoryId, acceptance.mailbox?.authEnv)) {
+      this.log({ repository: port.repository, outcome: 'mailbox-auth-not-bound', expected: acceptanceMailboxAuthName(port.repositoryId) });
       return false;
     }
     return true;
@@ -599,7 +603,7 @@ export class AcceptanceRunner {
     try {
       const request: ServiceRequest = { runId: id, repositoryId: port.repositoryId, url: acceptance.url, usernameEnv: acceptance.login.usernameEnv, passwordEnv: acceptance.login.passwordEnv, ...(chosen.id ? { instance: chosen.id } : {}), ...(others.length ? { otherInstances: others } : {}),
         ...(acceptance.versionUrl ? { versionUrl: acceptance.versionUrl } : {}), ...(deployCtx ? { deployContext: deployCtx } : {}),
-        ...(acceptance.notes ? { notes: acceptance.notes } : {}), ...(acceptance.testData ? { testData: acceptance.testData } : {}), ...(acceptance.api ? { api: acceptance.api } : {}), ...(acceptance.database ? { database: acceptance.database } : {}),
+        ...(acceptance.notes ? { notes: acceptance.notes } : {}), ...(acceptance.testData ? { testData: acceptance.testData } : {}), ...(acceptance.api ? { api: acceptance.api } : {}), ...(acceptance.database ? { database: acceptance.database } : {}), ...(acceptance.mailbox ? { mailbox: acceptance.mailbox } : {}),
         ...(task.chain ? { origin: { number: task.chain.origin.number, title: task.chain.origin.title.slice(0, 300), body: task.chain.origin.body.slice(0, 20000) } } : {}), maxCostUsd: Math.round(budget * 100) / 100, timeoutMs: this.deps.timeoutMs ?? acceptanceLimits.runMs,
         task: { issue: { number: task.issue.number, title: task.issue.title.slice(0, 300), body: task.issue.body.slice(0, 20000) },
           pullRequest: { number: task.pullRequest.number, title: task.pullRequest.title.slice(0, 300), body: task.pullRequest.body.slice(0, 10000),
