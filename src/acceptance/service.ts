@@ -618,7 +618,7 @@ export async function acceptanceRun(settings: ServiceSettings, request: ServiceR
     const addApiServer = (name: string, api: NonNullable<ServiceRequest['api']>, login: { username: string; password: string }, token: string | undefined, prefix?: string) => {
       const [apiCommand, ...apiFixed] = settings.apiToolCommand ?? [process.execPath, fileURLToPath(new URL('./api-tool.js', import.meta.url))];
       // With login the tool signs in itself with the test login of the instance.
-      const apiLogin = api.login ? { path: api.login.path, tokenField: api.login.tokenField, ...login } : undefined;
+      const apiLogin = api.login ? { path: api.login.path, tokenField: api.login.tokenField, ...(api.login.usernameField ? { usernameField: api.login.usernameField } : {}), ...login } : undefined;
       mcpServers[name] = { command: apiCommand, args: [...apiFixed, api.baseUrl, outputDir, ...(prefix ? [prefix] : [])], env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', ...(token ? { SF_API_TOKEN: token } : {}), ...(apiLogin ? { SF_API_LOGIN: JSON.stringify(apiLogin) } : {}) } };
       apiServers.push(name);
     };

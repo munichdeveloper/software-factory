@@ -47,12 +47,12 @@ acceptance:
 - `login` (optional, kein Default): Der API-Dienst meldet sich mit dem Test-Login des Repositorys (`acceptance.login`) selbst an. Für Apps ohne dauerhaften API-Schlüssel, deren Login ein kurzlebiges Token liefert. `login` schließt `tokenEnv` aus; beides zusammen lehnt die Konfigurationsprüfung ab.
   - `path`: Login-Pfad auf dem Origin von `baseUrl`, z. B. `/api/auth/login` (beginnt mit `/`, nicht mit `//`).
   - `tokenField`: Feld der JSON-Antwort, das das Token enthält, z. B. `token`.
-  - Vor dem ersten Aufruf schickt der Dienst genau einmal einen POST mit JSON (`username`, `password`) an `path`; danach sendet er das Token als `Authorization: Bearer`. Antwortet die API mit 401, meldet er sich für diesen Aufruf höchstens einmal neu an und wiederholt ihn. Der Login-POST ist der einzige Nicht-GET-Aufruf; der Agent selbst darf weiterhin nur GET und HEAD. Benutzername, Passwort und Token erscheinen nie in Antworten an den Agenten, in `api-<n>.json` oder im Log.
+  - `usernameField` (optional, kein Default): Name des JSON-Felds für den Benutzernamen, z. B. `email` für Apps, die `{ email, password }` erwarten. Nur Buchstaben, Ziffern, `_` und `-` (1 bis 100 Zeichen). Ohne den Schlüssel heißt das Feld `username` (auch der Hash der Konfiguration bleibt gleich). Das Passwortfeld heißt immer `password`. Gilt auch für `acceptance.instances[].api.login`.
+  - Vor dem ersten Aufruf schickt der Dienst genau einmal einen POST mit JSON (`username` bzw. `usernameField`, `password`) an `path`; danach sendet er das Token als `Authorization: Bearer`. Antwortet die API mit 401, meldet er sich für diesen Aufruf höchstens einmal neu an und wiederholt ihn. Der Login-POST ist der einzige Nicht-GET-Aufruf; der Agent selbst darf weiterhin nur GET und HEAD. Benutzername, Passwort und Token erscheinen nie in Antworten an den Agenten, in `api-<n>.json` oder im Log.
   - Scheitert der Login, bekommt der Agent die Meldung „API-Login fehlgeschlagen, Status N“ (Status 0: keine Antwort) und wiederholt ihn nicht; der Lauf endet deshalb nicht mit einem Fehler, die Backend-Kriterien sind dann nicht prüfbar.
 - Unbekannte Felder werden abgelehnt.
 
 Beispiel für eine App mit Login-Token (`POST /api/auth/login` mit `username` und `password` liefert `{ "token": "…" }`):
-
 ```yaml
 acceptance:
   api:

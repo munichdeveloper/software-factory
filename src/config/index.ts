@@ -146,7 +146,7 @@ export const acceptanceSchema = z.strictObject({
   privateRepository: z.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/).optional(),
   /** Private repository (`owner/name`, software-factory#1088): follow-up issues for a person are created there instead of in the checked repository. No default. */
   followUpRepository: z.string().regex(/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/).optional(),
-  /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding); `login` (path, tokenField) signs in with `login` above instead and excludes tokenEnv. */
+  /** Test API for read-only calls (software-factory#708). Without it nothing changes. tokenEnv must be exactly SF_ACCEPTANCE_<repository id>_API_TOKEN (checked with the login binding); `login` (path, tokenField, optional usernameField) signs in with `login` above instead and excludes tokenEnv. */
   api: acceptanceApiSchema.optional(),
   /** Test database for read-only queries (software-factory#709). Without it nothing changes. urlEnv must be exactly SF_ACCEPTANCE_<repository id>_DATABASE_URL. */
   database: acceptanceDatabaseSchema.optional(),

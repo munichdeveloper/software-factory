@@ -1678,6 +1678,10 @@
                 "tokenField": {
                   "type": "string",
                   "pattern": "^[A-Za-z0-9_-]{1,100}$"
+                },
+                "usernameField": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,100}$"
                 }
               },
               "required": [
@@ -2105,6 +2109,10 @@
                         "pattern": "^\\/(?!\\/)[^\\s\\\\]{0,499}$"
                       },
                       "tokenField": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-]{1,100}$"
+                      },
+                      "usernameField": {
                         "type": "string",
                         "pattern": "^[A-Za-z0-9_-]{1,100}$"
                       }
