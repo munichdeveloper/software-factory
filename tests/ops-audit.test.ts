@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Server } from 'node:http';
-import { loadOpsAudit, opsAuditActions, parseOpsAuditQuery, recordOpsAudit, type NewOpsAuditEntry, type OpsAuditEntry, type OpsAuditQuery } from '../src/runtime/ops-audit.js';
+import { loadOpsAudit, opsAuditActions, opsDecisionEntry, opsDecisionOutcomeEntry, parseOpsAuditQuery, recordOpsAudit, type NewOpsAuditEntry, type OpsAuditEntry, type OpsAuditQuery, type OpsDecision } from '../src/runtime/ops-audit.js';
 import { runtimeServer, type RuntimeBinding } from '../src/runtime/server.js';
-import type { RuntimeStore } from '../src/runtime/store.js';
+import { RuntimeStore } from '../src/runtime/store.js';
+import type { Pool } from 'pg';
 
 const now = new Date('2026-12-10T12:00:00Z');
 const entry = (id: number, over: Partial<OpsAuditEntry> = {}): OpsAuditEntry => ({ id, at: new Date(now.getTime() - id * 3600000).toISOString(), repository: 'o/r', issueNumber: 1, prNumber: null,
@@ -31,6 +32,46 @@ describe('ops audit query', () => {
     expect(codeOf('action=rm-rf')).toBe('INVALID_ACTION');
     expect(codeOf('limit=501')).toBe('INVALID_LIMIT'); expect(codeOf('limit=0')).toBe('INVALID_LIMIT');
     expect(codeOf('before=abc')).toBe('INVALID_BEFORE'); expect(codeOf('before=0')).toBe('INVALID_BEFORE');
+  });
+});
+describe('ops decisions', () => {
+  const base = { at: now.toISOString(), repository: 'o/r', issueNumber: 1, prNumber: 2, itemKey: 'o/r#1', executionId: 'run-1', decisionKey: 'decision-1' };
+  const decision: OpsDecision = { ...base, occasion: 'Anlass', optionsConsidered: ['A', 'B'], choice: 'A', reason: 'Grund', rule: 1, ruleReason: 'Warum', costEur: 0, rollback: 'Zurück' };
+  const untrusted = (text: string) => ({ untrusted: true, text });
+
+  it('builds an entry with every field, the run texts marked as untrusted', () => {
+    expect(opsDecisionEntry(decision)).toEqual({ at: base.at, repository: 'o/r', issueNumber: 1, prNumber: 2, itemKey: 'o/r#1', executionId: 'run-1', action: 'ops-decision',
+      summary: 'Entscheidung des Ops-Agenten nach Regel 1.',
+      details: { kind: 'decision', decisionKey: 'decision-1', occasion: untrusted('Anlass'), optionsConsidered: [untrusted('A'), untrusted('B')], choice: untrusted('A'), reason: untrusted('Grund'),
+        rule: 1, ruleReason: untrusted('Warum'), costEur: 0, rollback: untrusted('Zurück'), outcome: null } });
+    expect(opsDecisionEntry({ ...decision, rule: 3, costEur: null }).details).toMatchObject({ rule: 3, costEur: null });
+  });
+  it('masks credentials in every run text before cutting it', () => {
+    const secret = 'not-a-real-password', text = `password=${secret}`;
+    const built = opsDecisionEntry({ ...decision, occasion: text, optionsConsidered: [text], choice: text, reason: text, ruleReason: text, rollback: text });
+    const outcome = opsDecisionOutcomeEntry({ ...base, outcome: text });
+    expect(JSON.stringify([built, outcome])).not.toContain(secret);
+    expect(built.details.reason).toEqual(untrusted('password=***'));
+    const long = opsDecisionEntry({ ...decision, reason: `${'x'.repeat(1488)} ${text}`, optionsConsidered: Array<string>(12).fill('o') });
+    expect((long.details.reason as { text: string }).text).toHaveLength(1500);
+    expect(JSON.stringify(long)).not.toContain('password=no');
+    expect(long.details.optionsConsidered).toHaveLength(10);
+  });
+  it('records the outcome as a further entry that refers to the decision', () => {
+    expect(opsDecisionOutcomeEntry({ ...base, outcome: 'Behoben' })).toMatchObject({ action: 'ops-decision', details: { kind: 'outcome', decisionKey: 'decision-1', outcome: untrusted('Behoben') } });
+  });
+  it('removes decisions after 365 days and every other action after 90', async () => {
+    const query = vi.fn(async () => ({ rows: [] }));
+    const store = new RuntimeStore({ query } as unknown as Pool), day = 86400000;
+    await store.opsAuditPrune(new Date(now.getTime() - 90 * day));
+    expect(query).toHaveBeenCalledWith("DELETE FROM factory_ops_audit WHERE at < CASE WHEN action='ops-decision' THEN $2::timestamptz ELSE $1::timestamptz END",
+      [new Date(now.getTime() - 90 * day), new Date(now.getTime() - 365 * day)]);
+  });
+  it('accepts up to 365 days only when filtered to ops-decision', () => {
+    expect(parse('action=ops-decision&days=365').since).toEqual(new Date(now.getTime() - 365 * 86400000));
+    expect(codeOf('action=ops-decision&days=366')).toBe('INVALID_DAYS');
+    expect(codeOf('days=365')).toBe('INVALID_DAYS');
+    expect(codeOf('action=dead-end&days=91')).toBe('INVALID_DAYS');
   });
 });
 describe('ops audit list', () => {

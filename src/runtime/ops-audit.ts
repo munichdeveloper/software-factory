@@ -2,12 +2,15 @@
  * The ops audit log (software-factory#802): an append-only record of everything the ops agent does when it steps in, one entry per
  * action (an order, a dead end, a write to GitHub) and per result of a run it ordered. Read through GET /v1/ops-audit.
  * Entries are only ever inserted, never changed. A failed write never fails the action itself.
+ * `ops-decision` (software-factory#1214) also records why the agent decided, and is kept longer.
  */
+import { maskSecrets } from './ops-agent.js';
+
 export const opsAuditActions = ['ops-run-ordered', 'ops-rework-ordered', 'order-failed', 'conflict-run', 'dead-end', 'issue-created', 'issue-updated', 'issue-commented',
-  'issue-closed', 'collective-issue', 'ops-run-result', 'ops-action'] as const;
+  'issue-closed', 'collective-issue', 'ops-run-result', 'ops-action', 'ops-decision'] as const;
 export type OpsAuditAction = typeof opsAuditActions[number];
-/** Entries older than this are removed. */
-export const opsAuditRetentionDays = 90;
+/** Entries older than this are removed; decisions (`ops-decision`) only after opsDecisionRetentionDays. */
+export const opsAuditRetentionDays = 90, opsDecisionRetentionDays = 365;
 export const opsAuditMaxDays = 90, opsAuditDefaultDays = 7, opsAuditMaxLimit = 500, opsAuditDefaultLimit = 200;
 /** The hang context is stored cut at this many characters; the run summary of a result at opsAuditSummaryMax. */
 export const opsAuditContextMax = 2000, opsAuditSummaryMax = 1500;
@@ -32,10 +35,36 @@ export const untrustedSummary = (text: string) => ({ untrusted: true, text: text
 /** Text kept in the log at most `max` characters long. */
 export const cut = (text: string, max: number) => text.length <= max ? text : text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
 
+/** One decision of the ops agent: to resolve an obstacle itself or to ask a person. The texts come from a run. */
+export interface OpsDecision {
+  at: string; repository: string; issueNumber: number | null; prNumber: number | null; itemKey: string | null; executionId?: string | null;
+  /** Fixed key of the decision; the entry of its later outcome refers to it. */
+  decisionKey: string;
+  occasion: string; optionsConsidered: string[]; choice: string; reason: string; rule: 1 | 3; ruleReason: string;
+  /** 0 if free of charge, null if unknown. */
+  costEur: number | null; rollback: string;
+}
+/** At most this many of the options considered are kept. */
+export const opsDecisionOptionsMax = 10;
+// Masked before it is cut, so that the cut cannot leave part of a secret that no pattern matches anymore.
+const untrustedMasked = (text: string) => untrustedSummary(maskSecrets(text));
+const decisionEntry = (d: Pick<OpsDecision, 'at' | 'repository' | 'issueNumber' | 'prNumber' | 'itemKey' | 'executionId'>, summary: string, details: Record<string, unknown>): NewOpsAuditEntry =>
+  ({ at: d.at, repository: d.repository, issueNumber: d.issueNumber, prNumber: d.prNumber, action: 'ops-decision', summary, details, itemKey: d.itemKey, executionId: d.executionId ?? null });
+export function opsDecisionEntry(d: OpsDecision): NewOpsAuditEntry {
+  return decisionEntry(d, `Entscheidung des Ops-Agenten nach Regel ${d.rule}.`, { kind: 'decision', decisionKey: d.decisionKey, occasion: untrustedMasked(d.occasion),
+    optionsConsidered: d.optionsConsidered.slice(0, opsDecisionOptionsMax).map(untrustedMasked), choice: untrustedMasked(d.choice), reason: untrustedMasked(d.reason),
+    rule: d.rule, ruleReason: untrustedMasked(d.ruleReason), costEur: d.costEur, rollback: untrustedMasked(d.rollback), outcome: null });
+}
+/** The later outcome of a decision: a further entry, the decision's own entry stays as it is. */
+export function opsDecisionOutcomeEntry(o: Pick<OpsDecision, 'at' | 'repository' | 'issueNumber' | 'prNumber' | 'itemKey' | 'executionId' | 'decisionKey'> & { outcome: string }): NewOpsAuditEntry {
+  return decisionEntry(o, 'Ergebnis einer Entscheidung des Ops-Agenten.', { kind: 'outcome', decisionKey: o.decisionKey, outcome: untrustedMasked(o.outcome) });
+}
+
 export type OpsAuditParse = { ok: true; query: OpsAuditQuery } | { ok: false; code: 'INVALID_DAYS' | 'INVALID_REPOSITORY' | 'INVALID_ISSUE' | 'INVALID_ACTION' | 'INVALID_LIMIT' | 'INVALID_BEFORE' };
 const integer = (text: string | null, min: number, max: number): number | null => text !== null && /^\d{1,9}$/.test(text) && Number(text) >= min && Number(text) <= max ? Number(text) : null;
 export function parseOpsAuditQuery(query: URLSearchParams, now = new Date()): OpsAuditParse {
-  const days = query.has('days') ? integer(query.get('days'), 1, opsAuditMaxDays) : opsAuditDefaultDays;
+  const maxDays = query.get('action') === 'ops-decision' ? opsDecisionRetentionDays : opsAuditMaxDays;
+  const days = query.has('days') ? integer(query.get('days'), 1, maxDays) : opsAuditDefaultDays;
   if (days === null) return { ok: false, code: 'INVALID_DAYS' };
   const repository = query.get('repository');
   if (query.has('repository') && !(repository && /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(repository))) return { ok: false, code: 'INVALID_REPOSITORY' };
