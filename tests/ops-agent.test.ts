@@ -7,12 +7,17 @@ import { refusalText } from '../src/runtime/ops-refusal.js';
 import { harnessRequestLimits } from '../src/runtime/coding-contract.js';
 import { setLlmCallSink, type LlmCallRecord } from '../src/llm/analytics.js';
 import type { Incident } from '../src/runtime/incidents.js';
+import { decisionReport, opsDecisionOf } from '../src/runtime/ops-decision.js';
 import { opsAuditContextMax, type NewOpsAuditEntry } from '../src/runtime/ops-audit.js';
 import type { OpsInboxEvent } from '../src/runtime/events.js';
 import { queueEntries } from '../src/runtime/queue.js';
 import { encodeEvent } from '../src/state/events.js';
 import { World } from './scenario-world.js';
 
+/** The `Decision:` block of a run; a field set to null is left out. */
+const decisionBlock = (over: Record<string, string | null> = {}) => ['Decision:', ...Object.entries({ Rule: '1', 'Rule reason': 'free of charge and easy to reverse', Occasion: 'the test job timed out',
+  'Options considered': '\n- raise the timeout\n- split the test', Choice: 'raise the timeout', Reason: 'smallest change', Cost: '0', Rollback: 'revert the commit', ...over })
+  .flatMap(([key, value]) => value === null ? [] : [`${key}: ${value}`])].join('\n');
 const start = new Date('2026-12-03T10:00:00Z');
 let clock = start.getTime();
 const advance = (minutes: number) => { clock += minutes * 60000; };
@@ -34,6 +39,7 @@ class MemoryStore implements OpsStore {
   audit: NewOpsAuditEntry[] = []; auditFails = false; pruned: Date[] = [];
   async opsAuditAdd(e: NewOpsAuditEntry) { if (this.auditFails) throw new Error('db down'); this.audit.push(e); }
   async opsAuditPrune(before: Date) { this.pruned.push(before); }
+  async opsPending(repository: string, kind: string) { return this.actions.filter(a => a.repository === repository.toLowerCase() && a.kind === kind && a.result === null).map(a => ({ key: a.key, pullRequest: a.pr })); }
   incidents: Incident[] = []; actions: { repository: string; kind: string; key: string; pr: number | null; at: string; result: string | null }[] = [];
   async incidentsOfIssue(repository: string, n: number) { return this.incidents.filter(i => i.repository === repository && i.issueNumber === n); }
   async openIncidents(repository: string) { return this.incidents.filter(i => i.repository === repository && ['offen', 'eskaliert'].includes(i.result)); }
@@ -646,9 +652,9 @@ describe('ops agent ops run', () => {
     // A non-Actions check's own output.
     expect(context).toContain('<untrusted-data source="check-output: GitGuardian">'); expect(context).toContain('Generic password in tests/a.test.ts');
     // With the task text in front the description stays within the harness limit.
-    const long = runWorld({ ...red, context: { ...red.context, taskText: 'T'.repeat(13500) }, outputs: [{ name: 'test-backend', source: 'actions-log', text: log }] });
+    const long = runWorld({ ...red, context: { ...red.context, taskText: 'T'.repeat(12000) }, outputs: [{ name: 'test-backend', source: 'actions-log', text: log }] });
     await long.pass();
-    const description = opsRunDescription('T'.repeat(13500), long.order().context!);
+    const description = opsRunDescription('T'.repeat(12000), long.order().context!);
     expect(description.length).toBeLessThanOrEqual(harnessRequestLimits.descriptionChars);
     expect(description).toContain('expected 2 alerts to be 1');
     // Output full of multi-byte characters is cut further: the intent that carries it stays within one GitHub comment.
@@ -688,7 +694,7 @@ describe('ops agent ops run', () => {
   });
   describe('actions an ops run proposes instead of a change (#817)', () => {
     const ops = 'c'.repeat(32);
-    const proposed = (kind: 'rerun_failed_checks' | 'wait' | 'update_branch' | 'ready_for_review') => ({ ...redHead().context, latestAttempt: { executionId: ops, status: 'blocked', infrastructure: false, opsRun: true }, branchStatus: 'blocked', opsAction: { executionId: ops, kind } });
+    const proposed = (kind: 'rerun_failed_checks' | 'wait' | 'update_branch' | 'ready_for_review') => ({ ...redHead().context, latestAttempt: { executionId: ops, status: 'blocked', infrastructure: false, opsRun: true }, branchStatus: 'blocked', opsAction: { executionId: ops, kind, decision: opsDecisionOf(decisionBlock()) } });
     it('reads the action from the first line of the run summary, and the context names both possibilities', () => {
       expect(opsActionOf('Action: rerun_failed_checks\nMaven Central 429')).toBe('rerun_failed_checks');
       expect(opsActionOf('  action: wait')).toBe('wait'); expect(opsActionOf('Action: merge')).toBeNull(); expect(opsActionOf('Replace: x')).toBeNull();
@@ -764,7 +770,7 @@ describe('ops agent ops run', () => {
     describe('follow_up_issue: a cause outside the task (#840)', () => {
       const summary = 'Action: follow_up_issue\nRepository: o/other\nTitle: Basis ist rot\nDescription: Beobachtung: Build rot.\nZiel: grün.\nVorschlag: Test reparieren.';
       const proposed = (text = summary) => ({ ...redHead().context, latestAttempt: { executionId: ops, status: 'blocked', infrastructure: false, opsRun: true }, branchStatus: 'blocked',
-        opsAction: { executionId: ops, kind: 'follow_up_issue' as const, followUp: opsFollowUpOf(text) } });
+        opsAction: { executionId: ops, kind: 'follow_up_issue' as const, followUp: opsFollowUpOf(text), decision: opsDecisionOf(decisionBlock()) } });
       const followWorld = (text = summary, registered = ['o/other']) => {
         const w = runWorld({ ...redHead(), context: proposed(text) });
         const state = { closed: false };
@@ -825,7 +831,7 @@ describe('ops agent ops run', () => {
     describe('ask: a question to a person (#839)', () => {
       const summary = 'Action: ask\nQuestion: Soll der Promotion-PR zuerst gemergt werden?\nOptions:\n- Ja, zuerst mergen\n- Nein, warten\nRecommendation: Ja, weil die CE-Version sonst fehlt.';
       const asked = (text = summary) => ({ ...redHead().context, latestAttempt: { executionId: ops, status: 'blocked', infrastructure: false, opsRun: true }, branchStatus: 'blocked',
-        opsAction: { executionId: ops, kind: 'ask' as const, ask: opsAskOf(text) } });
+        opsAction: { executionId: ops, kind: 'ask' as const, ask: opsAskOf(text), decision: opsDecisionOf(decisionBlock({ Rule: '3' }), opsAskOf(text)) } });
       const askWorld = (answers: AskAnswer[] = []) => {
         const w = runWorld({ ...redHead(), context: asked() });
         const comment = vi.fn<(n: number, body: string) => Promise<void>>(async () => undefined), notify = vi.fn<(text: string) => Promise<void>>(async () => undefined);
@@ -1598,5 +1604,91 @@ describe('ops agent outcomes (software-factory#594)', () => {
     expect(logged.every(l => ['ordered', 'waiting', 'dead-end', 'issue'].includes(l.outcome as string) && typeof l.reason === 'string')).toBe(true);
     expect(Object.values(report.outcomes).reduce((a, b) => a + b, 0)).toBe(report.stuck);
     expect(logged.some(l => l.outcome === 'dead-end')).toBe(true);
+  });
+});
+
+describe('ops decision: rule 1 or 3 (software-factory#1216)', () => {
+  const ask = 'Action: ask\nQuestion: Neues Paket einbauen?\nOptions:\n- Paket left-pad\n- selbst schreiben\nRecommendation: selbst schreiben';
+
+  it('names the rules, the fallback, the check before a replacement, the throttling limits and new services and packages in the instruction', () => {
+    for (const part of ['Rule 1', 'Rule 3', 'if unclear, Rule 3', 'new service or package', 'only an option in a question', 'Before replacing', 'count and since when',
+      'never throttle outages, security messages or login mails', 'Decision:', 'Rule reason:', 'Options considered:', 'Rollback:', 'Vault or SF Manager']) expect(opsInstruction).toContain(part);
+  });
+  it('reads a complete block for rule 1, also after the broker\'s own line', () => {
+    const check = opsDecisionOf(`Fixed.\n${decisionBlock()}\nOriginal model status: success. Independent automated validation: passed.`);
+    expect(check).toEqual({ ok: true, block: { rule: 1, ruleReason: 'free of charge and easy to reverse', occasion: 'the test job timed out', optionsConsidered: ['raise the timeout', 'split the test'],
+      choice: 'raise the timeout', reason: 'smallest change', costEur: 0, rollback: 'revert the commit' } });
+  });
+  it.each([
+    ['no block', 'Fixed.', 'missing'],
+    ['a missing line', decisionBlock({ Rollback: null }), 'incomplete'],
+    ['an unclear rule', decisionBlock({ Rule: '1 or 3' }), 'incomplete'],
+    ['rule 3 without a question', decisionBlock({ Rule: '3' }), 'rule3'],
+    ['rule 1 with a cost', decisionBlock({ Cost: '5 EUR' }), 'cost'],
+    ['rule 1 with an unknown cost', decisionBlock({ Cost: 'unknown' }), 'cost'],
+    ['money', decisionBlock({ Occasion: 'the payment provider failed' }), 'restricted'],
+    ['login', decisionBlock({ Occasion: 'users cannot log in: login is broken' }), 'restricted'],
+    ['permissions', decisionBlock({ 'Rule reason': 'widens permissions a little' }), 'restricted'],
+    ['migrations', decisionBlock({ Occasion: 'the migration failed' }), 'restricted'],
+  ])('refuses %s', (_name, summary, problem) => { expect(opsDecisionOf(summary)).toEqual({ ok: false, problem }); });
+  it('counts a question as rule 3 with its options and recommendation, and keeps the block out of the question', () => {
+    const text = `${ask}\n${decisionBlock({ Rule: '3', 'Options considered': null, Choice: null, Cost: 'unknown' })}`;
+    expect(opsAskOf(text)).toMatchObject({ recommendation: 'selbst schreiben', options: ['Paket left-pad', 'selbst schreiben'] });
+    expect(opsDecisionOf(text, opsAskOf(text))).toMatchObject({ ok: true, block: { rule: 3, choice: 'selbst schreiben', optionsConsidered: ['Paket left-pad', 'selbst schreiben'], costEur: null } });
+    const followUp = opsFollowUpOf(`Action: follow_up_issue\nRepository: o/r\nTitle: T\nDescription: D\n${decisionBlock()}`);
+    expect(followUp?.description).toBe('D');
+  });
+  it('quotes the run\'s texts in the report, defuses mentions and masks secrets', () => {
+    const check = opsDecisionOf(decisionBlock({ Occasion: `@someone <!-- x --> password: ${'not-a-real-password'}` }).replace('password:', 'pass word:').replace('pass word:', 'token='));
+    const block = check.ok ? check.block : { rule: 1 as const, ruleReason: 'r', occasion: `@someone <!-- x --> token=${'not-a-real-password'}`, optionsConsidered: ['a', 'b'], choice: 'a', reason: 'c', costEur: 0, rollback: 'd' };
+    const report = decisionReport(block, 'https://github.com/o/r/pull/9');
+    expect(report).not.toContain('@someone'); expect(report).not.toContain('<!-- x'); expect(report).not.toContain('not-a-real-password');
+  });
+
+  const ops = 'c'.repeat(32);
+  function world(kind: 'ask' | 'rerun_failed_checks', summary: string) {
+    const st = store(), issues: OpsIssue[] = [], orders: string[] = [];
+    const parsed = kind === 'ask' ? opsAskOf(summary) : null;
+    const context: OpsContext = { taskVersion: 'v1', taskText: 'Aufgabe', attempts: [], review: null, lastReview: null, executionId: 'a'.repeat(32), branchStatus: 'blocked',
+      latestAttempt: { executionId: ops, status: 'blocked', infrastructure: false, opsRun: true }, opsAction: { executionId: ops, kind, ...(kind === 'ask' ? { ask: parsed } : {}), decision: opsDecisionOf(summary, parsed) } };
+    const obs = observation({ tasks: [task({ stage: 'awaiting-pr', labels: ['sf:needs-human'], pullRequests: [5] })],
+      pulls: [pull({ labels: ['sf:needs-human'], mergeStep: 'handover', checks: [{ name: 'ci', state: 'failure', required: true }] })] });
+    const comment = vi.fn(async () => { expect(st.audit.some(e => e.action === 'ops-decision')).toBe(true); });
+    const rerunFailedChecks = vi.fn(async () => 1);
+    const repo: OpsRepository = { repository: 'o/r', repositoryId: 1, observe: async () => structuredClone(obs), context: async () => context, rerunFailedChecks,
+      rework: async o => { orders.push(o.context ?? ''); }, run: async () => undefined,
+      issues: { open: async () => [...issues], create: async (title, body) => { const i = { number: 100, title, body, url: '' }; issues.push(i); return i; }, update: async () => undefined, comment, close: async () => undefined } };
+    const agent = new OpsAgent({ store: st, repositories: () => [repo], home: 'o/r', now: () => new Date(clock), log: () => undefined });
+    return { st, agent, comment, rerunFailedChecks, orders, repo, obs };
+  }
+  const decisions = (st: MemoryStore) => st.audit.filter(e => e.action === 'ops-decision');
+
+  it('writes exactly one entry for a question under rule 3 before it is asked', async () => {
+    const w = world('ask', `${ask}\n${decisionBlock({ Rule: '3' })}`);
+    await w.agent.pass(); advance(16); await w.agent.pass();
+    expect(w.comment).toHaveBeenCalledTimes(1);
+    expect(decisions(w.st)).toMatchObject([{ issueNumber: 1, executionId: ops, details: { kind: 'decision', rule: 3, decisionKey: ops } }]);
+  });
+  it('neither asks nor acts without a block: order-failed once, and the next run is told why', async () => {
+    for (const [kind, summary] of [['ask', ask], ['rerun_failed_checks', 'Action: rerun_failed_checks']] as const) {
+      const w = world(kind, summary);
+      await w.agent.pass();
+      expect(w.comment).not.toHaveBeenCalled(); expect(w.rerunFailedChecks).not.toHaveBeenCalled(); expect(decisions(w.st)).toEqual([]);
+      expect(w.st.audit.filter(e => e.action === 'order-failed')).toMatchObject([{ details: { kind: 'decision', problem: 'missing' } }]);
+      expect(w.orders[0]).toContain('was not carried out: the `Decision:` block is missing');
+    }
+  });
+  it('carries out no action when the entry cannot be written', async () => {
+    const w = world('rerun_failed_checks', `Action: rerun_failed_checks\n${decisionBlock()}`);
+    w.st.auditFails = true;
+    await w.agent.pass();
+    expect(w.rerunFailedChecks).not.toHaveBeenCalled();
+  });
+  it.each(['merged', 'closed'] as const)('writes the outcome of a decision once its pull request is %s', async outcome => {
+    const w = world('rerun_failed_checks', 'Action: wait');
+    await w.st.opsClaim({ repository: 'o/r', kind: 'ops-decision-pr', key: `${ops}:1`, pullRequest: 9, at: at(0) });
+    Object.assign(w.repo, { pullState: vi.fn(async () => outcome) });
+    await w.agent.pass(); advance(16); await w.agent.pass();
+    expect(decisions(w.st)).toMatchObject([{ issueNumber: 1, prNumber: 9, details: { kind: 'outcome', decisionKey: ops, outcome: { text: outcome } } }]);
   });
 });

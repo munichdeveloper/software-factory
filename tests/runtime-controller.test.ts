@@ -1,6 +1,7 @@
 import { Pool, type PoolClient } from 'pg';
 import { NoChangesOnContinuation } from '../src/runtime/publisher.js';
 import { opsActionOf } from '../src/runtime/ops-agent.js';
+import type { PublicationGate } from '../src/runtime/publisher.js';
 import { describe, expect, it, vi } from 'vitest';
 import { WorkflowExecutionAlreadyStartedError, type Client } from '@temporalio/client';
 import { admissionFor, RuntimeController, workflowFailure, type RuntimeRepository } from '../src/runtime/controller.js';
@@ -31,6 +32,9 @@ class MemoryStore extends RuntimeStore {
   override async started(_repositoryId: number, _executionId: string, runId: string) { this.row!.runId = runId; }
   override async complete(_repositoryId: number, _executionId: string, result: WorkerResult) { this.row!.result = result; this.row!.terminal = true; }
   override async terminal() { this.row!.terminal = true; }
+  claims = new Map<string, number | null>();
+  override async opsClaim(a: { kind: string; key: string; pullRequest: number | null }) { const key = `${a.kind}:${a.key}`; if (this.claims.has(key)) return false; this.claims.set(key, a.pullRequest); return true; }
+  override async opsFind(_repository: string, kind: string, key: string) { return this.claims.has(`${kind}:${key}`) ? { at: clock.toISOString(), result: null } : null; }
   override async artifact() { return this.codingArtifact; }
   override async saveArtifact(_repo: number, _id: string, artifact: CodingArtifact) { this.codingArtifact = artifact; }
   override async validation() { return this.validationState; }
@@ -470,6 +474,50 @@ describe('ops audit log: the result of a run the ops agent ordered (software-fac
     expect(final.status).toBe('success'); expect(final.summary).toBe(result.summary); expect(final.summary).not.toContain('NO_CHANGES'); expect(final.artifacts).toEqual(result.artifacts);
     expect(opsActionOf(final.summary)).toBe(summary.slice(8, 12).trim());
     expect(f.store.audit).toMatchObject([{ details: { status: 'success', pullRequest: null, files: [], runSummary: { text: expect.stringContaining('Action:') } } }]);
+  });
+  describe('a change is published only with a valid decision (software-factory#1216)', () => {
+    const block = (over: Record<string, string> = {}) => ['Fixed.', 'Decision:', ...Object.entries({ Rule: '1', 'Rule reason': 'free of charge and easy to reverse', Occasion: 'the @team test job timed out',
+      'Options considered': '\n- raise the timeout\n- split the test', Choice: 'raise the timeout', Reason: 'smallest change', Cost: '0', Rollback: 'revert the commit', ...over }).map(([k, v]) => `${k}: ${v}`)].join('\n');
+    async function published(summary: string, newPackages: string[] = []) {
+      const { f, row } = await opsRun('urn:sf-ops-run');
+      vi.spyOn(f.controller, 'authorize').mockResolvedValue({} as never);
+      const artifact = artifactOf(f, summary), order: string[] = [];
+      f.store.codingArtifact = artifact;
+      f.repo.coding = { executor: { poll: vi.fn(), cancel: vi.fn() }, publish: vi.fn(async (...args: unknown[]) => {
+        await (args[5] as PublicationGate)({ newPackages, pullRequest: null });
+        order.push(f.store.audit.map(e => e.action).join());
+        return { url: 'https://github.com/owner/target/pull/9', number: 9, head: 'e'.repeat(40), audit: { branch: 'b', mode: 'opened' as const, replacedPullRequest: null } };
+      }) } as never;
+      const result = (f.controller as unknown as { codingResult(s: unknown, a: CodingArtifact, v: null): WorkerResult }).codingResult(row.snapshot, artifact, null);
+      const final = await f.controller.publish(row.snapshot, row.binding, result);
+      await f.controller.publish(row.snapshot, row.binding, result);
+      const reports = f.github.state.comments.get(1)!.filter(c => c.body.startsWith('<!-- sf:ops-decision -->'));
+      return { f, final, order, reports };
+    }
+    it('rule 1: writes the entry before publishing, publishes and reports once on the task with everything of rule 4', async () => {
+      const { f, final, order, reports } = await published(block());
+      expect(order).toEqual(['ops-decision']);
+      expect(final.artifacts).toContain('https://github.com/owner/target/pull/9');
+      expect(f.store.audit.filter(e => e.action === 'ops-decision')).toMatchObject([{ issueNumber: 1, details: { kind: 'decision', rule: 1, costEur: 0 } }]);
+      expect(reports).toHaveLength(1);
+      for (const part of ['**Ursache:**', 'test job timed out', 'https://github.com/owner/target/pull/9', '> raise the timeout', '**Rückweg:**', 'revert the commit', '**Weitere Optionen:**', '> - split the test',
+        'Regel 1', 'free of charge and easy to reverse', 'mit `Veto` beginnt']) expect(reports[0]!.body).toContain(part);
+      expect(reports[0]!.body).not.toContain('@team');
+      expect([...f.store.claims]).toContainEqual([`ops-decision-pr:${f.admission.input.executionId}:1`, 9]);
+    });
+    it.each([
+      ['no block', 'Fixed.', [], 'missing'],
+      ['an unclear rule', block({ Rule: 'unclear' }), [], 'incomplete'],
+      ['rule 1 with a cost above 0', block({ Cost: '12 EUR' }), [], 'cost'],
+      ['a new package built in as the solution', block(), ['left-pad'], 'package'],
+      ['a new package named as rule 3 but built in', block({ Rule: '3' }), ['left-pad'], 'rule3'],
+    ])('publishes nothing with %s', async (_name, summary, packages, problem) => {
+      const { f, final, order, reports } = await published(summary, packages);
+      expect(order).toEqual([]); expect(reports).toEqual([]);
+      expect(final.status).toBe('blocked'); expect(final.artifacts).toContain(`urn:sf-ops-decision-refused:${problem}`);
+      expect(f.store.audit.filter(e => e.action === 'ops-decision')).toEqual([]);
+      expect(f.store.audit.filter(e => e.action === 'order-failed')).toMatchObject([{ details: { kind: 'decision', problem } }]);
+    });
   });
   it('records a run that was lost or timed out', async () => {
     for (const [workflow, status] of [['FAILED', 'lost'], ['TIMED_OUT', 'timed_out']] as const) {

@@ -13,6 +13,7 @@ import { infrastructureFailure } from '../state/reconstruct.js';
 import { opsRefusalOf, refusedExecutions, waitingRefusal } from './ops-refusal.js';
 import { opsOrdered } from './coding-context.js';
 import { frozenIssue } from '../state/frozen-text.js';
+import { opsDecisionOf, refusedDecisionOf } from './ops-decision.js';
 import { opsRunHistoryMax, activeRunMaxAgeMs, checkExcerptMax, opsActionOf, opsAskOf, opsAskMarker, opsFollowUpOf, stuckAfterMs, opsLabel, opsRunContextLimits, untrustedText, type AskAnswer, type CheckOutput, type ConflictRunner, type OpsContext, type OpsIssue, type OpsObservation,
   type OpsRepository } from './ops-agent.js';
 
@@ -46,6 +47,10 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
   };
   return {
     repository: a.repository, repositoryId: a.repositoryId, opsWaits: waits => a.queue.setOpsWaits(a.repositoryId, waits), ...(a.notice ? { notify: a.notice } : {}),
+    async pullState(number) {
+      const { data } = await a.api.pulls.get({ owner, repo, pull_number: number });
+      return data.merged_at ? 'merged' : data.state === 'closed' ? 'closed' : 'open';
+    },
     /** Follow-up issues of ops runs (#840): never a start label; the pull-request view of the issues API is not accepted as an issue. */
     followUp: {
       async create({ title, body, labels }) {
@@ -143,13 +148,17 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
       }
       // The latest attempt is an ops run that reported blocked itself, not through a failed validation: its summary is the run's explanation.
       let opsBlocked: OpsContext['opsBlocked'] = null;
-      if (real && latestResult?.status === 'blocked' && opsOrdered(real.input)) {
+      // A change the Factory did not publish for lack of a valid decision (#1216) is no `blocked` of the run: the next run is told why.
+      const problem = real && latestResult && opsOrdered(real.input) ? refusedDecisionOf(latestResult.artifacts) : null;
+      const decisionRefused = problem ? { executionId: real!.input.executionId, problem } : null;
+      if (real && !problem && latestResult?.status === 'blocked' && opsOrdered(real.input)) {
         const report = await a.store.validation(a.repositoryId, real.input.executionId).catch(() => null);
         if (report?.status !== 'failed') opsBlocked = { executionId: real.input.executionId, explanation: untrustedText(latestResult.summary, 1500, false) };
       }
       // The latest attempt is an ops run that proposed an action instead of a change (#817).
-      const proposedAction = real && latestResult && opsOrdered(real.input) ? opsActionOf(latestResult.summary) : null;
-      const opsAction = real && proposedAction ? { executionId: real.input.executionId, kind: proposedAction, ...(proposedAction === 'ask' && latestResult ? { ask: opsAskOf(latestResult.summary) } : {}), ...(proposedAction === 'follow_up_issue' && latestResult ? { followUp: opsFollowUpOf(latestResult.summary) } : {}) } : null;
+      const proposedAction = real && !problem && latestResult && opsOrdered(real.input) ? opsActionOf(latestResult.summary) : null;
+      const ask = proposedAction === 'ask' && latestResult ? opsAskOf(latestResult.summary) : null;
+      const opsAction = real && proposedAction ? { executionId: real.input.executionId, kind: proposedAction, ...(proposedAction === 'ask' ? { ask } : {}), ...(proposedAction !== 'wait' && latestResult ? { decision: opsDecisionOf(latestResult.summary, ask) } : {}), ...(proposedAction === 'follow_up_issue' && latestResult ? { followUp: opsFollowUpOf(latestResult.summary) } : {}) } : null;
       // Cost of all runs of the current task version (the ops agent's cost ceiling), and the starts the runtime refused or held.
       const versionIds = intents.filter(i => i.input.taskVersion === version).map(i => i.input.executionId);
       const refusedStarts = intents.filter(i => i.input.taskVersion === version && refused(i) && !opsOrdered(i.input)).length;
@@ -173,7 +182,7 @@ export function githubOpsRepository(a: { repositoryId: number; repository: strin
         return Number.isFinite(from) && Number.isFinite(to) && to > from ? sum + (to - from) / 60000 : sum; }, 0);
       let costUsd: number | undefined;
       if (task !== null && versionIds.length) try { costUsd = await a.store.usageCost(a.repositoryId, task, versionIds); } catch { costUsd = undefined; }
-      return { failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, opsRuns, opsMinutes, ...(opsRefusals ? { opsRefusals } : {}), ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: version ?? null, taskText, attempts, executionId,
+      return { decisionRefused, failedValidation, latestAttempt, activeRun, orderNotStarted, opsBlocked, opsAction, refusedStarts, loop, opsRuns, opsMinutes, ...(opsRefusals ? { opsRefusals } : {}), ...(costUsd === undefined ? {} : { costUsd }), branchStatus: executionId ? results.get(executionId)?.status ?? null : null, taskVersion: version ?? null, taskText, attempts, executionId,
         review: requested ? { ...requested.review, cause: requested.cause ?? 'review' } : null, lastReview };
     },
     /**

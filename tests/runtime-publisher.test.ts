@@ -94,7 +94,7 @@ function fixture(selectedSnapshot = snapshot, agent: 'codex' | 'claude' = 'codex
   const publisher = (identity?: { name: string; email: string }) => new RuntimeCodingPublisher(api, new RuntimeEffects(store, 42, snapshot.admission.input.executionId, hash(selectedSnapshot)), authorize, ['factory[bot]'], agent, identity, previous);
   const publish = (source = artifact(), validation?: ValidationReport) => publisher().publish(selectedSnapshot, source, '2026-11-09T13:00:00.000Z', validation);
   const publishAs = (identity: { name: string; email: string }) => publisher(identity).publish(selectedSnapshot, artifact(), '2026-11-09T13:00:00.000Z');
-  return { store, writes, object, sameTreeAsHead: (body: unknown) => { headTree = object(body); }, publish, publishAs, authorize, base: (path: string, text: string) => { const content = Buffer.from(text).toString('base64'); const bytes = Buffer.from(text); const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'); blobs.set(sha, content); baseTree.push({ path, type: 'blob', mode: '100644', sha }); }, lose: (key: string) => { lost = key; }, failBefore: (key: string) => { before = key; }, collide: () => { collision = true; }, duplicate: () => { duplicate = true; }, move: (how: 'forward' | 'rewritten' = 'rewritten') => { moved = how; } };
+  return { publisher, store, writes, object, sameTreeAsHead: (body: unknown) => { headTree = object(body); }, publish, publishAs, authorize, base: (path: string, text: string) => { const content = Buffer.from(text).toString('base64'); const bytes = Buffer.from(text); const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'); blobs.set(sha, content); baseTree.push({ path, type: 'blob', mode: '100644', sha }); }, lose: (key: string) => { lost = key; }, failBefore: (key: string) => { before = key; }, collide: () => { collision = true; }, duplicate: () => { duplicate = true; }, move: (how: 'forward' | 'rewritten' = 'rewritten') => { moved = how; } };
 }
 it('serializes concurrent publishers, creates exactly one draft and reuses durable receipts', async () => {
   const f = fixture(); const [a, b] = await Promise.all([f.publish(), f.publish()]); expect(a).toEqual(b);
@@ -290,4 +290,12 @@ it('refuses to hold back a change to a Factory wrapper of the base, or one too l
   large.changes.push({ path: '.github/workflows/big.yml', content: Buffer.from('x'.repeat(70000)).toString('base64'), mode: '100644' });
   await expect(big.publish(large)).rejects.toThrow('HELD_BACK_TOO_LARGE');
   expect(big.writes.some(w => ['branch', 'draft-pr'].includes(w.kind))).toBe(false);
+});
+it('tells the gate which npm packages the change adds and publishes nothing when the gate refuses (software-factory#1216)', async () => {
+  const f = fixture(); f.base('package.json', JSON.stringify({ dependencies: { zod: '1' } }));
+  const source = artifact(); source.changes = [{ path: 'package.json', content: Buffer.from(JSON.stringify({ dependencies: { zod: '2', 'left-pad': '1' } })).toString('base64'), mode: '100644' }];
+  const gate = vi.fn(async () => { throw new Error('REFUSED'); });
+  await expect(f.publisher().publish(snapshot, source, '2026-11-09T13:00:00.000Z', undefined, gate)).rejects.toThrow('REFUSED');
+  expect(gate).toHaveBeenCalledWith({ newPackages: ['left-pad'], pullRequest: null });
+  expect(f.writes.filter(w => ['commit', 'branch', 'draft-pr'].includes(w.kind))).toEqual([]);
 });
