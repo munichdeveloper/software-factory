@@ -10,7 +10,8 @@ import { decodeEvent } from '../state/events.js';
 import { readFrozenIssue } from '../state/frozen-text.js';
 import { workerResultSchema, type WorkerInput, type WorkerResult } from '../workers/contract.js';
 import { RuntimeStore, type StoredRun } from './store.js';
-import { NoChangesOnContinuation } from './publisher.js';
+import { NoChangesOnContinuation, type PublicationGate } from './publisher.js';
+import { decisionRefusedArtifact, decisionRefusedSummary, decisionReport, opsDecisionOf, writeOpsDecision, type OpsDecisionBlock, type OpsDecisionProblem } from './ops-decision.js';
 import { admissionCode, admissionSchema, codingRouteSchema, RuntimeAdmissionRejected, snapshotSchema, workflowId, type Admission, type RunSnapshot, type RuntimeObservation, type RuntimeRelease, type RuntimeState, type WorkerRuntimePort } from './contract.js';
 import { executorWrapperMatches, type CodingExecutionPort } from './coding-executor.js';
 import type { CodingArtifact } from '../workers/coding.js';
@@ -53,10 +54,12 @@ export interface RuntimeRepository {
   chatgpt?: ChatgptPort;
   /** Whether the Factory's own daily cap of subscription runs is reached (FACTORY_SUBSCRIPTION_MAX_RUNS_PER_DAY). */
   subscriptionCapped?(): Promise<boolean>;
-  coding?: { executor: CodingExecutionPort; publish(snapshot: RunSnapshot, binding: string, artifact: CodingArtifact, createdAt: string, validation?: ValidationReport): Promise<{ url: string; number?: number; head?: string; audit?: PublicationAudit }> };
+  coding?: { executor: CodingExecutionPort; publish(snapshot: RunSnapshot, binding: string, artifact: CodingArtifact, createdAt: string, validation?: ValidationReport, gate?: PublicationGate): Promise<{ url: string; number?: number; head?: string; audit?: PublicationAudit }> };
 }
 /** How a publication went, for the ops audit log: the branch and whether it continued the pull request, opened a new one or replaced another. */
 export interface PublicationAudit { branch: string; mode: 'continued' | 'opened' | 'replaced'; replacedPullRequest: number | null }
+/** The publication gate's refusal: the ops run's change stays unpublished. */
+class DecisionRefused extends Error { constructor(readonly problem: OpsDecisionProblem) { super('OPS_DECISION_REFUSED'); } }
 export const retainedExpired = 'RETAINED_RELEASE_EXPIRED';
 /**
  * Worker releases whose strict input schema predates the issue title (software-factory#484): 0.34.0 (pinned) and 0.33.0
@@ -530,15 +533,36 @@ export class RuntimeController implements WorkerRuntimePort {
       if (artifact && hash(this.codingResult(snapshot, artifact, validation)) !== hash(result)) throw new Error('RESULT_CONFLICT');
       if (row.result) { if (!artifact && hash(row.result) !== hash(result)) throw new Error('RESULT_CONFLICT'); return row.result; }
       await this.authorize(snapshot, binding);
+      // A change of an ops run is published only with a valid decision entry (software-factory#1216).
+      let decision: OpsDecisionBlock | null = null, refused: OpsDecisionProblem | null = null;
       if (snapshot.admission.input.worker === 'codex' && (result.status === 'success' || snapshot.validationPlan && artifact?.changes.length && ['success', 'blocked'].includes(artifact.result.status))) {
         if (!artifact || !this.repo.coding) throw new Error('MISSING_CODING_ARTIFACT');
         // A run that left the continued pull request unchanged publishes nothing; its own result is journaled as it is (#974).
-        const pr = await this.repo.coding.publish(snapshot, binding, artifact, row.createdAt, validation ?? undefined)
-          .catch(error => { if (error instanceof NoChangesOnContinuation) return null; throw error; });
+        const gate: PublicationGate | undefined = opsOrdered(snapshot.admission.input) ? async change => {
+          const check = opsDecisionOf(artifact.result.summary);
+          if (!check.ok) throw new DecisionRefused(check.problem);
+          if (change.newPackages.length) throw new DecisionRefused('package');
+          await writeOpsDecision(this.store, { ...check.block, at: new Date().toISOString(), repository: snapshot.repository, issueNumber: result.issueNumber, prNumber: change.pullRequest,
+            itemKey: null, executionId: id, decisionKey: id });
+          decision = check.block;
+        } : undefined;
+        const pr = await this.repo.coding.publish(snapshot, binding, artifact, row.createdAt, validation ?? undefined, ...(gate ? [gate] as const : []))
+          .catch(error => {
+            if (error instanceof NoChangesOnContinuation) return null;
+            if (error instanceof DecisionRefused) { refused = error.problem; return null; }
+            throw error;
+          });
         if (pr) {
           publication = { pr, files: artifact.changes.map(c => c.path).slice(0, 200) };
           result = { ...result, artifacts: [pr.url, ...(validation ? [`urn:sf-validation:${hash(validation)}`] : [])] };
         }
+      }
+      const problem = refused as OpsDecisionProblem | null;
+      if (problem) {
+        result = { ...result, status: 'blocked', artifacts: [...result.artifacts, `${decisionRefusedArtifact}${problem}`] };
+        if (await this.store.opsClaim({ repository: snapshot.repository, kind: 'ops-decision-refused', key: id, pullRequest: null, at: new Date().toISOString() }))
+          await recordOpsAudit(this.store, { at: new Date().toISOString(), repository: snapshot.repository, issueNumber: result.issueNumber, prNumber: null, action: 'order-failed', itemKey: null, executionId: id,
+            summary: decisionRefusedSummary(id, problem), details: { kind: 'decision', problem } });
       }
       const config = await this.repo.config(), digest = hash(result);
       const events = (await this.repo.github.comments(result.issueNumber)).map(c => decodeEvent(c, config.manager.trustedActors));
@@ -554,10 +578,20 @@ export class RuntimeController implements WorkerRuntimePort {
       }
       await client.query('UPDATE factory_runtime_effects SET phase=$3 WHERE repository_id=$1 AND execution_id=$2 AND effect=$4', [this.repo.repositoryId, id, 'confirmed', 'result-journal']);
       await this.store.complete(this.repo.repositoryId, id, result);
+      if (decision && publication?.pr.number) await this.reportDecision(snapshot, decision, { url: publication.pr.url, number: publication.pr.number });
       if (opsOrdered(snapshot.admission.input)) await this.auditOpsResult(snapshot, row.createdAt, { status: publication ? 'published' : result.status, summary: result.summary, publication,
         ...(result.status === 'failed' && result.error ? { error: { code: result.error, summary: result.summary } } : {}) });
       return result;
     });
+  }
+  /** After the publication of a solution: one report on the task issue, and the pull request is watched for the decision's outcome. Never fails the publication. */
+  private async reportDecision(snapshot: RunSnapshot, decision: OpsDecisionBlock, pr: { url: string; number: number }) {
+    const { issueNumber, executionId } = snapshot.admission.input, repository = snapshot.repository, at = new Date().toISOString();
+    try {
+      await this.store.opsClaim({ repository, kind: 'ops-decision-pr', key: `${executionId}:${issueNumber}`, pullRequest: pr.number, at });
+      if (await this.store.opsClaim({ repository, kind: 'ops-decision-report', key: executionId, pullRequest: pr.number, at }))
+        await this.repo.github.writeComment!(issueNumber, decisionReport(decision, pr.url));
+    } catch { console.log(JSON.stringify({ event: 'factory-ops-agent-failed', repository, code: 'DECISION_NOT_REPORTED' })); }
   }
   /**
    * The result of a run the ops agent ordered (marker urn:sf-ops-run or urn:sf-ops-rework) for the ops audit log: once per execution,

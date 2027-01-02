@@ -685,6 +685,10 @@ export class RuntimeStore implements SanityStore, RuntimeEventStore, IncidentSto
   async opsResult(repository: string, kind: string, key: string, result: string): Promise<void> {
     await this.db().query('UPDATE factory_ops_actions SET result=$4 WHERE repository=$1 AND kind=$2 AND key=$3', [repository.toLowerCase(), kind, key, result]);
   }
+  async opsPending(repository: string, kind: string): Promise<{ key: string; pullRequest: number | null }[]> {
+    const { rows } = await this.db().query<{ key: string; pr_number: number | null }>('SELECT key, pr_number FROM factory_ops_actions WHERE repository=$1 AND kind=$2 AND result IS NULL ORDER BY at LIMIT 100', [repository.toLowerCase(), kind]);
+    return rows.map(r => ({ key: r.key, pullRequest: r.pr_number }));
+  }
   async opsFind(repository: string, kind: string, key: string): Promise<{ at: string; result: string | null } | null> {
     const { rows } = await this.db().query<{ at: Date; result: string | null }>('SELECT at, result FROM factory_ops_actions WHERE repository=$1 AND kind=$2 AND key=$3', [repository.toLowerCase(), kind, key]);
     return rows[0] ? { at: rows[0].at.toISOString(), result: rows[0].result } : null;

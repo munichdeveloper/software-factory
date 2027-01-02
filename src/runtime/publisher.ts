@@ -33,6 +33,18 @@ const missing = (error: unknown) => !!error && typeof error === 'object' && 'sta
 /** Trusted broker only: validates artifacts and publishes API data, never executes target code. */
 /** The run's tree equals the head of the continued pull request: nothing to publish; the run's own result still stands (#974). */
 export class NoChangesOnContinuation extends Error { constructor() { super('NO_CHANGES'); } }
+/**
+ * Called once the run really changes something, before any commit, branch or pull request: with the npm packages the change adds
+ * and the continued pull request. A rejection publishes nothing.
+ */
+export type PublicationGate = (change: { newPackages: string[]; pullRequest: number | null }) => Promise<void>;
+/** The names of the dependencies a package.json declares; none where it is not valid JSON. */
+function packagesOf(base64: string): string[] {
+  try {
+    const json = JSON.parse(Buffer.from(base64, 'base64').toString('utf8')) as Record<string, unknown>;
+    return ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].flatMap(k => Object.keys(json[k] ?? {}));
+  } catch { return []; }
+}
 export class RuntimeCodingPublisher {
   constructor(private api: Octokit, private effects: EffectPort, private authorize: () => Promise<unknown>, private trustedActors: string[],
     /** Named in the commit and title; Codex runs keep their text unchanged. */
@@ -43,7 +55,7 @@ export class RuntimeCodingPublisher {
     private previousPublication: (executionId: string) => Promise<{ number: number; head: string } | null> = async () => null,
     /** The head of the earlier attempt's branch this execution's worker continued (its stored rework context); null where none was resolved. */
     private continuedHead: (executionId: string, previousId: string) => Promise<string | null> = async () => null) {}
-  async publish(snapshot: RunSnapshot, source: unknown, createdAt: string, validation?: ValidationReport) {
+  async publish(snapshot: RunSnapshot, source: unknown, createdAt: string, validation?: ValidationReport, gate?: PublicationGate) {
     const artifact: CodingArtifact = codingArtifactSchema.parse(source), input = snapshot.admission.input;
     if (input.worker !== 'codex' || artifact.baseSha !== snapshot.baseSha || artifact.result.executionId !== input.executionId ||
       artifact.result.taskVersion !== snapshot.specHash || artifact.result.taskId !== `github:${snapshot.repository}#${input.issueNumber}` ||
@@ -135,6 +147,20 @@ export class RuntimeCodingPublisher {
         if (!held.length && await treeOf(continued.head) === newTree.sha) throw new NoChangesOnContinuation();
         branch = continued.branch;
       }
+    }
+    if (gate) {
+      // A package the base or the continued pull request already has is not new.
+      const head = (continued ?? replaced)?.head, newPackages = new Set<string>();
+      for (const change of artifact.changes.filter(c => c.content !== null && /(^|\/)package\.json$/.test(c.path))) {
+        const previous = entries.tree.find(e => e.path === change.path);
+        const known = new Set(previous ? packagesOf((await this.api.git.getBlob({ ...target, file_sha: previous.sha! })).data.content) : []);
+        if (head) try {
+          const { data } = await this.api.repos.getContent({ ...target, path: change.path, ref: head });
+          if ('content' in data) for (const name of packagesOf(data.content)) known.add(name);
+        } catch (error) { if (!missing(error)) throw error; }
+        for (const name of packagesOf(change.content!)) if (!known.has(name)) newPackages.add(name);
+      }
+      await gate({ newPackages: [...newPackages], pullRequest: continued?.number ?? null });
     }
     const agentName = this.agent === 'claude' ? 'Claude' : 'Codex';
     const fingerprint = hash(artifact), message = `Implement #${input.issueNumber} with ${agentName}\n\nSF execution: ${input.executionId}\nBinding: ${hash(snapshot)}\nArtifact: ${fingerprint}`;

@@ -21,6 +21,11 @@ above the subscription limit (the quota pause).
 
 **Actions instead of a change** (software-factory#817): besides code, an ops run may propose one of seven actions (`rerun_failed_checks`, `wait`, `update_branch`, `ready_for_review`, `rereview`, `ask`, `follow_up_issue`); see [ops-run-actions.md](ops-run-actions.md).
 
+**Rules for solutions** (software-factory#1216): every ops run assigns its solution to Rule 1 (free, easy to reverse, no real downside: done
+at once, reported on the task issue) or Rule 3 (ask first: money, login, permissions, migrations, new services or packages, and whatever is
+unclear) in a `Decision:` block. **No entry, no solution:** without a valid block and its `ops-decision` entry the Factory publishes nothing, runs
+no action and asks nothing. Block, checks and report: [ops-run-actions.md](ops-run-actions.md).
+
 **Nothing while work runs.** An item whose task has an active run gets neither an ops run nor an issue, whether it comes from
 an event, from `stalled` or from any other detection: the task is starting or running, its latest run (an ops run included) has no
 result yet, or a rework ordered by the ops agent or the merge pass (cause `ops` or `conflict`) has not started. An issue it already
@@ -153,6 +158,7 @@ reconciliation uses. Settings:
 | `src/runtime/deploy-events.ts` | Deploy events of the event bus: poller, event filter, state per repository and environment |
 | `src/runtime/deploy-rerun.ts` | Restart of a deploy whose SSH connection timed out before the upload |
 | `src/runtime/incidents.ts` | Incident log and intervention rate (software-factory#437) it writes into |
+| `src/runtime/ops-decision.ts` | The `Decision:` block, its check, the `ops-decision` entry and the report on the task issue |
 | `tests/ops-agent.test.ts` | Tests |
 
 **What survives a restart.** When a state was first seen unchanged is kept in the broker process and stored after every pass in

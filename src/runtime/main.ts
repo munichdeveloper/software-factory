@@ -359,7 +359,7 @@ export async function main(args = process.argv.slice(2)) {
           // Only a run that met the ChatGPT subscription's usage limit marks it used up in the broker, never a probe's answer.
           runExhausted: markRunExhausted(codexLogin) },
         previousPublication, process.env.FACTORY_PUBLIC_URL || undefined),
-        publish: async (snapshot, binding, artifact, createdAt, validation) => { const config = await repository.config();
+        publish: async (snapshot, binding, artifact, createdAt, validation, gate) => { const config = await repository.config();
           // The agent that ran: the executor's stored choice for a priority list, otherwise the configured agent.
           const chosen = await storedSelection(effects(snapshot, binding), snapshot.admission.input.executionId, () => controller.authorize(snapshot, binding));
           const agent = chosen?.selected?.worker ?? (config.workers.coding ? attemptAgents(config.workers.coding, escalated(snapshot.admission.input))[0]!.agent : 'codex');
@@ -375,7 +375,7 @@ export async function main(args = process.argv.slice(2)) {
               const stored = z.object({ entries: z.string().array() }).safeParse(await store.effectReceipt(item.repositoryId, executionId, 'coding-context'));
               return stored.success ? stored.data.entries.map(e => e.match(/^sf-context rework ([a-f0-9]{40}) ([a-f0-9]{32})$/)).find(m => m?.[2] === previousId)?.[1] ?? null : null;
             })
-            .publish(snapshot, artifact, createdAt, validation); } };
+            .publish(snapshot, artifact, createdAt, validation, gate); } };
       // Refuse a registry rollout which would orphan any running version, including long human gates.
       await assertRetainedReleases(item.repositoryId, [item.release, ...item.retainedReleases], store, temporal);
       await repository.config(); // An unreadable or invalid configuration fails the start, not the first reconciliation.

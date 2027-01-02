@@ -78,3 +78,59 @@ Description: <observation, goal, suggestion; may span lines>
   further ops run. Once it is closed, the next ops run starts with a note about it in its context.
 Guardrail in code: only repositories registered with the Factory (otherwise nothing is created, the rejection is audited and the next run is told),
 only the label `triage`. Creating, rejecting and failing are `ops-action` entries of the audit log (#802).
+
+**Rules and the decision block** (software-factory#1216, step 1 of #1207). Every solution of an ops run is assigned to a rule:
+
+- **Rule 1, do it at once and report afterwards:** it costs nothing, is easy to reverse and has no real downside.
+- **Rule 3, ask first** (`Action: ask`, with a recommendation and alternatives): everything that concerns money, login, permissions or database
+  migrations. **If the assignment is unclear, Rule 3 applies.**
+- Until further notice a new service or a new package is Rule 3: it is only named as an option in a question, never built in.
+- Before replacing something (another service or package) the run checks whether the cause can be fixed under Rule 1.
+- Throttled mails or notifications: a new error reports at once, an ongoing one appears in a summary with its count and since when. Outages,
+  security messages and login mails to users are never throttled.
+- Every report names the cause, what was done, the way back and further options.
+
+These rules lift nothing: a person still releases migrations, login, relaxed permissions and money (#1112), the stop after repeated errors or a
+spent budget stays (#1115), and checks, AI review and risk assessment apply as to every change. Credentials are never asked for in plain text
+(Vault or SF Manager).
+
+A run that changes code or proposes an action other than `wait` ends its summary with this block (`blocked` and `wait` need none). The whole
+summary stays within 1600 characters, as a longer one is cut in the journal and the block is then incomplete.
+```
+Decision:
+Rule: <1 or 3>
+Rule reason: <why this rule>
+Occasion: <the cause>
+Options considered:
+- <option>
+Choice: <what is done>
+Reason: <why>
+Cost: <euros, 0 if free>
+Rollback: <how to undo>
+```
+For `Action: ask` the block is required as well. It counts as Rule 3, and the question's options and recommendation are the options considered and
+the choice (`Options considered:` and `Choice:` may be left out).
+
+**No entry, no solution.** The Factory reads the block and writes exactly one `ops-decision` entry (`details.kind: "decision"`, see
+[ops-audit-log.md](ops-audit-log.md)) per run with a decision, before it publishes the change, runs the action or posts the question. It does none
+of these when
+
+| `problem` | Reason |
+|---|---|
+| `missing` | there is no block |
+| `incomplete` | a line is missing, empty or given twice, or `Rule:` is not plainly 1 or 3 |
+| `rule3` | the block says Rule 3, but the run changes code or proposes an action instead of asking |
+| `cost` | Rule 1 with a cost that is not 0 (also unknown) |
+| `restricted` | Rule 1 whose `Rule reason:` or `Occasion:` names money, login, permissions or migrations (a word list; a denial counts as well) |
+| `package` | the change adds a dependency to a `package.json` that neither the base nor the continued pull request has |
+
+Then the Factory writes `order-failed` with `kind: "decision"` and `problem`, and tells the next ops run why. A refused change gives the run's
+result the status `blocked` (no dead end of its own) and the artifact `urn:sf-ops-decision-refused:<problem>`. If the entry cannot be written,
+nothing is published and no action runs. New services and packages of other ecosystems than npm are not detected by code; only the run's own
+assignment covers them.
+
+**Report.** After publishing a solution under Rule 1 the Factory comments once on the task issue: cause, what was done (with the pull request
+link), way back, further options, the rule with its reason, and that a reply starting with `Veto` has the solution taken back (recognizing the
+veto is a follow-up task). The run's texts are quoted, `@` is defused and credentials are masked. Actions without a pull request get the entry,
+not this comment. Once the pull request is merged or closed, the ops agent writes a further `ops-decision` entry with `details.kind: "outcome"`
+and `merged` or `closed`.
